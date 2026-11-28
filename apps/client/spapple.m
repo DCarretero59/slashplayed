@@ -22,7 +22,9 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
+#include <mach-o/loader.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #import "spapple/spapple.h"
@@ -255,14 +257,84 @@ static NSArray<NSString *> *sp_profile_copies(void) {
 
 static NSString *app_dir(void) { return NSBundle.mainBundle.bundlePath; }
 
+// The certificate that signed this app (DER), nil when it can't be told. A profile lists every certificate
+// the app may be signed with, and a person's often share one name (six of eight on one iPhone, 2026-11-28), so
+// only the signature itself says which: the executable's code signature (LC_CODE_SIGNATURE's blob) carries
+// the signer's leaf, byte for byte, in its CMS signature, and the embedded profile's certificate found there
+// is it. Only a thin arm64 executable is read, as build-launcher.sh makes it. Read once: it can't change while
+// the app runs.
+static NSData *signer_certificate(void) {
+    static NSData *found;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSData *exe = [NSData dataWithContentsOfFile:NSBundle.mainBundle.executablePath options:NSDataReadingMappedIfSafe error:nil];
+        const struct mach_header_64 *mh = exe.bytes;
+        if (exe.length < sizeof *mh || mh->magic != MH_MAGIC_64 || sizeof *mh + mh->sizeofcmds > exe.length) return;
+        NSRange sig = {NSNotFound, 0};
+        const uint8_t *lc = (const uint8_t *)(mh + 1), *end = lc + mh->sizeofcmds;
+        for (uint32_t i = 0; i < mh->ncmds && lc + sizeof(struct load_command) <= end; i++) {
+            const struct load_command *c = (const void *)lc;
+            if (c->cmdsize < sizeof *c || lc + c->cmdsize > end) return;
+            if (c->cmd == LC_CODE_SIGNATURE) {
+                const struct linkedit_data_command *cs = (const void *)c;
+                if ((uint64_t)cs->dataoff + cs->datasize <= exe.length) sig = NSMakeRange(cs->dataoff, cs->datasize);
+            }
+            lc += c->cmdsize;
+        }
+        if (sig.location == NSNotFound) return;
+        NSArray *certs = sp_profile_plist([NSData dataWithContentsOfFile:[app_dir() stringByAppendingPathComponent:@"embedded.mobileprovision"]])[@"DeveloperCertificates"];
+        if (![certs isKindOfClass:NSArray.class]) return;
+        for (NSData *der in certs)
+            if ([der isKindOfClass:NSData.class] && der.length && [exe rangeOfData:der options:0 range:sig].location != NSNotFound) found = der;
+    });
+    return found;
+}
+
+static NSDate *certificate_expiry(NSData *der) {
+    SecCertificateRef c = der ? SecCertificateCreateWithData(NULL, (__bridge CFDataRef)der) : NULL;
+    if (!c) return nil;
+    NSDate *after = CFBridgingRelease(SecCertificateCopyNotValidAfterDate(c));
+    CFRelease(c);
+    return after;
+}
+
+// Every launch: Library/spsigner.json, the signing certificate's SHA-256 (hex), its notAfter (ISO 8601, UTC),
+// and the app's bundle path, for the host tool, which can't read the app's bundle, only its data and
+// installation_proxy's attributes (apps/companion-rs/src/device.rs's profile_expiry): with the hash it counts
+// only the profiles with this exact certificate, and with the path (installation_proxy's Path, new whenever an
+// install changes the bundle, as a re-sign does) it knows the file is about the app installed now, not one signed before a re-sign. A certificate is
+// public; nothing of a credential is in it. Deleted when the signer can't be told, so no stale one stays.
+// Returns the console's line.
+NSString *sp_signer_record(void) {
+    NSString *path = home(@"Library/spsigner.json");
+    NSData *der = signer_certificate();
+    NSDate *after = certificate_expiry(der);
+    if (!after) {
+        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        return @"signing: couldn't tell which certificate signed the app";
+    }
+    uint8_t sum[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(der.bytes, (CC_LONG)der.length, sum);
+    NSMutableString *hex = [NSMutableString string];
+    for (size_t i = 0; i < sizeof sum; i++) [hex appendFormat:@"%02x", sum[i]];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"sha256": hex, @"notAfter": [[NSISO8601DateFormatter new] stringFromDate:after],
+                                                            @"bundle": app_dir()}
+                                                   options:NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes error:nil];
+    if (![[NSData dataWithContentsOfFile:path] isEqual:json]) [json writeToFile:path atomically:YES];
+    return [NSString stringWithFormat:@"signing: certificate sha256:%@ until %@", [hex substringToIndex:16], day(after)];
+}
+
 // The latest expiry of the profiles the launcher knows for one App ID: the embedded ones (the app's and its
-// helper's) and the renewals' copies. Nil when there's none.
-static NSDate *latest_for(NSString *appid, NSArray<NSString *> *paths) {
+// helper's) and the renewals' copies. Only those listing the certificate the app is signed with (`signer`,
+// any when nil): iOS opens the app on no other. Nil when there's none.
+static NSDate *latest_for(NSString *appid, NSData *signer, NSArray<NSString *> *paths) {
     NSDate *latest = nil;
     for (NSString *path in paths) {
         NSData *d = [NSData dataWithContentsOfFile:path];
         if (!appid || ![sp_profile_app_id(d) isEqual:appid]) continue;
-        NSDate *e = sp_profile_plist(d)[@"ExpirationDate"];
+        NSDictionary *p = sp_profile_plist(d);
+        if (signer && !([p[@"DeveloperCertificates"] isKindOfClass:NSArray.class] && [p[@"DeveloperCertificates"] containsObject:signer])) continue;
+        NSDate *e = p[@"ExpirationDate"];
         if ([e isKindOfClass:NSDate.class] && (!latest || [e compare:latest] == NSOrderedDescending)) latest = e;
     }
     return latest;
@@ -270,21 +342,26 @@ static NSDate *latest_for(NSString *appid, NSArray<NSString *> *paths) {
 
 // When the app stops opening: the earlier of its own profiles' last day and its helper's, since without the
 // helper's (PlugIns/SPJitHelper.appex, App ID <app>.helper) no game loads either. Both come from one renewal,
-// so they match in practice. Nil when the app's can't be told; the app's alone when the helper's can't.
+// so they match in practice. And no later than its signing certificate's notAfter, which no renewal extends
+// (only a re-sign from a computer does). Nil when the app's can't be told; the app's alone when the helper's can't.
 NSDate *sp_profile_expiry(void) {
     NSString *appid = sp_app_id();
+    NSData *signer = signer_certificate();
     NSMutableArray *paths = [NSMutableArray arrayWithObjects:[app_dir() stringByAppendingPathComponent:@"embedded.mobileprovision"],
                              [app_dir() stringByAppendingPathComponent:@"PlugIns/SPJitHelper.appex/embedded.mobileprovision"], nil];
     [paths addObjectsFromArray:sp_profile_copies()];
-    NSDate *app = latest_for(appid, paths), *helper = latest_for([appid stringByAppendingString:@".helper"], paths);
-    return app && helper && [helper compare:app] == NSOrderedAscending ? helper : app;
+    NSDate *app = latest_for(appid, signer, paths), *helper = latest_for([appid stringByAppendingString:@".helper"], signer, paths);
+    NSDate *until = app && helper && [helper compare:app] == NSOrderedAscending ? helper : app;
+    NSDate *cert = certificate_expiry(signer);
+    return until && cert && [cert compare:until] == NSOrderedAscending ? cert : until;
 }
 
 // The start screen's word on the renewal (Library/sprenew.txt, one line): "ok <time>" (the app's profiles
 // last until then), "signin <time>" (renewing needs a new Apple token on this device, and the app stops
 // opening at that time), "signedin <time>" (the person has since signed in to Apple here: the next launch
-// renews), or "failed <time>" (it couldn't renew this time; it tries again next launch). The time is ISO 8601
-// in UTC, so the note can give the person's own day; "unknown" when it can't be told.
+// renews), "failed <time>" (it couldn't renew this time; it tries again next launch), or "resign <time>" (the
+// signing certificate runs out then, which no renewal fixes: only a computer can sign the app again). The
+// time is ISO 8601 in UTC, so the note can give the person's own day; "unknown" when it can't be told.
 static void write_state(NSString *word, NSDate *until) {
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", word, until ? [[NSISO8601DateFormatter new] stringFromDate:until] : @"unknown"];
     [line writeToFile:home(@"Library/sprenew.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -335,6 +412,9 @@ NSString *sp_profiles_note(void) {
     else if (until && [NSCalendar.currentCalendar isDateInTomorrow:until]) when = @"tomorrow";
     else if (until) when = [@"on " stringByAppendingString:[NSDateFormatter localizedStringFromDate:until dateStyle:NSDateFormatterMediumStyle
                                                                                             timeStyle:NSDateFormatterNoStyle]];
+    if ([word isEqual:@"resign"])
+        return [NSString stringWithFormat:@"Slashplayed’s signing certificate runs out, so it stops opening %@. Before then, "
+                                          @"run Slashplayed Companion again on the computer you set it up with.", when];
     if ([word isEqual:@"signin"])
         return [NSString stringWithFormat:@"Slashplayed can’t renew its signing on its own, so it stops opening %@. Before then, "
                                           @"run Slashplayed Companion again on the computer you set it up with, or sign in to Apple here.", when];
@@ -374,6 +454,14 @@ void sp_profiles_renew(void (^pump)(double)) {
     double left = until ? until.timeIntervalSinceNow : 0;
     if (![mode isEqual:@"now"] && until && left > renew_within) {
         write_state(@"ok", until);
+        return;
+    }
+    // New profiles can't outlast the certificate the app is signed with: when it's what ends the app's signing,
+    // asking Apple is no help.
+    NSDate *cert = certificate_expiry(signer_certificate());
+    if (![mode isEqual:@"now"] && until && [cert isEqual:until]) {
+        say([NSString stringWithFormat:@"the app's signing certificate runs out %@; only a computer can sign it again", day(cert)]);
+        write_state(@"resign", until);
         return;
     }
     NSString *appid = sp_app_id();

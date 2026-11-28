@@ -59,6 +59,7 @@ void sp_net_wait(void (^pump)(double), NSString *region);  // spvpn.m
 NSArray<NSDictionary *> *sp_jit_profiles(NSArray<NSData *> *install, void (^pump)(double), NSString **problem);  // spjit.m
 NSString *sp_apple_token_import(void);  // spapple.m
 NSString *sp_apple_token_describe(void);  // spapple.m
+NSString *sp_signer_record(void);  // spapple.m
 
 void sp_profiles_renew(void (^pump)(double));  // spapple.m
 
@@ -688,6 +689,7 @@ int main(int argc, char **argv) {
     NSString *appleToken = sp_apple_token_import();
     if (appleToken) say(appleToken);
     say(sp_apple_token_describe());
+    say(sp_signer_record());
     NSString *dir = NSBundle.mainBundle.bundlePath;
     // The games: every one flavors.plist lists, in its order (the start screen's, and its first is the
     // default); the ones the device has nothing of read as installable (sp_games). A client in Library/spgames

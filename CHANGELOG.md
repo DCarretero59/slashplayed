@@ -6,6 +6,13 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Pair Only**, `slashplayed-cli --pair-again`, and Slashplayed's Settings now know when Slashplayed's signing
+  certificate runs out, not only its provisioning profiles, so they no longer give a date months too late.
+  When it's the certificate that ends the signing, the start screen says to run the companion again
+  rather than offering an Apple sign-in, which can't renew it.
+
 ## [1.10.0] - 2026-11-28
 
 ### Added

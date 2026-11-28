@@ -123,7 +123,14 @@ isideload (`scripts/build-spapple.sh`). A free team's App IDs lapse 7 days after
 that's gone is made again first, under the same identifier, with increased-memory-limit for the app's;
 the profiles already on the device stay valid until their own day either way. The helper installs the new
 pair and the launcher keeps copies. Nothing stops the launch: on a failure the profiles still have days
-left. The outcome goes to `Library/sprenew.txt` (`ok`, `failed`, `signin`, or `signedin`, with the time
+left. The app's signing ends at the earlier of those profiles and the certificate it's signed with,
+and only profiles that list that certificate count: at every start the launcher finds which of the
+embedded profile's certificates is inside its own code signature (the executable's `LC_CODE_SIGNATURE`
+blob carries the leaf in its CMS signature) and writes it to `Library/spsigner.json` (its SHA-256, its
+notAfter, and the app's bundle path) for [the host tool](host-tool.md)'s Pair Only, which can't read the
+bundle. A person's certificates often share one name, so the name can't say which. No renewal outlasts the
+certificate, so when it's what ends the signing within the 3 days, the launcher asks Apple for nothing and
+writes `resign`. The outcome goes to `Library/sprenew.txt` (`ok`, `failed`, `signin`, `signedin`, or `resign`, with the time
 the app stops opening), which the start screen and Settings read to say when the app stops opening and to
 offer Sign In to Apple… when the token is missing or refused. Without a token and with no sign-in on the
 device (a Mac companion's install), nothing is renewed and the companion re-signs as before.
