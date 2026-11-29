@@ -696,8 +696,19 @@ int main(int argc, char **argv) {
     // that spguest can't load (an image an older Slashplayed made there, or a copy cut short) is retired first,
     // so the game reads as one to get ready, or to install.
     NSMutableArray<NSString *> *madeGames = [NSMutableArray array], *order = [NSMutableArray array];
-    for (NSDictionary *e in flavor_entries())
-        if ([e[@"id"] isKindOfClass:NSString.class]) [order addObject:e[@"id"]];
+    // Less the ones that need more memory than the device has (flavors.plist's memory: Retail and Forever need
+    // 8 GB, and run out on a 6 GB device). The OS reports somewhat less than the device's size (about 5.5 GB
+    // on a 6 GB iPhone, 7.5 on an 8 GB one), so a game is hidden below a GB under its figure.
+    double gb = NSProcessInfo.processInfo.physicalMemory / 1073741824.0;
+    for (NSDictionary *e in flavor_entries()) {
+        if (![e[@"id"] isKindOfClass:NSString.class]) continue;
+        if ([e[@"memory"] isKindOfClass:NSNumber.class] && gb < [e[@"memory"] doubleValue] - 1) {
+            say([NSString stringWithFormat:@"games: %@ needs %@ GB of memory and this device has %.1f, so it isn't offered",
+                                           e[@"id"], e[@"memory"], gb]);
+            continue;
+        }
+        [order addObject:e[@"id"]];
+    }
     for (NSString *f in order) {
         NSString *retired = sp_slice_retire(home_path(@"Library/spgames"), f, flavor_entry(f)[@"product"] ?: f);
         if (retired) say([@"update: " stringByAppendingString:retired]);

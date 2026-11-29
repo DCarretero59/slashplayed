@@ -6,11 +6,25 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- The iPhone 13 Pro and 13 Pro Max and the iPhone 14 and 14 Plus can run Slashplayed's Classic games.
+  Classic Era plays at 60 fps on an iPhone 13 Pro. ([#152](https://github.com/paulstraw/slashplayed/issues/152))
+
+### Changed
+
+- Retail and Forever are no longer offered on 6 GB devices (the iPhone 13 Pro through 15 Plus and the iPad
+  (A16)): they need more memory than these give one app and close as you enter the world, at any
+  setting. The Classic games run there.
+
 ### Fixed
 
 - On the iPhone 14 Pro, 14 Pro Max, 15, and 15 Plus and the iPad (A16), the game closed as soon as it
   started: their graphics chip can't read the compressed textures the game uses. Slashplayed now unpacks
   those textures as they load. ([#152](https://github.com/paulstraw/slashplayed/issues/152))
+- On Windows and Linux, the companion no longer sets Slashplayed up on an iPhone or iPad that can't run it:
+  it stops at the device step and says why, as the Mac companion does, for Pair Only and
+  `slashplayed-cli --pair-again` too. ([#152](https://github.com/paulstraw/slashplayed/issues/152))
 
 ## [1.11.0] - 2026-11-29
 

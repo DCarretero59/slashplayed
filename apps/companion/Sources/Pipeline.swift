@@ -92,9 +92,11 @@ final class Pipeline {
     /// device menus list it disabled, and an action on it stops at once (start). Nil when it can, or before
     /// its model is known.
     func unsupportedReason(_ device: Device) -> String? { device.unsupportedReason(model: models[device.udid]) }
-    /// What to warn about `flavor` on `device` (Device.memoryWarning), by its model as last listed: Settings >
-    /// Games shows it under a ticked Retail on a 6 GB device.
-    func memoryWarning(for flavor: Flavor, on device: Device) -> String? { device.memoryWarning(for: flavor, model: models[device.udid]) }
+    /// The games `device` can't run (Device.blockedFlavors), by its model as last listed: Settings > Games
+    /// disables them, and an action on the device drops them from its games (start).
+    func blockedFlavors(on device: Device) -> [Flavor] { device.blockedFlavors(model: models[device.udid]) }
+    /// Why (Device.blockedReason): Settings > Games shows it under the games.
+    func blockedReason(on device: Device) -> String? { device.blockedReason(model: models[device.udid]) }
     /// The device copies game files from this Mac over a USB 2 link it could beat with a USB 3 cable
     /// (USBLink.slowCable): the main window says so by the device's status, whether or not a copy is running.
     var slowCable: Bool {
@@ -223,7 +225,7 @@ final class Pipeline {
     func setGame(_ flavor: Flavor, on: Bool, for device: Device) {
         let current = device.flavors
         let new = on ? current + [flavor] : current.filter { $0 != flavor }
-        guard !isBusy, !new.isEmpty else { return }
+        guard !isBusy, !new.isEmpty, !(on && blockedFlavors(on: device).contains(flavor)) else { return }
         device.setFlavors(new)
         gamesRevision += 1
         if device == self.device {
@@ -581,7 +583,18 @@ final class Pipeline {
                 throw StepFailure(.device, reason + " Pick another device in the device menu.",
                                   title: "\(self.device.name) can't run Slashplayed")
             }
-            // A 6 GB model is untested: its log says so, so a report from one does.
+            // A game the model can't run (Retail and Forever on a 6 GB one) is dropped from its games, chosen
+            // before this rule or before its model was known, so it's neither built nor copied.
+            let blocked = self.blockedFlavors(on: self.device)
+            if !blocked.isEmpty, !Set(self.device.flavors).isDisjoint(with: blocked) {
+                let kept = self.device.flavors.filter { !blocked.contains($0) }
+                self.device.setFlavors(kept.isEmpty ? [.classicEra] : kept)
+                self.games = self.device.flavors
+                self.playGame = self.device.playGame
+                self.gamesRevision += 1
+                self.appendLog("[companion] \(self.device.name): \(self.blockedReason(on: self.device) ?? "") Dropped from its games.")
+            }
+            // A 6 GB model is only partly tested: its log says so, so a report from one does.
             if let note = self.device.untestedNote(model: self.models[self.device.udid]) {
                 self.appendLog("[companion] \(self.device.name) (\(self.models[self.device.udid] ?? "?")): \(note)")
             }

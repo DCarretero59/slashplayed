@@ -331,7 +331,7 @@ mod tests {
     }
 
     fn phones() -> Vec<DeviceInfo> {
-        ["A", "B"].map(|u| DeviceInfo { udid: u.into(), name: u.into(), class: "iPhone".into(), os: "27.1".into() }).to_vec()
+        ["A", "B"].map(|u| DeviceInfo { udid: u.into(), name: u.into(), class: "iPhone".into(), os: "27.1".into(), model: String::new() }).to_vec()
     }
 
     /// The flags that answer the window's questions on the command line.

@@ -100,17 +100,19 @@ copying on, every game file is copied again. Only change them on purpose.
   - Vision Pro: on the headset open Settings > General > Remote Devices; then in Xcode choose
     Xcode > Open Developer Tool > Device Hub, select the headset, and pair it.
 - **"This iPad can't run Slashplayed"** (or "This iPhone…", or your device's name): Slashplayed needs
-  an iPad with an M1 chip or later, the iPad (A16), or the A17 Pro iPad mini, an iPhone 14 Pro,
-  iPhone 15, or later, or a Vision Pro. The game is built for the M1's instruction set and stops at
-  once on an older chip, and it needs more than the 4 GB of memory the other A-chip iPads (the iPad
-  mini 6, the 10th-generation iPad, and the 4th-generation iPad Air) have. The device menus still list such a
-  device, marked "not supported", but don't let you pick it, and Play stops before building anything
-  for one picked earlier: choose another device.
-- **"Retail may close in busy areas on 6 GB devices"**: the iPad (A16), the iPhone 14 Pro and 14 Pro
-  Max, and the iPhone 15 and 15 Plus have 6 GB of memory. Retail uses up to about 4.4 GB in the world on
-  an 8 GB device, about what a 6 GB device lets one app have, so it may close in a busy city or a raid.
-  The other games (Classic Era, TBC Anniversary, Mists of Pandaria Classic, and Forever) use about half
-  that. No 6 GB device has been played on yet, so please report how it goes with Help > Report an
+  an iPad with an M1 chip or later, the iPad (A16), or the A17 Pro iPad mini, an iPhone 13 Pro,
+  iPhone 14, or later, or a Vision Pro. The game needs more than the 4 GB of memory the iPhone 13, 13
+  mini, and SE (3rd generation) and the other A-chip iPads (the iPad mini 6, the 10th-generation iPad,
+  and the 4th-generation iPad Air) have, and the 2018 and 2020 iPad Pros (A12X and A12Z) lack an
+  instruction it uses. The device menus still list such a device, marked "not supported", but don't let
+  you pick it, and Play stops before building anything for one picked earlier: choose another device.
+  On Windows and Linux, the companion stops at the device step with the same words.
+- **"Retail and Forever don't run on 6 GB devices"**: the iPhone 13 Pro and 13 Pro Max, the iPhone 14
+  and 14 Plus, the iPhone 14 Pro and 14 Pro Max, the iPhone 15 and 15 Plus, and the iPad (A16) have 6 GB
+  of memory, and iOS lets one app use about 4 GB of it. Retail and Forever need more than that in the
+  world at any setting, so the companion doesn't offer them there and Slashplayed on the device doesn't
+  list them. The Classic games (Classic Era, TBC Anniversary, and Mists of Pandaria Classic) run: Classic
+  Era peaked at 1.5 GB in Orgrimmar on an iPhone 13 Pro. Please report how it goes with Help > Report an
   Issue… and the zip from Help > Export Diagnostics….
 - **"Developer Mode is off"**: on the device, Settings > Privacy & Security > Developer Mode, turn it on,
   restart when asked and confirm. iOS shows that switch only once a developer tool has asked for it or a

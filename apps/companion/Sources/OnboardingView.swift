@@ -485,7 +485,7 @@ private struct GamesChooser: View {
                                                 : setup.size([f]).map { "  \(Onboarding.bytes($0))" } ?? "  …")
                                 .foregroundStyle(.secondary)
                         }
-                        .disabled(setup.games(d) == [f])
+                        .disabled(setup.games(d) == [f] || d.device.blockedFlavors(model: d.model).contains(f))
                     }
                     Text(summary(d, copies: copies))
                         .font(.caption).foregroundStyle(.secondary)

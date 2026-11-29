@@ -37,6 +37,66 @@ pub struct DeviceInfo {
     /// lockdown's DeviceClass: iPhone, iPad, RealityDevice, …
     pub class: String,
     pub os: String,
+    /// lockdown's ProductType (iPhone14,2, iPad15,7), empty when it didn't answer.
+    pub model: String,
+}
+
+/// apps/client/devices.plist, compiled in: which iPhones and iPads run Slashplayed, the list the Mac
+/// companion's Device.swift reads too.
+#[derive(serde::Deserialize)]
+struct Rules {
+    #[serde(rename = "iPhone")]
+    iphone: KindRules,
+    #[serde(rename = "iPad")]
+    ipad: KindRules,
+    #[serde(rename = "sixGB")]
+    six_gb: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct KindRules {
+    from: u32,
+    except: Vec<String>,
+    also: Vec<String>,
+}
+
+fn rules() -> &'static Rules {
+    static RULES: std::sync::OnceLock<Rules> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| plist::from_bytes(include_bytes!("../../client/devices.plist")).expect("devices.plist"))
+}
+
+/// Whether `model` runs Slashplayed by `kind`'s rules: its major number at least `from` and not in `except`,
+/// or in `also`. True for an unknown model, or one that doesn't parse as <prefix><major>,<minor>.
+fn supports(kind: &KindRules, prefix: &str, model: &str) -> bool {
+    let Some(major) = model.strip_prefix(prefix).and_then(|r| r.split_once(',')).and_then(|(m, _)| m.parse::<u32>().ok())
+    else {
+        return true;
+    };
+    (major >= kind.from && !kind.except.iter().any(|m| m == model)) || kind.also.iter().any(|m| m == model)
+}
+
+/// Why `d` can't run Slashplayed, in the Mac companion's words (Device.unsupportedReason); None when it can
+/// or its model isn't known.
+pub fn unsupported_reason(d: &DeviceInfo) -> Option<&'static str> {
+    let r = rules();
+    match d.class.as_str() {
+        "iPhone" if !supports(&r.iphone, "iPhone", &d.model) => {
+            Some("Not supported: Slashplayed needs an iPhone 13 Pro, an iPhone 14, or later.")
+        }
+        "iPad" if !supports(&r.ipad, "iPad", &d.model) => Some(
+            "Not supported: Slashplayed needs an iPad with an M1 chip or later, the iPad (A16), or the A17 Pro iPad mini.",
+        ),
+        _ => None,
+    }
+}
+
+/// What a 6 GB model can't play, in the Mac companion's words (Device.blockedReason): Retail and Forever
+/// (flavors.plist's memory 8), which the device's launcher doesn't offer there. None for any other model.
+pub fn blocked_reason(d: &DeviceInfo) -> Option<String> {
+    let noun = if d.class == "iPad" { "iPad" } else { "iPhone" };
+    rules().six_gb.iter().any(|m| m == &d.model).then(|| {
+        format!("Retail and Forever don't run on 6 GB devices like this {noun}: they need more memory than it gives one game.")
+    })
 }
 
 /// The six steps, in order, and Developer Mode after them when it's off.
@@ -513,6 +573,12 @@ async fn device(b: &mut impl Backend, ui: &dyn Frontend) -> Result<(DeviceInfo, 
         ),
         other => bail!("{} is a {other}: Slashplayed runs on iPhone, iPad, and Vision Pro", d.name),
     }
+    if let Some(reason) = unsupported_reason(&d) {
+        bail!("{} ({}) can't run Slashplayed. {reason}", d.name, d.model);
+    }
+    if let Some(reason) = blocked_reason(&d) {
+        ui.say(&format!("{} ({}): {reason} The Classic games do.", d.name, d.model));
+    }
     ui.say(&format!("{} ({}, iOS {})", d.name, d.class, d.os));
     b.trust(&d, ui).await?;
     let on = b.developer_mode(&d, true, ui).await?;
@@ -595,7 +661,7 @@ pub(crate) mod fake {
     }
 
     pub fn phone(udid: &str, class: &str) -> DeviceInfo {
-        DeviceInfo { udid: udid.into(), name: format!("{class} {udid}"), class: class.into(), os: "27.1".into() }
+        DeviceInfo { udid: udid.into(), name: format!("{class} {udid}"), class: class.into(), os: "27.1".into(), model: String::new() }
     }
 
     /// A device and an Apple ID made up here. `lists` is what each devices() call answers, the last one
@@ -887,6 +953,30 @@ mod tests {
         let e = install(&mut b, &Person::default(), &opts()).await.unwrap_err();
         assert!(e.to_string().contains("still needs a Mac"), "{e}");
         assert_eq!(b.calls(), ["kit"], "nothing is asked of a Vision Pro");
+    }
+
+    /// A model that can't run Slashplayed (a 4 GB iPhone 13, an A12X iPad Pro) is refused before anything is
+    /// asked of it, by both the install and --pair-again; a 6 GB one goes on (the Classic games run there),
+    /// and an unknown or unparsed model is allowed.
+    #[tokio::test(start_paused = true)]
+    async fn unsupported_models_are_refused() {
+        let on = |udid: &str, class: &str, model: &str| DeviceInfo { model: model.into(), ..phone(udid, class) };
+        for d in [on("A", "iPhone", "iPhone14,5"), on("A", "iPad", "iPad8,1"), on("A", "iPad", "iPad14,1")] {
+            let mut b = Fake { lists: vec![vec![d.clone()]], ..Default::default() };
+            let e = install(&mut b, &Person::default(), &opts()).await.unwrap_err().to_string();
+            assert!(e.contains("Not supported: Slashplayed needs an"), "{e}");
+            assert_eq!(b.calls(), ["kit"], "{}: nothing is asked of it", d.model);
+            let mut b = Fake { lists: vec![vec![d.clone()]], installed: vec!["T1.slashplayed".into()], ..Default::default() };
+            assert!(pair(&mut b, &Person::default(), &opts()).await.is_err(), "{}: paired anyway", d.model);
+            assert!(b.calls().is_empty(), "{:?}", b.calls());
+        }
+        for d in [on("A", "iPhone", "iPhone14,2"), on("A", "iPhone", "iPhone15,2"), on("A", "iPad", "iPad13,4"), on("A", "iPhone", ""),
+                  on("A", "iPhone", "iPhone99,1")] {
+            assert_eq!(unsupported_reason(&d), None, "{}", d.model);
+        }
+        assert!(blocked_reason(&on("A", "iPhone", "iPhone14,2")).unwrap().starts_with("Retail and Forever don't run on 6 GB devices like this iPhone"));
+        assert!(blocked_reason(&on("A", "iPad", "iPad15,7")).unwrap().contains("this iPad"));
+        assert_eq!(blocked_reason(&on("A", "iPhone", "iPhone16,1")), None);
     }
 
     /// Developer Mode off doesn't stop the install: everything is done first, since an installed development

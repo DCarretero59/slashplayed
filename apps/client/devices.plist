@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Which iPhones and iPads can run Slashplayed, by ProductType: the one list both companions read (the Mac's
+  Device.swift, a resource of the app and its tests; apps/companion-rs's device rules, compiled in). An
+  unknown model, or one that doesn't parse, is allowed. Every Vision Pro can run it.
+
+  A model can run the client when its major number is at least `from`, it isn't in `except`, or it's in
+  `also`. Below that the client doesn't start: the 2018 and 2020 iPad Pros (A12X, A12Z) lack an instruction it
+  uses, and the 4 GB models (the iPhone 13, 13 mini, and SE 3, the iPad mini 6, the A14 iPads) have too
+  little memory (a 4 GB iPhone's limit is about 2.3 GB; Classic Era peaks at 2.7 GB on 8 GB devices).
+
+  sixGB: the 6 GB models, whose limit for one app is about 4.09 GB (iPhone 13 Pro, measured). They play the
+  Classic games; a game whose flavors.plist entry has `memory` above 6 (Retail and Forever, the Retail
+  engine) is blocked on them: Forever ran out of memory entering the world at every setting.
+  docs/internals/shims.md has the measurements.
+-->
+<plist version="1.0">
+<dict>
+	<key>iPhone</key>
+	<dict>
+		<!-- iPhone16,1 and up: the 15 Pro and later (8 GB). -->
+		<key>from</key>
+		<integer>16</integer>
+		<key>except</key>
+		<array/>
+		<!-- The 6 GB ones: the 13 Pro, 13 Pro Max, 14, and 14 Plus (A15), and the 14 Pro, 14 Pro Max, 15,
+		     and 15 Plus (A16). -->
+		<key>also</key>
+		<array>
+			<string>iPhone14,2</string>
+			<string>iPhone14,3</string>
+			<string>iPhone14,7</string>
+			<string>iPhone14,8</string>
+			<string>iPhone15,2</string>
+			<string>iPhone15,3</string>
+			<string>iPhone15,4</string>
+			<string>iPhone15,5</string>
+		</array>
+	</dict>
+	<key>iPad</key>
+	<dict>
+		<!-- iPad14 and up: M2 or later, the iPad (A16), and the A17 Pro iPad mini, less the 4 GB mini 6. -->
+		<key>from</key>
+		<integer>14</integer>
+		<key>except</key>
+		<array>
+			<string>iPad14,1</string>
+			<string>iPad14,2</string>
+		</array>
+		<!-- The M1 iPads, which share iPad13 with A14 iPads that can't run it: the 11-inch 3rd-generation
+		     Pro, the 12.9-inch 5th-generation Pro, and the 5th-generation Air. -->
+		<key>also</key>
+		<array>
+			<string>iPad13,4</string>
+			<string>iPad13,5</string>
+			<string>iPad13,6</string>
+			<string>iPad13,7</string>
+			<string>iPad13,8</string>
+			<string>iPad13,9</string>
+			<string>iPad13,10</string>
+			<string>iPad13,11</string>
+			<string>iPad13,16</string>
+			<string>iPad13,17</string>
+		</array>
+	</dict>
+	<key>sixGB</key>
+	<array>
+		<string>iPhone14,2</string>
+		<string>iPhone14,3</string>
+		<string>iPhone14,7</string>
+		<string>iPhone14,8</string>
+		<string>iPhone15,2</string>
+		<string>iPhone15,3</string>
+		<string>iPhone15,4</string>
+		<string>iPhone15,5</string>
+		<string>iPad15,7</string>
+		<string>iPad15,8</string>
+	</array>
+</dict>
+</plist>

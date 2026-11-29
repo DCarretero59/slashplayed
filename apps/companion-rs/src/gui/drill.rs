@@ -13,7 +13,7 @@ pub const STATES: &[&str] = &[
 ];
 
 fn phone(udid: &str, name: &str, class: &str, os: &str) -> DeviceInfo {
-    DeviceInfo { udid: udid.into(), name: name.into(), class: class.into(), os: os.into() }
+    DeviceInfo { udid: udid.into(), name: name.into(), class: class.into(), os: os.into(), model: String::new() }
 }
 
 pub fn fill(app: &mut App, state: &str) {

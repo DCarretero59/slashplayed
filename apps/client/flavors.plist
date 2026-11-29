@@ -18,6 +18,9 @@ Classic (_classic_), not Classic Era (_classic_era_). The toc follows the build'
 it changes with a patch's version. A client flags an addon with an older number as out of date, so a
 patch that changes the version needs it here and in the TOC. Classic Era's Hardcore and Season of Discovery need no entry: Battle.net starts them with
 another -initialgamemode, but the game switches between them in the one running client.
+memory, where it's set, is the GB a device needs for the game: Retail and Forever (the Retail engine) need
+8, as they run out of memory on a 6 GB device. The launcher hides such a game on a device with less, and
+the companions block it on apps/client/devices.plist's 6 GB models.
 -->
 <plist version="1.0">
 <array>
@@ -80,6 +83,8 @@ another -initialgamemode, but the game switches between them in the one running 
 	<dict>
 		<key>id</key>
 		<string>retail</string>
+		<key>memory</key>
+		<integer>8</integer>
 		<key>product</key>
 		<string>wow</string>
 		<key>client</key>
@@ -98,6 +103,8 @@ another -initialgamemode, but the game switches between them in the one running 
 	<dict>
 		<key>id</key>
 		<string>forever</string>
+		<key>memory</key>
+		<integer>8</integer>
 		<key>product</key>
 		<string>wowf</string>
 		<key>client</key>

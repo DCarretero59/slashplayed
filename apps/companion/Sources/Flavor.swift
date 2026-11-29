@@ -34,6 +34,7 @@ enum Flavor: String, CaseIterable, Identifiable {
     /// flavors.plist's entry for each flavor. A missing or malformed one is a build mistake, so it stops here.
     private struct Entry: Decodable {
         let id: String, product: String, client: String, name: String, arguments: [String], toc: Int
+        let memory: Int?
     }
 
     private static let entries: [String: Entry] = {
@@ -45,6 +46,10 @@ enum Flavor: String, CaseIterable, Identifiable {
     private var entry: Entry { Self.entries[rawValue]! }
 
     var name: String { entry.name }
+
+    /// The GB of memory a device needs for it, when it needs more than the 6 GB ones have (flavors.plist:
+    /// Retail and Forever, 8): Device.blockedFlavors.
+    var memory: Int? { entry.memory }
 
     /// The flavor's folder in the install, and on the device in Documents/.
     var folder: String { "_\(rawValue)_" }
@@ -124,7 +129,7 @@ extension Flavor {
 }
 
 /// Finds the bundle Flavor.swift is built into: the app's, or the tests' (which have no host app).
-private final class BundleToken {}
+final class BundleToken {}
 
 /// Where the app keeps things: what bundle-resources.sh put in it, its logs and its working files.
 enum Paths {

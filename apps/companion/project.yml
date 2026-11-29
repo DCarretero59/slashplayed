@@ -21,6 +21,9 @@ targets:
       # bundle-resources.sh's client/flavors.plist.
       - path: ../client/flavors.plist
         buildPhase: resources
+      # Which iPhones and iPads run the client (Device.swift), the list apps/companion-rs reads too.
+      - path: ../client/devices.plist
+        buildPhase: resources
       # The app icon: the device app's Icon Composer icon (apps/client/build-icons.sh), one source for
       # both. actool compiles it into Assets.car and writes AppIcon.icns for macOS 15.
       - path: ../client/icons/AppIcon.icon
@@ -156,6 +159,8 @@ targets:
       - ../client/spguest.c
       - ../client/spguest_tlv.S
       - path: ../client/flavors.plist
+        buildPhase: resources
+      - path: ../client/devices.plist
         buildPhase: resources
     settings:
       base:

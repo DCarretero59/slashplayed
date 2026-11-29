@@ -37,11 +37,19 @@ pub struct Device {
     pub name: String,
     pub class: String,
     pub os: String,
+    /// lockdown's ProductType (iPhone14,2), which says whether it can run Slashplayed (flow::unsupported_reason).
+    pub model: String,
 }
 
 impl Device {
     pub fn info(&self) -> DeviceInfo {
-        DeviceInfo { udid: self.usb.udid.clone(), name: self.name.clone(), class: self.class.clone(), os: self.os.clone() }
+        DeviceInfo {
+            udid: self.usb.udid.clone(),
+            name: self.name.clone(),
+            class: self.class.clone(),
+            os: self.os.clone(),
+            model: self.model.clone(),
+        }
     }
 
     pub fn provider(&self) -> UsbmuxdProvider {
@@ -78,7 +86,8 @@ pub async fn list() -> Result<Vec<Device>, Report> {
         let name = get(&mut l, "DeviceName").await;
         let class = get(&mut l, "DeviceClass").await;
         let os = get(&mut l, "ProductVersion").await;
-        out.push(Device { usb, name, class, os });
+        let model = get(&mut l, "ProductType").await;
+        out.push(Device { usb, name, class, os, model });
     }
     Ok(out)
 }

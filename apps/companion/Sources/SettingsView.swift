@@ -267,7 +267,7 @@ private struct DeviceGamesSection: View {
                     Toggle(flavor.name, isOn: Binding(get: { chosen.contains(flavor) },
                                                       set: { pipeline.setGame(flavor, on: $0, for: device) }))
                         .toggleStyle(.checkbox)
-                        .disabled(chosen == [flavor])
+                        .disabled(chosen == [flavor] || pipeline.blockedFlavors(on: device).contains(flavor))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -277,8 +277,8 @@ private struct DeviceGamesSection: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(freeSpaceNote).font(.caption).foregroundStyle(.secondary)
                 // Under the games, the width of the pane.
-                if chosen.contains(.retail), let warning = pipeline.memoryWarning(for: .retail, on: device) {
-                    Text(warning)
+                if let reason = pipeline.blockedReason(on: device) {
+                    Text(reason)
                         .font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }

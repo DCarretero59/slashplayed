@@ -71,17 +71,20 @@ final class OnboardingTests: XCTestCase {
     }
 
     func testSupportedIPhones() {
-        // 14 Pro, 14 Pro Max, 15, 15 Plus (6 GB), 15 Pro, 15 Pro Max, 16 Pro (the tested one), 16e, 17.
-        for model in ["iPhone15,2", "iPhone15,3", "iPhone15,4", "iPhone15,5", "iPhone16,1", "iPhone16,2", "iPhone17,1", "iPhone17,5", "iPhone18,3"] {
+        // 13 Pro, 13 Pro Max, 14, 14 Plus (A15, 6 GB), 14 Pro, 14 Pro Max, 15, 15 Plus (A16, 6 GB), 15 Pro,
+        // 15 Pro Max, 16 Pro (the tested one), 16e, 17.
+        for model in ["iPhone14,2", "iPhone14,3", "iPhone14,7", "iPhone14,8", "iPhone15,2", "iPhone15,3", "iPhone15,4",
+                      "iPhone15,5", "iPhone16,1", "iPhone16,2", "iPhone17,1", "iPhone17,5", "iPhone18,3"] {
             XCTAssertTrue(Device.isSupportedIPhone(model: model), model)
         }
-        // 14, 14 Plus (A15), 13, SE 3, 7.
-        for model in ["iPhone14,7", "iPhone14,8", "iPhone14,5", "iPhone14,6", "iPhone9,1"] {
+        // 13 mini, 13, SE 3 (A15, 4 GB), 12 Pro, 7.
+        for model in ["iPhone14,4", "iPhone14,5", "iPhone14,6", "iPhone13,3", "iPhone9,1"] {
             XCTAssertFalse(Device.isSupportedIPhone(model: model), model)
         }
         XCTAssertTrue(Device.isSupportedIPhone(model: nil))
+        XCTAssertTrue(Device.isSupportedIPhone(model: "iPhone"), "a model that doesn't parse is unknown, so allowed")
         // Each kind uses its own check.
-        XCTAssertFalse(Device(name: "", udid: "", kind: .iPhone).isSupported(model: "iPhone14,7"))
+        XCTAssertFalse(Device(name: "", udid: "", kind: .iPhone).isSupported(model: "iPhone14,5"))
         XCTAssertFalse(Device(name: "", udid: "", kind: .iPad).isSupported(model: "iPad13,1"))
         XCTAssertTrue(Device(name: "", udid: "", kind: .headset).isSupported(model: "RealityDevice14,1"))
     }
@@ -98,33 +101,34 @@ final class OnboardingTests: XCTestCase {
     func testUnsupportedReason() {
         let iPad = Device(name: "", udid: "", kind: .iPad), iPhone = Device(name: "", udid: "", kind: .iPhone)
         XCTAssertEqual(iPad.unsupportedReason(model: "iPad8,1"), "Not supported: Slashplayed needs an iPad with an M1 chip or later, the iPad (A16), or the A17 Pro iPad mini.")
-        XCTAssertEqual(iPhone.unsupportedReason(model: "iPhone14,7"), "Not supported: Slashplayed needs an iPhone 14 Pro, an iPhone 15, or later.")
+        XCTAssertEqual(iPhone.unsupportedReason(model: "iPhone14,5"), "Not supported: Slashplayed needs an iPhone 13 Pro, an iPhone 14, or later.")
+        XCTAssertNil(iPhone.unsupportedReason(model: "iPhone14,2"))
         XCTAssertNil(iPad.unsupportedReason(model: "iPad14,5"))
         XCTAssertNil(iPad.unsupportedReason(model: nil))
         XCTAssertNil(Device(name: "", udid: "", kind: .headset).unsupportedReason(model: "RealityDevice14,1"))
     }
 
-    /// The 6 GB models (the iPad (A16), the iPhone 14 Pro, 14 Pro Max, 15, and 15 Plus) run every game,
-    /// Retail with a memory warning, and are marked untested; 8 GB models and an unknown one get neither.
-    func testSixGBModelsWarnAboutRetail() {
+    /// The 6 GB models (the iPhone 13 Pro, 13 Pro Max, 14, 14 Plus, 14 Pro, 14 Pro Max, 15, and 15 Plus, and the
+    /// iPad (A16)) run the Classic games and are blocked from Retail and Forever; 8 GB models and an unknown
+    /// one block nothing.
+    func testSixGBModelsBlockRetailAndForever() {
         let iPad = Device(name: "", udid: "", kind: .iPad), iPhone = Device(name: "", udid: "", kind: .iPhone)
-        for (device, model) in [(iPad, "iPad15,7"), (iPad, "iPad15,8"), (iPhone, "iPhone15,2"), (iPhone, "iPhone15,3"),
-                               (iPhone, "iPhone15,4"), (iPhone, "iPhone15,5")] {
+        for (device, model) in [(iPad, "iPad15,7"), (iPad, "iPad15,8"), (iPhone, "iPhone14,2"), (iPhone, "iPhone14,3"),
+                                (iPhone, "iPhone14,7"), (iPhone, "iPhone14,8"), (iPhone, "iPhone15,2"), (iPhone, "iPhone15,3"),
+                                (iPhone, "iPhone15,4"), (iPhone, "iPhone15,5")] {
             XCTAssertTrue(device.isSupported(model: model), model)
             XCTAssertNil(device.unsupportedReason(model: model), model)
-            XCTAssertNotNil(device.memoryWarning(for: .retail, model: model), model)
-            for flavor in Flavor.allCases where flavor != .retail {
-                XCTAssertNil(device.memoryWarning(for: flavor, model: model), "\(model) \(flavor)")
-            }
+            XCTAssertEqual(device.blockedFlavors(model: model), [.retail, .forever], model)
             XCTAssertNotNil(device.untestedNote(model: model), model)
         }
-        XCTAssertEqual(iPad.memoryWarning(for: .retail, model: "iPad15,7"),
-                       "Retail may close in busy areas on 6 GB devices like this iPad.")
-        XCTAssertEqual(iPhone.memoryWarning(for: .retail, model: "iPhone15,2")?.hasSuffix("like this iPhone."), true)
+        XCTAssertEqual(iPhone.blockedReason(model: "iPhone14,2"),
+                       "Retail and Forever don't run on 6 GB devices like this iPhone: they need more memory than it gives one game.")
+        XCTAssertEqual(iPad.blockedReason(model: "iPad15,7")?.hasSuffix("like this iPad: they need more memory than it gives one game."), true)
         // 8 GB: an M2 iPad, the A17 Pro mini, an M1 iPad, the 15 Pro, the 16 Pro; and an unknown model.
         for (device, model) in [(iPad, "iPad14,5"), (iPad, "iPad16,1"), (iPad, "iPad13,4"), (iPhone, "iPhone16,1"),
                                 (iPhone, "iPhone17,1"), (iPad, nil)] as [(Device, String?)] {
-            XCTAssertNil(device.memoryWarning(for: .retail, model: model), model ?? "nil")
+            XCTAssertEqual(device.blockedFlavors(model: model), [], model ?? "nil")
+            XCTAssertNil(device.blockedReason(model: model), model ?? "nil")
             XCTAssertNil(device.untestedNote(model: model), model ?? "nil")
         }
     }

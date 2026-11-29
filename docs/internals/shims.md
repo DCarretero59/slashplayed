@@ -396,8 +396,11 @@ that killed another process, not Slashplayed.
   looks fine. So the backing scale defaults to 2, and the first time each game runs on an iPhone at 2x
   the launcher sets the game's own render scale to 50% in its `Config.wtf` (once, so a change in the
   game's settings sticks): a sharp UI, with the world's GPU cost near 1x's.
-- Supported from the iPhone 14 Pro: the 15 Pro and later have 8 GB; the 14 Pro, 14 Pro Max, 15, and
-  15 Plus (A16, 6 GB) run every game, Retail with a memory warning (`Device.memoryWarning`), untested. Only the 16 Pro is tested.
+- Supported from the iPhone 13 Pro (`apps/client/devices.plist`, read by both companions): the 15 Pro and
+  later have 8 GB; the 13 Pro, 13 Pro Max, 14, and 14 Plus (A15) and the 14 Pro, 14 Pro Max, 15, and 15 Plus
+  (A16) have 6 GB and no BC textures (the shim decodes them, above). On those, and on the iPad (A16), the
+  games whose `flavors.plist` `memory` is 8 (Retail and Forever) are blocked: the companions won't choose
+  them and the launcher doesn't list them. The 16 Pro is tested, and the 13 Pro with Classic Era.
 
 ## Heat
 
