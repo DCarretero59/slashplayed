@@ -774,7 +774,8 @@ static double sp_chord_window(void) {
     UIEventButtonMask _mask;              // the buttons reported down
     CGPoint _scroll_last;
     BOOL _hover_in_game;                  // the hover is over the game, and entered it
-    UIEditMenuInteraction *_edit_menu;
+    UIEditMenuInteraction *_edit_menu;    // attached only while the gesture's menu is up (sp_show_edit_menu:)
+    NSUInteger _edit_menu_gen;            // bumped on each show, so an older menu's dismissal leaves a newer one
     UITouch *_press;                      // the first finger of the fingers down, for the edit menu's gesture
     NSTimeInterval _press_at;             // when it landed
     CGPoint _press_start;                 // where (UIKit)
@@ -828,10 +829,6 @@ static double sp_chord_window(void) {
     sp_cursor_view.layer.zPosition = 2000;
     [self addSubview:sp_cursor_view];
     if (!getenv("SP_CURSOR_SYSTEM")) [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
-#if !TARGET_OS_VISION
-    _edit_menu = [[UIEditMenuInteraction alloc] initWithDelegate:self];
-    [self addInteraction:_edit_menu];
-#endif
     [NSNotificationCenter.defaultCenter addObserverForName:UIPointerLockStateDidChangeNotification object:nil queue:nil
                                                 usingBlock:^(NSNotification *n) {
         UIScene *scene = n.userInfo[UIPointerLockStateSceneUserInfoKey];
@@ -861,12 +858,37 @@ static double sp_chord_window(void) {
     return UIEditingInteractionConfigurationNone;
 }
 
+// The interaction is on the view only from here until its menu is dismissed. Attached, it opens the menu
+// by itself on a mouse's or trackpad's secondary click, with a recognizer of its own, and the right press
+// never reached the game: no right-drag mouselook on an iPad, and an iPhone's AssistiveTouch right click
+// opened Copy and Paste (#120, #121; from 1.6.0, when it was always attached).
 // p: UIKit, in this view.
 - (void)sp_show_edit_menu:(CGPoint)p {
     static int logged;
     if (logged++ < 20) sp_stub_log("input: edit menu shown");
     if (!sp_keyboard_up()) [self becomeFirstResponder];  // the keyboard's view would close it
+    if (!_edit_menu) {
+        _edit_menu = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+        [self addInteraction:_edit_menu];
+    }
+    _edit_menu_gen++;
     [_edit_menu presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:p]];
+}
+
+// Off the view once the menu has gone, after its animation, unless the gesture showed it again meanwhile.
+// Paste and Copy go to this view as first responder and Keyboard's handler is the menu's own, so none of
+// them needs the interaction once it's gone.
+- (void)editMenuInteraction:(UIEditMenuInteraction *)interaction
+    willDismissMenuForConfiguration:(UIEditMenuConfiguration *)configuration
+                           animator:(id<UIEditMenuInteractionAnimating>)animator {
+    NSUInteger gen = _edit_menu_gen;
+    __weak SPInputView *weak = self;
+    [animator addCompletion:^{
+        SPInputView *me = weak;
+        if (!me || me->_edit_menu != interaction || me->_edit_menu_gen != gen) return;
+        [me removeInteraction:interaction];
+        me->_edit_menu = nil;
+    }];
 }
 
 // The system's own commands this view answers for (canPerformAction:): Copy, and Paste when the clipboard

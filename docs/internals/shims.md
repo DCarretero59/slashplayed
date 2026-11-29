@@ -195,7 +195,9 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   (`UIEditMenuInteraction`) as they lift, with Copy, Paste, and Keyboard; the chord's right press is
   unchanged. Copy presses Cmd+C. Paste is the system's own, so it reads the clipboard with no "Allow
   Paste" prompt; the shim keeps that text for the game's read while the clipboard is unchanged, then
-  presses Cmd+V, so the game's own paste runs.
+  presses Cmd+V, so the game's own paste runs. The interaction is on the game's view only while that
+  menu is up: attached, it opens the menu by itself on a mouse's or trackpad's secondary click, and the
+  right button never reached the game.
 - **On-screen keyboard (iPhone and iPad).** The game's view can't say when an edit box has focus (its
   text-input answers are the same however its boxes are used), so the `SPKeyboard` addon says: each
   frame it asks the game for the box with keyboard focus and sends that box's rect over the same pixel

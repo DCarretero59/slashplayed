@@ -19,6 +19,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- A right click from a mouse or trackpad reaches the game again on iPad and iPhone, so holding it to look
+  around works, instead of opening Copy and Paste. The two-finger hold still opens that menu.
+  ([#120](https://github.com/paulstraw/slashplayed/issues/120),
+  [#121](https://github.com/paulstraw/slashplayed/issues/121))
 - On the iPhone 14 Pro, 14 Pro Max, 15, and 15 Plus and the iPad (A16), the game closed as soon as it
   started: their graphics chip can't read the compressed textures the game uses. Slashplayed now unpacks
   those textures as they load. ([#152](https://github.com/paulstraw/slashplayed/issues/152))
