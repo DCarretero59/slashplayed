@@ -224,10 +224,14 @@ static id sp_nextDrawable(id self, SEL _cmd) {
     return d;
 }
 
+// BC textures on a GPU without them (shims/metal/spbc.m, #included below).
+static void sp_bc_install(id<MTLDevice> dev);
+
 static void sp_add_device_props(id dev) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Class c = object_getClass(dev);
+        sp_bc_install(dev);
         Method m = class_getInstanceMethod(c, @selector(newLibraryWithData:error:));
         sp_newLibraryWithData_orig = (void *)method_setImplementation(m, (IMP)sp_newLibraryWithData);
         Method nd = class_getInstanceMethod(NSClassFromString(@"CAMetalLayer"), sel_registerName("nextDrawable"));
@@ -342,6 +346,8 @@ EXTRA_INCLUDES = {
     # which has no alert server on the device.
     "CoreFoundation": ["shims/ident/spcf.c", "shims/appkit/spnotice.m"],
     "Foundation": ["shims/ident/spfoundation.m"],
+    # BC textures stored uncompressed and decoded on the CPU, on GPUs without BC (the A15 and A16).
+    "Metal": ["shims/metal/spbc.m"],
 }
 
 # Libraries that get a shim even though visionOS has every symbol the client imports from them, so

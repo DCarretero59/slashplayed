@@ -306,6 +306,50 @@ The client loads every library through `-[MTLDevice newLibraryWithData:error:]`,
 hooks that one method: for a `MTLB` container with the flag set and a version below 2.6, it clears
 the bit in a **copy** and calls the original. Nothing on disk changes.
 
+### BC textures on the A15 and A16
+
+Every Mac GPU samples the BC ("DXT") texture formats, so the client creates BC textures without
+asking. iOS GPUs have them from the A17 Pro (Apple9) on, and the M-series iPads have them; the A15 and A16
+(Apple8) don't, and Metal aborts the client at its first BC texture ("MTLTextureDescriptor has invalid
+pixelFormat"), a second or two after the device is made. On a GPU whose `supportsBCTextureCompression` is
+NO, and only there, `shims/metal/spbc.m` stores each BC texture uncompressed and decodes the client's
+uploads on the CPU (`spbcdecode.c`):
+
+- **Formats.** BC1 goes to `BGR5A1Unorm` (16 bits: BC1's own 5-bit precision, near enough, and its 1-bit
+  alpha), or to RGBA8 when it's sRGB or may be viewed in another format (the 16-bit formats have no sRGB
+  variant). BC2 and BC3 go to RGBA8, BC4 and BC5 to R8 and RG8. Uncompressed, a texture is 2 to 4 times
+  its BC size. Classic Era and Forever use BC1, BC2, and BC3.
+- **Creation.** The device's and heaps' `newTextureWithDescriptor:` (and heap sizing) get a copy of the
+  descriptor in the stored format; views in a BC format get the matching stored format. The client still
+  believes it has a BC texture, and its uploads come with BC sizes.
+- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. A blit copy from a buffer
+  copies from a new buffer of decoded texels instead, which is filled when the command buffer is
+  committed (from the client's buffer as it is then, in case it's written after the copy is encoded) and
+  kept until the command buffer completes: the client's command buffers don't retain what they use, and
+  freeing it sooner makes the GPU fail the command buffer ("Invalid Resource"), which the client takes
+  for a lost device.
+- **Not covered.** Reading a BC texture back (`getBytes:`, a blit copy to a buffer) would need a BC
+  encoder; it's logged as unsupported and skipped. BC6H and BC7 are created uncompressed but not decoded.
+  Neither has been seen in the games.
+- **Checked.** The decoder against the Mac GPU's own decode of random blocks (within 2/255 per channel,
+  inside D3D's tolerance for BC interpolation), and the 16-bit packing against Metal's reading of it.
+  The log says once that the fallback is on (`bc:`), each BC format's first texture, and every 1000th
+  texture the live totals, uncompressed and as BC.
+- **Measured** on an iPhone 13 Pro (A15, 6 GB, a limit of about 4.09 GB with increased-memory-limit;
+  increased-debugging-memory-limit doesn't raise it). Classic Era in Orgrimmar: 60 fps, footprint peak
+  1.52 GB, its BC textures 145 MB uncompressed (36 MB as BC). Forever (the Retail engine) ran out of
+  memory entering the world, at any settings: 1.05 GB of its 4.08 GB were BC textures (262 MB as BC). Its
+  Texture Resolution doesn't change what it allocates, and lossy compression (`compressionType`), which
+  takes private storage and none of the 16-bit formats, saved about 16%. Dropping the top mip levels of
+  large BC textures (up to three, which looked fine on the phone) cut its decoded textures to 289 MB, and
+  it still ran out while loading the world: unwritten textures cost nothing, so a probe that skips the
+  uploads understates the game by their size, and Forever's own footprint there is close to 3.8 GB.
+  Its lowest settings, with draw distance, LOD, preloading, and cache settings at minimum in Config.wtf,
+  didn't lower that.
+  BC1, BC2, and BC3 are the only BC formats either game creates, BC1 and BC3 about half each. Retail's 4.2 to 4.4 GB in the
+  world on 8 GB devices is past a 6 GB device's limit even with BC, so Retail and Forever are out of reach
+  on every 6 GB device, A16 included.
+
 ## iPad
 
 iPadOS behaves like visionOS for everything on this page and in [Running the client](loading.md) (TXM and

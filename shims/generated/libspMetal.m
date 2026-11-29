@@ -136,10 +136,14 @@ static id sp_nextDrawable(id self, SEL _cmd) {
     return d;
 }
 
+// BC textures on a GPU without them (shims/metal/spbc.m, #included below).
+static void sp_bc_install(id<MTLDevice> dev);
+
 static void sp_add_device_props(id dev) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Class c = object_getClass(dev);
+        sp_bc_install(dev);
         Method m = class_getInstanceMethod(c, @selector(newLibraryWithData:error:));
         sp_newLibraryWithData_orig = (void *)method_setImplementation(m, (IMP)sp_newLibraryWithData);
         Method nd = class_getInstanceMethod(NSClassFromString(@"CAMetalLayer"), sel_registerName("nextDrawable"));
@@ -175,3 +179,5 @@ CFArrayRef sp_MTLCopyAllDevicesWithObserver(void **observer, id handler) {
 
 void sp_MTLRemoveDeviceObserver(id observer) __asm__("_MTLRemoveDeviceObserver");
 void sp_MTLRemoveDeviceObserver(id observer) {}
+
+#include "../metal/spbc.m"

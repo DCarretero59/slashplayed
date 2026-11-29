@@ -6,6 +6,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- On the iPhone 14 Pro, 14 Pro Max, 15, and 15 Plus and the iPad (A16), the game closed as soon as it
+  started: their graphics chip can't read the compressed textures the game uses. Slashplayed now unpacks
+  those textures as they load. ([#152](https://github.com/paulstraw/slashplayed/issues/152))
+
 ## [1.11.0] - 2026-11-29
 
 ### Changed
