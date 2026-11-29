@@ -326,6 +326,9 @@ final class SigningTests: XCTestCase {
                 "Xcode can't see the device",
             "You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license'":
                 "Xcode's license isn't accepted",
+            // #119's team-check.txt (the path shortened): says "license" and "agree" too, but Xcode's is accepted.
+            "xcodebuild: SPProfiles.xcodeproj: error: Unable to process request - PLA Update available: You currently don't have access to this membership resource. To resolve this issue, agree to the latest Program License Agreement in your developer account. (in target 'SPProfiles' from project 'SPProfiles')":
+                "Apple's Program License Agreement isn't accepted",
             "error: Personal development teams, including \"Some One\", do not support the Extended Virtual Address Space capability.":
                 "Acme Games LLC is a free team and Apple refused this",
             "error: Revoke certificate: Your account already has an Apple Development signing certificate for this machine, but its private key is not installed in your keychain.":

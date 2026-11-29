@@ -31,6 +31,10 @@ account, have an administrator type theirs; the companion itself needs no admini
   `sudo xcodebuild -runFirstLaunch`.
 - **"Xcode's license isn't accepted"**: open Xcode once and accept the license, or run
   `sudo xcodebuild -license`.
+- **"Apple's Program License Agreement isn't accepted"**: this is your developer account's agreement,
+  not Xcode's license. Apple publishes new versions from time to time, and your team can't make profiles
+  until it's accepted: sign in at [developer.apple.com/account](https://developer.apple.com/account) and
+  accept it (for an organization team, its Account Holder has to), then try again.
 
 ### Apple account and team
 

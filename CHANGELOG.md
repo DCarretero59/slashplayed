@@ -25,6 +25,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 - On Windows and Linux, the companion no longer sets Slashplayed up on an iPhone or iPad that can't run it:
   it stops at the device step and says why, as the Mac companion does, for Pair Only and
   `slashplayed-cli --pair-again` too. ([#152](https://github.com/paulstraw/slashplayed/issues/152))
+- When Apple has a new Program License Agreement waiting for your developer account, the Mac companion's
+  setup now says so and sends you to developer.apple.com to accept it, instead of saying Xcode's license
+  isn't accepted. ([#119](https://github.com/paulstraw/slashplayed/issues/119))
 
 ## [1.11.0] - 2026-11-29
 

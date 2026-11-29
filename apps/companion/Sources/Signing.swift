@@ -563,6 +563,14 @@ enum Signing {
     static func provisioningProblem(_ output: String, errors: [String], team: Team) -> Problem {
         let has = { (s: String) in output.localizedCaseInsensitiveContains(s) }
         let title = "Couldn't make a provisioning profile"
+        // Apple's developer Program License Agreement, not Xcode's: when Apple publishes a new one, the team's
+        // portal requests fail until it's accepted on the website ("PLA Update available: … agree to the
+        // latest Program License Agreement in your developer account", #119). Its wording also says "license"
+        // and "agree", so it's checked before Xcode's license, which Terminal can't fix for it.
+        if has("Program License Agreement") || has("PLA Update") {
+            return Problem(title: "Apple's Program License Agreement isn't accepted",
+                           message: "Apple has a new Program License Agreement for \(team.name) that hasn't been accepted yet. Sign in at developer.apple.com/account and accept it (for an organization, only its Account Holder can), then try again. This isn't Xcode's own license.")
+        }
         if has("agreed to the Xcode") || has("license") && has("agree") {
             return Problem(title: "Xcode's license isn't accepted",
                            message: "Open Xcode once and accept its license (or run sudo xcodebuild -license in Terminal), then try again.")
