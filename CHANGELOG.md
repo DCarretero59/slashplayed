@@ -6,6 +6,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-11-29
+
 ### Added
 
 - The iPhone 13 Pro and 13 Pro Max and the iPhone 14 and 14 Plus can run Slashplayed's Classic games.

@@ -15,7 +15,7 @@ body:
     attributes:
       label: Companion version
       description: Slashplayed Companion › About Slashplayed Companion.
-      placeholder: 1.11.0 (1)
+      placeholder: 1.12.0 (1)
     validations:
       required: true
   - type: dropdown
