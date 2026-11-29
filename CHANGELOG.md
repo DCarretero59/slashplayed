@@ -6,6 +6,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-11-29
+
 ### Changed
 
 - On Windows and Linux, the companion no longer stops when Developer Mode is off: it signs in and installs
