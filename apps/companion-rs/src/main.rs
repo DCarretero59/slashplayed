@@ -3,12 +3,13 @@
 // Run it again to re-sign when the app can't renew its own profiles (its start screen says so). Each run:
 //
 //   1. the device kit (the device app, unsigned: kit.rs), downloaded and checked, before anything else;
-//   2. the device over USB: trusted by this computer, Developer Mode on (device.rs);
+//   2. the device over USB: trusted by this computer, and whether Developer Mode is on (device.rs);
 //   3. the Apple ID sign-in, held in memory only, and the team (account.rs);
 //   4. the device, App IDs, capabilities, certificate, and profiles (provision.rs);
 //   5. the app signed with zsign (sign.rs) and installed over USB;
 //   6. the RemotePairing record and the developer disk image (ddi.rs) into its container, for the JIT helper,
-//      and the Apple token, for the app to renew its own profiles (apps/client/spapple.m).
+//      and the Apple token, for the app to renew its own profiles (apps/client/spapple.m);
+//   and when Developer Mode was off, the steps to turn it on, last: the app has to be installed for them.
 //
 // --pair-again is step 2 and the record and image only, for the app already installed: no kit and no Apple ID
 // (flow::pair), so it works when a sign-in doesn't.

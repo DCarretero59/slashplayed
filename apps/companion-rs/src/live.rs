@@ -72,8 +72,8 @@ impl Backend for Live {
         device::ensure_trusted(self.device(d)?, ui).await
     }
 
-    async fn developer_mode(&mut self, d: &DeviceInfo, ui: &dyn Frontend) -> Result<bool, Report> {
-        device::developer_mode(self.device(d)?, ui).await
+    async fn developer_mode(&mut self, d: &DeviceInfo, reveal: bool, ui: &dyn Frontend) -> Result<bool, Report> {
+        device::developer_mode(self.device(d)?, reveal, ui).await
     }
 
     async fn sign_in(&mut self, apple_id: &str, anisette: &str, server_client_info: bool, ui: &dyn Frontend) -> Result<(), Report> {

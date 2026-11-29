@@ -239,7 +239,8 @@ fn every_drill_state_opens() {
         h.run_steps(3);
         assert!(h.query_by_label("…").is_some(), "{state}: no menu");
         let title = match *state {
-            "device" | "unlock" | "developer-mode" => "Connect your device",
+            "device" | "unlock" => "Connect your device",
+            "developer-mode" => "One more step",
             "sign-in" | "sign-in-installed" | "sign-in-twice" => "Sign in with your Apple ID",
             "code" => "Enter the code",
             "team" => "Pick a team",

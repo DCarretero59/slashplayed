@@ -1,6 +1,6 @@
 // The window: the same install as slashplayed-cli (flow.rs), with its questions as screens. One fixed-size
 // window; the screen follows the run (front.rs's Shared): the device, the Apple ID, the code, the team (only
-// when there are several), the steps as they go, and the end. An error shows at the step it stopped, with
+// when there are several), the steps as they go (and Developer Mode's, when it's off), and the end. An error shows at the step it stopped, with
 // Try Again and Copy Details.
 //
 // SP_GUI_DRILL=<state> opens one screen with made-up data and no run (drill.rs), for screenshots.
@@ -20,7 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     account::DEFAULT_ANISETTE,
-    flow::{Choice, PairOnly, SignIn, Step, Wait},
+    flow::{Choice, DEVELOPER_MODE_STEPS, PairOnly, SignIn, Step, Wait},
 };
 use front::{Handle, Question, Shared, Starter, lock};
 use theme::{DIM, ERROR, GOLD, GROUND, WELL};
@@ -28,13 +28,15 @@ use theme::{DIM, ERROR, GOLD, GROUND, WELL};
 /// The window's size: fixed, so every screen is laid out for it.
 pub const SIZE: [f32; 2] = [560.0, 620.0];
 
-const STEPS: [(Step, &str); 6] = [
+const STEPS: [(Step, &str); 7] = [
     (Step::Kit, "Get the Slashplayed app"),
     (Step::Device, "Connect to the device"),
     (Step::SignIn, "Sign in to Apple"),
     (Step::Provision, "Make the signing profiles"),
     (Step::Install, "Sign and install the app"),
     (Step::Container, "Get it ready to install games"),
+    // Only when it was off (Shared::developer_mode_off).
+    (Step::DeveloperMode, "Turn on Developer Mode"),
 ];
 
 pub struct App {
@@ -144,8 +146,10 @@ impl eframe::App for App {
             s = lock(&shared);
         }
         let frame = egui::Frame::new().fill(GROUND).inner_margin(28.0);
+        // Scrolls when a screen outgrows the fixed window: the seven steps with Developer Mode's under them
+        // left Details below its edge.
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            match (&s.outcome, &s.question) {
+            egui::ScrollArea::vertical().id_salt("sp-screen").auto_shrink(false).show(ui, |ui| match (&s.outcome, &s.question) {
                 (Some(Ok(_)), _) => self.done(ui, &mut s),
                 (Some(Err(_)), _) => self.steps(ui, &mut s, "Something went wrong"),
                 (None, Some(Question::SignIn { .. })) => self.sign_in(ui, &mut s),
@@ -154,9 +158,10 @@ impl eframe::App for App {
                 (None, _) if s.step.is_none() || s.step == Some(Step::Kit) || s.step == Some(Step::Device) => {
                     self.device(ui, &mut s)
                 }
+                (None, _) if s.step == Some(Step::DeveloperMode) => self.steps(ui, &mut s, "One more step"),
                 (None, _) if s.pair_only => self.steps(ui, &mut s, "Pairing"),
                 (None, _) => self.steps(ui, &mut s, "Installing"),
-            }
+            });
         });
         if matches!(s.question, Some(Question::Revoke { .. })) {
             self.revoke(&ctx, &mut s);
@@ -293,25 +298,6 @@ impl App {
         small(ui, &format!("{}, iOS {}", d.class, d.os));
         ui.add_space(12.0);
         match &s.wait {
-            Some(Wait::DeveloperMode { device }) => {
-                ui.label(format!("Developer Mode is off on {device}. To turn it on:"));
-                ui.add_space(4.0);
-                for (i, line) in [
-                    "Open Settings > Privacy & Security > Developer Mode.".to_string(),
-                    "Turn it on, and restart when it asks.".to_string(),
-                    "After the restart, unlock it, tap Turn On, and enter the passcode.".to_string(),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    ui.label(format!("{}. {line}", i + 1));
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Setup goes on by itself once it's on.").color(DIM));
-                });
-            }
             Some(w) => {
                 note(ui, &w.text());
                 ui.add_space(8.0);
@@ -498,7 +484,7 @@ impl App {
         }
     }
 
-    /// The six steps (three for Pair Only) as a checklist: done, the current one (with its wait, its progress, or its error), and
+    /// The six steps (three for Pair Only), and Developer Mode's when it's off, as a checklist: done, the current one (with its wait, its progress, or its error), and
     /// those to come; and the Details below.
     fn steps(&mut self, ui: &mut egui::Ui, s: &mut Shared, title: &str) {
         self.header(ui, title);
@@ -507,6 +493,9 @@ impl App {
         for (step, label) in STEPS {
             // Pair Only skips them: nothing is signed in, signed, or installed.
             if s.pair_only && matches!(step, Step::SignIn | Step::Provision | Step::Install) {
+                continue;
+            }
+            if step == Step::DeveloperMode && !s.developer_mode_off {
                 continue;
             }
             ui.horizontal(|ui| {
@@ -530,6 +519,14 @@ impl App {
                 ui.indent(label, |ui| {
                     if let Some(e) = &error {
                         ui.label(RichText::new(capitalized(e)).color(ERROR));
+                    } else if let Some(Wait::DeveloperMode { device }) = &s.wait {
+                        ui.label(format!("Slashplayed is installed, but Developer Mode is off on {device}, so it can't open yet. On the device:"));
+                        ui.add_space(4.0);
+                        for (i, line) in DEVELOPER_MODE_STEPS.iter().enumerate() {
+                            ui.label(format!("{}. {line}", i + 1));
+                        }
+                        ui.add_space(8.0);
+                        small(ui, "This finishes by itself once Developer Mode is on.");
                     } else if let Some(w) = &s.wait {
                         note(ui, &w.text());
                     } else if step == Step::Install

@@ -42,7 +42,10 @@ pub fn fill(app: &mut App, state: &str) {
             s.wait = Some(Wait::UnlockToTrust { device: iphone.name.clone() });
         }
         "developer-mode" => {
+            s.step = Some(Step::DeveloperMode);
+            s.developer_mode_off = true;
             s.device = Some(iphone.clone());
+            s.lines = lines.iter().map(|l| l.to_string()).collect();
             s.wait = Some(Wait::DeveloperMode { device: iphone.name.clone() });
         }
         "sign-in" | "sign-in-installed" | "sign-in-twice" => {
@@ -80,13 +83,13 @@ pub fn fill(app: &mut App, state: &str) {
         "done" => {
             s.step = Some(Step::Container);
             s.lines = lines.iter().map(|l| l.to_string()).collect();
-            s.outcome = Some(Ok(Done { device: iphone.name.clone(), free: true, renews: true, pair_only: false, expired: None }));
+            s.outcome = Some(Ok(Done { device: iphone.name.clone(), free: true, renews: true, pair_only: false, expired: None, developer_mode_off: false }));
         }
         "paired" => {
             s.step = Some(Step::Container);
             s.pair_only = true;
             s.lines = vec![lines[0].to_string(), lines[1].to_string(), "pairing com.example.slashplayed again, with no sign-in".into()];
-            s.outcome = Some(Ok(Done { device: iphone.name.clone(), free: false, renews: false, pair_only: true, expired: None }));
+            s.outcome = Some(Ok(Done { device: iphone.name.clone(), free: false, renews: false, pair_only: true, expired: None, developer_mode_off: false }));
         }
         "error" => {
             s.step = Some(Step::SignIn);

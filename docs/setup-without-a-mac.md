@@ -75,13 +75,11 @@ should get Slashplayed.
 The companion waits for the device as long as it needs, and goes on by itself:
 - **Locked:** unlock it.
 - **Trust This Computer?** On the device, tap **Trust** and enter its passcode.
-- **Developer Mode off:** on the device, open **Settings > Privacy & Security > Developer Mode**, turn it
-  on, and restart when it asks. After the restart, unlock it, tap **Turn On**, and enter the passcode.
 
-<p>
-  <img src="images/companion-unlock.png" width="49%" alt="Connect your device: waiting for Alex's iPhone to be unlocked, when it asks whether to trust this computer">
-  <img src="images/companion-developer-mode.png" width="49%" alt="Connect your device: Developer Mode is off on Alex's iPhone, with the steps to turn it on">
-</p>
+![Connect your device: waiting for Alex's iPhone to be unlocked, when it asks whether to trust this computer](images/companion-unlock.png)
+
+If Developer Mode is off, setup goes on anyway, and you turn it on at the end (see
+[Developer Mode](#developer-mode)).
 
 ### Your Apple ID
 
@@ -133,6 +131,19 @@ with the revoked certificate needs its own run again before Slashplayed opens th
 On a **free Apple ID**, the first time only, open **Settings > General > VPN & Device Management** on the
 device and trust your Apple ID, or the app won't open. Then open Slashplayed and tap a game to install it.
 
+### Developer Mode
+
+Slashplayed needs Developer Mode to open. If it was off, the companion installs Slashplayed first, since
+an installed app is what makes iOS show the Developer Mode switch, then shows one more step. On the device:
+1. Open Slashplayed once. On a free Apple ID, trust it first in **Settings > General > VPN & Device
+   Management**. iOS won't let it open yet, and says Developer Mode is required. Then restart the device.
+2. Open **Settings > Privacy & Security > Developer Mode**, turn it on, and restart when it asks.
+3. After that restart, unlock it, tap **Turn On**, and enter the passcode.
+
+Keep it plugged in: the companion sees Developer Mode come on and finishes by itself.
+
+![One more step: Slashplayed is installed, but Developer Mode is off on Alex's iPhone, with the steps to turn it on](images/companion-developer-mode.png)
+
 ![All set: Slashplayed is on Alex's iPhone, with the free Apple ID's reminder to trust it in VPN & Device Management](images/companion-done.png)
 
 ### When something goes wrong
@@ -172,8 +183,9 @@ steps in a terminal, and runs on a computer with no display:
 
 It asks for the Apple ID, the password (not shown as you type), and the code; to get the code by text
 instead, type `sms <n>` at the code prompt, with the number it lists beside the phone number. It waits for
-the device's unlock and Trust as the window does, but not for Developer Mode: if that's off, it says how
-to turn it on and stops, so run it again once the device has restarted and you've tapped **Turn On**.
+the device's unlock and Trust as the window does, but not for Developer Mode: if that's off, it still
+installs Slashplayed, then ends with the [steps to turn it on](#developer-mode). There's nothing to run
+again afterwards: once Developer Mode is on, open Slashplayed.
 
 | Option | What it does |
 |---|---|
@@ -234,6 +246,16 @@ window's **Forget this computer's signing key…** does, and `slashplayed-cli --
 - **The sign-in fails with "503 Service Temporarily Unavailable" from grandslam:** that's Apple's
   sign-in server, not the anisette server, so changing servers doesn't help. Since November 20, 2026,
   Apple refuses the sign-in versions 1.6.1 and earlier make. Update Slashplayed.
+- **The Developer Mode switch isn't in Settings > Privacy & Security:** it shows once a development app
+  is on the device. Let the companion install Slashplayed, open Slashplayed once (iOS refuses, saying
+  Developer Mode is required), and restart the device: the switch is there after the restart. Details (or
+  slashplayed-cli's output) says whether the companion's own request to show it worked.
+- **"none of them is Slashplayed's"** (the team has all its development certificates): another app or
+  tool signed in with the same Apple ID made them, such as AltStore or Sideloadly. Slashplayed never
+  revokes a certificate it didn't make. A free Apple ID has no Apple page to revoke one on, so revoke it
+  with the app that made it, or with a tool that can revoke a team's certificates (on Windows, iLoader, or
+  Sideloader's `cert list` and `cert revoke <serial>`), or use another Apple ID. Apps signed with a revoked
+  certificate stop opening until they're signed again.
 - **"the team can make N more App ID(s)":** a free Apple ID can make 10 App IDs a week, and Slashplayed
   needs 2 the first time. Wait a few days.
 - **Starting games keeps failing at the pairing step:** make a new pairing record with **Pair Only** on the

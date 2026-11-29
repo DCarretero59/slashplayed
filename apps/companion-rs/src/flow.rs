@@ -1,4 +1,5 @@
-// One install, as both programs run it: the order of the six steps (main.rs's list), pairing only (pair(),
+// One install, as both programs run it: the order of the six steps (main.rs's list), and a seventh, Developer
+// Mode, when it was off; pairing only (pair(),
 // with no kit or Apple ID, for the app already on the device), and every question
 // that's the person's to answer, asked through a Frontend (the command line's prompts, or the window's
 // screens). What talks to the device and to Apple is a Backend: live.rs's, or a test's fake. So the order,
@@ -38,12 +39,12 @@ pub struct DeviceInfo {
     pub os: String,
 }
 
-/// The six steps, in order.
+/// The six steps, in order, and Developer Mode after them when it's off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
     /// The device kit, downloaded and checked.
     Kit,
-    /// The device: picked, trusting this computer, Developer Mode on.
+    /// The device: picked, trusting this computer, and whether Developer Mode is on.
     Device,
     /// The Apple ID sign-in and the team.
     SignIn,
@@ -53,6 +54,8 @@ pub enum Step {
     Install,
     /// The pairing record, the developer disk image, and the Apple token, into the app's container.
     Container,
+    /// Only when Developer Mode was off: the person turns it on, with Slashplayed installed (issue #140).
+    DeveloperMode,
 }
 
 /// Why the device asks for the person.
@@ -66,7 +69,7 @@ pub enum Wait {
     Unlock { device: String },
     /// Asking whether to trust this computer.
     Trust { device: String },
-    /// Developer Mode is off: its steps on the device, after which this goes on by itself.
+    /// Developer Mode is off, with Slashplayed installed: its steps on the device (DEVELOPER_MODE_STEPS).
     DeveloperMode { device: String },
 }
 
@@ -82,12 +85,23 @@ impl Wait {
             }
             Wait::Unlock { device } => format!("Unlock {device}: setup goes on once it's unlocked."),
             Wait::Trust { device } => format!("On {device}, tap Trust, then enter its passcode."),
-            Wait::DeveloperMode { device } => format!(
-                "Developer Mode is off on {device}. On it, open Settings > Privacy & Security > Developer Mode, turn it on, and restart when asked; after the restart, tap Turn On and enter the passcode."
-            ),
+            Wait::DeveloperMode { device } => {
+                format!("Developer Mode is off on {device}. On it: {}", DEVELOPER_MODE_STEPS.join(" "))
+            }
         }
     }
 }
+
+/// What turns Developer Mode on, with Slashplayed installed. iOS shows the switch in Settings once a
+/// developer tool asks (device::developer_mode), but that didn't work on an iPhone on iOS 27.2.1 (issue
+/// #140, where the request never reached the device: device.rs); trying to open a development-signed app,
+/// then restarting, does: it's how Apple documents the switch appearing, and how the reporter got it. Both
+/// programs show them numbered: the window while it waits, the command line in its closing lines.
+pub const DEVELOPER_MODE_STEPS: [&str; 3] = [
+    "Open Slashplayed once (on a free Apple ID, trust it first in Settings > General > VPN & Device Management): iOS won't let it open yet, and says Developer Mode is required. Then restart the device.",
+    "Open Settings > Privacy & Security > Developer Mode, turn it on, and restart when it asks.",
+    "After that restart, unlock it, tap Turn On, and enter the passcode.",
+];
 
 /// How the run ended, for the closing words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,11 +116,25 @@ pub struct Done {
     /// Pairing only found the app's signing lapsed: how, as the closing line says it ("its signing ended on
     /// YYYY-MM-DD", or that no profile lists its certificate).
     pub expired: Option<String>,
+    /// Developer Mode is still off (the command line doesn't wait for it): the app can't open until it's on.
+    pub developer_mode_off: bool,
 }
 
 impl Done {
     /// The closing lines, as the command line has always printed them.
     pub fn lines(&self) -> Vec<String> {
+        let mut out = self.lines_once_on();
+        if self.developer_mode_off {
+            let last = out.pop();
+            out.push(format!("Developer Mode is off on {}, so Slashplayed can't open there yet. To turn it on:", self.device));
+            out.extend(DEVELOPER_MODE_STEPS.iter().enumerate().map(|(i, s)| format!("  {}. {s}", i + 1)));
+            out.extend(last.map(|l| format!("Then {}{}", l[..1].to_lowercase(), &l[1..])));
+        }
+        out
+    }
+
+    /// The lines for an app that opens: the last one says to open it.
+    fn lines_once_on(&self) -> Vec<String> {
         if self.pair_only {
             let mut out = vec![format!("Slashplayed on {} has a new pairing record.", self.device)];
             // Not a promise that it renews: it can't with no Apple token (an install with --server-client-info),
@@ -238,9 +266,9 @@ pub trait Backend {
     async fn devices(&mut self) -> Result<Vec<DeviceInfo>, Report>;
     /// The device trusts this computer (waiting for its unlock and Trust).
     async fn trust(&mut self, d: &DeviceInfo, ui: &dyn Frontend) -> Result<(), Report>;
-    /// Whether Developer Mode is on (waiting for its unlock); when it's off, its setting is shown in
-    /// Settings.
-    async fn developer_mode(&mut self, d: &DeviceInfo, ui: &dyn Frontend) -> Result<bool, Report>;
+    /// Whether Developer Mode is on (waiting for its unlock); when it's off and `reveal`, asks the device to
+    /// show its setting in Settings, and says how that went.
+    async fn developer_mode(&mut self, d: &DeviceInfo, reveal: bool, ui: &dyn Frontend) -> Result<bool, Report>;
     /// 3. Signs in (the Frontend gives the password and the 2FA answers) and keeps the session.
     async fn sign_in(&mut self, apple_id: &str, anisette: &str, server_client_info: bool, ui: &dyn Frontend)
     -> Result<(), Report>;
@@ -296,8 +324,9 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
     let (version, from) = b.kit(opts.kit).await?;
     ui.say(&format!("device kit {version} from {from}"));
 
-    // 2. The device.
-    let d = device(b, ui).await?;
+    // 2. The device. Developer Mode being off doesn't stop it: installing Slashplayed with it off is what
+    // makes iOS show its switch (issue #140), so it's turned on at the end, with the app there.
+    let (d, developer_mode) = device(b, ui).await?;
 
     // 3. The Apple ID and team, or pairing only: offered when the app is already there, so a sign-in Apple
     // refuses doesn't keep a device that only needs a new record from its games (issue #122). When it can't be
@@ -315,7 +344,7 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
         Choice::SignIn(s) => s,
         Choice::PairOnly => {
             let bundle_id = pairable.ok_or_else(|| report!("Slashplayed isn't installed on {}", d.name))?;
-            return pair_container(b, ui, &d, &bundle_id).await;
+            return pair_container(b, ui, d, developer_mode, &bundle_id).await;
         }
     };
     if apple_id.is_empty() {
@@ -369,7 +398,8 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
         "no Apple token sent (--server-client-info): the app can't renew its own profiles"
     });
 
-    let done = Done { device: d.name.clone(), free, renews, pair_only: false, expired: None };
+    let (device, developer_mode_off) = turn_on_developer_mode(b, ui, d, developer_mode).await?;
+    let done = Done { device, free, renews, pair_only: false, expired: None, developer_mode_off };
     ui.report(Event::Done(done.clone()));
     Ok(done)
 }
@@ -378,13 +408,14 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
 /// RemotePairing record and the developer disk image into the app's container. No kit and no Apple ID:
 /// neither needs the account, so a sign-in Apple refuses doesn't stop it. Its signing is left as it is.
 pub async fn pair(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>) -> Result<Done, Report> {
-    let d = device(b, ui).await?;
+    let (d, developer_mode) = device(b, ui).await?;
     let apps = b.installed(&d).await?;
     let bundle_id = pick_app(&apps, opts.bundle_id, &d.name)?;
-    pair_container(b, ui, &d, &bundle_id).await
+    pair_container(b, ui, d, developer_mode, &bundle_id).await
 }
 
-async fn pair_container(b: &mut impl Backend, ui: &dyn Frontend, d: &DeviceInfo, bundle_id: &str) -> Result<Done, Report> {
+async fn pair_container(b: &mut impl Backend, ui: &dyn Frontend, d: DeviceInfo, developer_mode: bool, bundle_id: &str) -> Result<Done, Report> {
+    let d = &d;
     ui.report(Event::Step(Step::Container));
     ui.say(&format!("pairing {bundle_id} again, with no sign-in"));
     // Pairing doesn't renew the signing, so a lapsed profile is said rather than left for the app to show. It
@@ -416,7 +447,8 @@ async fn pair_container(b: &mut impl Backend, ui: &dyn Frontend, d: &DeviceInfo,
     if !b.send_ddi(ui).await? {
         ui.say("the app already has this developer disk image");
     }
-    let done = Done { device: d.name.clone(), free: false, renews: false, pair_only: true, expired };
+    let (device, developer_mode_off) = turn_on_developer_mode(b, ui, d.clone(), developer_mode).await?;
+    let done = Done { device, free: false, renews: false, pair_only: true, expired, developer_mode_off };
     ui.report(Event::Done(done.clone()));
     Ok(done)
 }
@@ -462,10 +494,11 @@ fn anisette_url(text: &str) -> Result<String, Report> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
-/// 2. The device: picked, trusting this computer, and in Developer Mode (waiting through its restart).
-async fn device(b: &mut impl Backend, ui: &dyn Frontend) -> Result<DeviceInfo, Report> {
+/// 2. The device: picked and trusting this computer; and whether Developer Mode is on (if it's off, the device
+///    is asked to show its switch, and turn_on_developer_mode waits for it at the end).
+async fn device(b: &mut impl Backend, ui: &dyn Frontend) -> Result<(DeviceInfo, bool), Report> {
     ui.report(Event::Step(Step::Device));
-    let mut d = loop {
+    let d = loop {
         let devices = b.devices().await?;
         if let Some(i) = ui.choose_device(&devices).await? {
             break devices.into_iter().nth(i).ok_or_else(|| report!("no such device"))?;
@@ -482,51 +515,64 @@ async fn device(b: &mut impl Backend, ui: &dyn Frontend) -> Result<DeviceInfo, R
     }
     ui.say(&format!("{} ({}, iOS {})", d.name, d.class, d.os));
     b.trust(&d, ui).await?;
-    if !b.developer_mode(&d, ui).await? {
-        let wait = Wait::DeveloperMode { device: d.name.clone() };
-        if !ui.waits_for_developer_mode() {
-            bail!(
-                "Developer Mode is off on {}. On it, open Settings > Privacy & Security > Developer Mode, turn it on, and restart when asked; after the restart, tap Turn On, enter the passcode, then run this again",
-                d.name
-            );
-        }
-        // Turning it on restarts the device: it leaves USB, comes back locked, and asks to Turn On after its
-        // unlock. Errors on the way are the restart's, so the wait looks again; one that outlasts any restart
-        // (DEVICE_SILENCE) stops it, with what went wrong.
-        let mut heard = tokio::time::Instant::now();
-        let mut last: Option<String> = None;
-        loop {
-            ui.report(Event::Wait(wait.clone()));
-            tokio::time::sleep(POLL).await;
-            let answer = match b.devices().await {
-                Ok(devices) => match devices.into_iter().find(|x| x.udid == d.udid) {
-                    Some(back) => {
-                        d = back;
-                        b.developer_mode(&d, ui).await.map(Some)
-                    }
-                    None => Ok(None),
-                },
-                Err(e) => Err(e),
-            };
-            match answer {
-                Ok(Some(true)) => break,
-                Ok(Some(false)) => heard = tokio::time::Instant::now(),
-                Ok(None) => {}
-                Err(e) => last = Some(crate::secret::safe_error(&e)),
-            }
-            if heard.elapsed() > DEVICE_SILENCE {
-                match last {
-                    Some(e) => bail!("lost {} while waiting for Developer Mode: {e}", d.name),
-                    None => bail!(
-                        "{} hasn't come back on USB since its restart for Developer Mode: plug it in, unlock it, and try again",
-                        d.name
-                    ),
-                }
-            }
-        }
-        ui.say(&format!("Developer Mode is on on {}", d.name));
+    let on = b.developer_mode(&d, true, ui).await?;
+    ui.say(&if on {
+        format!("Developer Mode is on on {}", d.name)
+    } else {
+        format!("Developer Mode is off on {}: Slashplayed goes on anyway, and it's turned on at the end", d.name)
+    });
+    Ok((d, on))
+}
+
+/// The last step when Developer Mode was off, with everything else done: the person opens Slashplayed once,
+/// restarts, and turns Developer Mode on (DEVELOPER_MODE_STEPS). The window waits through it; the command
+/// line ends there, its closing lines saying what to do. The device's name (it can come back from its restarts
+/// with a new one), and whether Developer Mode is still off.
+async fn turn_on_developer_mode(b: &mut impl Backend, ui: &dyn Frontend, mut d: DeviceInfo, on: bool) -> Result<(String, bool), Report> {
+    if on {
+        return Ok((d.name, false));
     }
-    Ok(d)
+    ui.report(Event::Step(Step::DeveloperMode));
+    if !ui.waits_for_developer_mode() {
+        return Ok((d.name, true));
+    }
+    // Two restarts (the person's, then Developer Mode's own): the device leaves USB, comes back locked, and
+    // asks to Turn On after its unlock. Errors on the way are the restarts', so the wait looks again; one
+    // that outlasts any restart (DEVICE_SILENCE) stops it, with what went wrong.
+    let wait = Wait::DeveloperMode { device: d.name.clone() };
+    let mut heard = tokio::time::Instant::now();
+    let mut last: Option<String> = None;
+    loop {
+        ui.report(Event::Wait(wait.clone()));
+        tokio::time::sleep(POLL).await;
+        let answer = match b.devices().await {
+            Ok(devices) => match devices.into_iter().find(|x| x.udid == d.udid) {
+                Some(back) => {
+                    d = back;
+                    b.developer_mode(&d, false, ui).await.map(Some)
+                }
+                None => Ok(None),
+            },
+            Err(e) => Err(e),
+        };
+        match answer {
+            Ok(Some(true)) => break,
+            Ok(Some(false)) => heard = tokio::time::Instant::now(),
+            Ok(None) => {}
+            Err(e) => last = Some(crate::secret::safe_error(&e)),
+        }
+        if heard.elapsed() > DEVICE_SILENCE {
+            match last {
+                Some(e) => bail!("lost {} while waiting for Developer Mode: {e}", d.name),
+                None => bail!(
+                    "{} hasn't come back on USB since its restart: plug it in, unlock it, and turn on Developer Mode; Slashplayed is installed, so it opens once that's on",
+                    d.name
+                ),
+            }
+        }
+    }
+    ui.say(&format!("Developer Mode is on on {}", d.name));
+    Ok((d.name, false))
 }
 
 #[cfg(test)]
@@ -623,8 +669,8 @@ pub(crate) mod fake {
             self.log(format!("trust {}", d.udid));
             Ok(())
         }
-        async fn developer_mode(&mut self, d: &DeviceInfo, _: &dyn Frontend) -> Result<bool, Report> {
-            self.log(format!("devmode {}", d.udid));
+        async fn developer_mode(&mut self, d: &DeviceInfo, reveal: bool, _: &dyn Frontend) -> Result<bool, Report> {
+            self.log(format!("devmode {}{}", d.udid, if reveal { "" } else { " again" }));
             if !self.seen.iter().any(|x| x.udid == d.udid) {
                 bail!("no device {} on USB", d.udid);
             }
@@ -791,7 +837,7 @@ mod tests {
         let mut b = Fake::default();
         let ui = Person::default();
         let done = install(&mut b, &ui, &opts()).await.unwrap();
-        assert_eq!(done, Done { device: "iPhone A".into(), free: true, renews: true, pair_only: false, expired: None });
+        assert_eq!(done, Done { device: "iPhone A".into(), free: true, renews: true, pair_only: false, expired: None, developer_mode_off: false });
         assert_eq!(
             b.calls(),
             [
@@ -843,8 +889,11 @@ mod tests {
         assert_eq!(b.calls(), ["kit"], "nothing is asked of a Vision Pro");
     }
 
+    /// Developer Mode off doesn't stop the install: everything is done first, since an installed development
+    /// app is what makes iOS show the switch (issue #140), and only then is it waited for (the window) or
+    /// left to the person with the steps (the command line).
     #[tokio::test(start_paused = true)]
-    async fn developer_mode_waits_through_the_restart() {
+    async fn developer_mode_is_turned_on_after_the_install() {
         // Off; then the device is gone (restarting), back but not answering yet, back with it still off
         // (before Turn On), then on. It comes back with a new name, which the end must use.
         let renamed = DeviceInfo { name: "Alex's iPhone".into(), ..phone("A", "iPhone") };
@@ -856,16 +905,38 @@ mod tests {
         let ui = Person { waits: true, ..Default::default() };
         let done = install(&mut b, &ui, &opts()).await.unwrap();
         assert_eq!(done.device, "Alex's iPhone");
-        let waits = ui.events().iter().filter(|e| matches!(e, Event::Wait(Wait::DeveloperMode { .. }))).count();
-        assert_eq!(waits, 4, "{:?}", ui.events());
-        // Never asked while it was off USB: the first look, then the three times it was there.
-        assert_eq!(b.calls().iter().filter(|c| c.starts_with("devmode")).count(), 4, "{:?}", b.calls());
+        assert!(!done.developer_mode_off);
+        // Asked once with the reveal, then (never while it was off USB) three times without.
+        assert_eq!(
+            b.calls(),
+            [
+                "kit", "trust A", "devmode A", "anisette https://anisette.example", "sms 3", "code 123456 sms=true",
+                "provision T1 T1.slashplayed", "install free=true", "has pairing? T1.slashplayed", "pairing", "ddi", "token",
+                "devmode A again", "devmode A again", "devmode A again",
+            ]
+        );
+        let events = ui.events();
+        let waits = events.iter().filter(|e| matches!(e, Event::Wait(Wait::DeveloperMode { .. }))).count();
+        assert_eq!(waits, 4, "{events:?}");
+        let steps: Vec<Step> = events.iter().filter_map(|e| if let Event::Step(s) = e { Some(*s) } else { None }).collect();
+        assert_eq!(steps.last(), Some(&Step::DeveloperMode));
 
-        // The command line stops and says to run it again.
+        // The command line doesn't wait: the app is installed and its container filled all the same, and the
+        // closing lines say what to do on the device, with nothing left to run.
         let mut b = Fake { dev_mode: vec![Ok(false)], ..Default::default() };
-        let e = install(&mut b, &Person::default(), &opts()).await.unwrap_err();
-        assert!(e.to_string().contains("then run this again"), "{e}");
-        assert_eq!(b.calls(), ["kit", "trust A", "devmode A"], "no sign-in before Developer Mode");
+        let done = install(&mut b, &Person::default(), &opts()).await.unwrap();
+        assert!(done.developer_mode_off);
+        assert_eq!(b.calls().last().map(String::as_str), Some("token"), "{:?}", b.calls());
+        assert_eq!(b.calls().iter().filter(|c| c.starts_with("devmode")).count(), 1, "{:?}", b.calls());
+        let lines = done.lines().join("\n");
+        assert!(lines.contains("Developer Mode is off on iPhone A") && lines.contains("Open Slashplayed once"), "{lines}");
+        assert!(lines.ends_with("Then open Slashplayed and tap a game to install it on the device."), "{lines}");
+
+        // Developer Mode on: no seventh step, and nothing said of it at the end.
+        let ui = Person::default();
+        let done = install(&mut Fake::default(), &ui, &opts()).await.unwrap();
+        assert!(!ui.events().contains(&Event::Step(Step::DeveloperMode)));
+        assert!(!done.lines().join(" ").contains("Developer Mode"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -902,7 +973,7 @@ mod tests {
         assert_eq!(b.calls(), ["trust A", "devmode A", "has pairing? T1.slashplayed", "pairing", "ddi"]);
         assert!(ui.asked.lock().unwrap().is_empty(), "{:?}", ui.asked.lock().unwrap());
         assert_eq!(*ui.offered.lock().unwrap(), None, "no sign-in question");
-        assert_eq!(done, Done { device: "iPhone A".into(), free: false, renews: false, pair_only: true, expired: None });
+        assert_eq!(done, Done { device: "iPhone A".into(), free: false, renews: false, pair_only: true, expired: None, developer_mode_off: false });
         assert!(done.lines()[0].contains("new pairing record"));
     }
 
@@ -1018,9 +1089,9 @@ mod tests {
 
     #[test]
     fn closing_words() {
-        let paid = Done { device: "iPad".into(), free: false, renews: true, pair_only: false, expired: None }.lines();
+        let paid = Done { device: "iPad".into(), free: false, renews: true, pair_only: false, expired: None, developer_mode_off: false }.lines();
         assert_eq!(paid, ["Slashplayed is on iPad.", "Open Slashplayed and tap a game to install it on the device."]);
-        let free = Done { device: "iPad".into(), free: true, renews: false, pair_only: false, expired: None }.lines();
+        let free = Done { device: "iPad".into(), free: true, renews: false, pair_only: false, expired: None, developer_mode_off: false }.lines();
         assert!(free[1].contains("VPN & Device Management"));
         assert!(free[2].contains("within 7 days"));
     }

@@ -112,8 +112,12 @@ copying on, every game file is copied again. Only change them on purpose.
   The other games (Classic Era, TBC Anniversary, Mists of Pandaria Classic, and Forever) use about half
   that. No 6 GB device has been played on yet, so please report how it goes with Help > Report an
   Issue… and the zip from Help > Export Diagnostics….
-- **"Developer Mode is off"**: on the device, Settings > Privacy & Security > Developer Mode (it only
-  shows there once the device has been paired with Xcode), turn it on, restart when asked and confirm.
+- **"Developer Mode is off"**: on the device, Settings > Privacy & Security > Developer Mode, turn it on,
+  restart when asked and confirm. iOS shows that switch only once a developer tool has asked for it or a
+  development app is on the device: a device paired with Xcode has it. If it isn't there, install
+  Slashplayed anyway, open it once (iOS refuses, saying Developer Mode is required), and restart the
+  device; the switch is there after the restart. From Windows or Linux, the companion does it in that
+  order (see [Setting up without a Mac](setup-without-a-mac.md#developer-mode)).
 - **"Xcode can't see the device"** (while making the provisioning profile): Xcode couldn't reach the
   device to register it with your team. Unlock it, keep it on the same network as the Mac (or on
   USB), check it's listed in Xcode > Open Developer Tool > Device Hub, and try again.

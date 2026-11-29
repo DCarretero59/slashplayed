@@ -66,6 +66,8 @@ pub struct Shared {
     pub cancelled: bool,
     /// The person chose Pair Only: the checklist leaves out the Apple ID's steps.
     pub pair_only: bool,
+    /// Developer Mode was off: the checklist ends with its step.
+    pub developer_mode_off: bool,
 }
 
 impl Shared {
@@ -157,6 +159,7 @@ impl Frontend for Gui {
     fn report(&self, event: Event) {
         self.with(|s| match event {
             Event::Step(step) => {
+                s.developer_mode_off |= step == Step::DeveloperMode;
                 s.step = Some(step);
                 s.wait = None;
                 s.progress = None;

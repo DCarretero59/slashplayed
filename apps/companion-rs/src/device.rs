@@ -194,16 +194,17 @@ fn uuid_upper() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-/// Whether Developer Mode is on, which a development-signed app needs. If it's off, the option is revealed
-/// in Settings (iOS hides it until a developer tool asks) and the person turns it on there, which restarts
-/// the device (flow.rs says what then).
+/// Whether Developer Mode is on, which a development-signed app needs to open (installing one works without
+/// it). If it's off and `reveal`, the device is asked to show the option in Settings (iOS hides it until a
+/// developer tool asks), and the answer is said; the person turns it on there, which restarts the device
+/// (flow.rs says what then, and what else shows it when this doesn't).
 ///
 /// This is the run's first lockdown service, and where a device still locked since its restart says so:
 /// StartSession works before the first unlock (ensure_trusted gets through), but StartService answers
 /// "PasswordProtected" until then (checked on an iPhone, iOS 27.0.1, after Developer Mode's own restart). So
 /// a locked answer waits here for the unlock, as ensure_trusted's does; once unlocked, the later services
 /// (installation_proxy, house_arrest) work even if it locks again.
-pub async fn developer_mode(d: &Device, ui: &dyn Frontend) -> Result<bool, Report> {
+pub async fn developer_mode(d: &Device, reveal: bool, ui: &dyn Frontend) -> Result<bool, Report> {
     let mut said = false;
     let mut amfi = loop {
         match AmfiClient::connect(&d.provider()).await {
@@ -221,7 +222,22 @@ pub async fn developer_mode(d: &Device, ui: &dyn Frontend) -> Result<bool, Repor
     if amfi.get_developer_mode_status().await? {
         return Ok(true);
     }
-    let _ = amfi.reveal_developer_mode_option_in_ui().await;
+    if !reveal {
+        return Ok(false);
+    }
+    // A connection of its own: amfid answers one request per connection and then closes it, so a reveal sent
+    // after the status on the same one never arrived ("device socket io failed", an iPhone on iOS 26.4.2),
+    // which is likely why the switch never showed for issue #140. pymobiledevice3 connects for each request
+    // too. Said either way: until now its answer was dropped, so nothing said it had failed.
+    drop(amfi);
+    let revealed = match AmfiClient::connect(&d.provider()).await {
+        Ok(mut amfi) => amfi.reveal_developer_mode_option_in_ui().await,
+        Err(e) => Err(e),
+    };
+    match revealed {
+        Ok(()) => ui.say("asked the device to show Developer Mode in Settings"),
+        Err(e) => ui.say(&format!("couldn't reveal Developer Mode ({e})")),
+    }
     Ok(false)
 }
 

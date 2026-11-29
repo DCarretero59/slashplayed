@@ -6,8 +6,24 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- On Windows and Linux, the companion no longer stops when Developer Mode is off: it signs in and installs
+  Slashplayed anyway, then shows one more step to turn Developer Mode on (open Slashplayed once, restart,
+  and turn it on in Settings). The window finishes by itself once it's on; `slashplayed-cli` ends with the
+  steps, with nothing to run again.
+  ([#140](https://github.com/paulstraw/slashplayed/issues/140))
+- When the team's development certificates are all taken by another app on the same Apple ID, such as
+  AltStore, the companion now says so plainly, and what you can do: revoke it with the app or tool that
+  made it, or use another Apple ID. It still never revokes a certificate it didn't make.
+
 ### Fixed
 
+- From Windows and Linux, the companion's request to show the Developer Mode switch in Settings never
+  reached the device, so on a device never paired with Xcode the switch could stay hidden. It now reaches
+  it, and the companion says whether it worked. If the switch still doesn't show, opening Slashplayed once
+  and restarting brings it up.
+  ([#140](https://github.com/paulstraw/slashplayed/issues/140))
 - **Pair Only**, `slashplayed-cli --pair-again`, and Slashplayed's Settings now know when Slashplayed's signing
   certificate runs out, not only its provisioning profiles, so they no longer give a date months too late.
   When it's the certificate that ends the signing, the start screen says to run the companion again
@@ -79,6 +95,7 @@ All notable changes to Slashplayed are documented here. The format is based on
 - On iOS 27, setting up from Windows or Linux can stop at "Developer Mode is off" with no Developer
   Mode switch ever appearing in Settings > Privacy & Security on the device
   ([#140](https://github.com/paulstraw/slashplayed/issues/140)). That issue has a workaround to try.
+  Fixed in 1.11.0.
 
 ## [1.7.0] - 2026-11-24
 

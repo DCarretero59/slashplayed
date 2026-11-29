@@ -314,7 +314,7 @@ pub async fn identity(
             // do, and there's nothing to choose.
             let Some(old) = revocable(&certs).into_iter().next() else {
                 bail!(
-                    "the team has all the development certificates Apple allows ({}), and none of them is Slashplayed's. Nothing was revoked: this tool never revokes a certificate it didn't make. Free a slot yourself, then run this again: in Xcode on a Mac (Settings > Apple Accounts > Manage Certificates, which lists only Apple Development ones), on developer.apple.com (paid teams), or in the sideloading app that made an iOS Development one",
+                    "the team has all the development certificates Apple allows ({}), and none of them is Slashplayed's: the slot belongs to another app or tool signed in with this Apple ID, such as AltStore, Sideloadly, or Xcode. Slashplayed never revokes a certificate it didn't make, so nothing was revoked. A free Apple ID has no Apple page to revoke one on (developer.apple.com's Certificates page is for paid teams), so either revoke it with the app that made it, or with a tool that can revoke a team's certificates (such as iLoader or Sideloader on Windows), knowing the apps it signed stop opening until they're signed again; or set up Slashplayed with another Apple ID",
                     describe(&certs)
                 );
             };

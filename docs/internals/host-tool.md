@@ -20,8 +20,13 @@ device can't renew its own profiles:
 2. **The device** (`src/device.rs`), over USB through usbmuxd: Apple's driver on Windows (Apple Devices or
    iTunes), the `usbmuxd` service on Linux, macOS's own on a Mac. If this computer isn't trusted, the tool
    pairs (lockdown `Pair`; the person taps Trust) and saves the record with usbmuxd, as Finder or iTunes
-   would. If Developer Mode is off, the tool reveals it in Settings (amfi); the window then waits through
-   the device's restart and Turn On, while `slashplayed-cli` stops and is run again.
+   would. If Developer Mode is off, the tool asks amfi to reveal it in Settings, on a connection of its
+   own (amfid closes one after a request, so a reveal sent after the status query never arrived: issue
+   #140), and says how that went. It doesn't stop there: installing doesn't need Developer Mode, and an
+   installed development app the person tries to open, then a restart, shows the switch when the reveal
+   doesn't. So steps 3 to 6 run, and a last step (`Step::DeveloperMode`) gives the person
+   `flow::DEVELOPER_MODE_STEPS`; the window waits through the restarts and Turn On, while
+   `slashplayed-cli` ends with them in its closing lines.
 3. **The Apple ID** (`src/account.rs`), through the vendored isideload: GSA over SRP, 2FA, anisette from
    `mac-ani.jkcoxson.com` by default (`--anisette`, or the window's **Anisette server**, for another),
    claiming iloader 2.4.2's fixed client identity (`<MacBookPro13,3> <Mac OS X;…>`; GrandSlam's login has
