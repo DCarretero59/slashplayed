@@ -6,6 +6,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-11-30
+
 ### Fixed
 
 - On an iPhone whose mouse clicks don't come as touches, such as an iPhone Duo with AssistiveTouch's
