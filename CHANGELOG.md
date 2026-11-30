@@ -6,6 +6,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- On an iPhone whose mouse clicks don't come as touches, such as an iPhone Duo with AssistiveTouch's
+  Perform Touch Gestures off, left clicks reach the game again.
+  ([#121](https://github.com/paulstraw/slashplayed/issues/121))
+
 ## [1.12.0] - 2026-11-29
 
 ### Added

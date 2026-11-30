@@ -689,9 +689,16 @@ static void sp_keyboard_forget(void);
 // has them right. So on an iPhone the left button comes from touches and the others from GCMouse,
 // except for buttons GCMouse has no input for (an MX Master's gesture button), which only the pointer
 // touch reports.
+// Not every iPhone makes that left click a touch: on an iPhone Duo (iOS 27.3 beta, AssistiveTouch's
+// Perform Touch Gestures off) no click touch ever came, and with GCMouse's left ignored and the pointer
+// touch's left masked off, left clicks did nothing in the game while the right button, from GCMouse,
+// worked (issue #121). So GCMouse has the left button too until a click touch shows this iPhone makes
+// them: GCMouse's late left on an iPhone that does comes after the touch, and is ignored from then on.
 static BOOL sp_assistive_mouse(void) {
     return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
 }
+
+static BOOL sp_click_touches;  // an AssistiveTouch left click has come as a touch (touchesBegan:)
 
 static UIEventButtonMask sp_gcmouse_mask;  // the buttons some GCMouse has an input for, as UIKit's bits
 
@@ -700,7 +707,10 @@ static void sp_watch_mouse(GCMouse *m) {
                  m.mouseInput.middleButton != nil, (unsigned long)m.mouseInput.auxiliaryButtons.count].UTF8String);
     // Left and right too: UIKit's button mask doesn't drop a button released while another is held.
     m.mouseInput.leftButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
-        if (!sp_assistive_mouse()) sp_mouse_button(0, pressed, sp_pointer);
+        if (!sp_assistive_mouse() || !sp_click_touches) sp_mouse_button(0, pressed, sp_pointer);
+        static int logged;
+        if (sp_assistive_mouse() && !sp_click_touches && logged++ < 5)
+            sp_stub_log(pressed ? "input: left down from GCMouse (no click touches yet)" : "input: left up from GCMouse");
     };
     m.mouseInput.rightButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
         sp_mouse_button(1, pressed, sp_pointer);
@@ -1096,6 +1106,10 @@ static double sp_chord_window(void) {
             sp_cursor_update();
         }
         [_touches addObject:t];
+        if (!sp_click_touches && sp_assistive_mouse() && t.type == UITouchTypeDirect && t.majorRadiusTolerance == 0) {
+            sp_click_touches = YES;
+            sp_stub_log("input: AssistiveTouch clicks come as touches; the left button is theirs from now on");
+        }
 #if !TARGET_OS_VISION
         sp_keyboard_forget();  // the box typed in may have lost focus, or another have it
         [self sp_press_began:t];
