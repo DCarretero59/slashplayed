@@ -6,6 +6,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- On an iPad or iPhone, the login and character screens show a keyboard button in the top right
+  corner, so an authenticator code or a character's name can be typed without finding the two-finger
+  menu. Tap the box, then the button. ([#158](https://github.com/paulstraw/slashplayed/issues/158))
+
 ## [1.12.1] - 2026-11-30
 
 ### Fixed

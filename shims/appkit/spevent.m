@@ -680,6 +680,8 @@ static void sp_keyboard_menu(CGPoint at);
 static void sp_keyboard_focus(BOOL known, CGRect box);  // sphover.m: from the SPKeyboard addon's strip
 static BOOL sp_keyboard_up(void);
 static void sp_keyboard_forget(void);
+static void sp_keyboard_touched(CGPoint at);  // UIKit, in this view
+static void sp_kb_button_update(void);        // the Keyboard button: shown or not
 #endif
 
 // An iPhone's mouse goes through AssistiveTouch, and there neither UIKit nor GCMouse has every button
@@ -989,6 +991,12 @@ static double sp_chord_window(void) {
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     if (self.window) [self becomeFirstResponder];
+#if !TARGET_OS_VISION
+    // The Keyboard button's first showing: nothing else updates it before the keyboard's first use (the
+    // strip, which would, never shows on the login and character screens). Next turn, once this view is
+    // the root view controller's.
+    if (self.window) dispatch_async(dispatch_get_main_queue(), ^{ sp_kb_button_update(); });
+#endif
 }
 
 - (void)sp_pointer_entered:(CGPoint)p {
@@ -1111,7 +1119,7 @@ static double sp_chord_window(void) {
             sp_stub_log("input: AssistiveTouch clicks come as touches; the left button is theirs from now on");
         }
 #if !TARGET_OS_VISION
-        sp_keyboard_forget();  // the box typed in may have lost focus, or another have it
+        sp_keyboard_touched([t locationInView:self]);  // the box typed in may have lost focus, or another have it
         [self sp_press_began:t];
         // A chord starts with a finger that's the only touch, and takes fingers until it's resolved.
         if (sp_finger(t) && (_chord.count || _touches.count == 1)) {

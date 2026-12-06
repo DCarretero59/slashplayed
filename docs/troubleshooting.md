@@ -588,8 +588,9 @@ jetsam reports). Export Diagnostics and file a bug if it repeats.
     Battle.net instead and gets past it.
   - On a device set up from Windows or Linux, there's no workaround yet.
 - **Stuck at the authenticator prompt**: the game asks for the code in its own window. On an iPad or
-  iPhone, hold two fingers still on the game for a moment, lift them, and tap **Keyboard**; on a Vision
-  Pro, connect a hardware keyboard. Type the code and press Return.
+  iPhone, tap the box, then the keyboard button in the top right corner (or hold two fingers still on
+  the game for a moment, lift them, and tap **Keyboard**); on a Vision Pro, connect a hardware
+  keyboard. Type the code and press Return.
 - **"Unlock this iPad/iPhone, then open Slashplayed again"**: the saved sign-in is in the keychain,
   which can't be read while the device is locked (a launch from the companion with the device asleep).
 - **Using the Mac's Battle.net instead**: **Play with My Mac's Battle.net** in the menu by Play signs
@@ -653,8 +654,9 @@ goes back when the keyboard closes; taps land on what you see. The keyboard's mi
 To open chat without the speech bubble, or to bring the keyboard back after **Done**, hold two fingers
 still on the game for a moment and lift them, then tap **Keyboard** in the menu that opens. With no box
 open, that presses Return, which opens chat. On the login and character screens (an authenticator
-code), where the game says nothing about its boxes, **Keyboard** brings the keyboard up at the spot you
-held, and only **Done** closes it.
+code), where the game says nothing about its boxes, tapping a box doesn't bring the keyboard up: tap
+the box, then the keyboard button in the top right corner, or use the menu's **Keyboard**, which brings
+it up at the spot you held. There only **Done** closes it. The button is gone once you enter the world.
 
 Typing goes to the game as key presses, so the caret stays at the end of the box, an autocorrection is
 retyped there, and languages that compose their characters (Japanese, Chinese, Korean) reach the game

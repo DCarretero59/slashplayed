@@ -8,7 +8,8 @@
 // focus (Return sent the line, Escape), so letters never go to the game's key bindings unasked. The touch
 // edit menu's Keyboard (spevent.m) brings it up for the focused box, presses Return to open chat when no
 // box has focus, and on the login and character screens, where addons don't run, brings it up for the
-// spot the menu was opened at; there only the bar's Done closes it. Done closes it anywhere.
+// spot the menu was opened at; there only the bar's Done closes it. Done closes it anywhere. Until the game
+// is first entered, a Keyboard button in the corner does what the menu's does there (an authenticator's code).
 //
 // The keyboard belongs to a hidden view of its own (SPKeyboardView), not the input view: a view that takes
 // text and is first responder brings the keyboard up whenever there's no hardware keyboard, and the input
@@ -89,6 +90,7 @@ static NSUInteger sp_kb_revocable;                // how many at the end of sp_k
 static NSString *sp_kb_sent = @"";                // the buffer's text as the game holds it once the rest of
                                                   // sp_kb_pending (not sp_kb_revocable's) goes out
 static SPEvent *sp_kb_down;                       // the key down now; its up is the next tick's
+static void sp_kb_button_update(void);            // the Keyboard button (below): shown or not
 
 // s after a press of sp_sync's: Backspace takes off the last Unicode scalar, as the game's box deletes.
 static NSString *sp_kb_after(NSString *s, SPEvent *e) {
@@ -360,6 +362,7 @@ static SPKeyboardView *sp_kb_view;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!sp_window.rootViewController.presentedViewController && !self.isFirstResponder)
             [sp_kb_host becomeFirstResponder];
+        sp_kb_button_update();
     });
     return YES;
 }
@@ -715,6 +718,72 @@ static void sp_keyboard_open(CGRect target) {
     }
     sp_keyboard_say(target.size.width ? @"shown for the focused box" : @"shown at the edit menu's point");
     [sp_kb_view becomeFirstResponder];
+    sp_kb_button_update();
+}
+
+// ---- the Keyboard button (the login and character screens)
+//
+// Before the game's first strip (the login screen, an authenticator's code, the character screens) nothing
+// says a box has focus, so a tap on one brings nothing up, and the edit menu's Keyboard is out of sight: a
+// tap on the box only left the person stuck at the authenticator prompt (issue #158). So until the strip
+// first shows, a Keyboard button sits in the game's top right whenever the keyboard's down (no hardware
+// keyboard). It opens the keyboard as the menu's does, at the last spot the game was touched (tap the box,
+// then the button), or the game's middle, where the authenticator's box is. Once the strip has shown it's
+// gone for good: in game a box's focus brings the keyboard up itself, and a button over cinematics and
+// loading screens would only be in the way.
+
+static UIButton *sp_kb_button;
+static BOOL sp_kb_strip_seen;
+static CGPoint sp_kb_touched = {NAN, NAN};  // UIKit, in the game's view
+
+static void sp_kb_button_update(void) {
+    UIView *host = sp_window.rootViewController.view;
+    BOOL show = !sp_kb_strip_seen && !sp_keyboard_up() && !GCKeyboard.coalescedKeyboard &&
+                [host isKindOfClass:SPInputView.class];
+    if (show && !sp_kb_button) {
+        UIButtonConfiguration *c = [UIButtonConfiguration grayButtonConfiguration];
+        c.image = [UIImage systemImageNamed:@"keyboard"];
+        c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        // Not a glass button: the keyboard bar's Done (above) says why.
+        sp_kb_button = [UIButton buttonWithConfiguration:c primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
+            UIView *v = sp_window.rootViewController.view;
+            CGPoint at = isnan(sp_kb_touched.x) ? CGPointMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds))
+                                                : sp_kb_touched;
+            sp_keyboard_say(@"the Keyboard button");
+            sp_keyboard_open(CGRectMake(at.x, at.y, 0, 0));
+        }]];
+        sp_kb_button.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        sp_kb_button.accessibilityLabel = @"Keyboard";
+        sp_kb_button.translatesAutoresizingMaskIntoConstraints = NO;
+        // The game's CAMetalLayer is a bare sublayer of the host's layer (spwindow.m's sp_layer_show), added
+        // after this button, and bringSubviewToFront only orders subviews: without this the game covers it.
+        // Still under the hover layer (1000) and the loading screen (1500).
+        sp_kb_button.layer.zPosition = 1;
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        for (NSNotificationName name in @[GCKeyboardDidConnectNotification, GCKeyboardDidDisconnectNotification])
+            [nc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                        usingBlock:^(NSNotification *n) { sp_kb_button_update(); }];
+    }
+    if (show && sp_kb_button.superview != host) {
+        // Inside the safe area, which is inside the game's rect (the island's strip takes no touches).
+        [host addSubview:sp_kb_button];
+        [NSLayoutConstraint activateConstraints:@[
+            [sp_kb_button.topAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.topAnchor constant:12],
+            [sp_kb_button.trailingAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        ]];
+    }
+    if (show) [host bringSubviewToFront:sp_kb_button];  // over views the game's window added since
+    if (sp_kb_button) sp_kb_button.hidden = !show;
+    if (sp_kb_strip_seen && sp_kb_button) {
+        [sp_kb_button removeFromSuperview];
+        sp_kb_button = nil;
+    }
+}
+
+// A touch on the game: where the button's keyboard goes, and the box typed in may have lost focus.
+static void sp_keyboard_touched(CGPoint at) {
+    sp_kb_touched = at;
+    sp_keyboard_forget();
 }
 
 // ---- the focused box (the SPKeyboard addon's strip, sphover.m)
@@ -752,6 +821,8 @@ static void sp_keyboard_focus(BOOL known, CGRect box) {
     BOOL had = !CGRectIsNull(sp_kb_focus);
     if (known != sp_kb_focus_known) sp_keyboard_say(known ? @"the SPKeyboard addon's strip is showing" : @"no SPKeyboard strip");
     sp_kb_focus_known = known;
+    sp_kb_strip_seen |= known;
+    sp_kb_button_update();
     sp_kb_focus = r;
     if (CGRectIsNull(r)) {
         if (!had) return;

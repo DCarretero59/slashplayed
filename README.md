@@ -65,7 +65,7 @@ In-game voice chat isn't supported on the device yet
    downloads its data from Blizzard; after that, it fetches each zone as you reach it.
 4. Sign in with your Battle.net email and password. Slashplayed keeps them in the device's keychain,
    so you sign in once. Type an authenticator code on a hardware keyboard, or on an iPad or iPhone, the
-   on-screen keyboard (hold two fingers still on the game for a moment, lift them, and tap **Keyboard**).
+   on-screen keyboard (tap the code's box, then the keyboard button in the top right corner).
 5. From then on, play from the device alone. When Blizzard patches a game, the device updates it
    itself, or the companion's next Play copies the new version over.
 
