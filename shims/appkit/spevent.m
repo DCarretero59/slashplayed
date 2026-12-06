@@ -373,6 +373,34 @@ static CGPoint sp_pointer;          // where UIKit last put the pointer; sp_mous
 static void sp_cursor_update(void);
 static void sp_cursor_from_rects(void);
 static void sp_pointer_lock_update(void);
+static BOOL sp_assistive_mouse(void);
+
+// ---- the cursor apart from an iPhone's pointer
+//
+// An iPhone doesn't lock the pointer, so it drifts during mouselook. Once freed, the cursor keeps its
+// offset from the pointer, clamped to the window, instead of jumping to it (#161). A finger ends it.
+
+static CGPoint sp_pointer_offset;  // sp_mouse - sp_pointer, while the two are apart; else zero
+static BOOL sp_pointer_by_mouse;   // sp_pointer last came from the mouse, not a finger: only it goes apart
+
+static BOOL sp_apart(void) {
+    return sp_pointer_offset.x || sp_pointer_offset.y;
+}
+
+static CGPoint sp_clamp_to_window(CGPoint p) {
+    CGSize s = sp_game_rect().size;
+    return CGPointMake(fmin(fmax(p.x, 0), s.width), fmin(fmax(p.y, 0), s.height));
+}
+
+// v: where the cursor goes, the pointer staying where it is. Under half a point apart is together. The
+// pointer is taken clamped to the window: out over the Dynamic Island's strip, it's past the window's edge,
+// where the cursor can't follow, so a cursor at that edge is with it (else they'd never meet on that side).
+static void sp_set_apart(CGPoint v) {
+    sp_mouse = v;
+    CGPoint p = sp_clamp_to_window(sp_pointer);
+    sp_pointer_offset = CGPointMake(fabs(v.x - p.x) < 0.5 ? 0 : v.x - sp_pointer.x,
+                                    fabs(v.y - p.y) < 0.5 ? 0 : v.y - sp_pointer.y);
+}
 
 static NSUInteger sp_motion_type(void) {
     return sp_mouse_buttons & 1 ? SPLeftMouseDragged : sp_mouse_buttons & 2 ? SPRightMouseDragged
@@ -396,14 +424,31 @@ static CGFloat sp_cmp_raw_x, sp_cmp_raw_y, sp_cmp_ptr_x, sp_cmp_ptr_y;
 static void sp_mouse_moved_to(CGPoint p, NSUInteger type, BOOL raw) {
     CGFloat dx = p.x - sp_pointer.x, dy = sp_pointer.y - p.y;
     sp_pointer = p;
+    sp_pointer_by_mouse = raw;
     if (sp_mouse_frozen) {
         if (!raw || !sp_raw_moves) sp_post_motion(type, dx, dy);
         return;
     }
     sp_cmp_ptr_x += dx;
     sp_cmp_ptr_y += dy;
-    sp_mouse = p;
+    if (!raw) sp_pointer_offset = CGPointZero;  // a finger's or a pinch's place is its own
+    if (sp_apart()) sp_set_apart(sp_clamp_to_window(CGPointMake(p.x + sp_pointer_offset.x, p.y + sp_pointer_offset.y)));
+    else sp_mouse = p;
     sp_post_motion(type, dx, dy);
+    sp_cursor_from_rects();
+    sp_cursor_update();
+}
+
+// The pointer stopped at the screen's edge while the cursor, apart, is short of the window's: raw
+// movement on into that edge moves the cursor alone. dx, dy: GameController's, y up as AppKit's.
+static void sp_raw_at_edge(CGFloat dx, CGFloat dy) {
+    CGSize b = sp_window.rootViewController.view.bounds.size;
+    CGPoint u = sp_to_uikit(sp_pointer);
+    CGFloat mx = (dx < 0 && u.x <= 2) || (dx > 0 && u.x >= b.width - 2) ? dx : 0;
+    CGFloat my = (dy > 0 && u.y <= 2) || (dy < 0 && u.y >= b.height - 2) ? dy : 0;
+    if (!mx && !my) return;
+    sp_set_apart(sp_clamp_to_window(CGPointMake(sp_mouse.x + mx, sp_mouse.y + my)));
+    sp_post_motion(sp_motion_type(), mx, -my);
     sp_cursor_from_rects();
     sp_cursor_update();
 }
@@ -417,6 +462,7 @@ static void sp_raw_moved(float dx, float dy) {
         sp_post_motion(sp_motion_type(), dx * scale, -dy * scale);
         return;
     }
+    if (sp_apart()) sp_raw_at_edge(dx, dy);
     sp_cmp_raw_x += dx;
     sp_cmp_raw_y -= dy;
     static int logged;
@@ -436,6 +482,12 @@ static void sp_set_mouse_frozen(BOOL frozen) {
                      sp_mouse.x, sp_mouse.y, sp_raw_moves ? "seen" : "not seen"].UTF8String);
     sp_mouse_frozen = frozen;
     sp_pointer_lock_update();
+    if (frozen || !sp_assistive_mouse() || !sp_pointer_by_mouse) return;
+    sp_set_apart(sp_mouse);
+    static int logged_apart;
+    if (sp_apart() && logged_apart++ < 20)
+        sp_stub_log([NSString stringWithFormat:@"input: cursor stays %.0f,%.0f from the pointer",
+                     sp_pointer_offset.x, sp_pointer_offset.y].UTF8String);
 }
 
 // Ignores a down for a button already down and an up for one already up: buttons can be reported
@@ -984,7 +1036,8 @@ static double sp_chord_window(void) {
 // Mac window does. The launcher's screens are presented over the root, not in it, so they keep the strip.
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (![super pointInside:point withEvent:event]) return NO;
-    return !sp_told_rect.size.width || CGRectContainsPoint(sp_game_rect(), point);
+    // Apart, the pointer can be over the strip with the cursor in the game: its clicks are the cursor's.
+    return !sp_told_rect.size.width || sp_apart() || CGRectContainsPoint(sp_game_rect(), point);
 }
 #endif
 
@@ -999,9 +1052,13 @@ static double sp_chord_window(void) {
 #endif
 }
 
+// Apart, the cursor stays where it is: the pointer may have moved meanwhile unseen (between a click's
+// hover ending and the next beginning).
 - (void)sp_pointer_entered:(CGPoint)p {
     sp_pointer = p;
-    if (!sp_mouse_frozen) sp_mouse = p;
+    sp_pointer_by_mouse = YES;
+    if (sp_apart()) sp_set_apart(sp_mouse);
+    else if (!sp_mouse_frozen) sp_mouse = p;
     sp_pointer_inside = YES;
     _hover_in_game = YES;
     sp_post(sp_event(SPMouseEntered));
@@ -1022,7 +1079,7 @@ static double sp_chord_window(void) {
 - (void)hover:(UIHoverGestureRecognizer *)g {
     CGPoint u = [g locationInView:self];
     CGPoint p = sp_from_uikit(u);
-    BOOL in_game = CGRectContainsPoint(sp_game_rect(), u);
+    BOOL in_game = sp_apart() || CGRectContainsPoint(sp_game_rect(), u);  // apart, the cursor is in the game
     switch (g.state) {
     case UIGestureRecognizerStateBegan:
         if (in_game) {
@@ -1114,6 +1171,9 @@ static double sp_chord_window(void) {
             sp_cursor_update();
         }
         [_touches addObject:t];
+#if !TARGET_OS_VISION
+        if (sp_finger(t)) sp_pointer_offset = CGPointZero;  // the cursor goes where the finger lands
+#endif
         if (!sp_click_touches && sp_assistive_mouse() && t.type == UITouchTypeDirect && t.majorRadiusTolerance == 0) {
             sp_click_touches = YES;
             sp_stub_log("input: AssistiveTouch clicks come as touches; the left button is theirs from now on");
@@ -1209,8 +1269,10 @@ static double sp_chord_window(void) {
         [_finger_button removeObjectForKey:t];
     }
     if (!_chord.count) _chord_gen++;
-    if ([self sp_by_first] && _touches.count && _touches.firstObject != first)
+    if ([self sp_by_first] && _touches.count && _touches.firstObject != first) {
         sp_pointer = [self sp_location:_touches.firstObject];
+        sp_pointer_by_mouse = [self sp_raw:_touches.firstObject];
+    }
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -1351,12 +1413,14 @@ static UIViewController *sp_make_root_view_controller(void) {
     sp_set_mouse_frozen(frozen);
 }
 // p: AppKit screen coordinates. The visionOS pointer can't be moved, so only the client's cursor moves;
-// the next pointer move brings it back to the pointer (unless frozen).
+// the next pointer move brings it back to the pointer (unless frozen). An iPhone's cursor stays apart
+// from the pointer instead, as a Mac's pointer would be where it was warped to.
 + (void)sp_warpMouseTo:(CGPoint)p {
     static int logged;
     if (logged++ < 20)
         sp_stub_log([NSString stringWithFormat:@"input: cursor warped to %.0f,%.0f", p.x, p.y].UTF8String);
-    sp_mouse = p;
+    if (sp_assistive_mouse() && !sp_mouse_frozen) sp_set_apart(p);
+    else sp_mouse = p;
     sp_cursor_update();
 }
 + (BOOL)sp_cursorVisible {

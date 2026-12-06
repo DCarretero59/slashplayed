@@ -197,7 +197,7 @@ private struct StepPage: View {
             // AssistiveTouch, and the game shows no on-screen keyboard.
             if setup.devices.contains(where: { $0.device.kind == .iPhone && $0.supported }) {
                 HStack(spacing: 4) {
-                    Text("iPhone: turn on AssistiveTouch to use a mouse (Settings > Accessibility > Touch), and use a hardware keyboard to type.")
+                    Text("iPhone: turn on AssistiveTouch to use a mouse (Settings > Accessibility > Touch), with Perform Touch Gestures off, and use a hardware keyboard to type.")
                         .fixedSize(horizontal: false, vertical: true)
                     Link("More…", destination: Self.iPhoneMouseHelp)
                 }

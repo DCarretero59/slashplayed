@@ -636,12 +636,19 @@ pointer of its own: without AssistiveTouch a Bluetooth mouse connects, but the s
 no movement, buttons or scrolling. With it on, the game's cursor follows the mouse and all five
 buttons work, as on an iPad.
 
-AssistiveTouch draws its own circle at the pointer, over the game's cursor; the game can't hide it,
-and it keeps moving during mouselook (an iPhone doesn't lock the pointer, as an iPad does): turning
-works, and the cursor comes back where mouselook started.
-To make it much less obtrusive, recolor it and turn off its border in
+Then, in the same AssistiveTouch settings, turn off **Perform Touch Gestures**. With it on,
+AssistiveTouch draws its own circle at the pointer, over the game's cursor, and the game can't hide or
+move it. With it off, only the game's cursor shows, and clicks still work.
+
+An iPhone doesn't lock the pointer during mouselook, as an iPad does, so AssistiveTouch's pointer keeps
+moving while you turn. The game's cursor stays where mouselook started and moves on from there, as on
+a Mac. If Perform Touch Gestures is on, its circle is left wherever the turn took it, apart from the
+cursor until you move the cursor to an edge of the screen; clicks are at the game's cursor, not the
+circle. To make that circle less obtrusive, recolor it and turn off its border in
 Settings > Accessibility > Accessories > **Pointer Control**, which is listed only while the mouse is
-connected. Touch and a hardware keyboard work without AssistiveTouch.
+connected.
+
+Touch and a hardware keyboard work without AssistiveTouch.
 
 ### The on-screen keyboard
 

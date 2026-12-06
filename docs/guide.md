@@ -162,7 +162,7 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
 - **The game's on-screen keyboard is on an iPad or iPhone only.** On a Vision Pro, chat and
   authenticator codes need a hardware keyboard.
   [Details](troubleshooting.md#the-on-screen-keyboard).
-- **A mouse on an iPhone needs AssistiveTouch** for its cursor.
+- **A mouse on an iPhone needs AssistiveTouch** for its cursor, with Perform Touch Gestures off.
   [Details](troubleshooting.md#no-cursor-with-a-mouse-on-an-iphone).
 - **No intro movie on a game's first launch.** On an empty device the intro never plays, so
   Slashplayed marks it seen; watch it from the game's Cinematics menu.

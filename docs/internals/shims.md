@@ -396,7 +396,10 @@ that killed another process, not Slashplayed.
   the other buttons as a pointer touch whose mask can be stale, and `GCMouse` sees the left press late.
   So the left button comes from touches and the others from `GCMouse` (`spevent.m`).
 - **No pointer lock**, so AssistiveTouch's pointer keeps moving during mouselook; deltas still come
-  from `GCMouse`.
+  from `GCMouse`. Afterwards the cursor stays where it was and keeps its offset from the pointer,
+  moving with the pointer's movement and clamped to the window, so the offset closes at an edge; with
+  the pointer stopped at the screen's edge, `GCMouse`'s raw movement into it moves the cursor. A finger
+  ends the offset; the client's warp starts one, as a Mac's warp moves its pointer (`spevent.m`).
 - **2x by default.** At 1x (874x402 on a 16 Pro) the UI's text is unreadable, though the 3D world
   looks fine. So the backing scale defaults to 2, and the first time each game runs on an iPhone at 2x
   the launcher sets the game's own render scale to 50% in its `Config.wtf` (once, so a change in the

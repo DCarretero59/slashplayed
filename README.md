@@ -37,7 +37,8 @@ In-game voice chat isn't supported on the device yet
 - A **Battle.net account** with an active World of Warcraft subscription. The game doesn't need to be
   installed on the Mac.
 - On a Vision Pro, a **hardware keyboard** for typing in the game, which has no on-screen keyboard
-  there (an iPad or iPhone has one). On an iPhone, a mouse needs AssistiveTouch on.
+  there (an iPad or iPhone has one). On an iPhone, a mouse needs AssistiveTouch on, with its Perform Touch
+  Gestures off.
 - **[LocalDevVPN](https://apps.apple.com/app/id6755608044)**, free on the App Store, turned on when
   the game starts.
 - **Free space** on the device:

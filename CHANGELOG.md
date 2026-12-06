@@ -6,6 +6,13 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- On an iPhone, the cursor no longer jumps when you move the mouse after turning the camera: it moves on
+  from where it was, as on a Mac. Turn off AssistiveTouch's Perform Touch Gestures so its circle doesn't
+  show over the game; with it on, the circle is left apart from the cursor after a turn.
+  ([#161](https://github.com/paulstraw/slashplayed/issues/161))
+
 ## [1.12.2] - 2026-12-06
 
 ### Fixed
