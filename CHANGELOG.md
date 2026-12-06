@@ -6,6 +6,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.12.3] - 2026-12-06
+
 ### Fixed
 
 - On an iPhone, the cursor no longer jumps when you move the mouse after turning the camera: it moves on
