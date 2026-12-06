@@ -6,6 +6,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.12.2] - 2026-12-06
+
 ### Fixed
 
 - On an iPad or iPhone, the login and character screens show a keyboard button in the top right
