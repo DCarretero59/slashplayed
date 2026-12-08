@@ -94,8 +94,9 @@ Each game's **Addons** in Slashplayed's Settings (the gear on the start screen) 
   catalog has, Slashplayed offers to install both.
 - **Add from GitHub** installs the latest release of a repository that isn't in the catalog, entered as
   `owner/repo` (`Stanzilla/AdvancedInterfaceOptions`) or its link, and updates it with each new release.
-- **Update**, **Update All**, and **Remove** work on what Slashplayed installed. With **Update
-  Automatically** on, Slashplayed updates those addons itself when it opens, at most every few hours.
+- **Update**, **Update All**, and **Remove** work on what Slashplayed installed. **Update Automatically**
+  is off by default; when turned on, Slashplayed updates those addons itself when it opens, at most every
+  few hours.
 - Addons you added in Files are listed as updated by hand. One the catalog has (matched by its folder
   names) can be updated from it: its Update replaces your copy with the catalog's.
 - **Open AddOns Folder** opens the folder in Files.

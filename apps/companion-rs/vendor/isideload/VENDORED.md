@@ -18,16 +18,23 @@ the dependency out, here in the repository, so the change is reviewed with the r
 repository, the folder that holds `isideload/`, applies it and gives this copy):
 
 - **Cargo.toml:** `apple-codesign-quick` is optional, behind a new `sideload` feature, which is on by
-  default as before. `slashplayed-companion` turns default features off. The `readme` key is gone, since the
-  README isn't copied.
+  default as before. `slashplayed-companion` turns default features off. `tokio-mt` enables `tokio/time`
+  for the WebSocket timeouts. The `readme` key is gone, since the README isn't copied.
 - **src/lib.rs:** the `sideload` module (the high-level `Sideloader`, its signer, and its install path)
   builds only with that feature. A new `certs` module holds Apple's root and WWDR G3 certificates, which
   were `sideload::cert_identity`'s, because the GrandSlam client pins the root (`auth/grandslam.rs`).
   `cert_identity` re-exports them.
 - **src/util/callbacks.rs:** the callback types that name `sideload`'s types build only with the feature.
+- **src/anisette/remote_v3/{mod.rs,websocket.rs}:** breaks out with an error when the provisioning WebSocket
+  reaches EOF instead of spinning, rewrites `http://`/`https://` schemes case-insensitively, refuses
+  HTTPS-to-HTTP and remote-to-loopback redirects, bounds the provisioning loop to 16 steps and a 90 s
+  overall deadline, and adds connect, request, read, send, and close timeouts on non-wasm targets.
+- **src/auth/grandslam.rs:** adds connect and request timeouts on non-wasm targets.
+- **src/auth/apple_account.rs:** stops embedding raw HTTP response bodies, Apple SMS `title`/`message`
+  strings, or non-numeric service codes in SMS 2FA and trusted-number error messages so masked phone numbers
+  or account data cannot reach `Copy Details` or `spapple` logs.
 
-Nothing in the sign-in, anisette, or developer-services code changed. `scripts/check-tree.sh` fails if
-`Cargo.toml` stops making the signer optional, and `scripts/crate-notices.py --deny-copyleft` (run by
+`scripts/check-tree.sh` fails if `Cargo.toml` stops making the signer optional, and `scripts/crate-notices.py --deny-copyleft` (run by
 `apps/companion-rs/package.sh` for every release build) fails if any GPL-family crate is linked.
 
 ## Updating

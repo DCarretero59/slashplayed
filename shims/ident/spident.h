@@ -4,7 +4,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static unsigned sp_ihash(const void *p, size_t len) {
@@ -53,21 +55,42 @@ static void sp_cf_cstr(CFStringRef s, char *out, size_t len) {
     if (!s || !CFStringGetCString(s, out, len, kCFStringEncodingUTF8)) snprintf(out, len, "?");
 }
 
-// Each dictionary entry on its own line: "<prefix> key: value".
+// Each dictionary entry on its own line: "<prefix> key: value". CFDictionaryGetKeysAndValues writes all
+// entries unconditionally, so dictionaries with more than 256 entries use temporary heap buffers and cap
+// what is logged.
 static void sp_cf_dict_log(const char *prefix, CFDictionaryRef d) {
     if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) return;
-    CFIndex n = CFDictionaryGetCount(d);
-    const void *keys[256], *vals[256];
-    if (n > 256) n = 256;
+    CFIndex total = CFDictionaryGetCount(d);
+    if (total <= 0) return;
+    const void *stack_keys[256], *stack_vals[256];
+    const void **keys = stack_keys, **vals = stack_vals;
+    if (total > 256) {
+        if ((size_t)total > SIZE_MAX / sizeof(void *)) return;
+        keys = calloc((size_t)total, sizeof(void *));
+        vals = calloc((size_t)total, sizeof(void *));
+        if (!keys || !vals) {
+            free(keys);
+            free(vals);
+            return;
+        }
+    }
     CFDictionaryGetKeysAndValues(d, keys, vals);
-    for (CFIndex i = 0; i < n; i++) {
+    CFIndex limit = total > 256 ? 256 : total;
+    for (CFIndex i = 0; i < limit; i++) {
         char k[128], v[96], line[300];
-        if (CFGetTypeID(keys[i]) == CFStringGetTypeID()) sp_cf_cstr(keys[i], k, sizeof k);
+        if (keys[i] && CFGetTypeID(keys[i]) == CFStringGetTypeID()) sp_cf_cstr(keys[i], k, sizeof k);
         else snprintf(k, sizeof k, "(non-string key)");
         sp_cf_desc(vals[i], v, sizeof v);
         snprintf(line, sizeof line, "%s %s: %s", prefix, k, v);
         sp_stub_log(line);
     }
+    if (total > limit) {
+        char line[160];
+        snprintf(line, sizeof line, "%s ... (%ld more entries omitted)", prefix, (long)(total - limit));
+        sp_stub_log(line);
+    }
+    if (keys != stack_keys) free(keys);
+    if (vals != stack_vals) free(vals);
 }
 
 // At most `limit` lines per call site.

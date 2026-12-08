@@ -6,6 +6,24 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Addons' **Update Automatically** setting now defaults to off so remote addon updates run only when you
+  opt in (Settings > Addons).
+- Standalone Battle.net sign-in no longer places `login.txt` in the Files-visible `Documents/` folder: it
+  is kept in private, backup-excluded app storage until the game reads and deletes it.
+- On-device Apple sign-in and the Windows/Linux companion now require a reachable `https://` anisette
+  server (not localhost or loopback) for on-device profile renewals, and skip pushing a device token when
+  a local server is used.
+
+### Fixed
+
+- Sign-in details and temporary Battle.net token files are no longer left behind on the device or Mac if
+  the game crashes, quits early, or fails to start, and staged credentials stay out of logs and diagnostics
+  exports.
+- Anisette provisioning and Apple sign-in network calls now time out cleanly instead of hanging or spinning
+  when a server stalls or closes early, and SMS 2FA error details no longer include raw Apple response text.
+
 ## [1.12.3] - 2026-12-06
 
 ### Fixed

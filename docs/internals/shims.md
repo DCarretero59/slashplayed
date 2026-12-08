@@ -65,7 +65,10 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
 - **Root certificates.** The client builds its trust store from a keychain query for certificates. A
   device app sees only its own keychain, so the query found nothing and every TLS connection to
   Battle.net failed. The companion exports the Mac's system root certificates into the app
-  (`sproots.plist`), and the Security shim answers an empty certificate query with them.
+  (`sproots.plist`), and the Security shim answers a broad, unfiltered `kSecMatchLimitAll` certificate
+  query with them — permitting only an unpinned server-auth SSL policy (`kSecMatchPolicy` from
+  `SecPolicyCreateSSL(true, NULL)`), `kSecMatchTrustedOnly = true`, or an empty `kSecMatchSearchList`
+  (targeted, hostname-pinned, client-auth, and other narrowed certificate queries stay `errSecItemNotFound`).
 - **Launch credentials.** Battle.net starts the Mac client with launch credentials for one login. For
   Play with My Mac's Battle.net (the fallback sign-in), the companion catches that launch, stops the Mac
   client, and moves the credentials to the device (`Library/spnetbattle.plist`). The launcher sees the
@@ -81,17 +84,23 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   none; the device's choice is written after the import and wins. With none on the device, that launch keeps
   the Mac's, but nothing on the device depends on it: before this, the Mac's choice stayed in the device's
   prefs for every later launch of every game.
-- **Sign-in on the device.** The unmodified client signs itself in, with no Battle.net, from a file in
-  its game folder; it fills its own logon form from it, and asks for an authenticator's code in the game.
-  The launcher (`splogin.m`) asks for the Battle.net email and password once, on a screen of its own
+- **Sign-in on the device.** The unmodified client signs itself in, with no Battle.net, from `login.txt`
+  at its install root; it fills its own logon form from it, and asks for an authenticator's code in the
+  game. The launcher (`splogin.m`) asks for the Battle.net email and password once, on a screen of its own
   (SwiftUI, `spsignin.swift`), and keeps them in the keychain (readable only while unlocked, this device
-  only, never synced). It writes the file just before the client loads, after the JIT helper attaches, so
-  a launch that stops earlier leaves nothing. The libSystem shim recognizes the client's open of it by
-  the open file's path and deletes it, zeroed first, when the client closes it, the same second (the
-  client never deletes it, and doesn't read it again). One still there when the process exits (`exit`,
-  `_exit`, or `_Exit`, the client's or anyone's: a client that quits before reading it, as one with a
-  damaged install does) goes then. A launch killed before either (a signal, or the system ending it)
-  leaves one, and the launcher deletes any game's leftover at its next start, before the start screen.
+  only, never synced). It writes the file just before the client loads, after the JIT helper attaches, into
+  private, backup-excluded `Library/splogin/<flavor>/login.txt` (`0700` dir, `0600` Class A file) outside
+  file-shared `Documents/`, and passes its path in `$SP_LOGIN_FILE` so a launch that stops earlier leaves
+  nothing and Files never sees it. `sp_set_client` initializes redirection before guest linking, and the
+  libSystem shim redirects the client's read-only lookups of `<install root>/login.txt` there (`open`,
+  `openat`, `fopen`, `stat`, `lstat`, `access`, `fstatat`, `faccessat`, and `realpath`), recognizing the
+  open file by path and deleting it, zeroed first, when the client closes it, the same second (the client
+  never deletes it, and doesn't read it again). An atomic state machine prevents concurrent close and exit
+  calls from racing past an in-progress scrub, and a crash scrubs immediately before its exit delay. One
+  still there when the process exits (`exit`, `_exit`, or `_Exit`, the client's or anyone's: a client that
+  quits before reading it, as one with a damaged install does) goes then. A launch killed before either (a
+  signal, or the system ending it) leaves one, and the launcher deletes any game's leftover (both private
+  and legacy `Documents/` paths) at its next start, before the start screen.
   The client takes this path only when started with Battle.net's `-launcherlogin` option (without it, it
   reads the file and stops at its login screen), so Play passes the flavor's Battle.net arguments, less
   the credentials, and a launch from the home screen replays the last ones, else those. The file

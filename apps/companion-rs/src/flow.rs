@@ -454,8 +454,12 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
     let renews = b.send_token().await?;
     ui.say(if renews {
         "sent the Apple token, for the app to renew its own profiles"
-    } else {
+    } else if opts.server_client_info {
         "no Apple token sent (--server-client-info): the app can't renew its own profiles"
+    } else if !crate::account::is_device_reachable_anisette(&anisette) {
+        "no Apple token sent (a local or non-HTTPS anisette server isn't reachable from the device): the app can't renew its own profiles"
+    } else {
+        "no Apple token sent: the app can't renew its own profiles"
     });
 
     let (device, developer_mode_off) = turn_on_developer_mode(b, ui, d, developer_mode).await?;
@@ -1184,5 +1188,22 @@ mod tests {
         let free = Done { device: "iPad".into(), free: true, renews: false, pair_only: false, expired: None, developer_mode_off: false }.lines();
         assert!(free[1].contains("VPN & Device Management"));
         assert!(free[2].contains("within 7 days"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loopback_anisette_skips_device_token_with_clear_message() {
+        let mut b = Fake { token: false, ..Default::default() };
+        let ui = Person { anisette: Some("http://127.0.0.1:6969"), ..Default::default() };
+        let done = install(&mut b, &ui, &opts()).await.unwrap();
+        assert!(!done.renews);
+        let said: Vec<String> = ui
+            .events()
+            .into_iter()
+            .filter_map(|e| if let Event::Say(s) = e { Some(s) } else { None })
+            .collect();
+        assert!(
+            said.iter().any(|s| s.contains("local or non-HTTPS anisette server")),
+            "expected loopback explanation in {said:?}"
+        );
     }
 }

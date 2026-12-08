@@ -24,9 +24,14 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
 #include <sys/sysctl.h>
 
 void sp_launch_say(NSString *s);  // launcher.m
+void sp_protect_credential_file(NSString *path, int protectionClass);  // launcher.m
+NSMutableData *sp_read_regular_file(NSString *path, size_t maxBytes, int *errOut);  // launcher.m
+BOOL sp_wipe_file(NSString *path, BOOL *wipedOut);  // launcher.m
 void (^sp_launch_uikit(void))(double);  // launcher.m
 NSData *sp_pair_headset(NSString *path, void (^pump)(double), NSString **problem);  // sppair.m
 NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun);  // spvpn.m
@@ -182,11 +187,26 @@ static NSString *session(void (^*pump)(double), NSData **pairing_out, NSDictiona
     NSString *noun = sp_device_noun();
     NSString *library = [NSHomeDirectory() stringByAppendingPathComponent:@"Library"];
     NSString *record = [library stringByAppendingPathComponent:@"sppairing.plist"];
-    NSData *pairing = [NSData dataWithContentsOfFile:record];
+    sp_protect_credential_file(record, 3);
+    int recErr = 0;
+    NSData *pairing = sp_read_regular_file(record, 1 << 20, &recErr);
+    if (!pairing && (recErr == EPERM || recErr == EACCES)) {
+        say([NSString stringWithFormat:@"pairing record unreadable while locked (errno %d)", recErr]);
+        return [NSString stringWithFormat:@"Unlock this %@, then open Slashplayed again.", noun];
+    }
+    if (!pairing && (recErr == EFTYPE || recErr == EFBIG || recErr == ELOOP)) {
+        BOOL wiped = NO;
+        sp_wipe_file(record, &wiped);
+        say([NSString stringWithFormat:@"unusable pairing record (errno %d): %s", recErr, wiped ? "wiped" : "wipe incomplete"]);
+    } else if (!pairing && recErr != ENOENT) {
+        say([NSString stringWithFormat:@"couldn't read pairing record (errno %d); left in place", recErr]);
+        return [NSString stringWithFormat:@"Slashplayed couldn't read this %@'s pairing record (errno %d). Close Slashplayed and try again.",
+                noun, recErr];
+    }
     // Empty is none: the companion's Pair Again empties it (devicectl can't delete files).
     if (pairing && !pairing.length) {
         say(@"empty pairing record (Pair Again): deleting it");
-        [NSFileManager.defaultManager removeItemAtPath:record error:nil];
+        sp_wipe_file(record, NULL);
         pairing = nil;
     }
     NSDictionary *status = nil;
@@ -249,8 +269,10 @@ static NSString *session(void (^*pump)(double), NSData **pairing_out, NSDictiona
                     noun, summary(status)];
         }
         again = YES;
-        say(@"the device didn't accept the pairing record: deleting it");
-        [NSFileManager.defaultManager removeItemAtPath:record error:nil];
+        BOOL wiped = NO;
+        sp_wipe_file(record, &wiped);
+        say([NSString stringWithFormat:@"the device didn't accept the pairing record: %s",
+                                       wiped ? "wiped" : "wipe incomplete"]);
         pairing = nil;
 #if !TARGET_OS_VISION
         // Set up from a Mac or from Windows or Linux: either companion sends a new record once this one's gone.
@@ -414,9 +436,14 @@ void sp_relaunch(void) {
     NSString *flavor = NSProcessInfo.processInfo.environment[@"SP_SYSTEM_FLAVOR"];
     if (flavor.length > 2) sp_login_clear(@[[flavor substringWithRange:NSMakeRange(1, flavor.length - 2)]]);
     NSString *record = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/sppairing.plist"];
-    NSData *pairing = [NSData dataWithContentsOfFile:record];
+    int recErr = 0;
+    NSMutableData *pairing = sp_read_regular_file(record, 1 << 20, &recErr);
     NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
-    if (!pairing.length || !bundle) { say(@"relaunch: no pairing record; exiting"); return; }
+    if (!pairing.length || !bundle) {
+        if (pairing.length) memset_s(pairing.mutableBytes, pairing.length, 0, pairing.length);
+        say(@"relaunch: no pairing record; exiting");
+        return;
+    }
     NSObject *lock = [NSObject new];
     __block NSDictionary *reply = nil;
     __block BOOL replied = NO;

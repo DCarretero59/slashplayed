@@ -1,7 +1,7 @@
-diff -ruN a/isideload/Cargo.toml b/isideload/Cargo.toml
---- a/isideload/Cargo.toml
-+++ b/isideload/Cargo.toml
-@@ -8,10 +8,12 @@
+diff --git a/isideload/Cargo.toml b/isideload/Cargo.toml
+--- a/isideload/Cargo.toml	2026-12-07 22:46:27
++++ b/isideload/Cargo.toml	2026-12-07 22:46:27
+@@ -8,12 +8,14 @@
  repository = "https://github.com/nab138/isideload"
  documentation = "https://docs.rs/isideload"
  keywords = ["ios", "sideload"]
@@ -14,8 +14,11 @@ diff -ruN a/isideload/Cargo.toml b/isideload/Cargo.toml
 +default = ["install", "keyring-storage", "tokio-mt", "sideload"]
 +sideload = ["dep:apple-codesign-quick"]
  # default = ["wasm"]
- tokio-mt = ["tokio/rt-multi-thread", "dep:tokio-tungstenite"]
+-tokio-mt = ["tokio/rt-multi-thread", "dep:tokio-tungstenite"]
++tokio-mt = ["tokio/rt-multi-thread", "tokio/time", "dep:tokio-tungstenite"]
  install = ["dep:idevice"]
+ keyring-storage = ["dep:keyring"]
+ wasm = ["idevice/wasm", "dep:getrandom_02", "dep:getrandom_04", "uuid/js", "dep:ws_stream_wasm"]
 @@ -62,7 +64,7 @@
  ws_stream_wasm = { version = "0.7.5", optional = true}
  web-time = "1"
@@ -25,9 +28,629 @@ diff -ruN a/isideload/Cargo.toml b/isideload/Cargo.toml
  
  
  # There is a bug in rustls-platform-verifier that causes an invalid certificate error with apple's root cert.
-diff -ruN a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
---- a/isideload/src/auth/grandslam.rs
-+++ b/isideload/src/auth/grandslam.rs
+diff --git a/isideload/src/anisette/remote_v3/mod.rs b/isideload/src/anisette/remote_v3/mod.rs
+--- a/isideload/src/anisette/remote_v3/mod.rs	2026-12-06 13:59:23
++++ b/isideload/src/anisette/remote_v3/mod.rs	2026-12-07 22:46:27
+@@ -68,19 +68,70 @@
+         Ok(self)
+     }
+ 
++    #[cfg(not(feature = "wasm"))]
++    fn is_local_or_unspecified_host(url: &reqwest::Url) -> bool {
++        let Some(raw) = url.host_str() else {
++            return true;
++        };
++        let lower = raw.to_ascii_lowercase();
++        let host = lower.trim_end_matches('.');
++        if host.is_empty() || host.contains('%') || host == "localhost" || host.ends_with(".localhost") {
++            return true;
++        }
++        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
++            let canonical = ip.to_canonical();
++            let is_zero_net = matches!(canonical, std::net::IpAddr::V4(v4) if v4.octets()[0] == 0);
++            if canonical.is_loopback() || canonical.is_unspecified() || is_zero_net {
++                return true;
++            }
++        }
++        false
++    }
++
++    #[cfg(not(feature = "wasm"))]
++    fn is_disallowed_redirect(next: &reqwest::Url, previous: &[reqwest::Url]) -> Option<&'static str> {
++        let was_https = previous.iter().any(|u| u.scheme() == "https");
++        if was_https && next.scheme() != "https" {
++            return Some("refusing HTTPS-to-HTTP redirect for anisette server");
++        }
++        if was_https
++            && previous.iter().any(|u| !Self::is_local_or_unspecified_host(u))
++            && Self::is_local_or_unspecified_host(next)
++        {
++            return Some("refusing redirect to a local or loopback anisette server");
++        }
++        None
++    }
++
+     fn build_reqwest_client(
+         websocket_proxy: Option<String>,
+     ) -> Result<reqwest_middleware::ClientWithMiddleware, Report> {
++        #[cfg(not(feature = "wasm"))]
++        let builder = ClientBuilder::new()
++            .connect_timeout(std::time::Duration::from_secs(15))
++            .timeout(std::time::Duration::from_secs(30))
++            .redirect(reqwest::redirect::Policy::custom(|attempt| {
++                if let Some(reason) = Self::is_disallowed_redirect(attempt.url(), attempt.previous()) {
++                    attempt.error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason))
++                } else if attempt.previous().len() >= 5 {
++                    attempt.stop()
++                } else {
++                    attempt.follow()
++                }
++            }));
++        #[cfg(feature = "wasm")]
++        let builder = ClientBuilder::new();
++
+         if let Some(websocket_proxy) = websocket_proxy {
+             use crate::auth::middleware::WasmProxyMiddleware;
+ 
+-            let client = ClientBuilder::new().build()?;
++            let client = builder.build()?;
+ 
+             Ok(MwClientBuilder::new(client)
+                 .with(WasmProxyMiddleware::new(websocket_proxy))
+                 .build())
+         } else {
+-            let client = ClientBuilder::new().build()?;
++            let client = builder.build()?;
+ 
+             Ok(MwClientBuilder::new(client).build())
+         }
+@@ -284,9 +335,14 @@
+         let start_provisioning = gs.get_url("midStartProvisioning")?;
+         let end_provisioning = gs.get_url("midFinishProvisioning")?;
+ 
+-        let websocket_url = format!("{}/v3/provisioning_session", url)
+-            .replace("https://", "wss://")
+-            .replace("http://", "ws://");
++        let base = url.trim_end_matches('/');
++        let websocket_url = if base.len() >= 8 && base[..8].eq_ignore_ascii_case("https://") {
++            format!("wss://{}/v3/provisioning_session", &base[8..])
++        } else if base.len() >= 7 && base[..7].eq_ignore_ascii_case("http://") {
++            format!("ws://{}/v3/provisioning_session", &base[7..])
++        } else {
++            format!("{}/v3/provisioning_session", base)
++        };
+ 
+         debug!("Starting provisioning at {}", websocket_url);
+         // let (mut ws_stream, _) = timeout(
+@@ -300,123 +356,152 @@
+         // .context("Failed to connect to provisioning socket")?
+         // .context("Failed to connect to provisioning socket")?;
+ 
+-        let mut ws = AppWebSocket::connect(&websocket_url, proxy_url.as_deref())
+-            .await
+-            .context("Failed to connect to provisioning socket")?;
++        let exchange = async {
++            let mut ws = AppWebSocket::connect(&websocket_url, proxy_url.as_deref())
++                .await
++                .context("Failed to connect to provisioning socket")?;
+ 
+-        debug!("Connected to provisioning socket");
++            debug!("Connected to provisioning socket");
+ 
+-        loop {
+-            let Some(msg) = ws.next().await else { continue };
+-            let msg = msg?;
++            const MAX_PROVISIONING_STEPS: usize = 16;
++            let mut steps = 0usize;
++            loop {
++                steps += 1;
++                if steps > MAX_PROVISIONING_STEPS {
++                    bail!("Anisette provisioning exceeded step limit");
++                }
++                let Some(msg) = ws.next().await else {
++                    bail!("Provisioning socket closed unexpectedly");
++                };
++                let msg = msg?;
+ 
+-            let text = match msg {
+-                WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
+-                WsMessage::Text(t) => t,
+-            };
++                let text = match msg {
++                    WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
++                    WsMessage::Text(t) => t,
++                };
+ 
+-            debug!("Received provisioning message: {}", text);
+-            let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
++                debug!("Received provisioning message: {}", text);
++                let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
+ 
+-            match provision_msg {
+-                ProvisioningMessage::GiveIdentifier => {
+-                    ws.send_text(
+-                        serde_json::json!({
+-                            "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
+-                        })
+-                        .to_string()
+-                        .into(),
+-                    )
+-                    .await
+-                    .context("Failed to send identifier")?;
+-                }
+-                ProvisioningMessage::GiveStartProvisioningData => {
+-                    let body = plist!(dict {
+-                        "Header": {},
+-                        "Request": {}
+-                    });
+-
+-                    let response = gs
+-                        .plist_request(
+-                            &start_provisioning,
+-                            &body,
+-                            Some(Self::provisioning_headers(state).await?),
+-                            None,
++                match provision_msg {
++                    ProvisioningMessage::GiveIdentifier => {
++                        ws.send_text(
++                            serde_json::json!({
++                                "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
++                            })
++                            .to_string()
++                            .into(),
+                         )
+                         .await
+-                        .context("Failed to send start provisioning request")?;
++                        .context("Failed to send identifier")?;
++                    }
++                    ProvisioningMessage::GiveStartProvisioningData => {
++                        let body = plist!(dict {
++                            "Header": {},
++                            "Request": {}
++                        });
+ 
+-                    let spim = response
+-                        .get_str("spim")
+-                        .context("Start provisioning response missing spim")?;
++                        let response = gs
++                            .plist_request(
++                                &start_provisioning,
++                                &body,
++                                Some(Self::provisioning_headers(state).await?),
++                                None,
++                            )
++                            .await
++                            .context("Failed to send start provisioning request")?;
+ 
+-                    ws.send_text(
+-                        serde_json::json!({
+-                            "spim": spim,
+-                        })
+-                        .to_string()
+-                        .into(),
+-                    )
+-                    .await
+-                    .context("Failed to send start provisioning data")?;
+-                }
+-                ProvisioningMessage::GiveEndProvisioningData { cpim } => {
+-                    let body = plist!(dict {
+-                        "Header": {},
+-                        "Request": {
+-                            "cpim": cpim,
+-                        }
+-                    });
++                        let spim = response
++                            .get_str("spim")
++                            .context("Start provisioning response missing spim")?;
+ 
+-                    let response = gs
+-                        .plist_request(
+-                            &end_provisioning,
+-                            &body,
+-                            Some(Self::provisioning_headers(state).await?),
+-                            None,
++                        ws.send_text(
++                            serde_json::json!({
++                                "spim": spim,
++                            })
++                            .to_string()
++                            .into(),
+                         )
+                         .await
+-                        .context("Failed to send end provisioning request")?;
++                        .context("Failed to send start provisioning data")?;
++                    }
++                    ProvisioningMessage::GiveEndProvisioningData { cpim } => {
++                        let body = plist!(dict {
++                            "Header": {},
++                            "Request": {
++                                "cpim": cpim,
++                            }
++                        });
+ 
+-                    ws.send_text(
+-                        serde_json::json!({
+-                            "ptm": response
+-                                .get_str("ptm")
+-                                .context("End provisioning response missing ptm")?,
+-                            "tk": response
+-                                .get_str("tk")
+-                                .context("End provisioning response missing tk")?,
+-                        })
+-                        .to_string()
+-                        .into(),
+-                    )
+-                    .await
+-                    .context("Failed to send start provisioning data")?;
++                        let response = gs
++                            .plist_request(
++                                &end_provisioning,
++                                &body,
++                                Some(Self::provisioning_headers(state).await?),
++                                None,
++                            )
++                            .await
++                            .context("Failed to send end provisioning request")?;
++
++                        ws.send_text(
++                            serde_json::json!({
++                                "ptm": response
++                                    .get_str("ptm")
++                                    .context("End provisioning response missing ptm")?,
++                                "tk": response
++                                    .get_str("tk")
++                                    .context("End provisioning response missing tk")?,
++                            })
++                            .to_string()
++                            .into(),
++                        )
++                        .await
++                        .context("Failed to send start provisioning data")?;
++                    }
++                    ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
++                        let decoded = BASE64_STANDARD.decode(adi_pb)?;
++                        break Ok::<(Vec<u8>, AppWebSocket), Report>((decoded, ws));
++                    }
++                    ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
++                    ProvisioningMessage::InvalidIdentifier => {
++                        bail!("Anisette provisioning failed: invalid identifier")
++                    }
++                    ProvisioningMessage::StartProvisioningError { message } => {
++                        return Err(
++                            report!("Anisette provisioning failed: start provisioning error")
++                                .attach(message),
++                        );
++                    }
++                    ProvisioningMessage::EndProvisioningError { message } => {
++                        return Err(
++                            report!("Anisette provisioning failed: end provisioning error")
++                                .attach(message),
++                        );
++                    }
+                 }
+-                ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
+-                    state.adi_pb = Some(BASE64_STANDARD.decode(adi_pb)?);
+-                    ws.close().await?;
+-                    info!("Provisioning successful");
+-                    break;
+-                }
+-                ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
+-                ProvisioningMessage::InvalidIdentifier => {
+-                    bail!("Anisette provisioning failed: invalid identifier")
+-                }
+-                ProvisioningMessage::StartProvisioningError { message } => {
+-                    return Err(
+-                        report!("Anisette provisioning failed: start provisioning error")
+-                            .attach(message),
+-                    );
+-                }
+-                ProvisioningMessage::EndProvisioningError { message } => {
+-                    return Err(
+-                        report!("Anisette provisioning failed: end provisioning error")
+-                            .attach(message),
+-                    );
+-                }
+             }
++        };
++
++        #[cfg(not(feature = "wasm"))]
++        let (decoded, mut ws) =
++            tokio::time::timeout(std::time::Duration::from_secs(90), exchange)
++                .await
++                .map_err(|_| {
++                    report!("Anisette provisioning timed out. Try a different anisette server.")
++                })??;
++        #[cfg(feature = "wasm")]
++        let (decoded, mut ws) = exchange.await?;
++
++        state.adi_pb = Some(decoded);
++        #[cfg(not(feature = "wasm"))]
++        {
++            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws.close()).await;
+         }
++        #[cfg(feature = "wasm")]
++        {
++            let _ = ws.close().await;
++        }
++        info!("Provisioning successful");
+ 
+         Ok(())
+     }
+@@ -449,4 +534,23 @@
+         #[serde(rename = "X-Apple-I-MD-RINFO")]
+         routing_info: String,
+     },
++}
++
++#[cfg(all(test, not(feature = "wasm")))]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn redirect_policy_blocks_https_downgrade_and_remote_to_loopback() {
++        let https_remote = reqwest::Url::parse("https://mac-ani.jkcoxson.com/v3/get_headers").unwrap();
++        let https_other = reqwest::Url::parse("https://ani2.example.org/v3/get_headers").unwrap();
++        let http_remote = reqwest::Url::parse("http://mac-ani.jkcoxson.com/v3/get_headers").unwrap();
++        let https_loopback = reqwest::Url::parse("https://127.0.0.1:6969/v3/get_headers").unwrap();
++        let http_local = reqwest::Url::parse("http://127.0.0.1:6969/v3/get_headers").unwrap();
++
++        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&http_remote, &[https_remote.clone()]).is_some());
++        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&https_loopback, &[https_remote.clone()]).is_some());
++        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&https_other, &[https_remote]).is_none());
++        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&http_local, &[http_local.clone()]).is_none());
++    }
+ }
+diff --git a/isideload/src/anisette/remote_v3/websocket.rs b/isideload/src/anisette/remote_v3/websocket.rs
+--- a/isideload/src/anisette/remote_v3/websocket.rs	2026-12-06 13:59:23
++++ b/isideload/src/anisette/remote_v3/websocket.rs	2026-12-07 22:46:27
+@@ -59,9 +59,21 @@
+ 
+     pub async fn send_text(&mut self, text: String) -> Result<(), Report> {
+         #[cfg(not(feature = "wasm"))]
+-        self.inner
+-            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
+-            .await?;
++        {
++            use tokio::time::{Duration, timeout};
++
++            timeout(
++                Duration::from_secs(30),
++                self.inner
++                    .send(tokio_tungstenite::tungstenite::Message::Text(text.into())),
++            )
++            .await
++            .map_err(|_| {
++                report!(
++                    "Timed out sending provisioning socket message. Try a different anisette server."
++                )
++            })??;
++        }
+         #[cfg(feature = "wasm")]
+         self.inner
+             .send(ws_stream_wasm::WsMessage::Text(text))
+@@ -73,7 +85,17 @@
+     pub async fn next(&mut self) -> Option<Result<WsMessage, Report>> {
+         #[cfg(not(feature = "wasm"))]
+         {
+-            let msg = self.inner.next().await?;
++            use tokio::time::{Duration, timeout};
++
++            let msg = match timeout(Duration::from_secs(30), self.inner.next()).await {
++                Ok(Some(msg)) => msg,
++                Ok(None) => return None,
++                Err(_) => {
++                    return Some(Err(report!(
++                        "Timed out waiting for provisioning socket message. Try a different anisette server."
++                    )));
++                }
++            };
+             Some(msg.map_err(Into::into).map(|m| match m {
+                 tokio_tungstenite::tungstenite::Message::Text(t) => WsMessage::Text(t.to_string()),
+                 tokio_tungstenite::tungstenite::Message::Close(_) => WsMessage::Close,
+@@ -92,7 +114,17 @@
+ 
+     pub async fn close(&mut self) -> Result<(), Report> {
+         #[cfg(not(feature = "wasm"))]
+-        self.inner.close(None).await?;
++        {
++            use tokio::time::{Duration, timeout};
++
++            timeout(Duration::from_secs(30), self.inner.close(None))
++                .await
++                .map_err(|_| {
++                    report!(
++                        "Timed out closing provisioning socket. Try a different anisette server."
++                    )
++                })??;
++        }
+         #[cfg(feature = "wasm")]
+         self.meta
+             .close()
+diff --git a/isideload/src/auth/apple_account.rs b/isideload/src/auth/apple_account.rs
+--- a/isideload/src/auth/apple_account.rs	2026-12-06 13:59:23
++++ b/isideload/src/auth/apple_account.rs	2026-12-07 22:46:27
+@@ -504,8 +504,8 @@
+             }
+             SmsSendOutcome::ServiceError(error) => {
+                 if error.code == "-28248" {
+-                    warn!("{} - {}", error.title, error.message);
+-                    self.last_error = format!("{} - {}", error.title, error.message).into();
++                    warn!("SMS 2FA request needs another verification method (code {})", error.code);
++                    self.last_error = Some(Self::format_sms_send_service_error(&error.code));
+                     return Ok(LoginState::NeedsUnknown2FA);
+                 }
+ 
+@@ -513,17 +513,12 @@
+                     // Apple refused to send a new SMS, but the last code sent is
+                     // still valid: keep the selected number and let the user
+                     // enter it without triggering another send.
+-                    warn!("{} - {}", error.title, error.message);
+-                    self.last_error = format!("{} - {}", error.title, error.message).into();
++                    warn!("SMS 2FA resend declined; existing code still valid (code {})", error.code);
++                    self.last_error = Some(Self::format_sms_send_service_error(&error.code));
+                     return Ok(LoginState::NeedsSMS2FAVerification(id));
+                 }
+ 
+-                bail!(
+-                    "SMS 2FA request failed (code {}): {} - {}",
+-                    error.code,
+-                    error.title,
+-                    error.message
+-                );
++                bail!("{}", Self::format_sms_send_service_error(&error.code));
+             }
+         }
+ 
+@@ -567,17 +562,12 @@
+ 
+             if error.code == "-21669" {
+                 // Incorrect Verification Code, let the user try again
+-                warn!("{} - {}", error.title, error.message);
+-                self.last_error = format!("{} - {}", error.title, error.message).into();
++                warn!("SMS 2FA verification code rejected (code {})", error.code);
++                self.last_error = Some(Self::format_sms_verify_service_error(&error.code));
+                 return Ok(LoginState::NeedsSMS2FAVerification(id));
+             }
+ 
+-            bail!(
+-                "SMS 2FA code submission failed (code {}): {} - {}",
+-                error.code,
+-                error.title,
+-                error.message
+-            );
++            bail!("{}", Self::format_sms_verify_service_error(&error.code));
+         };
+ 
+         debug!("SMS 2FA completed, need to login again");
+@@ -616,20 +606,27 @@
+             return Ok(SmsSendOutcome::ActiveChallenge);
+         }
+ 
+-        bail!(
+-            "SMS 2FA request failed with http status {}: {}",
+-            status,
+-            text
+-        );
++        bail!("SMS 2FA request failed with HTTP status {}", status);
+     }
+ 
++    fn sanitize_sms_service_code(raw: &str) -> String {
++        let s = raw.trim();
++        let digits = s.strip_prefix('-').unwrap_or(s);
++        if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit()) {
++            s.to_string()
++        } else {
++            "unknown".to_string()
++        }
++    }
++
+     fn parse_sms_service_error(text: &str) -> Option<SMSTwoFactorError> {
+         let json = serde_json::from_str::<serde_json::Value>(text).ok()?;
+         let first_error = json.get("serviceErrors")?.as_array()?.first()?;
+         let code = first_error
+             .get("code")
+             .and_then(|c| c.as_str())
+-            .unwrap_or("unknown");
++            .map(Self::sanitize_sms_service_code)
++            .unwrap_or_else(|| "unknown".to_string());
+         let title = first_error
+             .get("title")
+             .and_then(|t| t.as_str())
+@@ -640,19 +637,29 @@
+             .unwrap_or("No message provided");
+ 
+         Some(SMSTwoFactorError {
+-            code: code.to_string(),
++            code,
+             title: title.to_string(),
+             message: message.to_string(),
+         })
+     }
+ 
++    fn format_sms_send_service_error(code: &str) -> String {
++        format!(
++            "SMS 2FA request failed (service error {})",
++            Self::sanitize_sms_service_code(code)
++        )
++    }
++
++    fn format_sms_verify_service_error(code: &str) -> String {
++        format!(
++            "SMS 2FA code submission failed (service error {})",
++            Self::sanitize_sms_service_code(code)
++        )
++    }
++
+     fn parse_sms_error(text: String, status: u16) -> Result<SMSTwoFactorError, Report> {
+         Self::parse_sms_service_error(&text).ok_or_else(|| {
+-            report!(
+-                "SMS 2FA code submission failed with http status {}: {}",
+-                status,
+-                text
+-            )
++            report!("SMS 2FA code submission failed with HTTP status {}", status)
+         })
+     }
+ 
+@@ -705,9 +712,8 @@
+         }
+ 
+         bail!(
+-            "Failed to retrieve trusted phone numbers (status {}): {}",
+-            status,
+-            text
++            "Failed to retrieve trusted phone numbers (HTTP status {})",
++            status
+         );
+     }
+ 
+@@ -1154,5 +1160,43 @@
+         }
+     } else {
+         "***".to_string()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn sms_errors_never_leak_raw_response_body() {
++        let secret_body = r#"{"trustedPhoneNumbers":[{"numberWithDialCode":"+1 (555) 010-9999"}]}"#;
++        let send_err = AppleAccount::classify_sms_send_response(403, secret_body, 1)
++            .unwrap_err()
++            .to_string();
++        assert!(send_err.contains("403"), "{send_err}");
++        assert!(!send_err.contains("555") && !send_err.contains("trustedPhoneNumbers"), "{send_err}");
++
++        let verify_err = AppleAccount::parse_sms_error(secret_body.to_string(), 400)
++            .unwrap_err()
++            .to_string();
++        assert!(verify_err.contains("400"), "{verify_err}");
++        assert!(!verify_err.contains("555") && !verify_err.contains("trustedPhoneNumbers"), "{verify_err}");
++
++        // Recognized JSON serviceErrors must never propagate Apple's title or message text.
++        let service_json = r#"{"serviceErrors":[{"code":"-22979","title":"Cannot Send to +1 (555) 010-9999","message":"Private phone +1 (555) 010-9999"}]}"#;
++        let parsed = AppleAccount::parse_sms_service_error(service_json).unwrap();
++        let send_msg = AppleAccount::format_sms_send_service_error(&parsed.code);
++        let verify_msg = AppleAccount::format_sms_verify_service_error(&parsed.code);
++        for msg in [&send_msg, &verify_msg] {
++            assert!(msg.contains("-22979"), "{msg}");
++            assert!(!msg.contains("555") && !msg.contains("Private phone"), "{msg}");
++        }
++
++        // Unexpected non-numeric text injected into `code` must be sanitized to "unknown".
++        let injected_json = r#"{"serviceErrors":[{"code":"-22979 +1 (555) 010-9999","title":"t","message":"m"}]}"#;
++        let injected = AppleAccount::parse_sms_service_error(injected_json).unwrap();
++        assert_eq!(injected.code, "unknown");
++        let sanitized = AppleAccount::format_sms_send_service_error("secret +1-555-0100");
++        assert!(sanitized.contains("unknown") && !sanitized.contains("555"), "{sanitized}");
+     }
+ }
+diff --git a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
+--- a/isideload/src/auth/grandslam.rs	2026-12-07 22:46:27
++++ b/isideload/src/auth/grandslam.rs	2026-12-07 22:46:27
 @@ -14,7 +14,7 @@
  use tracing::warn;
  
@@ -37,17 +660,26 @@ diff -ruN a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
  use crate::{SideloadError, anisette::AnisetteClientInfo, util::plist::PlistDataExtract};
  
  const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
-diff -ruN a/isideload/src/certs.rs b/isideload/src/certs.rs
---- a/isideload/src/certs.rs
-+++ b/isideload/src/certs.rs
+@@ -248,6 +248,8 @@
+         let cert = Certificate::from_der(APPLE_ROOT)?;
+         #[cfg(not(feature = "wasm"))]
+         let client = ClientBuilder::new()
++            .connect_timeout(std::time::Duration::from_secs(15))
++            .timeout(std::time::Duration::from_secs(60))
+             .add_root_certificate(cert)
+             .http1_title_case_headers()
+             .danger_accept_invalid_certs(debug)
+diff --git a/isideload/src/certs.rs b/isideload/src/certs.rs
+--- a/isideload/src/certs.rs	2026-12-07 22:46:27
++++ b/isideload/src/certs.rs	2026-12-07 22:46:27
 @@ -0,0 +1,4 @@
 +// Slashplayed: Apple's root and WWDR G3 certificates, moved here from sideload::cert_identity (which still
 +// re-exports them) so the GrandSlam client, which pins APPLE_ROOT, builds without the sideload feature.
 +pub const APPLE_ROOT: &[u8] = include_bytes!("assets/apple_root.cer");
 +pub const APPLE_WWDR_G3_CERTIFICATE_DER: &[u8] = include_bytes!("assets/AppleWWDRCAG3.cer");
-diff -ruN a/isideload/src/lib.rs b/isideload/src/lib.rs
---- a/isideload/src/lib.rs
-+++ b/isideload/src/lib.rs
+diff --git a/isideload/src/lib.rs b/isideload/src/lib.rs
+--- a/isideload/src/lib.rs	2026-12-07 22:46:27
++++ b/isideload/src/lib.rs	2026-12-07 22:46:27
 @@ -6,7 +6,9 @@
  
  pub mod anisette;
@@ -58,9 +690,9 @@ diff -ruN a/isideload/src/lib.rs b/isideload/src/lib.rs
  pub mod sideload;
  pub mod util;
  
-diff -ruN a/isideload/src/sideload/cert_identity.rs b/isideload/src/sideload/cert_identity.rs
---- a/isideload/src/sideload/cert_identity.rs
-+++ b/isideload/src/sideload/cert_identity.rs
+diff --git a/isideload/src/sideload/cert_identity.rs b/isideload/src/sideload/cert_identity.rs
+--- a/isideload/src/sideload/cert_identity.rs	2026-12-07 22:46:27
++++ b/isideload/src/sideload/cert_identity.rs	2026-12-07 22:46:27
 @@ -27,8 +27,7 @@
      util::{callbacks::MaxCertsCallback, storage::SideloadingStorage},
  };
@@ -71,9 +703,9 @@ diff -ruN a/isideload/src/sideload/cert_identity.rs b/isideload/src/sideload/cer
  
  pub struct CertificateIdentity {
      pub machine_id: String,
-diff -ruN a/isideload/src/util/callbacks.rs b/isideload/src/util/callbacks.rs
---- a/isideload/src/util/callbacks.rs
-+++ b/isideload/src/util/callbacks.rs
+diff --git a/isideload/src/util/callbacks.rs b/isideload/src/util/callbacks.rs
+--- a/isideload/src/util/callbacks.rs	2026-12-07 22:46:27
++++ b/isideload/src/util/callbacks.rs	2026-12-07 22:46:27
 @@ -1,9 +1,10 @@
  use std::pin::Pin;
  

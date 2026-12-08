@@ -30,9 +30,12 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 void sp_launch_say(NSString *s);  // launcher.m
+void sp_protect_credential_file(NSString *path, int protectionClass);  // launcher.m
+BOOL sp_wipe_file(NSString *path, BOOL *wipedOut);  // launcher.m
 NSDictionary *sp_jit_request(NSDictionary *req, double timeout, void (^pump)(double));  // spjit.m
 NSArray<NSString *> *sp_vpn_endpoints(void);  // spvpn.m
 UIViewController *sp_scene_root(void);  // spvpn.m
@@ -334,15 +337,35 @@ NSArray<NSString *> *sp_bonjour_loopbacks(const char *type, double seconds, void
 
 // ---- the flow
 
-// Written to a new 0600 file and renamed over the old, so a half-written record is never read.
+// Written to a new 0600 file (Class C / CompleteUntilFirstUserAuthentication on device, excluded from backups)
+// and renamed over the old, so a half-written or unprotected record is never left on disk while still allowing
+// locked-device Mac launches and sp_relaunch after first unlock.
 static BOOL write_record(NSData *record, NSString *path) {
     NSString *tmp = [path stringByAppendingString:@".new"];
-    int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    sp_wipe_file(tmp, NULL);
+#if !TARGET_OS_OSX
+    // Class 3 = PROTECTION_CLASS_C (NSFileProtectionCompleteUntilFirstUserAuthentication), set atomically.
+    int fd = open_dprotected_np(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 3, 0, 0600);
+#else
+    int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+#endif
     if (fd < 0) return NO;
-    BOOL ok = write(fd, record.bytes, record.length) == (ssize_t)record.length;
+    [[NSURL fileURLWithPath:tmp] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    const uint8_t *p = record.bytes;
+    size_t left = record.length;
+    BOOL ok = YES;
+    while (left > 0) {
+        ssize_t w = write(fd, p, left);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { ok = NO; break; }
+        p += w;
+        left -= (size_t)w;
+    }
+    if (ok) ok = fsync(fd) == 0;
     ok = close(fd) == 0 && ok;
     if (ok) ok = rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
-    if (!ok) unlink(tmp.fileSystemRepresentation);
+    if (!ok) sp_wipe_file(tmp, NULL);
+    else sp_protect_credential_file(path, 3);
     return ok;
 }
 

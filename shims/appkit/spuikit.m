@@ -10,10 +10,15 @@
 #import <UIKit/UIKit.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <pthread.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // libspSystem's dladdr, which also names the frames of a client dyld didn't load (sp_set_client); the
 // plain one without it.
@@ -153,30 +158,187 @@ static void sp_log_account_ts(void) {
     if (ts) CFRelease(ts);
 }
 
+// Zeroes an already-open regular credential descriptor in place (best effort). Returns YES only if
+// overwrite and fsync succeeded (or the file was empty).
+static BOOL sp_zero_fd(int fd, const struct stat *st) {
+    if (!S_ISREG(st->st_mode)) return YES;
+    if (st->st_size < 0 || st->st_size > (1 << 20)) return NO;
+    if (st->st_size == 0) return YES;
+    static const char zeros[4096];
+    for (off_t off = 0; off < st->st_size;) {
+        size_t chunk = (size_t)MIN((off_t)sizeof zeros, st->st_size - off);
+        ssize_t w = pwrite(fd, zeros, chunk, off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return NO;
+        off += w;
+    }
+    return fsync(fd) == 0;
+}
+
+// Zeroes a regular credential file in place (best effort) before unlinking it, refusing symlinks.
+// Returns YES only if overwrite (when regular), fsync, and unlink all succeeded (or the file was absent).
+static BOOL sp_wipe_file(const char *path) {
+    BOOL wiped = YES;
+    int fd = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) wiped = NO;
+        else if (!sp_zero_fd(fd, &st)) wiped = NO;
+        close(fd);
+    } else if (errno != ENOENT && errno != ELOOP) {
+        wiped = NO;
+    }
+    if (unlink(path) != 0 && errno != ENOENT) wiped = NO;
+    return wiped;
+}
+
+// Reads a regular file from an already-open verified descriptor; zeroes stack buffer on every path.
+static NSMutableData *sp_read_fd(int fd, const struct stat *st, size_t maxBytes, int *errOut) {
+    if (!S_ISREG(st->st_mode) || st->st_size < 0 || (uint64_t)st->st_size > maxBytes) {
+        if (errOut) *errOut = EFTYPE;
+        return nil;
+    }
+    NSMutableData *out = [NSMutableData dataWithCapacity:(NSUInteger)st->st_size];
+    uint8_t buf[4096];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            int e = errno;
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = e;
+            return nil;
+        }
+        if (n == 0) break;
+        if (out.length + (NSUInteger)n > maxBytes) {
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = EFBIG;
+            return nil;
+        }
+        [out appendBytes:buf length:(NSUInteger)n];
+    }
+    memset_s(buf, sizeof buf, 0, sizeof buf);
+    if (errOut) *errOut = 0;
+    return out;
+}
+
 // The companion moves the Battle.net launch credentials to the device as
 // <container>/Library/spnetbattle.plist (the Mac's net.battle prefs; values are never read). Copying
 // it over Library/Preferences/net.battle.plist isn't reliable: cfprefsd may keep serving the domain it
-// cached, i.e. stale ones. So its keys go into the domain through CFPreferences, and the file is deleted.
-// The launcher calls this just before it loads the client (apps/client/launcher.m), once it has decided
-// on the token, not UIKit's start: on iOS UIKit starts before that decision (and on visionOS for the
-// pairing and LocalDevVPN screens), and an import there deleted the file the launcher then looked for,
-// so the launch signed in with the saved sign-in instead.
-__attribute__((visibility("default"))) void sp_net_battle_import(void) {
+// cached, i.e. stale ones. So this atomically claims the staged file under a private per-process name
+// (preventing any race with a newly pushed replacement), imports its keys through CFPreferences, hardens
+// net.battle.plist (0600 + best-effort backup exclusion), and only after sync succeeds zeroes and unlinks
+// the claimed file. If sync fails, restores the claimed file (unless a newer upload already arrived).
+// Returns YES only if a valid plist was imported and CFPreferencesAppSynchronize succeeded.
+__attribute__((visibility("default"))) BOOL sp_net_battle_import(void) {
     const char *home = getenv("HOME");
-    if (!home) return;
-    NSString *path = [NSString stringWithFormat:@"%s/Library/spnetbattle.plist", home];
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
-    if (!d) {
-        fprintf(stderr, "[sp:AppKit] no Library/spnetbattle.plist to import\n");
-        return;
+    if (!home) return NO;
+    NSString *src = [NSString stringWithFormat:@"%s/Library/spnetbattle.plist", home];
+    NSString *claimed = [NSString stringWithFormat:@"%s/Library/spnetbattle.importing.%d", home, (int)getpid()];
+    const char *sp = src.fileSystemRepresentation;
+    const char *cp = claimed.fileSystemRepresentation;
+    // Refuse to claim a symlink: check lstat first, then atomically rename into private claimed path.
+    struct stat lst;
+    if (lstat(sp, &lst) != 0) {
+        if (errno == ENOENT) fprintf(stderr, "[sp:AppKit] no Library/spnetbattle.plist to import\n");
+        else fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist couldn't be accessed (errno %d)\n", errno);
+        return NO;
+    }
+    if (!S_ISREG(lst.st_mode)) {
+        BOOL wiped = sp_wipe_file(sp);
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist wasn't a regular file; %s\n",
+                wiped ? "wiped" : "wipe incomplete");
+        return NO;
+    }
+    sp_wipe_file(cp);
+    if (rename(sp, cp) != 0) {
+        fprintf(stderr, "[sp:AppKit] couldn't claim Library/spnetbattle.plist (errno %d)\n", errno);
+        return NO;
+    }
+    BOOL writable = YES;
+    int fd = open(cp, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 && (errno == EACCES || errno == EROFS)) {
+        writable = NO;
+        fd = open(cp, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    }
+    if (fd < 0) {
+        int err = errno;
+        if (err == EPERM || err == EACCES) {
+            if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+            fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist couldn't be read (errno %d); left in place\n", err);
+            return NO;
+        }
+        BOOL wiped = sp_wipe_file(cp);
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist was unreadable (errno %d); %s\n",
+                err, wiped ? "wiped" : "wipe incomplete");
+        return NO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist fstat failed (errno %d)\n", err);
+        return NO;
+    }
+    int err = 0;
+    NSMutableData *raw = sp_read_fd(fd, &st, 1 << 20, &err);
+    if (!raw) {
+        if (err != EFTYPE && err != EFBIG && err != ELOOP) {
+            close(fd);
+            if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+            fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist read error (errno %d); left in place\n", err);
+            return NO;
+        }
+        BOOL wiped = writable ? sp_zero_fd(fd, &st) : NO;
+        close(fd);
+        if (unlink(cp) != 0 && errno != ENOENT) wiped = NO;
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist was unreadable (errno %d); %s\n",
+                err, wiped ? "wiped" : "wipe incomplete");
+        return NO;
+    }
+    id parsed = [NSPropertyListSerialization propertyListWithData:raw options:NSPropertyListImmutable format:NULL error:nil];
+    if (raw.length) memset_s(raw.mutableBytes, raw.length, 0, raw.length);
+    NSDictionary *d = [parsed isKindOfClass:NSDictionary.class] ? (NSDictionary *)parsed : nil;
+    if (!d.count) {
+        BOOL wiped = writable ? sp_zero_fd(fd, &st) : NO;
+        close(fd);
+        if (unlink(cp) != 0 && errno != ENOENT) wiped = NO;
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist was invalid; %s\n",
+                wiped ? "wiped" : "wipe incomplete");
+        return NO;
     }
     for (NSString *key in d)
         CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)d[key], CFSTR("net.battle"));
     Boolean ok = CFPreferencesAppSynchronize(CFSTR("net.battle"));
-    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-    fprintf(stderr, "[sp:AppKit] imported %lu keys from Library/spnetbattle.plist into net.battle (sync %d)\n",
-            (unsigned long)d.count, ok);
+    if (ok) {
+        NSString *prefs = [NSString stringWithFormat:@"%s/Library/Preferences/net.battle.plist", home];
+        int pfd = open(prefs.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (pfd >= 0) {
+            struct stat pst;
+            if (fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode)) {
+                fchmod(pfd, 0600);
+                [[NSURL fileURLWithPath:prefs] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+            }
+            close(pfd);
+        }
+        BOOL wiped = writable ? sp_zero_fd(fd, &st) : NO;
+        close(fd);
+        if (unlink(cp) != 0 && errno != ENOENT) wiped = NO;
+        fprintf(stderr, "[sp:AppKit] imported %lu keys from Library/spnetbattle.plist into net.battle (sync 1, %s)\n",
+                (unsigned long)d.count, wiped ? "wiped" : "wipe incomplete");
+        sp_log_account_ts();
+        return YES;
+    }
+    close(fd);
+    // Sync failed: restore for Retry Launch unless a newer upload has already arrived at Library/spnetbattle.plist.
+    if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+    fprintf(stderr, "[sp:AppKit] failed to sync %lu keys from Library/spnetbattle.plist into net.battle; left in place\n",
+            (unsigned long)d.count);
     sp_log_account_ts();
+    return NO;
 }
 
 // The command line's option names, and whether the Battle.net launcher's prefs domain (net.battle in the

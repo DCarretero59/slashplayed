@@ -88,9 +88,9 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
 // "Update addons automatically", for every game.
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
-// The start screen's check (launcher.m, before the start screen): at most every 3 hours, the catalog, each
-// game's GitHub links, and with sp_addons_auto the updates of what Slashplayed installed. In the background,
-// logged, never on the screen.
+// The start screen's check (launcher.m, before the start screen): when sp_addons_auto is on and at least
+// one game has addons Slashplayed installed, checks at most every 3 hours (the catalog, each game's GitHub
+// links, and updates of what Slashplayed installed). In the background, logged, never on the screen.
 void sp_addons_background(NSArray<NSString *> *flavors);
 
 // After this, nothing is swapped into any game's AddOns (an install's files are left in staging, and it fails):

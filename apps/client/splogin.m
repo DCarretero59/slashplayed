@@ -25,6 +25,8 @@
 #include <unistd.h>
 
 void sp_launch_say(NSString *s);  // launcher.m
+void sp_protect_credential_file(NSString *path, int protectionClass);  // launcher.m
+BOOL sp_wipe_file(NSString *path, BOOL *wipedOut);  // launcher.m
 void (^sp_launch_uikit(void))(double);  // launcher.m
 UIViewController *sp_scene_root(void);  // spvpn.m
 NSString *sp_device_noun(void);  // spjit.m
@@ -33,25 +35,27 @@ static void say(NSString *s) { sp_launch_say([@"login: " stringByAppendingString
 
 static double now(void) { return CFAbsoluteTimeGetCurrent(); }
 
+// Kept outside file-shared Documents/ so it is never exposed in Files or Finder; libspSystem redirects the
+// client's read-only lookups of <install root>/login.txt here via $SP_LOGIN_FILE.
+static NSString *login_root(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/splogin"];
+}
+
 static NSString *login_path(NSString *flavor) {
+    return [login_root() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@/login.txt", flavor]];
+}
+
+// Where older Slashplayed builds wrote login.txt: still scrubbed on startup so upgrades leave nothing behind.
+static NSString *legacy_login_path(NSString *flavor) {
     return [NSHomeDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Documents/_%@_/login.txt", flavor]];
 }
 
 // Zeroed before it's unlinked, as the Android launcher does: best effort, since flash storage may keep
 // the old blocks. The shim's copy of this is what normally runs.
 static BOOL scrub(NSString *path) {
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_NOFOLLOW);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (1 << 16)) {
-            char zeros[1024] = {0};
-            for (off_t left = st.st_size; left > 0; left -= sizeof zeros)
-                write(fd, zeros, left < (off_t)sizeof zeros ? (size_t)left : sizeof zeros);
-            fsync(fd);
-        }
-        close(fd);
-    }
-    return unlink(path.fileSystemRepresentation) == 0 || errno == ENOENT;
+    BOOL wiped = NO;
+    sp_wipe_file(path, &wiped);
+    return wiped;
 }
 
 // A login.txt still there from an earlier launch: the shim deletes it at the client's close of it or at
@@ -60,11 +64,14 @@ static BOOL scrub(NSString *path) {
 // own, which would otherwise sit there, the sign-in in it, until that game ran again. And the one starting
 // would override this launch's choice.
 void sp_login_clear(NSArray<NSString *> *flavors) {
+    unsetenv("SP_LOGIN_FILE");
     for (NSString *flavor in flavors) {
-        NSString *path = login_path(flavor);
-        if (![NSFileManager.defaultManager fileExistsAtPath:path]) continue;
-        say(scrub(path) ? [NSString stringWithFormat:@"deleted a leftover login.txt (%@)", flavor]
-                        : [NSString stringWithFormat:@"couldn't delete a leftover login.txt (%@): errno %d", flavor, errno]);
+        for (NSString *path in @[login_path(flavor), legacy_login_path(flavor)]) {
+            struct stat st;
+            if (lstat(path.fileSystemRepresentation, &st) != 0) continue;
+            say(scrub(path) ? [NSString stringWithFormat:@"deleted a leftover login.txt (%@)", flavor]
+                            : [NSString stringWithFormat:@"couldn't delete a leftover login.txt (%@): errno %d", flavor, errno]);
+        }
     }
 }
 
@@ -185,22 +192,50 @@ NSMutableData *sp_login_prepare(BOOL token, void (^*pump)(double), NSString **pr
     return [[[NSString stringWithFormat:@"%@\n%@\n", login[0], login[1]] dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
 }
 
-// Writes login.txt (0600, a new file), then zeroes `bytes`. Just before the client loads, so a launch that
-// stops earlier (no helper) leaves nothing behind.
+// Writes login.txt outside file-shared Documents/ (0600, Class A / NSFileProtectionComplete on device,
+// backup-excluded from creation) and exports $SP_LOGIN_FILE for libspSystem, then zeroes `bytes`. Just
+// before the client loads, so a launch that stops earlier (no helper) leaves nothing behind.
 BOOL sp_login_write(NSString *flavor, NSMutableData *bytes) {
+    NSString *root = login_root();
     NSString *path = login_path(flavor);
-    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
-                            withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    NSMutableDictionary *attrs = [@{NSFilePosixPermissions: @0700} mutableCopy];
+#if !TARGET_OS_OSX
+    attrs[NSFileProtectionKey] = NSFileProtectionComplete;
+#endif
+    [NSFileManager.defaultManager createDirectoryAtPath:root withIntermediateDirectories:YES attributes:attrs error:nil];
+    [[NSURL fileURLWithPath:root] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:attrs error:nil];
+    [[NSURL fileURLWithPath:dir] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+#if !TARGET_OS_OSX
+    // Class 1 = PROTECTION_CLASS_A (NSFileProtectionComplete), set atomically before writing any bytes.
+    int fd = open_dprotected_np(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 1, 0, 0600);
+#else
     int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    BOOL ok = fd >= 0 && write(fd, bytes.bytes, bytes.length) == (ssize_t)bytes.length;
-    int err = errno;
-    if (fd >= 0) ok = close(fd) == 0 && ok;
-    memset_s(bytes.mutableBytes, bytes.length, 0, bytes.length);
+#endif
+    if (fd >= 0) [[NSURL fileURLWithPath:path] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    BOOL ok = fd >= 0;
+    int err = fd < 0 ? errno : 0;
+    if (ok) {
+        const uint8_t *p = bytes.bytes;
+        size_t left = bytes.length;
+        while (left > 0) {
+            ssize_t w = write(fd, p, left);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = NO; err = w < 0 ? errno : EIO; break; }
+            p += w;
+            left -= (size_t)w;
+        }
+        if (ok && fsync(fd) != 0) { ok = NO; err = errno; }
+    }
+    if (fd >= 0 && close(fd) != 0 && ok) { ok = NO; err = errno; }
+    if (bytes.length) memset_s(bytes.mutableBytes, bytes.length, 0, bytes.length);
     if (!ok) {
         say([NSString stringWithFormat:@"couldn't write login.txt: errno %d (%s)", err, strerror(err)]);
         if (fd >= 0) scrub(path);
         return NO;
     }
+    setenv("SP_LOGIN_FILE", path.fileSystemRepresentation, 1);
     say(@"wrote login.txt");
     return YES;
 }
@@ -290,6 +325,7 @@ void sp_login_game_account(NSString *flavor, BOOL relayed) {
     }
     CFPreferencesSetAppValue(game_account_key, (__bridge CFStringRef)name, CFSTR("net.battle"));  // nil removes it
     Boolean ok = CFPreferencesAppSynchronize(CFSTR("net.battle"));
+    sp_protect_credential_file([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/net.battle.plist"], 0);
     say([NSString stringWithFormat:@"game account: %@ (sync %d)", name ? @"the one chosen in Settings" : @"none chosen, so the game asks", ok]);
 }
 

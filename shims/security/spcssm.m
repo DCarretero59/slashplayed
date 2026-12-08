@@ -2,8 +2,7 @@
 // Battle.net launcher login (-launcherlogin) needs it, and with the generated stubs (CSSM_OK, nothing
 // filled in) it silently falls back to the password form.
 // Follows the documented CDSA semantics; layouts and constants are the macOS SDK's (cssmtype.h), with
-// 64-bit CSSM_SIZE. Logs algorithms and sizes, and short SHA-256 prefixes of inputs so runs can be
-// compared; never key material.
+// 64-bit CSSM_SIZE. Logs algorithms, sizes, and status only; never key material or hashes of inputs/outputs.
 #include <CommonCrypto/CommonCrypto.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
 #include <os/lock.h>
@@ -70,14 +69,6 @@ static void sp_cssm_free(void *p) {
     else free(p);
 }
 
-// First 4 bytes of SHA-256, as hex: identifies an input without revealing it.
-static const char *sp_cssm_tag(const void *p, size_t n, char out[9]) {
-    uint8_t h[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(p, (CC_LONG)n, h);
-    snprintf(out, 9, "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
-    return out;
-}
-
 typedef struct {
     int used, derive;
     uint32_t alg, mode, padding, key_type, key_bits, iterations;
@@ -88,12 +79,27 @@ typedef struct {
 static sp_cssm_ctx sp_cssm_ctxs[32];
 static os_unfair_lock sp_cssm_lock = OS_UNFAIR_LOCK_INIT;
 
-static uint8_t *sp_cssm_dup(const SP_CSSM_DATA *d, size_t *len) {
+static uint8_t *sp_cssm_dup(const SP_CSSM_DATA *d, size_t *len, int *oom) {
     *len = d && d->Data ? d->Length : 0;
     if (!*len) return NULL;
     uint8_t *p = malloc(*len);
+    if (!p) {
+        *len = 0;
+        *oom = 1;
+        return NULL;
+    }
     memcpy(p, d->Data, *len);
     return p;
+}
+
+static void sp_cssm_clear(sp_cssm_ctx *c) {
+    if (c->key && c->key_len) memset_s(c->key, c->key_len, 0, c->key_len);
+    if (c->salt && c->salt_len) memset_s(c->salt, c->salt_len, 0, c->salt_len);
+    if (c->iv && c->iv_len) memset_s(c->iv, c->iv_len, 0, c->iv_len);
+    free(c->salt);
+    free(c->key);
+    free(c->iv);
+    memset_s(c, sizeof *c, 0, sizeof *c);
 }
 
 static SP_CSSM_RETURN sp_cssm_new(sp_cssm_ctx c, SP_CSSM_HANDLE *out) {
@@ -110,8 +116,47 @@ static SP_CSSM_RETURN sp_cssm_new(sp_cssm_ctx c, SP_CSSM_HANDLE *out) {
     return SPERR_MEMORY_ERROR;
 }
 
+// Caller must hold sp_cssm_lock.
 static sp_cssm_ctx *sp_cssm_get(SP_CSSM_HANDLE h) {
     return h >= 1 && h <= 32 && sp_cssm_ctxs[h - 1].used ? &sp_cssm_ctxs[h - 1] : NULL;
+}
+
+// Copies an active context under sp_cssm_lock so a concurrent CSSM_DeleteContext cannot free buffers
+// while PBKDF2 or CCCrypt runs. Caller clears the copy with sp_cssm_clear().
+static SP_CSSM_RETURN sp_cssm_snapshot(SP_CSSM_HANDLE h, int want_derive, sp_cssm_ctx *out) {
+    memset(out, 0, sizeof *out);
+    os_unfair_lock_lock(&sp_cssm_lock);
+    sp_cssm_ctx *c = sp_cssm_get(h);
+    if (!c || c->derive != want_derive) {
+        os_unfair_lock_unlock(&sp_cssm_lock);
+        return SPERR_INVALID_CONTEXT_HANDLE;
+    }
+    sp_cssm_ctx copy = *c;
+    copy.salt = copy.key = copy.iv = NULL;
+    copy.salt_len = copy.key_len = copy.iv_len = 0;
+    int oom = 0;
+    if (c->salt && c->salt_len) {
+        copy.salt = malloc(c->salt_len);
+        if (copy.salt) { memcpy(copy.salt, c->salt, c->salt_len); copy.salt_len = c->salt_len; }
+        else oom = 1;
+    }
+    if (!oom && c->key && c->key_len) {
+        copy.key = malloc(c->key_len);
+        if (copy.key) { memcpy(copy.key, c->key, c->key_len); copy.key_len = c->key_len; }
+        else oom = 1;
+    }
+    if (!oom && c->iv && c->iv_len) {
+        copy.iv = malloc(c->iv_len);
+        if (copy.iv) { memcpy(copy.iv, c->iv, c->iv_len); copy.iv_len = c->iv_len; }
+        else oom = 1;
+    }
+    os_unfair_lock_unlock(&sp_cssm_lock);
+    if (oom) {
+        sp_cssm_clear(&copy);
+        return SPERR_MEMORY_ERROR;
+    }
+    *out = copy;
+    return 0;
 }
 
 SP_CSSM_RETURN sp_CSSM_Init(const void *version, uint32_t scope, const void *guid, uint32_t hierarchy,
@@ -154,12 +199,13 @@ SP_CSSM_RETURN sp_CSSM_CSP_CreateDeriveKeyContext(SP_CSSM_HANDLE csp, uint32_t a
                                                const void *cred, const SP_CSSM_KEY *base, uint32_t iterations,
                                                const SP_CSSM_DATA *salt, const void *seed, SP_CSSM_HANDLE *out) {
     sp_cssm_ctx c = {.derive = 1, .alg = alg, .key_type = key_type, .key_bits = key_bits, .iterations = iterations};
-    c.salt = sp_cssm_dup(salt, &c.salt_len);
-    char t[9] = "-";
-    if (c.salt_len) sp_cssm_tag(c.salt, c.salt_len, t);
-    SP_CSSM_RETURN r = sp_cssm_new(c, out);
-    SP_SEC_LOG(10, "CSSM_CSP_CreateDeriveKeyContext(alg 0x%x, key type 0x%x, %u bits, %u iterations, salt %zu B #%s, "
-               "base key %s, seed %s) = 0x%x from +0x%lx", alg, key_type, key_bits, iterations, c.salt_len, t,
+    int oom = 0;
+    c.salt = sp_cssm_dup(salt, &c.salt_len, &oom);
+    size_t salt_len = c.salt_len;
+    SP_CSSM_RETURN r = oom ? SPERR_MEMORY_ERROR : sp_cssm_new(c, out);
+    if (r) sp_cssm_clear(&c);
+    SP_SEC_LOG(10, "CSSM_CSP_CreateDeriveKeyContext(alg 0x%x, key type 0x%x, %u bits, %u iterations, salt %zu B, "
+               "base key %s, seed %s) = 0x%x from +0x%lx", alg, key_type, key_bits, iterations, salt_len,
                base ? "yes" : "no", seed ? "yes" : "no", r, SP_CALLER);
     return r;
 }
@@ -168,34 +214,40 @@ SP_CSSM_RETURN sp_CSSM_DeriveKey(SP_CSSM_HANDLE cc, SP_CSSM_DATA *param, uint32_
                               const void *acl, SP_CSSM_KEY *key) __asm__("_CSSM_DeriveKey");
 SP_CSSM_RETURN sp_CSSM_DeriveKey(SP_CSSM_HANDLE cc, SP_CSSM_DATA *param, uint32_t usage, uint32_t attr, const SP_CSSM_DATA *label,
                               const void *acl, SP_CSSM_KEY *key) {
-    sp_cssm_ctx *c = sp_cssm_get(cc);
-    if (!c || !c->derive) return SPERR_INVALID_CONTEXT_HANDLE;
-    if (c->alg != SP_ALGID_PKCS5_PBKDF2 || !param || !param->Data || param->Length < sizeof(SP_CSSM_PKCS5_PBKDF2_PARAMS)) {
-        SP_SEC_LOG(10, "CSSM_DeriveKey: unsupported (alg 0x%x, param %zu B)", c->alg, param ? param->Length : 0);
+    if (!key) return SPERR_INVALID_DATA;
+    sp_cssm_ctx c;
+    SP_CSSM_RETURN sr = sp_cssm_snapshot(cc, 1, &c);
+    if (sr) return sr;
+    if (c.alg != SP_ALGID_PKCS5_PBKDF2 || !param || !param->Data || param->Length < sizeof(SP_CSSM_PKCS5_PBKDF2_PARAMS)) {
+        SP_SEC_LOG(10, "CSSM_DeriveKey: unsupported (alg 0x%x, param %zu B)", c.alg, param ? param->Length : 0);
+        sp_cssm_clear(&c);
         return SPERR_INVALID_ALGORITHM;
     }
     const SP_CSSM_PKCS5_PBKDF2_PARAMS *p = (const void *)param->Data;
-    size_t n = (c->key_bits + 7) / 8;
+    size_t n = (c.key_bits + 7) / 8;
     uint8_t *out = sp_cssm_alloc(n);
-    if (!out) return SPERR_MEMORY_ERROR;
+    if (!out) {
+        sp_cssm_clear(&c);
+        return SPERR_MEMORY_ERROR;
+    }
     int s = p->PseudoRandomFunction != 0 ? -1 :
-        CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)p->Passphrase.Data, p->Passphrase.Length, c->salt, c->salt_len,
-                             kCCPRFHmacAlgSHA1, c->iterations, out, n);
-    char tp[9], tk[9];
-    sp_cssm_tag(p->Passphrase.Data, p->Passphrase.Length, tp);
-    sp_cssm_tag(out, n, tk);
-    SP_SEC_LOG(10, "CSSM_DeriveKey(PBKDF2, prf %u, passphrase %zu B #%s, usage 0x%x, attr 0x%x) -> %zu B key #%s, status %d",
-               p->PseudoRandomFunction, p->Passphrase.Length, tp, usage, attr, n, tk, s);
+        CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)p->Passphrase.Data, p->Passphrase.Length, c.salt, c.salt_len,
+                             kCCPRFHmacAlgSHA1, c.iterations, out, n);
+    SP_SEC_LOG(10, "CSSM_DeriveKey(PBKDF2, prf %u, passphrase %zu B, usage 0x%x, attr 0x%x) -> %zu B key, status %d",
+               p->PseudoRandomFunction, p->Passphrase.Length, usage, attr, n, s);
+    uint32_t key_type = c.key_type, key_bits = c.key_bits;
+    sp_cssm_clear(&c);
     if (s) {
+        if (n) memset_s(out, n, 0, n);
         sp_cssm_free(out);
         return SPERR_INVALID_ALGORITHM;
     }
     memset(key, 0, sizeof *key);
     key->KeyHeader.HeaderVersion = SP_KEYHEADER_VERSION;
     key->KeyHeader.Format = SP_KEYBLOB_RAW_FORMAT_OCTET_STRING;  // BlobType raw (0)
-    key->KeyHeader.AlgorithmId = c->key_type;
+    key->KeyHeader.AlgorithmId = key_type;
     key->KeyHeader.KeyClass = SP_KEYCLASS_SESSION_KEY;
-    key->KeyHeader.LogicalKeySizeInBits = c->key_bits;
+    key->KeyHeader.LogicalKeySizeInBits = key_bits;
     key->KeyHeader.KeyAttr = attr & ~SP_KEYATTR_RETURN_BITS;
     key->KeyHeader.KeyUsage = usage;
     key->KeyData.Data = out;
@@ -206,7 +258,7 @@ SP_CSSM_RETURN sp_CSSM_DeriveKey(SP_CSSM_HANDLE cc, SP_CSSM_DATA *param, uint32_
 SP_CSSM_RETURN sp_CSSM_FreeKey(SP_CSSM_HANDLE csp, const void *cred, SP_CSSM_KEY *key, int del) __asm__("_CSSM_FreeKey");
 SP_CSSM_RETURN sp_CSSM_FreeKey(SP_CSSM_HANDLE csp, const void *cred, SP_CSSM_KEY *key, int del) {
     if (key && key->KeyData.Data) {
-        memset(key->KeyData.Data, 0, key->KeyData.Length);
+        if (key->KeyData.Length) memset_s(key->KeyData.Data, key->KeyData.Length, 0, key->KeyData.Length);
         sp_cssm_free(key->KeyData.Data);
         key->KeyData.Data = NULL;
         key->KeyData.Length = 0;
@@ -222,11 +274,14 @@ SP_CSSM_RETURN sp_CSSM_CSP_CreateSymmetricContext(SP_CSSM_HANDLE csp, uint32_t a
                                                const SP_CSSM_KEY *key, const SP_CSSM_DATA *iv, uint32_t padding,
                                                const void *reserved, SP_CSSM_HANDLE *out) {
     sp_cssm_ctx c = {.alg = alg, .mode = mode, .padding = padding};
-    c.key = sp_cssm_dup(key ? &key->KeyData : NULL, &c.key_len);
-    c.iv = sp_cssm_dup(iv, &c.iv_len);
-    SP_CSSM_RETURN r = sp_cssm_new(c, out);
+    int oom = 0;
+    c.key = sp_cssm_dup(key ? &key->KeyData : NULL, &c.key_len, &oom);
+    c.iv = oom ? NULL : sp_cssm_dup(iv, &c.iv_len, &oom);
+    size_t key_len = c.key_len, iv_len = c.iv_len;
+    SP_CSSM_RETURN r = oom ? SPERR_MEMORY_ERROR : sp_cssm_new(c, out);
+    if (r) sp_cssm_clear(&c);
     SP_SEC_LOG(10, "CSSM_CSP_CreateSymmetricContext(alg 0x%x, mode %u, padding %u, key %zu B, iv %zu B) = 0x%x from +0x%lx",
-               alg, mode, padding, c.key_len, c.iv_len, r, SP_CALLER);
+               alg, mode, padding, key_len, iv_len, r, SP_CALLER);
     return r;
 }
 
@@ -244,13 +299,7 @@ SP_CSSM_RETURN sp_CSSM_DeleteContext(SP_CSSM_HANDLE cc) __asm__("_CSSM_DeleteCon
 SP_CSSM_RETURN sp_CSSM_DeleteContext(SP_CSSM_HANDLE cc) {
     os_unfair_lock_lock(&sp_cssm_lock);
     sp_cssm_ctx *c = sp_cssm_get(cc);
-    if (c) {
-        if (c->key) memset(c->key, 0, c->key_len);
-        free(c->salt);
-        free(c->key);
-        free(c->iv);
-        memset(c, 0, sizeof *c);
-    }
+    if (c) sp_cssm_clear(c);
     os_unfair_lock_unlock(&sp_cssm_lock);
     return c ? 0 : SPERR_INVALID_CONTEXT_HANDLE;
 }
@@ -259,45 +308,64 @@ SP_CSSM_RETURN sp_CSSM_DeleteContext(SP_CSSM_HANDLE cc) {
 // with the attach memory functions if its Data is NULL). Staged CSSM calls aren't imported.
 static SP_CSSM_RETURN sp_cssm_crypt(CCOperation op, const char *name, SP_CSSM_HANDLE cc, const SP_CSSM_DATA *in, uint32_t nin,
                                  SP_CSSM_DATA *out, uint32_t nout, size_t *done, SP_CSSM_DATA *rem) {
-    sp_cssm_ctx *c = sp_cssm_get(cc);
-    if (!c || c->derive || !out || !nout) return SPERR_INVALID_CONTEXT_HANDLE;
+    if (!out || !nout || (nin && !in)) return SPERR_INVALID_DATA;
+    sp_cssm_ctx c;
+    SP_CSSM_RETURN sr = sp_cssm_snapshot(cc, 0, &c);
+    if (sr) return sr;
     CCAlgorithm a;
     size_t block;
-    switch (c->alg) {
+    switch (c.alg) {
     case SP_ALGID_AES: a = kCCAlgorithmAES; block = kCCBlockSizeAES128; break;
     case SP_ALGID_DES: a = kCCAlgorithmDES; block = kCCBlockSizeDES; break;
     case SP_ALGID_3DES_3KEY_EDE: a = kCCAlgorithm3DES; block = kCCBlockSize3DES; break;
     default:
-        SP_SEC_LOG(10, "%s: unsupported alg 0x%x", name, c->alg);
+        SP_SEC_LOG(10, "%s: unsupported alg 0x%x", name, c.alg);
+        sp_cssm_clear(&c);
         return SPERR_INVALID_ALGORITHM;
     }
     CCOptions o = 0;
-    int padded = c->padding == SP_PADDING_PKCS5 || c->padding == SP_PADDING_PKCS7 || c->mode == SP_ALGMODE_CBCPadIV8;
+    int padded = c.padding == SP_PADDING_PKCS5 || c.padding == SP_PADDING_PKCS7 || c.mode == SP_ALGMODE_CBCPadIV8;
     if (padded) o |= kCCOptionPKCS7Padding;
-    if (c->mode == SP_ALGMODE_ECB) o |= kCCOptionECBMode;
-    else if (c->mode != SP_ALGMODE_CBC && c->mode != SP_ALGMODE_CBC_IV8 && c->mode != SP_ALGMODE_CBCPadIV8) {
-        SP_SEC_LOG(10, "%s: unsupported mode %u", name, c->mode);
+    if (c.mode == SP_ALGMODE_ECB) o |= kCCOptionECBMode;
+    else if (c.mode != SP_ALGMODE_CBC && c.mode != SP_ALGMODE_CBC_IV8 && c.mode != SP_ALGMODE_CBCPadIV8) {
+        SP_SEC_LOG(10, "%s: unsupported mode %u", name, c.mode);
+        sp_cssm_clear(&c);
         return SPERR_INVALID_ALGORITHM;
     }
     size_t total = 0;
-    for (uint32_t i = 0; i < nin; i++) total += in[i].Length;
+    for (uint32_t i = 0; i < nin; i++) {
+        if ((in[i].Length && !in[i].Data) || in[i].Length > SIZE_MAX - block - total) {
+            sp_cssm_clear(&c);
+            return SPERR_INVALID_DATA;
+        }
+        total += in[i].Length;
+    }
     uint8_t *src = malloc(total ? total : 1);
-    for (size_t i = 0, at = 0; i < nin; at += in[i].Length, i++) memcpy(src + at, in[i].Data, in[i].Length);
+    if (!src) {
+        sp_cssm_clear(&c);
+        return SPERR_MEMORY_ERROR;
+    }
+    for (size_t i = 0, at = 0; i < nin; at += in[i].Length, i++) {
+        if (in[i].Length) memcpy(src + at, in[i].Data, in[i].Length);
+    }
     size_t cap = total + block, n = 0;
     int allocated = !out->Data;
     uint8_t *dst = allocated ? sp_cssm_alloc(cap) : out->Data;
     if (!allocated) cap = out->Length;
-    CCCryptorStatus s = dst ? CCCrypt(op, a, o, c->key, c->key_len, c->iv, src, total, dst, cap, &n) : kCCMemoryFailure;
+    CCCryptorStatus s = dst ? CCCrypt(op, a, o, c.key, c.key_len, c.iv, src, total, dst, cap, &n) : kCCMemoryFailure;
+    if (total) memset_s(src, total, 0, total);
     free(src);
     // CCCrypt can report success on bad PKCS7 padding without stripping anything (seen with a wrong key);
     // the real CSP fails. Valid padded plaintext is always shorter than its ciphertext.
     if (!s && padded && op == kCCDecrypt && n >= total) s = kCCDecodeError;
-    char ti[9] = "-";
-    if (c->iv_len) sp_cssm_tag(c->iv, c->iv_len, ti);
-    SP_SEC_LOG(20, "%s(alg 0x%x, mode %u, padding %u, key %zu B, iv #%s, %u bufs, %zu B) -> %zu B, status %d", name,
-               c->alg, c->mode, c->padding, c->key_len, ti, nin, total, n, s);
+    SP_SEC_LOG(20, "%s(alg 0x%x, mode %u, padding %u, key %zu B, iv %zu B, %u bufs, %zu B) -> %zu B, status %d", name,
+               c.alg, c.mode, c.padding, c.key_len, c.iv_len, nin, total, n, s);
+    sp_cssm_clear(&c);
     if (s) {
-        if (allocated && dst) sp_cssm_free(dst);
+        if (allocated && dst) {
+            if (cap) memset_s(dst, cap, 0, cap);
+            sp_cssm_free(dst);
+        }
         return s == kCCBufferTooSmall ? SPERR_OUTPUT_LENGTH_ERROR : SPERR_INVALID_DATA;
     }
     out->Data = dst;

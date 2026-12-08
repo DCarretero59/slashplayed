@@ -203,33 +203,147 @@ static NSArray *sp_roots(void) {
     return roots;
 }
 
-// The client builds its own trust store at startup from a certificate query (and, failing that, the
-// macOS SystemRootCertificates.keychain via SecKeychainOpen). Neither finds anything on visionOS, where
-// an app's keychain holds only its own items, and the client's TLS then rejects Battle.net's
-// certificate. A certificate query that finds nothing gets the bundled roots instead.
+// The client builds its own trust store at startup from a broad certificate query (and, failing that, the
+// macOS SystemRootCertificates.keychain via SecKeychainOpen). Neither finds anything on visionOS or iOS,
+// where an app's keychain holds only its own items, and the client's TLS then rejects Battle.net's
+// certificate. Only an unfiltered certificate enumeration (kSecMatchLimitAll with no narrowing attribute,
+// date, custom search-list, or pinned/non-SSL policy predicates — permitting only an unpinned server-auth
+// SSL policy such as SecPolicyCreateSSL(true, NULL)) gets the bundled roots; targeted certificate lookups
+// stay errSecItemNotFound, and raw query dictionaries are never logged (only constant key names when a
+// certificate query is rejected, never values).
+// Maps only known Security framework key constants to static diagnostic labels; unknown keys never reach logs.
+static NSString *sp_known_sec_key_name(id key) {
+    static NSDictionary *known;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        known = @{
+            (__bridge id)kSecMatchPolicy: @"kSecMatchPolicy",
+            (__bridge id)kSecMatchValidOnDate: @"kSecMatchValidOnDate",
+            (__bridge id)kSecMatchSearchList: @"kSecMatchSearchList",
+            (__bridge id)kSecMatchTrustedOnly: @"kSecMatchTrustedOnly",
+            (__bridge id)kSecMatchSubjectContains: @"kSecMatchSubjectContains",
+            (__bridge id)kSecMatchIssuers: @"kSecMatchIssuers",
+            (__bridge id)kSecMatchItemList: @"kSecMatchItemList",
+            (__bridge id)kSecMatchEmailAddressIfPresent: @"kSecMatchEmailAddressIfPresent",
+            (__bridge id)kSecAttrLabel: @"kSecAttrLabel",
+            (__bridge id)kSecAttrSubject: @"kSecAttrSubject",
+            (__bridge id)kSecAttrIssuer: @"kSecAttrIssuer",
+            (__bridge id)kSecAttrSerialNumber: @"kSecAttrSerialNumber",
+            (__bridge id)kSecAttrPublicKeyHash: @"kSecAttrPublicKeyHash",
+            (__bridge id)kSecAttrSynchronizable: @"kSecAttrSynchronizable",
+            (__bridge id)kSecAttrAccessible: @"kSecAttrAccessible",
+            (__bridge id)kSecAttrAccessGroup: @"kSecAttrAccessGroup",
+            (__bridge id)kSecReturnPersistentRef: @"kSecReturnPersistentRef",
+        };
+    });
+    return known[key] ?: @"(other)";
+}
+
+static const char *sp_known_sec_class_name(id secClass) {
+    if (!secClass) return "(none)";
+    if ([secClass isEqual:(__bridge id)kSecClassCertificate]) return "cert";
+    if ([secClass isEqual:(__bridge id)kSecClassGenericPassword]) return "genp";
+    if ([secClass isEqual:(__bridge id)kSecClassInternetPassword]) return "inet";
+    if ([secClass isEqual:(__bridge id)kSecClassKey]) return "keys";
+    if ([secClass isEqual:(__bridge id)kSecClassIdentity]) return "idnt";
+    return "(other)";
+}
+
+// True only for an unpinned server-auth SSL policy (such as SecPolicyCreateSSL(true, NULL)):
+// kSecPolicyOid is kSecPolicyAppleSSL (or kSecPolicyAppleSSLServer), with no hostname (kSecPolicyName),
+// no client-auth flag (kSecPolicyClient = true), and no other narrowing policy properties.
+static BOOL sp_is_broad_ssl_root_policy(CFTypeRef v) {
+    if (!v || CFGetTypeID(v) != SecPolicyGetTypeID()) return NO;
+    NSDictionary *props = CFBridgingRelease(SecPolicyCopyProperties((SecPolicyRef)v));
+    if (![props isKindOfClass:NSDictionary.class]) return NO;
+    id oid = props[(__bridge id)kSecPolicyOid];
+    BOOL sslOid = [oid isEqual:(__bridge id)kSecPolicyAppleSSL];
+    if (!sslOid) {
+        if (@available(macOS 15.4, iOS 18.4, visionOS 2.4, *))
+            sslOid = [oid isEqual:(__bridge id)kSecPolicyAppleSSLServer];
+    }
+    if (!sslOid) return NO;
+    for (id pkey in props) {
+        if ([pkey isEqual:(__bridge id)kSecPolicyOid]) continue;
+        if ([pkey isEqual:(__bridge id)kSecPolicyClient]) {
+            CFTypeRef cv = (__bridge CFTypeRef)props[pkey];
+            if (cv && CFGetTypeID(cv) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)cv)) continue;
+        }
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL sp_is_broad_root_query(NSDictionary *q, NSString **rejectedKeys) {
+    static NSSet *allowed;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        allowed = [NSSet setWithArray:@[
+            (__bridge id)kSecClass,
+            (__bridge id)kSecMatchLimit,
+            (__bridge id)kSecReturnData,
+            (__bridge id)kSecReturnRef,
+            (__bridge id)kSecReturnAttributes,
+        ]];
+    });
+    NSMutableArray<NSString *> *bad = nil;
+    for (id key in q) {
+        if ([allowed containsObject:key]) continue;
+        // Every bundled cert in sproots.plist is a trusted Apple System Root CA (require exact boolean true).
+        if ([key isEqual:(__bridge id)kSecMatchTrustedOnly]) {
+            CFTypeRef v = (__bridge CFTypeRef)q[key];
+            if (v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v)) continue;
+        }
+        // The client queries trusted roots with an unpinned server-auth SSL policy (SecPolicyCreateSSL(1, NULL)).
+        if ([key isEqual:(__bridge id)kSecMatchPolicy] &&
+            sp_is_broad_ssl_root_policy((__bridge CFTypeRef)q[key])) continue;
+        // Never bypass a non-empty custom keychain search list.
+        if ([key isEqual:(__bridge id)kSecMatchSearchList] &&
+            [q[key] isKindOfClass:NSArray.class] && [(NSArray *)q[key] count] == 0) continue;
+        if (!bad) bad = [NSMutableArray array];
+        [bad addObject:sp_known_sec_key_name(key)];
+    }
+    if (bad.count) {
+        [bad sortUsingSelector:@selector(compare:)];
+        if (rejectedKeys) *rejectedKeys = [bad componentsJoinedByString:@","];
+        return NO;
+    }
+    return YES;
+}
+
 int32_t sp_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) __asm__("_SecItemCopyMatching");
 int32_t sp_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     SP_SEC_REAL(int32_t (*)(CFDictionaryRef, CFTypeRef *), "SecItemCopyMatching");
     int32_t r = fn(query, result);
-    NSDictionary *q = (__bridge NSDictionary *)query;
-    if (r == errSecItemNotFound && [q[(__bridge id)kSecClass] isEqual:(__bridge id)kSecClassCertificate] && result) {
+    NSDictionary *q = (query && CFGetTypeID(query) == CFDictionaryGetTypeID()) ? (__bridge NSDictionary *)query : nil;
+    if (r == errSecItemNotFound && q && [q[(__bridge id)kSecClass] isEqual:(__bridge id)kSecClassCertificate] && result) {
         BOOL all = [q[(__bridge id)kSecMatchLimit] isEqual:(__bridge id)kSecMatchLimitAll];
         BOOL data = [q[(__bridge id)kSecReturnData] boolValue], ref = [q[(__bridge id)kSecReturnRef] boolValue];
         BOOL attrs = [q[(__bridge id)kSecReturnAttributes] boolValue];
-        NSArray *roots = sp_roots();
+        NSString *rejected = nil;
+        BOOL broad = sp_is_broad_root_query(q, &rejected);
+        NSArray *roots = (all && broad) ? sp_roots() : nil;
         if (roots.count && !attrs && data != ref) {
             NSMutableArray *out = [NSMutableArray array];
             for (id c in roots)
                 [out addObject:data ? CFBridgingRelease(SecCertificateCopyData((__bridge SecCertificateRef)c)) : c];
-            *result = CFBridgingRetain(all ? out : out[0]);
+            *result = CFBridgingRetain(out);
             r = 0;
         }
-        SP_SEC_LOG(20, "SecItemCopyMatching(certificates, all %d, data %d, ref %d, attributes %d): %s from +0x%lx", all,
-                   data, ref, attrs, r ? "not found (left as is)" : "answered with the bundled roots", SP_CALLER);
+        if (rejected.length) {
+            SP_SEC_LOG(20, "SecItemCopyMatching(certificates, all %d, broad 0, rejected keys %s, data %d, ref %d, attributes %d): not found (left as is) from +0x%lx",
+                       all, rejected.UTF8String, data, ref, attrs, SP_CALLER);
+        } else {
+            SP_SEC_LOG(20, "SecItemCopyMatching(certificates, all %d, broad %d, data %d, ref %d, attributes %d): %s from +0x%lx",
+                       all, broad, data, ref, attrs, r ? "not found (left as is)" : "answered with the bundled roots", SP_CALLER);
+        }
         return r;
     }
-    long count = result && *result && CFGetTypeID(*result) == CFArrayGetTypeID() ? (long)CFArrayGetCount(*result) : -1;
-    SP_SEC_LOG(20, "SecItemCopyMatching(%.200s) = %d, %ld results, from +0x%lx", sp_cf_desc(query), r, count, SP_CALLER);
+    long count = (r == errSecSuccess && result && *result && CFGetTypeID(*result) == CFArrayGetTypeID())
+        ? (long)CFArrayGetCount(*result) : -1;
+    const char *cls = sp_known_sec_class_name(q ? q[(__bridge id)kSecClass] : nil);
+    unsigned long nkeys = q ? (unsigned long)q.count : 0;
+    SP_SEC_LOG(20, "SecItemCopyMatching(class %s, %lu keys) = %d, %ld results, from +0x%lx", cls, nkeys, r, count, SP_CALLER);
     return r;
 }
 

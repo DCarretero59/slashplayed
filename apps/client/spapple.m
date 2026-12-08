@@ -23,8 +23,11 @@
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/loader.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #import "spapple/spapple.h"
@@ -32,6 +35,9 @@
 static NSString *const service = @"Slashplayed Apple token";
 static NSString *const account = @"token";
 static NSString *const pushed = @"Library/spappletoken.json";
+
+NSMutableData *sp_read_regular_file(NSString *path, size_t maxBytes, int *errOut);  // launcher.m
+BOOL sp_wipe_file(NSString *path, BOOL *wipedOut);  // launcher.m
 
 static NSString *home(NSString *relative) { return [NSHomeDirectory() stringByAppendingPathComponent:relative]; }
 
@@ -64,21 +70,38 @@ static OSStatus keychain_put(NSData *value) {
 }
 
 static void zero(NSMutableData *d) {
-    if (d.length) memset(d.mutableBytes, 0, d.length);
+    if (d.length) memset_s(d.mutableBytes, d.length, 0, d.length);
 }
 
-// Zeros, then unlink, as launcher.m's wipe. YES if there was a file.
-static BOOL wipe(NSString *path) {
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_NOFOLLOW);
-    if (fd < 0) return NO;
-    struct stat st;
-    if (!fstat(fd, &st)) {
-        static const char zeros[4096];
-        for (off_t o = 0; o < st.st_size; o += sizeof zeros) pwrite(fd, zeros, sizeof zeros, o);
-        fsync(fd);
+// Whether an anisette server URL is safe and reachable from this device: https:// only, no credentials,
+// query, or fragment, no IPv6 zone IDs, and not a loopback or 0.0.0.0/8 address (including shorthand,
+// integer, hex, and octal IPv4 forms that WHATWG/reqwest canonicalizes to loopback). The Rust spapple
+// layer also enforces and canonicalizes with reqwest::Url::parse before any network request.
+static BOOL valid_device_anisette_url(NSString *s) {
+    if (![s isKindOfClass:NSString.class] || !s.length) return NO;
+    NSURLComponents *url = [NSURLComponents componentsWithString:s];
+    if (!url || [url.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) return NO;
+    if (!url.host.length || url.user || url.password || url.query || url.fragment) return NO;
+    NSString *host = url.host.lowercaseString;
+    if ([host containsString:@"%"]) return NO;
+    if ([host hasPrefix:@"["] && [host hasSuffix:@"]"] && host.length > 2)
+        host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+    while ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
+    if (!host.length || [host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"]) return NO;
+    struct in_addr v4;
+    if (inet_aton(host.UTF8String, &v4) == 1) {
+        uint32_t addr = ntohl(v4.s_addr);
+        uint8_t first = (uint8_t)(addr >> 24);
+        if (first == 127 || first == 0) return NO;
     }
-    close(fd);
-    unlink(path.fileSystemRepresentation);
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host.UTF8String, &v6) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&v6) || IN6_IS_ADDR_UNSPECIFIED(&v6)) return NO;
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            uint8_t first = v6.s6_addr[12];
+            if (first == 127 || first == 0) return NO;
+        }
+    }
     return YES;
 }
 
@@ -93,9 +116,10 @@ static BOOL whole(id n) {
 
 // The fields spapple's Token needs, all there and of the right kinds (anisette_state may be missing, but is a
 // string when it's there; so may client_identity, a token from 1.6.1 or earlier, but when it's there it has
-// both of its strings); nil when not. Only shapes are checked: whether Apple still takes the token, only
-// Apple says.
-static NSDictionary *parse(NSData *blob) {
+// both of its strings); nil when not. If `badUrl` is non-NULL, sets it to YES when the token's shape is
+// valid except for a disallowed (non-HTTPS or local/loopback) anisette URL.
+static NSDictionary *parse_checked(NSData *blob, BOOL *badUrl) {
+    if (badUrl) *badUrl = NO;
     NSDictionary *t = blob.length ? [NSJSONSerialization JSONObjectWithData:blob options:0 error:nil] : nil;
     if (![t isKindOfClass:NSDictionary.class]) return nil;
     for (NSString *k in @[@"token", @"adsid", @"anisette_url"])
@@ -109,8 +133,14 @@ static NSDictionary *parse(NSData *blob) {
         for (NSString *k in @[@"client_info", @"user_agent"])
             if (![identity[k] isKindOfClass:NSString.class] || ![identity[k] length]) return nil;
     }
+    if (!valid_device_anisette_url(t[@"anisette_url"])) {
+        if (badUrl) *badUrl = YES;
+        return nil;
+    }
     return t;
 }
+
+static NSDictionary *parse(NSData *blob) { return parse_checked(blob, NULL); }
 
 static NSString *day(NSDate *date) {
     NSDateFormatter *f = [NSDateFormatter new];
@@ -126,18 +156,27 @@ static NSDate *stated_expiry(NSDictionary *t) {
 }
 
 NSString *sp_apple_token_import(void) {
-    NSMutableData *blob = [[NSData dataWithContentsOfFile:home(pushed)] mutableCopy];
-    if (!wipe(home(pushed))) return nil;
+    NSString *path = home(pushed);
+    int err = 0;
+    NSMutableData *blob = sp_read_regular_file(path, 1 << 20, &err);
+    if (!blob && err == ENOENT) return nil;
+    if (!blob && (err == EPERM || err == EACCES))
+        return [NSString stringWithFormat:@"apple: pushed token couldn't be read while locked (errno %d); left in place", err];
+    BOOL wiped = NO;
+    sp_wipe_file(path, &wiped);
     NSDictionary *t = parse(blob);
     NSString *line;
     if (!t) {
-        line = @"apple: the pushed token wasn't one; deleted, nothing imported";
+        line = [NSString stringWithFormat:@"apple: the pushed token wasn't valid (or used a local/non-HTTPS anisette server); %s, nothing imported",
+                                          wiped ? "wiped" : "wipe incomplete"];
     } else {
         OSStatus st = keychain_put(blob);
         line = st == errSecSuccess
                    ? [NSString stringWithFormat:@"apple: imported the pushed token into the keychain (this device only); Apple says "
-                                                @"it's good until %@; the pushed file is deleted", day(stated_expiry(t))]
-                   : [NSString stringWithFormat:@"apple: the keychain refused the pushed token (%d); the pushed file is deleted", (int)st];
+                                                @"it's good until %@; the pushed file is %s", day(stated_expiry(t)),
+                                                wiped ? "wiped" : "wipe incomplete"]
+                   : [NSString stringWithFormat:@"apple: the keychain refused the pushed token (%d); the pushed file is %s",
+                                                (int)st, wiped ? "wiped" : "wipe incomplete"];
     }
     zero(blob);
     return line;
@@ -145,10 +184,15 @@ NSString *sp_apple_token_import(void) {
 
 NSString *sp_apple_token_describe(void) {
     NSMutableData *blob = keychain_get();
-    NSDictionary *t = parse(blob);
+    BOOL badUrl = NO;
+    NSDictionary *t = parse_checked(blob, &badUrl);
     zero(blob);
     if (!blob) return @"apple: no token";
-    if (!t) return @"apple: the keychain's token is unreadable";
+    if (!t) {
+        return badUrl
+            ? @"apple: the keychain's token uses a local or non-HTTPS anisette server; sign in again with an https:// server"
+            : @"apple: the keychain's token is unreadable";
+    }
     return [NSString stringWithFormat:@"apple: a token, Apple says good until %@", day(stated_expiry(t))];
 }
 
@@ -164,11 +208,12 @@ static void signed_out(void);
 NSString *sp_apple_token_forget(void) {
     OSStatus st = SecItemDelete((__bridge CFDictionaryRef) @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
                                                               (__bridge id)kSecAttrService: service});
-    BOOL file = wipe(home(pushed));
+    BOOL wiped = NO;
+    BOOL file = sp_wipe_file(home(pushed), &wiped);
     signed_out();
     return [NSString stringWithFormat:@"apple: %@%@", st == errSecSuccess ? @"forgot the token" : st == errSecItemNotFound
                                                          ? @"no token to forget" : [NSString stringWithFormat:@"couldn't forget the token: keychain %d", (int)st],
-            file ? @"; a pushed one not yet imported is deleted too" : @""];
+            file ? (wiped ? @"; a pushed one not yet imported is wiped too" : @"; a pushed one not yet imported had an incomplete wipe") : @""];
 }
 
 // The app's and its helper's renewed profiles from Apple, with the keychain's token, for team `team` and
@@ -180,10 +225,13 @@ NSString *sp_apple_token_forget(void) {
 // keychain with the token, even when a later step failed.
 NSDictionary *sp_apple_profiles(NSString *team, NSString *app, NSString **problem, NSNumber **code, NSNumber **http) {
     NSMutableData *blob = keychain_get();
-    NSMutableDictionary *token = [parse(blob) mutableCopy];
+    BOOL badUrl = NO;
+    NSMutableDictionary *token = [parse_checked(blob, &badUrl) mutableCopy];
     zero(blob);
     if (!token) {
-        *problem = blob ? @"the keychain's Apple token is unreadable" : @"there's no Apple token on this device";
+        *problem = badUrl
+            ? @"the saved Apple token uses a local or non-HTTPS anisette server; sign in again with an https:// server"
+            : (blob ? @"the keychain's Apple token is unreadable" : @"there's no Apple token on this device");
         return nil;
     }
     NSMutableData *request = [[NSJSONSerialization dataWithJSONObject:@{
@@ -693,14 +741,17 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn)) {
             server = [server stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             while ([server hasSuffix:@"/"]) server = [server substringToIndex:server.length - 1];
             if (!email.length || !password.length) return @"Type your Apple ID and its password.";
+            if (!valid_device_anisette_url(server)) return @"The anisette server has to be a reachable https:// address (not localhost or loopback).";
             NSURLComponents *url = [NSURLComponents componentsWithString:server];
-            if (![url.scheme isEqual:@"https"] || !url.host.length) return @"The anisette server has to be an https:// address.";
+            url.scheme = @"https";
+            NSString *normalized = url.string ?: server;
+            while ([normalized hasSuffix:@"/"]) normalized = [normalized substringToIndex:normalized.length - 1];
             if (!team) {
                 signin_say(@"no App ID in the embedded profile; not signing in");
                 return @"Slashplayed can’t tell which team signed it, so a sign-in can’t renew it.";
             }
-            signin_say([NSString stringWithFormat:@"signing in, with anisette from %@", url.host]);
-            run(@{@"op": @"login", @"email": email, @"password": password, @"anisette_url": server, @"team": team});
+            signin_say([NSString stringWithFormat:@"signing in, with anisette from %@", url.host.lowercaseString]);
+            run(@{@"op": @"login", @"email": email, @"password": password, @"anisette_url": normalized, @"team": team});
             return nil;
         },
         ^(NSString *kind, NSInteger number, NSString *code) {

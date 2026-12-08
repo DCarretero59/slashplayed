@@ -215,4 +215,106 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(String(decoding: out, as: UTF8.self), "1 [redacted] 2 [redacted]")
         XCTAssertEqual(n, 2)
     }
+
+    func testExcludesAllCredentialFilenames() {
+        for name in ["spnetbattle.plist", "net.battle.plist", "sppairing.plist", "spappletoken.json",
+                     "login.txt", "splogin-retail.txt", "spidentity.pass", "signing.p12"] {
+            XCTAssertTrue(Diagnostics.isExcluded(dir.appending(path: name), []), "\(name) should be excluded")
+        }
+        XCTAssertFalse(Diagnostics.isExcluded(dir.appending(path: "companion.txt"), []))
+    }
+
+    func testTokenRelayScrubRemovesFileAndIgnoresSymlinkTarget() throws {
+        let secret = dir.appending(path: "spnetbattle.plist")
+        try Data("secret-token-bytes".utf8).write(to: secret)
+        XCTAssertTrue(TokenRelay.scrub(secret))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secret.path))
+
+        // Scrubbing a symlink unlinks the link without touching its target.
+        let target = dir.appending(path: "target.txt")
+        let link = dir.appending(path: "link.plist")
+        try Data("keep-me".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertTrue(TokenRelay.scrub(link))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: link.path))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "keep-me")
+
+        // Scrubbing a hard-linked entry unlinks the alias without overwriting the shared inode's data.
+        let hardlink = dir.appending(path: "hardlink.plist")
+        try FileManager.default.linkItem(at: target, to: hardlink)
+        XCTAssertTrue(TokenRelay.scrub(hardlink))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hardlink.path))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "keep-me")
+
+        // Scrubbing inside a per-export <pid>-<uuid> directory under TokenRelay.exportDirectory removes the directory too.
+        let base = TokenRelay.exportDirectory
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let runDir = base.appending(path: "\(getpid())-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let staged = runDir.appending(path: "spnetbattle.plist")
+        try Data("staged-token".utf8).write(to: staged)
+        XCTAssertTrue(TokenRelay.scrub(staged))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: runDir.path))
+
+        // scrubAbandoned reclaims dead-PID staging dirs and legacy spnetbattle.plist while leaving live PIDs,
+        // unrelated files/folders, and symlinked roots completely untouched.
+        let abandonedRoot = dir.appending(path: "abandoned")
+        let deadRun = abandonedRoot.appending(path: "999999-\(UUID().uuidString)")
+        let liveRun = abandonedRoot.appending(path: "\(getpid())-\(UUID().uuidString)")
+        let unrelatedDir = abandonedRoot.appending(path: "unrelated-dir")
+        try FileManager.default.createDirectory(at: deadRun, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: liveRun, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+        let leftover = deadRun.appending(path: "spnetbattle.plist")
+        let legacy = abandonedRoot.appending(path: "spnetbattle.plist")
+        let active = liveRun.appending(path: "spnetbattle.plist")
+        let unrelatedTop = abandonedRoot.appending(path: "keep.txt")
+        let unrelatedNested = unrelatedDir.appending(path: "spnetbattle.plist")
+        try Data("leftover".utf8).write(to: leftover)
+        try Data("legacy".utf8).write(to: legacy)
+        try Data("active".utf8).write(to: active)
+        try Data("keep-top".utf8).write(to: unrelatedTop)
+        try Data("keep-nested".utf8).write(to: unrelatedNested)
+
+        TokenRelay.scrubAbandoned(in: abandonedRoot)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deadRun.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: active.path))
+        XCTAssertEqual(try String(contentsOf: unrelatedTop, encoding: .utf8), "keep-top")
+        XCTAssertEqual(try String(contentsOf: unrelatedNested, encoding: .utf8), "keep-nested")
+        TokenRelay.scrub(active)
+
+        // A symlinked root must never be traversed or scrubbed.
+        let realTargetDir = dir.appending(path: "symlink-target-dir")
+        let linkedRoot = dir.appending(path: "linked-root")
+        try FileManager.default.createDirectory(at: realTargetDir, withIntermediateDirectories: true)
+        let targetToken = realTargetDir.appending(path: "spnetbattle.plist")
+        try Data("do-not-touch".utf8).write(to: targetToken)
+        try FileManager.default.createSymbolicLink(at: linkedRoot, withDestinationURL: realTargetDir)
+        TokenRelay.scrubAbandoned(in: linkedRoot)
+        XCTAssertEqual(try String(contentsOf: targetToken, encoding: .utf8), "do-not-touch")
+    }
+
+    func testTokenRelayExportDefaultsWritesBinaryPlist() async throws {
+        let out = dir.appending(path: "exported.plist")
+        let fd = open(out.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        do {
+            try await TokenRelay.exportDefaults(domain: "NSGlobalDomain", to: fd)
+            close(fd)
+        } catch {
+            close(fd)
+            throw error
+        }
+        let data = try Data(contentsOf: out)
+        XCTAssertTrue(data.starts(with: Data("bplist00".utf8)), "expected compact binary1 plist output")
+        var format = PropertyListSerialization.PropertyListFormat.xml
+        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: &format)
+        XCTAssertEqual(format, .binary)
+        XCTAssertTrue(obj is [String: Any])
+    }
 }

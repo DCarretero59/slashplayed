@@ -86,9 +86,13 @@ static void find_text(const struct mach_header *h, intptr_t slide) {
 // For the other shims' caller offsets.
 __attribute__((visibility("default"))) uintptr_t sp_client_text(void) { return text; }
 
+static void ensure_redirect(void);
+
 // The client, from the loader that maps it (apps/client/spguest.c), before its first call into a shim. Its
 // __TEXT was prepared before the loader copied it in, and `alias` is the RW alias it copied through, so
-// sp_mprotect has nothing to prepare and sp_memcpy writes there.
+// sp_mprotect has nothing to prepare and sp_memcpy writes there. Also initializes path/login redirection
+// now (after the launcher has set $SP_SYSTEM_FLAVOR and $SP_LOGIN_FILE and before guest linking runs), so
+// even a first lookup through openat/lstat/fstatat/faccessat or an early link failure sees the login state.
 static const char *client_name;  // for crash reports, which list only dyld's images otherwise
 __attribute__((visibility("default"))) void sp_set_client(const struct mach_header *h, intptr_t slide, const char *name,
                                                           uintptr_t alias) {
@@ -96,6 +100,7 @@ __attribute__((visibility("default"))) void sp_set_client(const struct mach_head
     text_w = alias;
     client_name = name;
     vlog("client image %p (not dyld's), __TEXT %p+0x%lx, alias %p\n", (void *)h, (void *)text, text_len, (void *)alias);
+    ensure_redirect();
 }
 
 // dladdr that also knows that client: dyld's dladdr has no image for its frames, so stall stacks, crash
@@ -220,6 +225,8 @@ static char from[PATH_MAX], bundle[PATH_MAX], to[PATH_MAX];
 static size_t from_len, bundle_len;
 
 static void login_setup(void);
+static const char *login_target(void);
+static void atexit_register_login(void);
 
 static void init_redirect(void) {
     const char *env = getenv("SP_SYSTEM_ROOT");
@@ -246,9 +253,34 @@ static void init_redirect(void) {
     login_setup();
 }
 
-static const char *redirect(const char *p, char *buf) {
+static _Atomic int redirect_ready = 0;
+
+static void ensure_redirect(void) {
     static dispatch_once_t once;
     dispatch_once_f(&once, NULL, (void (*)(void *))init_redirect);
+    atomic_store_explicit(&redirect_ready, 1, memory_order_release);
+}
+
+// Registers the process-exit scrub once: when launched via spguest, armed explicitly by sp_login_arm_exit()
+// strictly after every guest C++ static initializer finishes (before main) so LIFO atexit runs before
+// guest static-initializer destructors (and exit/_exit hooks also scrub before any atexit handler runs);
+// when used standalone without sp_set_client, armed on first redirected call.
+static void ensure_login_atexit(void) {
+    if (!login_target()[0]) return;
+    static dispatch_once_t once;
+    dispatch_once_f(&once, NULL, (void (*)(void *))atexit_register_login);
+}
+
+// Called by spguest_run right after the guest's C++ static initializers complete and before main(), so
+// login_at_exit is guaranteed to register strictly after any destructor registered during initialization.
+__attribute__((visibility("default"))) void sp_login_arm_exit(void) {
+    ensure_redirect();
+    ensure_login_atexit();
+}
+
+static const char *redirect(const char *p, char *buf) {
+    ensure_redirect();
+    if (!client_name) ensure_login_atexit();
     if (!from_len || !p || strncmp(p, from, from_len) || (p[from_len] && p[from_len] != '/')) return p;
     if (!strncmp(p, bundle, bundle_len) && (!p[bundle_len] || p[bundle_len] == '/')) return p;
     snprintf(buf, PATH_MAX, "%s%s", to, p + from_len);
@@ -328,26 +360,30 @@ static const char *agent_redirect(const char *p) {
 #endif
 
 // login.txt (apps/client/splogin.m): the launcher writes it just before the client loads, with the
-// Battle.net email and password, and the client never deletes it. So the shim does, zeroed first (best
-// effort: flash storage may keep the old blocks), at whichever comes first: the client's close of it (the
-// same second it read it), or the process's exit. The exit matters because a client that quits before it
-// reads the file (a damaged install's dialog, exit 255 a few seconds in) never opens it, and each such
-// launch used to leave one behind. Only the install root's login.txt, found by the open file's path, so a
-// relative open after chdir counts too. Its contents are never read here, and nothing about them (not even
-// the size) is logged. A signal or SIGKILL ends the process with no exit to hook: the launcher deletes any
-// leftover, every game's, at its next start (sp_login_clear).
+// Battle.net email and password, and the client never deletes it. On device, splogin.m writes it outside
+// file-shared Documents/ (in Library/splogin/<flavor>/login.txt, protected and backup-excluded) and passes
+// its path in $SP_LOGIN_FILE; the shim redirects the client's read-only lookups of <install root>/login.txt
+// there and zeroes/unlinks it at whichever comes first: the client's close of it (the same second it read
+// it), or the process's exit. The exit matters because a client that quits before it reads the file (a
+// damaged install's dialog, exit 255 a few seconds in) never opens it, and each such launch used to leave
+// one behind. Only the install root's login.txt, found by the open file's path, so a relative open after
+// chdir counts too. Its contents are never read here, and nothing about them (not even the size) is logged.
+// A signal or SIGKILL ends the process with no exit to hook: the launcher deletes any leftover, every
+// game's, at its next start (sp_login_clear).
 //
 // Once deleted, each time the client looks for it again is logged too (opens, failed ones included, and
-// stat and access, with their *at forms): the client was seen to open it once per launch, but only on
-// logins without a captcha, and a captcha that fails even when answered right (BLZ51914400) is what an
-// emptied file gave (docs/research.md). Only the call, how long after the delete, and its result.
-static char login_txt[PATH_MAX];  // the real path of <install root>/login.txt, once redirecting
+// stat, lstat, access, fstatat, and faccessat whatever they answer): the client was seen to open it once
+// per launch, but only on logins without a captcha, and a captcha that fails even when answered right
+// (BLZ51914400) is what an emptied file gave (docs/research.md). Only the call, how long after the delete,
+// and its result.
+static char login_txt[PATH_MAX];   // the real path of <install root>/login.txt, once redirecting
+static char login_real[PATH_MAX];  // private backing path ($SP_LOGIN_FILE), when kept outside Documents/
 static _Atomic int login_fd = -1;
 static FILE *_Atomic login_file;
 static _Atomic uint64_t login_deleted_at;  // CLOCK_UPTIME_RAW ns of the shim's delete; 0 before it
-// Set while a delete is under way or done, so the close and the exits after it don't zero or unlink twice
-// (and log once). Cleared again when a delete fails, so a later exit tries again.
-static atomic_flag login_done = ATOMIC_FLAG_INIT;
+// 0 = idle/retryable, 1 = scrub in progress, 2 = scrubbed (or ENOENT). Normal callers wait while 1 so an
+// exit()/_exit() on another thread can't terminate the process before zeroing and unlinking finish.
+static _Atomic int login_state = 0;
 // The real calls the delete makes, looked up while the shim learns the install root, not at the delete:
 // the crash path (crash_end) runs it with every other thread suspended, maybe one inside dyld holding its
 // lock, which a lookup (dlopen, dlsym) would wait on forever. fstat and fsync aren't wrapped here, so they
@@ -359,13 +395,15 @@ static int (*login_unlink)(const char *);
 static char *(*login_realpath)(const char *, char *);
 
 static void login_at_exit(void);
+static void atexit_register_login(void) { atexit(login_at_exit); }
 
-// From init_redirect, once, the first time the client's calls are redirected: after the launcher wrote the
-// file and set $SP_SYSTEM_FLAVOR, so the root is the right game's. The launcher itself loads this library
-// at its start, long before, and its own exits (a launch that stops before the client loads) are the
-// launcher's to clean up after, so the exit hook goes in only here. Registered this late, it also runs
-// before the handlers the client registered while it loaded (atexit runs them last in, first out), so one
-// of the client's C++ destructors crashing at exit can't skip it.
+static const char *login_target(void) { return login_real[0] ? login_real : login_txt; }
+
+// From init_redirect, once (called by sp_set_client right after the launcher wrote login.txt and set
+// $SP_SYSTEM_FLAVOR / $SP_LOGIN_FILE, before guest linking). The exit hook itself is registered separately
+// once guest static initializers finish (sp_login_arm_exit from spguest_run, or on first redirected call if
+// called standalone) so LIFO atexit runs before client C++ destructors; post-write link failures before
+// main are scrubbed directly by the launcher (launcher.m).
 static void login_setup(void) {
     char root[PATH_MAX];
     login_realpath = real("realpath$DARWIN_EXTSN");
@@ -375,40 +413,107 @@ static void login_setup(void) {
     login_close = real("close");
     login_unlink = real("unlink");
     snprintf(login_txt, sizeof login_txt, "%s/login.txt", root);
-    atexit(login_at_exit);
+    const char *priv = getenv("SP_LOGIN_FILE");
+    if (priv && priv[0]) {
+        // Resolve the parent directory so /var -> /private/var matches F_GETPATH, while preserving the final
+        // component unchanged so O_NOFOLLOW still refuses a final-component symlink.
+        const char *slash = strrchr(priv, '/');
+        if (slash && slash > priv && (size_t)(slash - priv) < PATH_MAX) {
+            char dir[PATH_MAX], real_dir[PATH_MAX];
+            size_t dlen = (size_t)(slash - priv);
+            memcpy(dir, priv, dlen);
+            dir[dlen] = 0;
+            if (login_realpath(dir, real_dir))
+                snprintf(login_real, sizeof login_real, "%s/%s", real_dir, slash + 1);
+            else
+                strlcpy(login_real, priv, sizeof login_real);
+        } else {
+            strlcpy(login_real, priv, sizeof login_real);
+        }
+    }
 }
 
-// Zeroes and deletes login.txt. 0 when this call deleted it; an errno when it couldn't (ENOENT: there was
-// none: a launch with a relayed token writes none); -1 when there's nothing to do (not redirecting, or
-// already deleted). Async-signal-safe apart from the vlog its callers add, for crash_end.
-static int login_scrub(void) {
-    if (!login_txt[0] || atomic_flag_test_and_set(&login_done)) return -1;
-    int fd = login_open(login_txt, O_WRONLY | O_NOFOLLOW);
+// Async-signal-safe zero + fsync + unlink of `target`. Sets *unlinked = 1 when the entry was removed (or
+// already absent). Returns 0 only when overwrite (if regular), fsync, and unlink all succeeded; otherwise
+// returns an errno (ENOENT if absent, or the overwrite/fsync/unlink failure errno).
+static int login_scrub_do(const char *target, int *unlinked) {
+    int wipe_err = 0;
+    int fd = login_open(target, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (1 << 16)) {
-            char zeros[1024] = {0};
-            for (off_t left = st.st_size; left > 0; left -= sizeof zeros)
-                login_write(fd, zeros, left < (off_t)sizeof zeros ? (size_t)left : sizeof zeros);
-            fsync(fd);
+        if (fstat(fd, &st) != 0) {
+            wipe_err = errno ? errno : EIO;
+        } else if (S_ISREG(st.st_mode)) {
+            if (st.st_size < 0 || st.st_size > (1 << 16)) {
+                wipe_err = EFBIG;
+            } else if (st.st_size > 0) {
+                char zeros[1024] = {0};
+                for (off_t left = st.st_size; left > 0;) {
+                    size_t chunk = left < (off_t)sizeof zeros ? (size_t)left : sizeof zeros;
+                    ssize_t w = login_write(fd, zeros, chunk);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { wipe_err = (w < 0 && errno) ? errno : EIO; break; }
+                    left -= w;
+                }
+                if (fsync(fd) != 0 && !wipe_err) wipe_err = errno ? errno : EIO;
+            }
         }
         login_close(fd);
+    } else if (errno != ENOENT && errno != ELOOP) {
+        wipe_err = errno;
     }
-    if (login_unlink(login_txt) == 0) {
+    if (login_unlink(target) == 0) {
         login_deleted_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);  // a commpage read: fine in crash_end
-        return 0;
+        if (unlinked) *unlinked = 1;
+        return wipe_err;
     }
-    int e = errno;
-    if (e != ENOENT) atomic_flag_clear(&login_done);
+    int uerr = errno;
+    if (uerr == ENOENT && unlinked) *unlinked = 1;
+    return uerr;
+}
+
+// Zeroes and deletes login.txt. 0 when this call cleanly zeroed and deleted it; an errno when overwrite,
+// fsync, or unlink failed (ENOENT: there was none: a launch with a relayed token writes none); -1 when
+// there's nothing to do (not redirecting, or already deleted). When `crashing` is non-zero (crash_end,
+// where other threads may be suspended mid-scrub), never waits on another thread and runs the
+// async-signal-safe scrub directly.
+static int login_scrub(int crashing) {
+    const char *target = login_target();
+    if (!target[0]) return -1;
+    if (crashing) {
+        if (atomic_load(&login_state) == 2) return -1;
+        int unlinked = 0;
+        int e = login_scrub_do(target, &unlinked);
+        if (unlinked) atomic_store(&login_state, 2);
+        return e;
+    }
+    for (int waits = 0; waits < 2000; waits++) {
+        int expected = 0;
+        if (atomic_compare_exchange_strong(&login_state, &expected, 1)) {
+            int unlinked = 0;
+            int e = login_scrub_do(target, &unlinked);
+            atomic_store(&login_state, unlinked ? 2 : 0);
+            return e;
+        }
+        if (expected == 2) return -1;
+        // Another thread is scrubbing now; wait for it to finish before returning (e.g. to _exit()).
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+        nanosleep(&ts, NULL);
+    }
+    // Bounded wait expired (another thread stalled mid-scrub); scrub directly so exit never leaves the file.
+    int unlinked = 0;
+    int e = login_scrub_do(target, &unlinked);
+    if (unlinked) atomic_store(&login_state, 2);
     return e;
 }
 
 static int is_login(const char *path, int fd) {
-    if (fd < 0 || !path || !login_txt[0]) return 0;  // login_txt: set by redirect(), which the caller ran
+    const char *target = login_target();
+    if (fd < 0 || !path || !target[0]) return 0;  // login_txt/login_real: set by redirect(), which the caller ran
     const char *base = strrchr(path, '/');
     if (strcmp(base ? base + 1 : path, "login.txt")) return 0;
     char p[PATH_MAX];
-    return ((int (*)(int, int, ...))real("fcntl"))(fd, F_GETPATH, p) == 0 && !strcmp(p, login_txt);
+    return ((int (*)(int, int, ...))real("fcntl"))(fd, F_GETPATH, p) == 0 && !strcmp(p, target);
 }
 
 static double login_since_delete(void) {
@@ -421,9 +526,10 @@ static void login_opened(const char *how) {
 }
 
 // Whether `path`, relative to `dirfd` as the *at calls take it, names the install root's login.txt. The
-// file is gone, so there's no F_GETPATH of it (is_login): its folder is resolved instead, which a relative
-// path after chdir needs too.
+// file may be gone or redirected to Library/, so its folder is resolved instead, which a relative path
+// after chdir needs too.
 static int login_names(int dirfd, const char *path) {
+    if (!login_txt[0] || !path) return 0;
     const char *base = strrchr(path, '/');
     if (strcmp(base ? base + 1 : path, "login.txt")) return 0;
     char dir[PATH_MAX], real_dir[PATH_MAX], p[PATH_MAX];
@@ -442,8 +548,8 @@ static int login_names(int dirfd, const char *path) {
 }
 
 // After the delete, each time the client looks for the file again: a failed open or fopen (a successful
-// one is login_opened's), and stat, access, fstatat, and faccessat whatever they answer, so a repro with
-// none of these lines shows the client never looked. `found`: the call succeeded; `e`: its errno, which
+// one is login_opened's), and stat, lstat, access, fstatat, and faccessat whatever they answer, so a repro
+// with none of these lines shows the client never looked. `found`: the call succeeded; `e`: its errno, which
 // the caller has again afterwards. The first 20 only, should the client poll for it.
 static void login_again(int dirfd, const char *path, const char *how, int found, int e) {
     if (login_deleted_at && path && login_names(dirfd, path)) {
@@ -462,7 +568,7 @@ static void login_again(int dirfd, const char *path, const char *how, int found,
 }
 
 static void login_closed(void) {
-    int e = login_scrub();
+    int e = login_scrub(0);
     if (e == 0) vlog("login.txt: the client closed it; deleted\n");
     else if (e > 0 && e != ENOENT) vlog("login.txt: the client closed it; couldn't delete it: %s\n", strerror(e));
 }
@@ -470,7 +576,7 @@ static void login_closed(void) {
 // At the client's exit, _exit, or _Exit (EXIT_CALL), and at any exit of the process (atexit). Silent when
 // there was nothing to delete, the usual case: the close got there first.
 static void login_exiting(const char *how) {
-    int e = login_scrub();
+    int e = login_scrub(0);
     if (e == 0) vlog("login.txt: still there at %s; deleted\n", how);
     else if (e > 0 && e != ENOENT) vlog("login.txt: still there at %s; couldn't delete it: %s\n", how, strerror(e));
 }
@@ -492,13 +598,52 @@ int sp_open(const char *path, int flags, ...) {
 #if !TARGET_OS_OSX
     if (path) path = agent_redirect(path);
 #endif
-    int r = fn(path, flags, mode);
+    const char *actual = path;
+    int readonly = (flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
+    if (readonly && login_real[0] && login_names(AT_FDCWD, path)) actual = login_real;
+    int r = fn(actual, flags, mode);
     TRACE("open(\"%s\", 0x%x) = %d %s", path, flags, r, ERR(r < 0));
-    if (is_login(path, r)) {
+    if (is_login(actual, r)) {
         login_fd = r;
         login_opened("open");
     } else if (r < 0) {
         login_again(AT_FDCWD, path, "open", 0, errno);
+    }
+    return r;
+}
+
+int sp_openat(int dirfd, const char *path, int flags, ...) __asm__("_openat");
+int sp_openat(int dirfd, const char *path, int flags, ...) {
+    REAL(int (*)(int, const char *, int, ...), "openat");
+    int mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+    int use_dirfd = dirfd;
+    const char *actual = path;
+    char b[PATH_MAX];
+    int ready = atomic_load_explicit(&redirect_ready, memory_order_acquire);
+    if (!ready && (getenv("SP_SYSTEM_FLAVOR") || getenv("SP_SYSTEM_ROOT"))) {
+        ensure_redirect();
+        ready = 1;
+    }
+    if (ready && !client_name) ensure_login_atexit();
+    const char *rp = (ready && login_txt[0] && path) ? redirect(path, b) : path;
+    int readonly = (flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
+    if (ready && readonly && login_real[0] && login_names(dirfd, rp)) {
+        use_dirfd = AT_FDCWD;
+        actual = login_real;
+    }
+    int r = fn(use_dirfd, actual, flags, mode);
+    if (is_login(actual, r)) {
+        login_fd = r;
+        login_opened("openat");
+    } else if (r < 0 && login_deleted_at && path) {
+        int e = errno;
+        login_again(dirfd, redirect(path, b), "openat", 0, e);
     }
     return r;
 }
@@ -509,9 +654,12 @@ int sp_open(const char *path, int flags, ...) {
         REAL(FILE * (*)(const char *, const char *), sym); \
         char b[PATH_MAX]; \
         path = redirect(path, b); \
-        FILE *r = fn(path, mode); \
+        const char *actual = path; \
+        if (login_real[0] && mode && mode[0] == 'r' && !strchr(mode, '+') && login_names(AT_FDCWD, path)) \
+            actual = login_real; \
+        FILE *r = fn(actual, mode); \
         TRACE("fopen(\"%s\", \"%s\") = %p %s", path, mode, r, ERR(!r)); \
-        if (r && is_login(path, fileno(r))) { \
+        if (r && is_login(actual, fileno(r))) { \
             login_file = r; \
             login_opened("fopen"); \
         } else if (!r) { \
@@ -532,15 +680,16 @@ int sp_fclose(FILE *f) {
     return r;
 }
 
-// Calls taking one path and returning int. LOOKS: 1 for a call that looks for a file (login_again); ARGS:
-// the parameters after the path; CALL: those names.
+// Calls taking one path and returning int. LOOKS: 1 for a read-only call that looks for a file (redirects
+// login.txt to $SP_LOGIN_FILE and logs login_again); ARGS: the parameters after the path; CALL: those names.
 #define PATH_CALL(name, LOOKS, ARGS, CALL, fmt, ...) \
     int sp_##name(const char *p ARGS) __asm__("_" #name); \
     int sp_##name(const char *p ARGS) { \
         REAL(int (*)(const char *p ARGS), #name); \
         char b[PATH_MAX]; \
         p = redirect(p, b); \
-        int r = fn(p CALL); \
+        const char *actual = (LOOKS && login_real[0] && login_names(AT_FDCWD, p)) ? login_real : p; \
+        int r = fn(actual CALL); \
         TRACE(#name "(\"%s\"" fmt ") = %d %s", p, ##__VA_ARGS__, r, ERR(r < 0)); \
         if (LOOKS) login_again(AT_FDCWD, p, #name, r == 0, errno); \
         return r; \
@@ -553,17 +702,50 @@ PATH_CALL(chdir, 0, , , "")
 PATH_CALL(unlink, 0, , , "")
 PATH_CALL(rmdir, 0, , , "")
 
-// fstatat and faccessat only pass through, unredirected, as they did when the re-export answered them:
-// they're here for login_again alone. The redirect is for the comparison, and only once the file is
-// deleted, so these never set up the redirect before the client's first redirected call does.
+// lstat passes through unredirected for non-login paths (preserving original behavior), redirecting only
+// login.txt when $SP_LOGIN_FILE is active and logging login_again after deletion.
+int sp_lstat(const char *p, struct stat *st) __asm__("_lstat");
+int sp_lstat(const char *p, struct stat *st) {
+    REAL(int (*)(const char *, struct stat *), "lstat");
+    const char *actual = p;
+    char b[PATH_MAX];
+    int ready = atomic_load_explicit(&redirect_ready, memory_order_acquire);
+    if (!ready && (getenv("SP_SYSTEM_FLAVOR") || getenv("SP_SYSTEM_ROOT"))) {
+        ensure_redirect();
+        ready = 1;
+    }
+    if (ready && !client_name) ensure_login_atexit();
+    if (ready && login_real[0] && p && login_names(AT_FDCWD, redirect(p, b))) actual = login_real;
+    int r = fn(actual, st);
+    if (login_deleted_at && p) {
+        int e = errno;
+        login_again(AT_FDCWD, redirect(p, b), "lstat", r == 0, e);
+    }
+    return r;
+}
+
+// fstatat and faccessat pass through unredirected except for login.txt (when $SP_LOGIN_FILE is active) and
+// login_again after the delete: initializes redirection only once the launcher has set the flavor/root.
 #define AT_CALL(name, ARGS, CALL) \
     int sp_##name(int fd, const char *p ARGS, int flag) __asm__("_" #name); \
     int sp_##name(int fd, const char *p ARGS, int flag) { \
         REAL(int (*)(int, const char *p ARGS, int), #name); \
-        int r = fn(fd, p CALL, flag); \
+        int use_fd = fd; \
+        const char *actual = p; \
+        char b[PATH_MAX]; \
+        int ready = atomic_load_explicit(&redirect_ready, memory_order_acquire); \
+        if (!ready && (getenv("SP_SYSTEM_FLAVOR") || getenv("SP_SYSTEM_ROOT"))) { \
+            ensure_redirect(); \
+            ready = 1; \
+        } \
+        if (ready && !client_name) ensure_login_atexit(); \
+        if (ready && login_real[0] && p && login_names(fd, redirect(p, b))) { \
+            use_fd = AT_FDCWD; \
+            actual = login_real; \
+        } \
+        int r = fn(use_fd, actual CALL, flag); \
         if (login_deleted_at && p) { \
             int e = errno; \
-            char b[PATH_MAX]; \
             login_again(fd, redirect(p, b), #name, r == 0, e); \
         } \
         return r; \
@@ -605,7 +787,8 @@ char *sp_realpath(const char *path, char *out) {
     REAL(char *(*)(const char *, char *), "realpath$DARWIN_EXTSN");
     char b[PATH_MAX];
     path = redirect(path, b);
-    char *r = fn(path, out);
+    const char *actual = (login_real[0] && login_names(AT_FDCWD, path)) ? login_real : path;
+    char *r = fn(actual, out);
     TRACE("realpath(\"%s\") = \"%s\" %s", path, r ? r : "(null)", ERR(!r));
     return r;
 }
@@ -1200,12 +1383,12 @@ static void crash_stack(thread_act_t t) {
 }
 
 static void *crash_end(void *arg) {
-    sleep(10);
-    // A crash before the client read login.txt would leave it: no exit, so no atexit. Errno as a number,
-    // since strerror isn't safe here.
-    int e = login_scrub();
+    // Scrub login.txt immediately rather than waiting for the crash reporting delay: a crash before the
+    // client read login.txt has no atexit. Errno as a number, since strerror isn't safe here.
+    int e = login_scrub(1);
     if (e == 0) crash_say("[sp:System] crash: login.txt was still there; deleted\n");
     else if (e > 0 && e != ENOENT) crash_say("[sp:System] crash: login.txt was still there; couldn't delete it: errno %d\n", e);
+    sleep(10);
     crash_say("[sp:System] crash: ending the process\n");
     REAL(void (*)(int), "_exit");
     fn(1);

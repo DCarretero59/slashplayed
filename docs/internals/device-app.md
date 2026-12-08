@@ -103,8 +103,9 @@ Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one 
 `LSSupportsOpeningDocumentsInPlace`, so all of `Documents/` shows in the Files app too. Open in Files
 opens the game's folder, `Documents/_<flavor>_/`, with its `shareddocuments://` URL (the folder's path),
 or `Documents/` before the game's first start makes the folder. That exposes `Data/` (a deleted archive
-or index leaves the store unreadable: "installation is damaged") and, for the moments it exists, the
-game's `login.txt`; both were weighed and accepted: the files are the person's own, on their own device.
+or index leaves the store unreadable: "installation is damaged"), which was weighed and accepted since the
+files are the person's own, on their own device; `login.txt` is kept outside `Documents/` in a private,
+backup-excluded folder under `Library/splogin/` and redirected for the client by `libspSystem`.
 
 The forget and the reset act at the tap, after a confirmation whose default is Cancel.
 
@@ -328,6 +329,7 @@ unpacked under `Library/spaddons-staging/` and swapped into `AddOns/` in one `re
 `Library/spaddons-<flavor>.json` records what Slashplayed installed (id, version, source, file, SHA-256,
 folders, requirements); only those folders are ever updated or removed, never SPMovie, SPHover, or
 SPKeyboard, and a folder added by hand only when the person taps Update on a catalog addon that has it.
-Every operation runs on one serial queue. The start screen starts a check in the background (at most every
-3 hours: the catalog, GitHub links' latest releases, and with Update Automatically on, the updates),
-and once a game is picked `sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on.
+Every operation runs on one serial queue. Update Automatically is off by default; when it's on and at least
+one game has addons Slashplayed installed, the start screen runs a check in the background (at most every
+3 hours: the catalog, GitHub links' latest releases, and the updates). Once a game is picked,
+`sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on.

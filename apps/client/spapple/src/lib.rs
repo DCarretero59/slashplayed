@@ -187,11 +187,45 @@ fn error_reply(e: &Report) -> Value {
     v
 }
 
+/// Validates and canonicalizes a device-side anisette server URL with `reqwest::Url::parse` (the same
+/// parser the HTTP and WebSocket transports use): `https://` only, no userinfo, query, fragment, or IPv6
+/// zone ID, and never localhost, loopback (`127.0.0.0/8`, `::1`), or `0.0.0.0/8` / `::` (including
+/// shorthand, integer, hex, octal, and IPv4-mapped IPv6 spellings that WHATWG canonicalizes).
+fn canonical_device_anisette_url(raw: &str) -> Result<String, Report> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| report!("invalid anisette server URL"))?;
+    if url.scheme() != "https"
+        || url.cannot_be_a_base()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("the anisette server URL must be a plain https:// address");
+    }
+    let Some(raw_host) = url.host_str() else {
+        bail!("the anisette server URL has no host");
+    };
+    let host_lower = raw_host.to_ascii_lowercase();
+    let host = host_lower.trim_end_matches('.');
+    if host.is_empty() || host.contains('%') || host == "localhost" || host.ends_with(".localhost") {
+        bail!("a local or loopback anisette server cannot be reached from the device");
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let canonical = ip.to_canonical();
+        let is_zero_net = matches!(canonical, std::net::IpAddr::V4(v4) if v4.octets()[0] == 0);
+        if canonical.is_loopback() || canonical.is_unspecified() || is_zero_net {
+            bail!("a local or loopback anisette server cannot be reached from the device");
+        }
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
 async fn session(token: &Token, storage: &MemoryStorage) -> Result<DeveloperSession, Report> {
+    let anisette_url = canonical_device_anisette_url(&token.anisette_url)?;
     if !token.anisette_state.is_empty() {
         storage.store(ANISETTE_STATE_KEY, &token.anisette_state)?;
     }
-    let provider = RemoteV3AnisetteProvider::new(&token.anisette_url, Box::new(storage.clone()), "0".into())?
+    let provider = RemoteV3AnisetteProvider::new(&anisette_url, Box::new(storage.clone()), "0".into())?
         .set_client_info_override(Some(token.client_identity.clone().unwrap_or_else(legacy_client_info)));
     // No email: the account is only the GrandSlam client and anisette for the session, never logged in here.
     let account = AppleAccount::builder("").anisette_provider(provider).build().await?;
@@ -339,9 +373,10 @@ async fn login<C>(mut req: LoginRequest, two_factor: C) -> Result<Value, Report>
 where
     C: isideload::util::callbacks::TwoFactorCallback,
 {
+    let anisette_url = canonical_device_anisette_url(&req.anisette_url)?;
     let storage = MemoryStorage::default();
     let identity = client_info_override();
-    let provider = RemoteV3AnisetteProvider::new(&req.anisette_url, Box::new(storage.clone()), "0".into())?
+    let provider = RemoteV3AnisetteProvider::new(&anisette_url, Box::new(storage.clone()), "0".into())?
         .set_client_info_override(Some(identity.clone()));
     let mut account = AppleAccount::builder(&req.email).anisette_provider(provider).build().await?;
     let password = Zeroizing::new(std::mem::take(&mut req.password));
@@ -379,7 +414,7 @@ where
                 "ok": true, "step": "done",
                 "token": {
                     "token": token.token, "expiry": token.expiry, "duration": token.duration, "adsid": *adsid,
-                    "anisette_url": req.anisette_url, "anisette_state": *state,
+                    "anisette_url": anisette_url, "anisette_state": *state,
                     "client_identity": { "client_info": identity.client_info, "user_agent": identity.user_agent },
                 },
             })
@@ -554,4 +589,43 @@ pub extern "C" fn spapple_free(reply: *mut c_char) {
     let s = unsafe { CString::from_raw(reply) };
     let mut bytes = s.into_bytes();
     bytes.zeroize();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_device_anisette_url_normalizes_and_rejects_local() {
+        assert_eq!(
+            canonical_device_anisette_url("  HTTPS://Mac-Ani.Example.org:8443/v3/  ").unwrap(),
+            "https://mac-ani.example.org:8443/v3"
+        );
+        assert_eq!(
+            canonical_device_anisette_url("https://mac-ani.jkcoxson.com/").unwrap(),
+            "https://mac-ani.jkcoxson.com"
+        );
+        for bad in [
+            "http://mac-ani.jkcoxson.com",
+            "https://127.0.0.1:6969",
+            "https://127.1:6969",
+            "https://2130706433:6969",
+            "https://0x7f000001:6969",
+            "https://0177.0.0.1:6969",
+            "https://0:6969",
+            "https://0.1.2.3:6969",
+            "https://localhost:6969",
+            "https://localhost.:6969",
+            "https://foo.localhost.:6969",
+            "https://[::1]:6969",
+            "https://[::]:6969",
+            "https://[::ffff:127.0.0.1]:6969",
+            "https://[::ffff:0.1.2.3]:6969",
+            "https://user:pass@mac-ani.jkcoxson.com",
+            "https://mac-ani.jkcoxson.com/?q=1",
+            "https://mac-ani.jkcoxson.com/#frag",
+        ] {
+            assert!(canonical_device_anisette_url(bad).is_err(), "{bad} should be rejected");
+        }
+    }
 }

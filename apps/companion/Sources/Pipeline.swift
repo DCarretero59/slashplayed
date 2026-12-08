@@ -629,12 +629,13 @@ final class Pipeline {
     // MARK: Steps
 
     private func playSteps(viaBattleNet: Bool) async throws {
-        let launch: TokenRelay.Launch, tokenFile: URL?
+        let launch: TokenRelay.Launch
+        var pendingTokenFile: URL?
         if viaBattleNet {
             // Battle.net launches the client from the install, so a drive that doesn't answer is said first.
             _ = try await readInstall(for: .battleNet,
                 fix: "Play with My Mac's Battle.net starts the game from it. Try again once the drive answers, or press Play to sign in on the \(device.noun) instead.")
-            (launch, tokenFile) = try await battleNetSteps()
+            (launch, pendingTokenFile) = try await battleNetSteps()
             device.setPlayGame(launch.flavor)
             playGame = device.playGame
         } else {
@@ -643,9 +644,9 @@ final class Pipeline {
                 throw StepFailure(.build, "Tick a game for the \(device.noun) in Settings > Games.")
             }
             launch = TokenRelay.Launch(flavor: game, arguments: game.launcherArguments)
-            tokenFile = nil
+            pendingTokenFile = nil
         }
-        defer { if let tokenFile { try? FileManager.default.removeItem(at: tokenFile) } }
+        defer { if let pendingTokenFile { TokenRelay.scrub(pendingTokenFile) } }
         flavor = launch.flavor
 
         // The Mac-side work first, so the device only has to be awake for the copying.
@@ -660,7 +661,15 @@ final class Pipeline {
         if device.copiesGameFiles { copies = try await !readInstall(for: .files, fix: copyFix).flavors.isEmpty }
         try await syncGameFiles([launch.flavor], copy: copies)
 
-        try await sendLoginFiles(tokenFile)
+        try await sendLoginFiles(pendingTokenFile)
+        // Scrub the Mac staging file immediately once copied to the device rather than waiting for gameplay to end.
+        if let tokenFile = pendingTokenFile {
+            if TokenRelay.scrub(tokenFile) {
+                pendingTokenFile = nil
+            } else {
+                appendLog("[companion] couldn't finish scrubbing the staged token file; will retry on exit")
+            }
+        }
         self.launch = launch
 
         try await launchSteps(launch)

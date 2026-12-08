@@ -298,11 +298,15 @@ enum Diagnostics {
         }
     }
 
-    /// Under an excluded folder, or named like the token export (spnetbattle.plist, a net.battle export).
+    /// Under an excluded folder, or named like a credential file (the token export, RemotePairing record,
+    /// Apple token, login.txt, or a signing archive/password) as defense-in-depth.
     static func isExcluded(_ url: URL, _ excluded: [URL]) -> Bool {
         let path = url.resolvingSymlinksInPath().standardizedFileURL.path
         let name = url.lastPathComponent.lowercased()
-        return name.contains("netbattle") || name.contains("net.battle") || excluded.contains {
+        let sensitive = name.contains("netbattle") || name.contains("net.battle") || name.contains("sppairing") ||
+            name.contains("spappletoken") || name == "login.txt" || name.hasPrefix("splogin") ||
+            name == "spidentity.pass" || name.hasSuffix(".p12")
+        return sensitive || excluded.contains {
             let dir = $0.resolvingSymlinksInPath().standardizedFileURL.path
             return path == dir || path.hasPrefix(dir + "/")
         }

@@ -68,19 +68,70 @@ impl RemoteV3AnisetteProvider {
         Ok(self)
     }
 
+    #[cfg(not(feature = "wasm"))]
+    fn is_local_or_unspecified_host(url: &reqwest::Url) -> bool {
+        let Some(raw) = url.host_str() else {
+            return true;
+        };
+        let lower = raw.to_ascii_lowercase();
+        let host = lower.trim_end_matches('.');
+        if host.is_empty() || host.contains('%') || host == "localhost" || host.ends_with(".localhost") {
+            return true;
+        }
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            let canonical = ip.to_canonical();
+            let is_zero_net = matches!(canonical, std::net::IpAddr::V4(v4) if v4.octets()[0] == 0);
+            if canonical.is_loopback() || canonical.is_unspecified() || is_zero_net {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    fn is_disallowed_redirect(next: &reqwest::Url, previous: &[reqwest::Url]) -> Option<&'static str> {
+        let was_https = previous.iter().any(|u| u.scheme() == "https");
+        if was_https && next.scheme() != "https" {
+            return Some("refusing HTTPS-to-HTTP redirect for anisette server");
+        }
+        if was_https
+            && previous.iter().any(|u| !Self::is_local_or_unspecified_host(u))
+            && Self::is_local_or_unspecified_host(next)
+        {
+            return Some("refusing redirect to a local or loopback anisette server");
+        }
+        None
+    }
+
     fn build_reqwest_client(
         websocket_proxy: Option<String>,
     ) -> Result<reqwest_middleware::ClientWithMiddleware, Report> {
+        #[cfg(not(feature = "wasm"))]
+        let builder = ClientBuilder::new()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if let Some(reason) = Self::is_disallowed_redirect(attempt.url(), attempt.previous()) {
+                    attempt.error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason))
+                } else if attempt.previous().len() >= 5 {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }));
+        #[cfg(feature = "wasm")]
+        let builder = ClientBuilder::new();
+
         if let Some(websocket_proxy) = websocket_proxy {
             use crate::auth::middleware::WasmProxyMiddleware;
 
-            let client = ClientBuilder::new().build()?;
+            let client = builder.build()?;
 
             Ok(MwClientBuilder::new(client)
                 .with(WasmProxyMiddleware::new(websocket_proxy))
                 .build())
         } else {
-            let client = ClientBuilder::new().build()?;
+            let client = builder.build()?;
 
             Ok(MwClientBuilder::new(client).build())
         }
@@ -284,9 +335,14 @@ impl RemoteV3AnisetteProvider {
         let start_provisioning = gs.get_url("midStartProvisioning")?;
         let end_provisioning = gs.get_url("midFinishProvisioning")?;
 
-        let websocket_url = format!("{}/v3/provisioning_session", url)
-            .replace("https://", "wss://")
-            .replace("http://", "ws://");
+        let base = url.trim_end_matches('/');
+        let websocket_url = if base.len() >= 8 && base[..8].eq_ignore_ascii_case("https://") {
+            format!("wss://{}/v3/provisioning_session", &base[8..])
+        } else if base.len() >= 7 && base[..7].eq_ignore_ascii_case("http://") {
+            format!("ws://{}/v3/provisioning_session", &base[7..])
+        } else {
+            format!("{}/v3/provisioning_session", base)
+        };
 
         debug!("Starting provisioning at {}", websocket_url);
         // let (mut ws_stream, _) = timeout(
@@ -300,123 +356,152 @@ impl RemoteV3AnisetteProvider {
         // .context("Failed to connect to provisioning socket")?
         // .context("Failed to connect to provisioning socket")?;
 
-        let mut ws = AppWebSocket::connect(&websocket_url, proxy_url.as_deref())
-            .await
-            .context("Failed to connect to provisioning socket")?;
+        let exchange = async {
+            let mut ws = AppWebSocket::connect(&websocket_url, proxy_url.as_deref())
+                .await
+                .context("Failed to connect to provisioning socket")?;
 
-        debug!("Connected to provisioning socket");
+            debug!("Connected to provisioning socket");
 
-        loop {
-            let Some(msg) = ws.next().await else { continue };
-            let msg = msg?;
-
-            let text = match msg {
-                WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
-                WsMessage::Text(t) => t,
-            };
-
-            debug!("Received provisioning message: {}", text);
-            let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
-
-            match provision_msg {
-                ProvisioningMessage::GiveIdentifier => {
-                    ws.send_text(
-                        serde_json::json!({
-                            "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
-                        })
-                        .to_string()
-                        .into(),
-                    )
-                    .await
-                    .context("Failed to send identifier")?;
+            const MAX_PROVISIONING_STEPS: usize = 16;
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                if steps > MAX_PROVISIONING_STEPS {
+                    bail!("Anisette provisioning exceeded step limit");
                 }
-                ProvisioningMessage::GiveStartProvisioningData => {
-                    let body = plist!(dict {
-                        "Header": {},
-                        "Request": {}
-                    });
+                let Some(msg) = ws.next().await else {
+                    bail!("Provisioning socket closed unexpectedly");
+                };
+                let msg = msg?;
 
-                    let response = gs
-                        .plist_request(
-                            &start_provisioning,
-                            &body,
-                            Some(Self::provisioning_headers(state).await?),
-                            None,
+                let text = match msg {
+                    WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
+                    WsMessage::Text(t) => t,
+                };
+
+                debug!("Received provisioning message: {}", text);
+                let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
+
+                match provision_msg {
+                    ProvisioningMessage::GiveIdentifier => {
+                        ws.send_text(
+                            serde_json::json!({
+                                "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
+                            })
+                            .to_string()
+                            .into(),
                         )
                         .await
-                        .context("Failed to send start provisioning request")?;
+                        .context("Failed to send identifier")?;
+                    }
+                    ProvisioningMessage::GiveStartProvisioningData => {
+                        let body = plist!(dict {
+                            "Header": {},
+                            "Request": {}
+                        });
 
-                    let spim = response
-                        .get_str("spim")
-                        .context("Start provisioning response missing spim")?;
+                        let response = gs
+                            .plist_request(
+                                &start_provisioning,
+                                &body,
+                                Some(Self::provisioning_headers(state).await?),
+                                None,
+                            )
+                            .await
+                            .context("Failed to send start provisioning request")?;
 
-                    ws.send_text(
-                        serde_json::json!({
-                            "spim": spim,
-                        })
-                        .to_string()
-                        .into(),
-                    )
-                    .await
-                    .context("Failed to send start provisioning data")?;
-                }
-                ProvisioningMessage::GiveEndProvisioningData { cpim } => {
-                    let body = plist!(dict {
-                        "Header": {},
-                        "Request": {
-                            "cpim": cpim,
-                        }
-                    });
+                        let spim = response
+                            .get_str("spim")
+                            .context("Start provisioning response missing spim")?;
 
-                    let response = gs
-                        .plist_request(
-                            &end_provisioning,
-                            &body,
-                            Some(Self::provisioning_headers(state).await?),
-                            None,
+                        ws.send_text(
+                            serde_json::json!({
+                                "spim": spim,
+                            })
+                            .to_string()
+                            .into(),
                         )
                         .await
-                        .context("Failed to send end provisioning request")?;
+                        .context("Failed to send start provisioning data")?;
+                    }
+                    ProvisioningMessage::GiveEndProvisioningData { cpim } => {
+                        let body = plist!(dict {
+                            "Header": {},
+                            "Request": {
+                                "cpim": cpim,
+                            }
+                        });
 
-                    ws.send_text(
-                        serde_json::json!({
-                            "ptm": response
-                                .get_str("ptm")
-                                .context("End provisioning response missing ptm")?,
-                            "tk": response
-                                .get_str("tk")
-                                .context("End provisioning response missing tk")?,
-                        })
-                        .to_string()
-                        .into(),
-                    )
-                    .await
-                    .context("Failed to send start provisioning data")?;
-                }
-                ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
-                    state.adi_pb = Some(BASE64_STANDARD.decode(adi_pb)?);
-                    ws.close().await?;
-                    info!("Provisioning successful");
-                    break;
-                }
-                ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
-                ProvisioningMessage::InvalidIdentifier => {
-                    bail!("Anisette provisioning failed: invalid identifier")
-                }
-                ProvisioningMessage::StartProvisioningError { message } => {
-                    return Err(
-                        report!("Anisette provisioning failed: start provisioning error")
-                            .attach(message),
-                    );
-                }
-                ProvisioningMessage::EndProvisioningError { message } => {
-                    return Err(
-                        report!("Anisette provisioning failed: end provisioning error")
-                            .attach(message),
-                    );
+                        let response = gs
+                            .plist_request(
+                                &end_provisioning,
+                                &body,
+                                Some(Self::provisioning_headers(state).await?),
+                                None,
+                            )
+                            .await
+                            .context("Failed to send end provisioning request")?;
+
+                        ws.send_text(
+                            serde_json::json!({
+                                "ptm": response
+                                    .get_str("ptm")
+                                    .context("End provisioning response missing ptm")?,
+                                "tk": response
+                                    .get_str("tk")
+                                    .context("End provisioning response missing tk")?,
+                            })
+                            .to_string()
+                            .into(),
+                        )
+                        .await
+                        .context("Failed to send start provisioning data")?;
+                    }
+                    ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
+                        let decoded = BASE64_STANDARD.decode(adi_pb)?;
+                        break Ok::<(Vec<u8>, AppWebSocket), Report>((decoded, ws));
+                    }
+                    ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
+                    ProvisioningMessage::InvalidIdentifier => {
+                        bail!("Anisette provisioning failed: invalid identifier")
+                    }
+                    ProvisioningMessage::StartProvisioningError { message } => {
+                        return Err(
+                            report!("Anisette provisioning failed: start provisioning error")
+                                .attach(message),
+                        );
+                    }
+                    ProvisioningMessage::EndProvisioningError { message } => {
+                        return Err(
+                            report!("Anisette provisioning failed: end provisioning error")
+                                .attach(message),
+                        );
+                    }
                 }
             }
+        };
+
+        #[cfg(not(feature = "wasm"))]
+        let (decoded, mut ws) =
+            tokio::time::timeout(std::time::Duration::from_secs(90), exchange)
+                .await
+                .map_err(|_| {
+                    report!("Anisette provisioning timed out. Try a different anisette server.")
+                })??;
+        #[cfg(feature = "wasm")]
+        let (decoded, mut ws) = exchange.await?;
+
+        state.adi_pb = Some(decoded);
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws.close()).await;
         }
+        #[cfg(feature = "wasm")]
+        {
+            let _ = ws.close().await;
+        }
+        info!("Provisioning successful");
 
         Ok(())
     }
@@ -449,4 +534,23 @@ enum AnisetteHeaders {
         #[serde(rename = "X-Apple-I-MD-RINFO")]
         routing_info: String,
     },
+}
+
+#[cfg(all(test, not(feature = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_policy_blocks_https_downgrade_and_remote_to_loopback() {
+        let https_remote = reqwest::Url::parse("https://mac-ani.jkcoxson.com/v3/get_headers").unwrap();
+        let https_other = reqwest::Url::parse("https://ani2.example.org/v3/get_headers").unwrap();
+        let http_remote = reqwest::Url::parse("http://mac-ani.jkcoxson.com/v3/get_headers").unwrap();
+        let https_loopback = reqwest::Url::parse("https://127.0.0.1:6969/v3/get_headers").unwrap();
+        let http_local = reqwest::Url::parse("http://127.0.0.1:6969/v3/get_headers").unwrap();
+
+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&http_remote, &[https_remote.clone()]).is_some());
+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&https_loopback, &[https_remote.clone()]).is_some());
+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&https_other, &[https_remote]).is_none());
+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&http_local, &[http_local.clone()]).is_none());
+    }
 }

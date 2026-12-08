@@ -75,10 +75,46 @@ pub fn device_token(token: &AppToken, adsid: &str, anisette_url: &str, anisette_
     }))?))
 }
 
+/// Validates and canonicalizes `anisette_url` for on-device profile renewals using `reqwest::Url::parse`:
+/// `https://` only, no userinfo, query, fragment, or IPv6 zone ID, and never localhost, loopback, or
+/// `0.0.0.0/8` / `::`. Returns the normalized lowercase URL (without trailing slash) for storage.
+pub fn canonical_device_anisette_url(anisette_url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(anisette_url.trim()).ok()?;
+    if url.scheme() != "https"
+        || url.cannot_be_a_base()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let raw_host = url.host_str()?;
+    let host_lower = raw_host.to_ascii_lowercase();
+    let host = host_lower.trim_end_matches('.');
+    if host.is_empty() || host.contains('%') || host == "localhost" || host.ends_with(".localhost") {
+        return None;
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let canonical = ip.to_canonical();
+        let is_zero_net = matches!(canonical, std::net::IpAddr::V4(v4) if v4.octets()[0] == 0);
+        if canonical.is_loopback() || canonical.is_unspecified() || is_zero_net {
+            return None;
+        }
+    }
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Whether `anisette_url` can be pushed to the device for on-device profile renewals.
+pub fn is_device_reachable_anisette(anisette_url: &str) -> bool {
+    canonical_device_anisette_url(anisette_url).is_some()
+}
+
 /// Signs in and returns a developer session, and the device's token (device_token). The password comes from
 /// the Frontend here, once the anisette server has provisioned, and is dropped (zeroed) as soon as the login
 /// call returns; the Frontend answers the 2FA step. With the server's client
-/// identity (--server-client-info) there's no device token: the device always claims the override's.
+/// identity (--server-client-info) or a host-local/non-HTTPS anisette server there's no device token: the
+/// device always claims the override's identity and cannot reach this computer's loopback address.
 pub async fn sign_in(
     apple_id: &str,
     anisette_url: &str,
@@ -106,9 +142,11 @@ pub async fn sign_in(
         .to_string();
     let device = if server_client_info {
         None
-    } else {
+    } else if let Some(canonical_url) = canonical_device_anisette_url(anisette_url) {
         let state = Zeroizing::new(storage.retrieve(ANISETTE_STATE_KEY)?.unwrap_or_default());
-        Some(device_token(&token, &adsid, anisette_url, &state)?)
+        Some(device_token(&token, &adsid, &canonical_url, &state)?)
+    } else {
+        None
     };
     Ok((DeveloperSession::new(token, adsid, account.grandslam_client.clone(), account.anisette_generator.clone()), device))
 }
@@ -130,5 +168,42 @@ mod tests {
         assert_eq!(v["client_identity"]["client_info"], client_info_override().client_info);
         assert_eq!(v["client_identity"]["user_agent"], client_info_override().user_agent);
         assert!(v["expiry"].is_u64() && v["duration"].is_u64());
+    }
+
+    #[test]
+    fn device_reachable_anisette_rejects_loopback_and_http() {
+        assert_eq!(
+            canonical_device_anisette_url("https://mac-ani.jkcoxson.com/").as_deref(),
+            Some("https://mac-ani.jkcoxson.com")
+        );
+        assert_eq!(
+            canonical_device_anisette_url("HTTPS://Ani.Example.org:8443/v3/").as_deref(),
+            Some("https://ani.example.org:8443/v3")
+        );
+        for bad in [
+            "http://127.0.0.1:6969",
+            "https://127.0.0.1:6969",
+            "https://127.0.1.1:6969",
+            "https://127.1:6969",
+            "https://2130706433:6969",
+            "https://0x7f000001:6969",
+            "https://0177.0.0.1:6969",
+            "https://0.1.2.3:6969",
+            "http://localhost:6969",
+            "https://localhost:6969",
+            "https://localhost.:6969",
+            "https://foo.localhost",
+            "https://foo.localhost.:6969",
+            "https://[::1]:6969",
+            "https://[::ffff:127.0.0.1]:6969",
+            "https://[::ffff:0.1.2.3]:6969",
+            "https://0.0.0.0:6969",
+            "https://[::]:6969",
+            "http://mac-ani.jkcoxson.com",
+            "https://user:pass@mac-ani.jkcoxson.com",
+            "https://mac-ani.jkcoxson.com/?q=1",
+        ] {
+            assert!(!is_device_reachable_anisette(bad), "{bad} must not be pushed to device");
+        }
     }
 }
