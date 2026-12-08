@@ -96,14 +96,16 @@ static const char *sp_stats_thermal(void) {
     return "?";
 }
 
-// Footprint (and its peak), what's left before the limit, thermal state.
+// Footprint (and its peak), what's left before the limit, thermal state, and active frame-rate cap.
 static NSString *sp_stats_state(void) {
     task_vm_info_data_t vm;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) != KERN_SUCCESS) memset(&vm, 0, sizeof vm);
-    return [NSString stringWithFormat:@"footprint %llu MB (peak %llu), %zu MB left | thermal %s%s",
+    int cap = sp_thermal_current_effective_fps();
+    NSString *cap_str = cap > 0 ? [NSString stringWithFormat:@", cap %d fps", cap] : @"";
+    return [NSString stringWithFormat:@"footprint %llu MB (peak %llu), %zu MB left | thermal %s%s%@",
         vm.phys_footprint >> 20, vm.ledger_phys_footprint_peak >> 20, os_proc_available_memory() >> 20,
-        sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : ""];
+        sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "", cap_str];
 }
 
 static void sp_stats_line(double secs) {
@@ -139,7 +141,10 @@ static void *sp_stats_watch(void *unused) {
     for (;;) {
         sleep(30);
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        @autoreleasepool { sp_stats_line((now - last) / 1e9); }
+        @autoreleasepool {
+            sp_thermal_poll();
+            sp_stats_line((now - last) / 1e9);
+        }
         last = now;
     }
     return NULL;
@@ -149,6 +154,8 @@ static void sp_stats_start(void) {
     static BOOL started;
     if (started) return;
     started = YES;
+    // Apple requires reading thermalState before registering for NSProcessInfoThermalStateDidChangeNotification.
+    (void)NSProcessInfo.processInfo.thermalState;
     pthread_t t;
     pthread_create(&t, NULL, sp_stats_watch, NULL);
     pthread_detach(t);
@@ -174,6 +181,7 @@ static void sp_stats_start(void) {
         NSString *what = events[name];
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
+            if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
             sp_stats_say([NSString stringWithFormat:@"lifecycle: %@ | %@%@", what, sp_stats_state(),
                          [thermal containsObject:name] ? @"" : sp_stats_scenes()].UTF8String);
         }];

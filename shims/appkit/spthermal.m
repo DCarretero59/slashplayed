@@ -1,0 +1,525 @@
+// Frame-rate cap and Thermal Saver runtime integration in the AppKit shim. #included in the
+// generated libspAppKit.m (gen_stubs.py EXTRA_INCLUDES) before spstats.m and sphover.m.
+//
+// Reads Settings > Display (NSUserDefaults "sp_fps_cap" and "sp_thermal_saver", iOS/iPadOS only) and
+// dev overrides ($SP_FPS_CAP, $SP_THERMAL_SAVER) lazily when the client attaches its CAMetalLayer
+// (after the start screen and Settings sheet close, so changes take effect on the game started right
+// away). With both settings at their defaults, hot paths perform only relaxed atomic loads with zero
+// locks, ObjC dispatch, or syscalls. When a cap is active on the client's layer, sphover.m intercepts
+// all three presentDrawable* selectors and paces each committed command buffer when Metal schedules it
+// (via addScheduledHandler:, serialized on a dedicated present queue with individual in-flight drawable
+// tracking via addPresentedHandler: and a FIFO deferred queue for future atTime: deadlines), leaving
+// backing scale, coordinates, cursor alignment, and Metal drawable dimensions untouched.
+#import <Metal/Metal.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <time.h>
+
+#define SP_THERMAL_API static
+#include "spthermal_policy.c"
+
+static os_unfair_lock sp_thermal_lock = OS_UNFAIR_LOCK_INIT;
+static sp_thermal_state sp_thermal_st;
+static BOOL sp_thermal_started;
+static uint64_t sp_thermal_timing_gen;    // bumped under sp_thermal_lock on layer attach/detach and uncap
+static uint64_t sp_thermal_last_poll_ns;  // monotonic floor preventing stale concurrent poll overwrites
+static int sp_thermal_deferred_count;     // mirrors sp_thermal_deferred_queue.count under sp_thermal_lock
+
+// Lock-free cache read on hot paths (Metal present thread and main-thread event pump).
+static _Atomic uint64_t sp_thermal_cached_dur_bits;      // double bit-pattern; 0 when uncapped
+static _Atomic uint64_t sp_thermal_cooldown_deadline_ns; // 0 unless a step-up cooldown is pending
+static _Atomic int sp_thermal_cached_fps;                // effective fps for fast path and spstats.m
+static _Atomic int sp_thermal_cached_hz;                 // effective display Hz for zero-lock screen checks
+static _Atomic int sp_thermal_feature_active;            // 1 when user cap > 0 or Thermal Saver enabled
+static _Atomic(void *) sp_thermal_client_layer;          // pointer-equality filter only; retained by sphover.m
+
+static void sp_thermal_drain_deferred_async(void);
+
+static void sp_thermal_say(NSString *s) {
+    os_log(OS_LOG_DEFAULT, "[sp:AppKit] thermal: %{public}s", s.UTF8String);
+    fprintf(stderr, "[sp:AppKit] thermal: %s\n", s.UTF8String);
+}
+
+static uint64_t sp_thermal_now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static sp_thermal_level sp_thermal_current_level(void) {
+    switch (NSProcessInfo.processInfo.thermalState) {
+    case NSProcessInfoThermalStateNominal: return SP_THERMAL_NOMINAL;
+    case NSProcessInfoThermalStateFair: return SP_THERMAL_FAIR;
+    case NSProcessInfoThermalStateSerious: return SP_THERMAL_SERIOUS;
+    case NSProcessInfoThermalStateCritical: return SP_THERMAL_CRITICAL;
+    }
+    return SP_THERMAL_NOMINAL;
+}
+
+static int sp_thermal_read_display_hz(void) {
+#if TARGET_OS_VISION
+    // visionOS has no UIScreen refresh query; 90 Hz is the nominal rate for dev SP_FPS_CAP overrides.
+    return sp_thermal_effective_display_hz(90, 0, 0);
+#else
+    static int is_phone, high_refresh;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        is_phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 1 : 0;
+        high_refresh = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CADisableMinimumFrameDurationOnPhone"] boolValue] ? 1 : 0;
+    });
+    NSInteger raw = sp_window.windowScene ? sp_window.windowScene.screen.maximumFramesPerSecond : 0;
+    return sp_thermal_effective_display_hz((int)raw, is_phone, high_refresh);
+#endif
+}
+
+// Resolves a CAMetalDrawable's owning layer outside sp_thermal_lock (avoids ObjC dispatch under the
+// unfair lock) and fails closed (NULL) for any drawable without a layer.
+static void *sp_thermal_drawable_layer(id drawable) {
+    if (!drawable || ![drawable respondsToSelector:@selector(layer)]) return NULL;
+    return (__bridge void *)[(id)drawable layer];
+}
+
+static dispatch_queue_t sp_thermal_present_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        q = dispatch_queue_create("com.strawdynamics.slashplayed.thermal.present", attr);
+    });
+    return q;
+}
+
+static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double pt) {
+    BOOL should_drain = NO;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (sp_thermal_timing_gen == gen)
+        sp_thermal_on_presented(&sp_thermal_st, present_id, pt);
+    should_drain = sp_thermal_deferred_count > 0;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    if (should_drain) sp_thermal_drain_deferred_async();
+}
+
+// Single-shot completion guard captured by addPresentedHandler:. Reports hardware presentedTime on
+// normal presentation, or clears the drawable's pending slot on dealloc if skipped without firing.
+__attribute__((visibility("hidden")))
+@interface SPThermalPresentGuard : NSObject {
+    uint64_t _gen;
+    uint64_t _presentId;
+    _Atomic int _completed;
+}
+- (instancetype)initWithGen:(uint64_t)gen presentId:(uint64_t)presentId;
+- (void)completeWithPresentedTime:(double)pt;
+@end
+
+@implementation SPThermalPresentGuard
+- (instancetype)initWithGen:(uint64_t)gen presentId:(uint64_t)presentId {
+    if ((self = [super init])) {
+        _gen = gen;
+        _presentId = presentId;
+        atomic_init(&_completed, 0);
+    }
+    return self;
+}
+- (void)completeWithPresentedTime:(double)pt {
+    if (atomic_exchange_explicit(&_completed, 1, memory_order_acq_rel) != 0) return;
+    sp_thermal_finish_present(_gen, _presentId, pt);
+}
+- (void)dealloc {
+    if (atomic_exchange_explicit(&_completed, 1, memory_order_acq_rel) == 0)
+        sp_thermal_finish_present(_gen, _presentId, 0.0);
+}
+@end
+
+// FIFO entry owned exclusively by sp_thermal_present_queue() for future atTime: requests (and any
+// subsequent drawables behind them) waiting for earlier in-flight drawables to finish presenting.
+__attribute__((visibility("hidden")))
+@interface SPThermalDeferredPresent : NSObject {
+@public
+    id<MTLDrawable> _drawable;
+    sp_thermal_present_mode _mode;
+    BOOL _explicitDur;
+    double _value;
+    uint64_t _gen;
+}
+- (instancetype)initWithDrawable:(id<MTLDrawable>)drawable mode:(sp_thermal_present_mode)mode
+                     explicitDur:(BOOL)explicitDur value:(double)value gen:(uint64_t)gen;
+@end
+
+@implementation SPThermalDeferredPresent
+- (instancetype)initWithDrawable:(id<MTLDrawable>)drawable mode:(sp_thermal_present_mode)mode
+                     explicitDur:(BOOL)explicitDur value:(double)value gen:(uint64_t)gen {
+    if ((self = [super init])) {
+        _drawable = drawable;
+        _mode = mode;
+        _explicitDur = explicitDur;
+        _value = value;
+        _gen = gen;
+    }
+    return self;
+}
+@end
+
+// Owned exclusively by sp_thermal_present_queue(); sp_thermal_deferred_count mirrors its count under
+// sp_thermal_lock so completion callbacks never miss a newly appended item.
+static NSMutableArray<SPThermalDeferredPresent *> *sp_thermal_deferred_queue;
+
+static void sp_thermal_track_presented(id drawable, uint64_t gen, uint64_t present_id) {
+    SPThermalPresentGuard *guard = [[SPThermalPresentGuard alloc] initWithGen:gen presentId:present_id];
+    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+        [guard completeWithPresentedTime:presented.presentedTime];
+    }];
+}
+
+static void sp_thermal_present_original(id<MTLDrawable> drawable, sp_thermal_present_mode mode,
+                                        BOOL explicit_dur, double value) {
+    if (mode == SP_THERMAL_PRESENT_AT_TIME)
+        [drawable presentAtTime:value];
+    else if (explicit_dur)
+        [drawable presentAfterMinimumDuration:value];
+    else
+        [drawable present];
+}
+
+static void sp_thermal_present_paced(id<MTLDrawable> drawable, sp_thermal_pace_action action, double arg) {
+    if (action == SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+        [drawable presentAtTime:arg];
+    else
+        [drawable presentAfterMinimumDuration:arg];
+}
+
+// Runs exclusively on sp_thermal_present_queue(). Drains any deferred FIFO entries that are now ready
+// (or orphaned by a layer swap / uncap) in strict FIFO order.
+static void sp_thermal_drain_deferred_on_q(void) {
+    if (!sp_thermal_deferred_queue) return;
+    while (sp_thermal_deferred_queue.count > 0) {
+        SPThermalDeferredPresent *item = sp_thermal_deferred_queue[0];
+        BOOL can_track = [item->_drawable respondsToSelector:@selector(addPresentedHandler:)];
+        BOOL orphaned = NO;
+        sp_thermal_pace_action action = SP_THERMAL_PACE_DEFER;
+        double arg = 0.0;
+        uint64_t track_gen = 0;
+        uint64_t track_id = 0;
+
+        os_unfair_lock_lock(&sp_thermal_lock);
+        if (!sp_thermal_started ||
+            sp_thermal_timing_gen != item->_gen ||
+            sp_thermal_effective_fps(&sp_thermal_st) <= 0) {
+            orphaned = YES;
+            if (sp_thermal_deferred_count > 0) sp_thermal_deferred_count--;
+        } else {
+            double now_s = (double)sp_thermal_now_ns() / 1e9;
+            action = sp_thermal_schedule_present(&sp_thermal_st, item->_mode, item->_value, now_s,
+                                                 0, can_track ? 1 : 0, &arg);
+            if (action != SP_THERMAL_PACE_DEFER) {
+                if (sp_thermal_deferred_count > 0) sp_thermal_deferred_count--;
+                if (can_track) {
+                    track_id = sp_thermal_begin_present(&sp_thermal_st);
+                    track_gen = sp_thermal_timing_gen;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&sp_thermal_lock);
+
+        if (!orphaned && action == SP_THERMAL_PACE_DEFER) break;
+        [sp_thermal_deferred_queue removeObjectAtIndex:0];
+        if (orphaned) {
+            sp_thermal_present_original(item->_drawable, item->_mode, item->_explicitDur, item->_value);
+        } else {
+            if (track_id) sp_thermal_track_presented(item->_drawable, track_gen, track_id);
+            sp_thermal_present_paced(item->_drawable, action, arg);
+        }
+    }
+}
+
+static void sp_thermal_drain_deferred_async(void) {
+    dispatch_async(sp_thermal_present_queue(), ^{
+        @autoreleasepool {
+            sp_thermal_drain_deferred_on_q();
+        }
+    });
+}
+
+// Runs exclusively on sp_thermal_present_queue() from a committed command buffer's addScheduledHandler:.
+static void sp_thermal_handle_scheduled_on_q(id<MTLDrawable> drawable, void *layer,
+                                             sp_thermal_present_mode mode, BOOL explicit_dur, double value) {
+    sp_thermal_drain_deferred_on_q();
+    BOOL has_deferred = sp_thermal_deferred_queue && sp_thermal_deferred_queue.count > 0;
+    BOOL can_track = [drawable respondsToSelector:@selector(addPresentedHandler:)];
+
+    BOOL use_original = NO;
+    sp_thermal_pace_action action = SP_THERMAL_PACE_AFTER_MIN_DURATION;
+    double arg = 0.0;
+    uint64_t track_gen = 0;
+    uint64_t track_id = 0;
+    uint64_t defer_gen = 0;
+
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (!sp_thermal_started ||
+        layer != atomic_load_explicit(&sp_thermal_client_layer, memory_order_relaxed) ||
+        sp_thermal_effective_fps(&sp_thermal_st) <= 0) {
+        use_original = YES;
+    } else {
+        double now_s = (double)sp_thermal_now_ns() / 1e9;
+        action = sp_thermal_schedule_present(&sp_thermal_st, mode, value, now_s,
+                                             has_deferred ? 1 : 0, can_track ? 1 : 0, &arg);
+        if (action == SP_THERMAL_PACE_DEFER) {
+            sp_thermal_deferred_count++;
+            defer_gen = sp_thermal_timing_gen;
+        } else if (can_track) {
+            track_id = sp_thermal_begin_present(&sp_thermal_st);
+            track_gen = sp_thermal_timing_gen;
+        }
+    }
+    os_unfair_lock_unlock(&sp_thermal_lock);
+
+    if (use_original) {
+        sp_thermal_present_original(drawable, mode, explicit_dur, value);
+    } else if (action == SP_THERMAL_PACE_DEFER) {
+        if (!sp_thermal_deferred_queue) sp_thermal_deferred_queue = [NSMutableArray new];
+        [sp_thermal_deferred_queue addObject:[[SPThermalDeferredPresent alloc] initWithDrawable:drawable
+                                                                                           mode:mode
+                                                                                    explicitDur:explicit_dur
+                                                                                          value:value
+                                                                                            gen:defer_gen]];
+    } else {
+        if (track_id) sp_thermal_track_presented(drawable, track_gen, track_id);
+        sp_thermal_present_paced(drawable, action, arg);
+    }
+}
+
+// Must be called with sp_thermal_lock held. Returns YES if deferred items should be drained after unlock.
+static BOOL sp_thermal_publish_locked(void) {
+    BOOL should_drain = NO;
+    int fps = sp_thermal_effective_fps(&sp_thermal_st);
+    if (fps <= 0) {
+        sp_thermal_timing_gen++;
+        sp_thermal_reset_timing(&sp_thermal_st);
+        should_drain = sp_thermal_deferred_count > 0;
+    }
+    double dur = sp_thermal_present_duration(fps, sp_thermal_st.display_max_hz);
+    uint64_t bits = 0;
+    memcpy(&bits, &dur, sizeof bits);
+    atomic_store_explicit(&sp_thermal_cached_fps, fps, memory_order_relaxed);
+    atomic_store_explicit(&sp_thermal_cached_hz, sp_thermal_st.display_max_hz, memory_order_relaxed);
+    atomic_store_explicit(&sp_thermal_cached_dur_bits, bits, memory_order_relaxed);
+    atomic_store_explicit(&sp_thermal_feature_active,
+                          (sp_thermal_st.user_fps_cap > 0 || sp_thermal_st.saver_enabled) ? 1 : 0,
+                          memory_order_relaxed);
+    uint64_t deadline = 0;
+    if (sp_thermal_st.cooldown_active) {
+        deadline = sp_thermal_st.cooldown_since_ns + SP_THERMAL_COOLDOWN_NS;
+        if (deadline == 0) deadline = 1;
+    }
+    atomic_store_explicit(&sp_thermal_cooldown_deadline_ns, deadline, memory_order_relaxed);
+    return should_drain;
+}
+
+static NSString *sp_thermal_transition_message(const sp_thermal_state *st, int new_fps) {
+    const char *level = sp_thermal_level_name(st->level);
+    if (st->thermal_cap > 0 && new_fps > 0 && new_fps < st->thermal_cap)
+        return [NSString stringWithFormat:@"state %s -> %d fps (Frame Rate setting)", level, new_fps];
+    if (st->thermal_cap == SP_THERMAL_RECOVERY_FPS)
+        return [NSString stringWithFormat:@"state %s -> capping at %d fps (Thermal Saver recovery)", level, new_fps];
+    if (st->thermal_cap > 0)
+        return [NSString stringWithFormat:@"state %s -> capping at %d fps (Thermal Saver)", level, new_fps];
+    if (new_fps > 0)
+        return [NSString stringWithFormat:@"state %s -> %d fps (Thermal Saver released)", level, new_fps];
+    return [NSString stringWithFormat:@"state %s -> uncapped (Thermal Saver released)", level];
+}
+
+// Re-evaluates Thermal Saver against the current NSProcessInfo thermal state and monotonic clock.
+// Safe to call from any thread (notification queue, stats timer, or render thread). Samples monotonic
+// time and thermalState outside sp_thermal_lock (zero ObjC calls under the unfair lock) and discards
+// out-of-order stale samples via sp_thermal_last_poll_ns.
+static void sp_thermal_poll(void) {
+    @autoreleasepool {
+        uint64_t now = sp_thermal_now_ns();
+        sp_thermal_level level = sp_thermal_current_level();
+        sp_thermal_state snap;
+        int changed = 0, new_fps = 0;
+        BOOL should_drain = NO;
+        os_unfair_lock_lock(&sp_thermal_lock);
+        if (sp_thermal_started && now >= sp_thermal_last_poll_ns) {
+            sp_thermal_last_poll_ns = now;
+            changed = sp_thermal_update(&sp_thermal_st, level, now);
+            should_drain = sp_thermal_publish_locked();
+            if (changed) {
+                snap = sp_thermal_st;
+                new_fps = sp_thermal_effective_fps(&snap);
+            }
+        }
+        os_unfair_lock_unlock(&sp_thermal_lock);
+        if (should_drain) sp_thermal_drain_deferred_async();
+        if (changed) sp_thermal_say(sp_thermal_transition_message(&snap, new_fps));
+    }
+}
+
+static void sp_thermal_on_state_change(void) {
+    sp_thermal_poll();
+}
+
+// Called on the main thread from sp_window_track_scene (spwindow.m) so moving a scene across displays
+// updates the refresh ceiling even when the window's point size does not change. Returns after one
+// relaxed atomic load when both settings are at their defaults, and takes no lock when Hz is unchanged.
+static void sp_thermal_refresh_display_hz(void) {
+    if (!atomic_load_explicit(&sp_thermal_feature_active, memory_order_relaxed)) return;
+    int cached = atomic_load_explicit(&sp_thermal_cached_hz, memory_order_relaxed);
+    if (!cached) return;
+    int hz = sp_thermal_read_display_hz();
+    if (hz == cached) return;
+    sp_thermal_state snap;
+    int changed = 0, new_fps = 0;
+    BOOL should_drain = NO;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (sp_thermal_started && hz != sp_thermal_st.display_max_hz) {
+        changed = sp_thermal_set_display_hz(&sp_thermal_st, hz);
+        should_drain = sp_thermal_publish_locked();
+        if (changed) {
+            snap = sp_thermal_st;
+            new_fps = sp_thermal_effective_fps(&snap);
+        }
+    }
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    if (should_drain) sp_thermal_drain_deferred_async();
+    if (changed) sp_thermal_say(sp_thermal_transition_message(&snap, new_fps));
+}
+
+// Called on the main thread from -[NSView setLayer:] when the client replaces or removes its layer,
+// so a drawable from the departing layer cannot mutate timing state after the swap.
+static void sp_thermal_detach_layer(CALayer *old) {
+    if (!old) return;
+    BOOL should_drain = NO;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (atomic_load_explicit(&sp_thermal_client_layer, memory_order_relaxed) == (__bridge void *)old) {
+        atomic_store_explicit(&sp_thermal_client_layer, NULL, memory_order_relaxed);
+        sp_thermal_timing_gen++;
+        sp_thermal_reset_timing(&sp_thermal_st);
+        should_drain = sp_thermal_deferred_count > 0;
+    }
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    if (should_drain) sp_thermal_drain_deferred_async();
+}
+
+// Resolves configured settings outside sp_thermal_lock (avoids holding os_unfair_lock across cfprefsd).
+// On visionOS Settings hides these controls, so persisted defaults are ignored and only dev env
+// overrides (SP_FPS_CAP, SP_THERMAL_SAVER) apply.
+static void sp_thermal_read_config(int *cap_out, const char **cap_src, int *saver_out, const char **saver_src) {
+#if TARGET_OS_VISION
+    int64_t saved_cap = 0;
+    int saved_saver = 0;
+#else
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    int64_t saved_cap = (int64_t)[defaults integerForKey:@SP_FPS_CAP_KEY];
+    int saved_saver = [defaults boolForKey:@SP_THERMAL_SAVER_KEY] ? 1 : 0;
+#endif
+    *cap_out = sp_thermal_resolve_fps_cap(getenv("SP_FPS_CAP"), saved_cap, cap_src);
+    *saver_out = sp_thermal_resolve_saver(getenv("SP_THERMAL_SAVER"), saved_saver, saver_src);
+}
+
+// Called from sp_hover_attach when SP_HOVER_OFF=1 disables present hooks, so logs note why an active
+// Frame Rate cap or Thermal Saver setting is not taking effect.
+static void sp_thermal_note_hover_off(void) {
+    static BOOL noted;
+    if (noted) return;
+    noted = YES;
+    int cap = 0, saver = 0;
+    const char *cap_src = NULL, *saver_src = NULL;
+    sp_thermal_read_config(&cap, &cap_src, &saver, &saver_src);
+    if (cap > 0 || saver)
+        sp_thermal_say(@"frame rate cap and Thermal Saver inactive (SP_HOVER_OFF)");
+}
+
+// Called on the main thread from sp_hover_attach whenever the client attaches (or replaces, after
+// backgrounding) its CAMetalLayer. Initializes settings on the first attach so changes made on the
+// start screen's Settings sheet apply immediately to the game started next.
+static void sp_thermal_attach_layer(CALayer *layer) {
+    int hz = sp_thermal_read_display_hz();
+    int cap = 0, saver = 0;
+    const char *cap_src = NULL, *saver_src = NULL;
+    if (!sp_thermal_started) sp_thermal_read_config(&cap, &cap_src, &saver, &saver_src);
+    uint64_t now = sp_thermal_now_ns();
+    sp_thermal_level init_level = sp_thermal_current_level();
+
+    sp_thermal_state snap;
+    BOOL first_start = NO;
+    BOOL should_drain = NO;
+    int hz_changed = 0;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    // Publish layer identity and reset timing state (bumping generation) together under the lock.
+    atomic_store_explicit(&sp_thermal_client_layer, (__bridge void *)layer, memory_order_relaxed);
+    sp_thermal_timing_gen++;
+    sp_thermal_reset_timing(&sp_thermal_st);
+    should_drain = sp_thermal_deferred_count > 0;
+    if (!sp_thermal_started) {
+        sp_thermal_init(&sp_thermal_st, cap, saver, init_level, hz);
+        sp_thermal_last_poll_ns = now;
+        sp_thermal_started = YES;
+        if (sp_thermal_publish_locked()) should_drain = YES;
+        snap = sp_thermal_st;
+        first_start = YES;
+    } else {
+        hz_changed = sp_thermal_set_display_hz(&sp_thermal_st, hz);
+        if (sp_thermal_publish_locked()) should_drain = YES;
+        if (hz_changed) snap = sp_thermal_st;
+    }
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    if (should_drain) sp_thermal_drain_deferred_async();
+
+    if (first_start) {
+        int eff = sp_thermal_effective_fps(&snap);
+        NSString *cap_str = cap > 0 ? [NSString stringWithFormat:@"%d fps (%s)", cap, cap_src]
+                                    : [NSString stringWithFormat:@"Unlimited (%s)", cap_src];
+        NSString *saver_str = [NSString stringWithFormat:@"%s (%s)", saver ? "on" : "off", saver_src];
+        NSString *startup_msg;
+        if (snap.thermal_cap > 0) {
+            startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz -> capping at %d fps (state %s)",
+                           cap_str, saver_str, hz, eff, sp_thermal_level_name(snap.level)];
+        } else {
+            startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz",
+                           cap_str, saver_str, hz];
+        }
+        sp_thermal_say(startup_msg);
+    } else {
+        if (hz_changed) sp_thermal_say(sp_thermal_transition_message(&snap, sp_thermal_effective_fps(&snap)));
+        sp_thermal_poll();
+    }
+}
+
+// Effective cap for spstats.m's state summary (0 when uncapped or before the game attaches a layer).
+static int sp_thermal_current_effective_fps(void) {
+    return atomic_load_explicit(&sp_thermal_cached_fps, memory_order_relaxed);
+}
+
+static void sp_thermal_check_cooldown(void) {
+    uint64_t deadline = atomic_load_explicit(&sp_thermal_cooldown_deadline_ns, memory_order_relaxed);
+    if (__builtin_expect(deadline != 0, 0) && sp_thermal_now_ns() >= deadline) sp_thermal_poll();
+}
+
+// Intercepts a presentDrawable* call when a cap is active on the client's layer. Zero locks, zero
+// syscalls, and zero ObjC dispatch when uncapped (returns NO so the caller runs the original IMP).
+// When capped, defers the pacing decision to cb's addScheduledHandler: so uncommitted buffers never
+// enter tracking state and command buffers are paced in Metal's actual enqueue/schedule order.
+static BOOL sp_thermal_intercept_present(id cb, id drawable, sp_thermal_present_mode mode,
+                                         BOOL explicit_dur, double value) {
+    sp_thermal_check_cooldown();
+    if (!atomic_load_explicit(&sp_thermal_cached_dur_bits, memory_order_relaxed)) return NO;
+    void *layer = sp_thermal_drawable_layer(drawable);
+    if (!layer || layer != atomic_load_explicit(&sp_thermal_client_layer, memory_order_relaxed)) return NO;
+    if (![cb respondsToSelector:@selector(addScheduledHandler:)] ||
+        ![drawable respondsToSelector:@selector(presentAfterMinimumDuration:)])
+        return NO;
+    if (mode == SP_THERMAL_PRESENT_AT_TIME && ![drawable respondsToSelector:@selector(presentAtTime:)])
+        return NO;
+    if (mode == SP_THERMAL_PRESENT_RELATIVE && !explicit_dur && ![drawable respondsToSelector:@selector(present)])
+        return NO;
+
+    id<MTLDrawable> d = (id<MTLDrawable>)drawable;
+    [(id<MTLCommandBuffer>)cb addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+        if (scheduled.status == MTLCommandBufferStatusError) return;
+        dispatch_sync(sp_thermal_present_queue(), ^{
+            @autoreleasepool {
+                sp_thermal_handle_scheduled_on_q(d, layer, mode, explicit_dur, value);
+            }
+        });
+    }];
+    return YES;
+}

@@ -41,6 +41,8 @@
 @end
 
 static void sp_hover_attach(CALayer *layer);  // sphover.m
+static void sp_thermal_refresh_display_hz(void);  // spthermal.m
+static void sp_thermal_detach_layer(CALayer *old);  // spthermal.m
 
 #if !TARGET_OS_VISION
 // The Dynamic Island's rect, in the screen's fixed (portrait-up) coordinate space, or CGRectNull. UIKit
@@ -406,7 +408,10 @@ static void sp_scene_connect_late(void) {
     // The client replaces its layer when it comes back from the background (nil, then a new one); the
     // old one leaves the UIKit window, or each comeback stacks another full-size Metal layer under it.
     CALayer *old = objc_getAssociatedObject(self, &sp_layer_key);
-    if (old != layer && [old isKindOfClass:NSClassFromString(@"CALayer")]) [old removeFromSuperlayer];
+    if (old != layer && [old isKindOfClass:NSClassFromString(@"CALayer")]) {
+        sp_thermal_detach_layer(old);
+        [old removeFromSuperlayer];
+    }
     objc_setAssociatedObject(self, &sp_layer_key, layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (old != layer && old == sp_layer_waiting) sp_layer_waiting = nil;
     if (![layer isKindOfClass:NSClassFromString(@"CALayer")]) return;
@@ -460,6 +465,7 @@ static void sp_set_layer_frame(CALayer *l, CGRect frame) {
 // game rect's origin, and telling the client again would only have it do that again.
 static void sp_window_track_scene(void) {
     if (!sp_window || !sp_client_window) return;
+    sp_thermal_refresh_display_hz();
     CGRect game = sp_game_rect();
     CGSize size = game.size;
     if (size.width <= 0 || size.height <= 0) return;

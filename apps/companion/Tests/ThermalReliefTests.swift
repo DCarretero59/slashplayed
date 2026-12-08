@@ -1,0 +1,671 @@
+import XCTest
+
+/// Frame-rate cap and Thermal Saver policy (shims/appkit/spthermal_policy.c), shared by the AppKit
+/// shim (spthermal.m) and the device Settings sheet (apps/client/spsettings.swift).
+final class ThermalReliefTests: XCTestCase {
+    private static let sec: UInt64 = 1_000_000_000
+    private static let cooldown = UInt64(SP_THERMAL_COOLDOWN_NS)
+
+    // MARK: - Settings defaults, normalization, display rate, and precedence
+
+    func testDefaultsPreserveExistingBehavior() throws {
+        let suite = "com.strawdynamics.slashplayed.tests.thermal.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var capSource: UnsafePointer<CChar>?
+        let cap = sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: SP_FPS_CAP_KEY)), &capSource)
+        XCTAssertEqual(cap, 0)
+        XCTAssertEqual(capSource.map(String.init(cString:)), "default")
+
+        var saverSource: UnsafePointer<CChar>?
+        let saver = sp_thermal_resolve_saver(nil, defaults.bool(forKey: SP_THERMAL_SAVER_KEY) ? 1 : 0, &saverSource)
+        XCTAssertEqual(saver, 0)
+        XCTAssertEqual(saverSource.map(String.init(cString:)), "default")
+    }
+
+    func testSettingsNormalizationHandles64BitValuesSafely() throws {
+        let suite = "com.strawdynamics.slashplayed.tests.thermal.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var source: UnsafePointer<CChar>?
+        for valid in [60, 40, 30] {
+            let normalized = Int(sp_thermal_normalize_fps_cap(Int64(valid)))
+            XCTAssertEqual(normalized, valid)
+            defaults.set(normalized, forKey: SP_FPS_CAP_KEY)
+            let resolved = sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: SP_FPS_CAP_KEY)), &source)
+            XCTAssertEqual(resolved, Int32(valid))
+            XCTAssertEqual(source.map(String.init(cString:)), "Settings")
+        }
+
+        defaults.removeObject(forKey: SP_FPS_CAP_KEY)
+        XCTAssertEqual(sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: SP_FPS_CAP_KEY)), &source), 0)
+        XCTAssertEqual(source.map(String.init(cString:)), "default")
+
+        // Out-of-range and 64-bit values must normalize to 0 without trapping or truncating into a preset.
+        let low32Is30 = (Int64(1) << 32) | 30
+        let invalidValues: [Int64] = [-10, 0, 1, 24, 45, 90, 120, 999, Int64.max, Int64.min, low32Is30]
+        for invalid in invalidValues {
+            XCTAssertEqual(sp_thermal_normalize_fps_cap(invalid), 0, "expected 0 for \(invalid)")
+            XCTAssertEqual(sp_thermal_resolve_fps_cap(nil, invalid, &source), 0)
+            XCTAssertEqual(source.map(String.init(cString:)), "default")
+        }
+
+        // Stored Int.max in UserDefaults must survive full-width read and normalize to 0.
+        defaults.set(Int.max, forKey: SP_FPS_CAP_KEY)
+        XCTAssertEqual(sp_thermal_normalize_fps_cap(Int64(defaults.integer(forKey: SP_FPS_CAP_KEY))), 0)
+
+        defaults.set(true, forKey: SP_THERMAL_SAVER_KEY)
+        XCTAssertEqual(sp_thermal_resolve_saver(nil, defaults.bool(forKey: SP_THERMAL_SAVER_KEY) ? 1 : 0, &source), 1)
+        XCTAssertEqual(source.map(String.init(cString:)), "Settings")
+
+        defaults.removeObject(forKey: SP_THERMAL_SAVER_KEY)
+        XCTAssertEqual(sp_thermal_resolve_saver(nil, defaults.bool(forKey: SP_THERMAL_SAVER_KEY) ? 1 : 0, &source), 0)
+        XCTAssertEqual(source.map(String.init(cString:)), "default")
+    }
+
+    func testEffectiveDisplayHzCapsIPhoneWithoutHighRefreshKey() {
+        // ProMotion iPhone without CADisableMinimumFrameDurationOnPhone is capped at 60 Hz by Core Animation.
+        XCTAssertEqual(sp_thermal_effective_display_hz(120, 1, 0), 60)
+        // ProMotion iPhone with the plist key enabled keeps 120 Hz.
+        XCTAssertEqual(sp_thermal_effective_display_hz(120, 1, 1), 120)
+        // 60 Hz iPhone stays 60 Hz.
+        XCTAssertEqual(sp_thermal_effective_display_hz(60, 1, 0), 60)
+        // iPad does not require CADisableMinimumFrameDurationOnPhone for 120 Hz.
+        XCTAssertEqual(sp_thermal_effective_display_hz(120, 0, 0), 120)
+        XCTAssertEqual(sp_thermal_effective_display_hz(60, 0, 0), 60)
+        // Unknown or zero falls back to 60 Hz.
+        XCTAssertEqual(sp_thermal_effective_display_hz(0, 0, 0), 60)
+        XCTAssertEqual(sp_thermal_effective_display_hz(-1, 1, 0), 60)
+    }
+
+    func testEnvironmentOverridesBeatSettings() {
+        var source: UnsafePointer<CChar>?
+
+        // SP_FPS_CAP=0 explicitly overrides a persisted cap back to Unlimited.
+        XCTAssertEqual(sp_thermal_resolve_fps_cap("0", 30, &source), 0)
+        XCTAssertEqual(source.map(String.init(cString:)), "SP_FPS_CAP")
+
+        // Dev override accepts 15..240 inclusive.
+        for valid in ["15", "20", "120", "240"] {
+            XCTAssertEqual(sp_thermal_resolve_fps_cap(valid, 60, &source), Int32(valid)!)
+            XCTAssertEqual(source.map(String.init(cString:)), "SP_FPS_CAP")
+        }
+
+        // Invalid and overflowing SP_FPS_CAP values fall back to Settings.
+        for bogus in ["", " ", " 30", "-30", "+30", "14", "241", "30fps", "abc", "99999999999999999999999"] {
+            XCTAssertEqual(sp_thermal_parse_env_fps_cap(bogus), -1, "expected invalid: \(bogus)")
+            XCTAssertEqual(sp_thermal_resolve_fps_cap(bogus, 40, &source), 40)
+            XCTAssertEqual(source.map(String.init(cString:)), "Settings")
+        }
+
+        for truthy in ["1", "true", "TRUE", "on", "Yes"] {
+            XCTAssertEqual(sp_thermal_resolve_saver(truthy, 0, &source), 1)
+            XCTAssertEqual(source.map(String.init(cString:)), "SP_THERMAL_SAVER")
+        }
+        for falsy in ["0", "false", "OFF", "no"] {
+            XCTAssertEqual(sp_thermal_resolve_saver(falsy, 1, &source), 0)
+            XCTAssertEqual(source.map(String.init(cString:)), "SP_THERMAL_SAVER")
+        }
+        for bogus in ["", "maybe", "2"] {
+            XCTAssertEqual(sp_thermal_parse_env_bool(bogus), -1)
+            XCTAssertEqual(sp_thermal_resolve_saver(bogus, 1, &source), 1)
+            XCTAssertEqual(source.map(String.init(cString:)), "Settings")
+        }
+    }
+
+    func testThermalLevelNames() {
+        XCTAssertEqual(String(cString: sp_thermal_level_name(SP_THERMAL_NOMINAL)), "nominal")
+        XCTAssertEqual(String(cString: sp_thermal_level_name(SP_THERMAL_FAIR)), "fair")
+        XCTAssertEqual(String(cString: sp_thermal_level_name(SP_THERMAL_SERIOUS)), "SERIOUS")
+        XCTAssertEqual(String(cString: sp_thermal_level_name(SP_THERMAL_CRITICAL)), "CRITICAL")
+        XCTAssertEqual(String(cString: sp_thermal_level_name(sp_thermal_level(rawValue: 99))), "?")
+    }
+
+    // MARK: - Thermal Saver state machine and hysteresis
+
+    func testSaverDisabledNeverAltersUserCap() {
+        for userCap: Int32 in [0, 60, 40, 30] {
+            var st = sp_thermal_state()
+            sp_thermal_init(&st, userCap, 0, SP_THERMAL_NOMINAL, 120)
+            XCTAssertEqual(sp_thermal_effective_fps(&st), userCap)
+
+            for (idx, level) in [SP_THERMAL_FAIR, SP_THERMAL_SERIOUS, SP_THERMAL_CRITICAL, SP_THERMAL_NOMINAL].enumerated() {
+                let changed = sp_thermal_update(&st, level, UInt64(idx + 1) * 60 * Self.sec)
+                XCTAssertEqual(changed, 0)
+                XCTAssertEqual(sp_thermal_effective_fps(&st), userCap)
+            }
+        }
+    }
+
+    func testDisablingSaverWhileThrottledClearsThrottleState() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 1, SP_THERMAL_SERIOUS, 60)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_SERIOUS_FPS)
+
+        st.saver_enabled = 0
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 10 * Self.sec), 0)
+        XCTAssertEqual(st.thermal_cap, 0)
+        XCTAssertEqual(st.cooldown_active, 0)
+    }
+
+    func testThermalSaverStepDownAndHysteresisOn120HzDisplay() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 1, SP_THERMAL_NOMINAL, 120)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 0)
+
+        // Initial warm-up to fair does not throttle prematurely.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 10 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 0)
+
+        // Serious steps down immediately to 30 fps; Critical to 20 fps.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 20 * Self.sec), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_SERIOUS_FPS)
+
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_CRITICAL, 30 * Self.sec), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_CRITICAL_FPS)
+
+        // Cooling Critical -> Serious holds 20 fps for cooldown, then steps up to 30 fps.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 40 * Self.sec), 0)
+        XCTAssertEqual(st.cooldown_active, 1)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 40 * Self.sec + Self.cooldown - 1), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_CRITICAL_FPS)
+
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 40 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_SERIOUS_FPS)
+        XCTAssertEqual(st.cooldown_active, 0)
+
+        // Brief dip to fair and spike back to serious cancels cooldown with zero oscillation.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 100 * Self.sec), 0)
+        XCTAssertEqual(st.cooldown_active, 1)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 115 * Self.sec), 0)
+        XCTAssertEqual(st.cooldown_active, 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_SERIOUS_FPS)
+
+        // Sustained cooling to fair on 120 Hz steps up to 40 fps recovery cap after cooldown.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 120 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 120 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_RECOVERY_FPS)
+
+        // Staying at fair holds 40 fps rather than ping-ponging to uncapped.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 240 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_RECOVERY_FPS)
+
+        // Reaching nominal releases the thermal cap completely after cooldown.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 250 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 250 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 0)
+    }
+
+    func testThermalSaverOn60HzIPhoneHolds30AtFairAndReleasesAtNominal() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 1, SP_THERMAL_NOMINAL, 60)
+
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 10 * Self.sec), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+
+        // Cooling to fair on a 60 Hz display holds 30 fps (no spurious 40 fps transition).
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec + Self.cooldown), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+
+        // Reaching nominal releases back to Unlimited after cooldown.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 0)
+    }
+
+    func testCriticalToNominalDirectRecoveryReleasesAfterOneCooldown() {
+        for hz: Int32 in [60, 120] {
+            var st = sp_thermal_state()
+            sp_thermal_init(&st, 0, 1, SP_THERMAL_CRITICAL, hz)
+            XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_CRITICAL_FPS)
+
+            XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 10 * Self.sec), 0)
+            XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 10 * Self.sec + Self.cooldown - 1), 0)
+            XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_CRITICAL_FPS)
+
+            XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 10 * Self.sec + Self.cooldown), 1)
+            XCTAssertEqual(sp_thermal_effective_fps(&st), 0)
+        }
+    }
+
+    func testMovingFrom120HzTo60HzDuringRecoveryAlignsCap() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 1, SP_THERMAL_SERIOUS, 120)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 10 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 10 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        XCTAssertEqual(sp_thermal_set_display_hz(&st, 60), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+    }
+
+    func testWarmingAndNonMonotonicTimestampDuringCooldown() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 1, SP_THERMAL_CRITICAL, 120)
+
+        // Starts cooldown at t=10 s.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 10 * Self.sec), 0)
+        XCTAssertEqual(st.cooldown_active, 1)
+
+        // Non-monotonic timestamp (< cooldown_since_ns) must not underflow and release cooldown early.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 5 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_CRITICAL_FPS)
+
+        // Warms back up to fair halfway through -> restarts cooldown from t=25 s.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 25 * Self.sec), 0)
+        XCTAssertEqual(st.cooldown_since_ns, 25 * Self.sec)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 40 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_CRITICAL_FPS)
+
+        // Full 30 s at fair steps cleanly to 40 fps on 120 Hz.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 55 * Self.sec), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), SP_THERMAL_RECOVERY_FPS)
+    }
+
+    func testInitWhileAlreadyHotAppliesImmediateRelief() {
+        var serious = sp_thermal_state()
+        sp_thermal_init(&serious, 0, 1, SP_THERMAL_SERIOUS, 60)
+        XCTAssertEqual(sp_thermal_effective_fps(&serious), SP_THERMAL_SERIOUS_FPS)
+
+        var critical = sp_thermal_state()
+        sp_thermal_init(&critical, 0, 1, SP_THERMAL_CRITICAL, 60)
+        XCTAssertEqual(sp_thermal_effective_fps(&critical), SP_THERMAL_CRITICAL_FPS)
+
+        var fair = sp_thermal_state()
+        sp_thermal_init(&fair, 0, 1, SP_THERMAL_FAIR, 60)
+        XCTAssertEqual(sp_thermal_effective_fps(&fair), 0)
+    }
+
+    func testThermalSaverRespectsStricterUserCapThroughFairAndNominal() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 30, 1, SP_THERMAL_NOMINAL, 120)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+
+        // Serious cap is also 30 -> no effective cap change.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 10 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+
+        // Critical steps down below the user's 30 fps cap to 20 fps.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_CRITICAL, 20 * Self.sec), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 20)
+
+        // Cooling Critical -> Fair restores the user's 30 fps cap (since 30 < 40 recovery).
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 30 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 30 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+
+        // Cooling Fair -> Nominal clears thermal_cap without emitting a spurious effective-FPS change.
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 80 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 80 * Self.sec + Self.cooldown), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+        XCTAssertEqual(st.thermal_cap, 0)
+    }
+
+    // MARK: - Presentation cadence math (60, 90, and 120 Hz)
+
+    func testPresentDurationTargetsExactRefreshMultiples() {
+        XCTAssertEqual(sp_thermal_present_duration(0, 120), 0.0)
+        XCTAssertEqual(sp_thermal_present_duration(-1, 60), 0.0)
+
+        // 120 Hz ProMotion: 60 / 40 / 30 / 20 fps -> 2 / 3 / 4 / 6 refreshes.
+        let r120 = 1.0 / 120.0
+        for (fps, refreshes) in [(60, 2), (40, 3), (30, 4), (20, 6)] {
+            let d = sp_thermal_present_duration(Int32(fps), 120)
+            XCTAssertGreaterThan(d, Double(refreshes - 1) * r120, "120 Hz @ \(fps) fps too short")
+            XCTAssertLessThan(d, Double(refreshes) * r120, "120 Hz @ \(fps) fps risks missing vsync")
+        }
+
+        // 60 Hz display: 60 -> 1 refresh, 40 & 30 -> 2 refreshes (steady 30 fps), 20 -> 3.
+        let r60 = 1.0 / 60.0
+        for (fps, refreshes) in [(60, 1), (40, 2), (30, 2), (20, 3)] {
+            let d = sp_thermal_present_duration(Int32(fps), 60)
+            XCTAssertGreaterThan(d, Double(refreshes - 1) * r60, "60 Hz @ \(fps) fps too short")
+            XCTAssertLessThan(d, Double(refreshes) * r60, "60 Hz @ \(fps) fps risks missing vsync")
+        }
+
+        // 90 Hz display: 60 & 45 -> 2 refreshes (45 fps), 40 & 30 -> 3 refreshes (30 fps), 20 -> 5 refreshes (18 fps).
+        let r90 = 1.0 / 90.0
+        for (fps, refreshes) in [(60, 2), (45, 2), (40, 3), (30, 3), (20, 5)] {
+            let d = sp_thermal_present_duration(Int32(fps), 90)
+            XCTAssertGreaterThan(d, Double(refreshes - 1) * r90, "90 Hz @ \(fps) fps too short")
+            XCTAssertLessThan(d, Double(refreshes) * r90, "90 Hz @ \(fps) fps risks missing vsync")
+        }
+
+        // Unknown refresh rate falls back to 60 Hz, and very high dev caps stay positive below 1/fps.
+        XCTAssertEqual(sp_thermal_present_duration(30, 0), sp_thermal_present_duration(30, 60), accuracy: 1e-9)
+        let fast = sp_thermal_present_duration(240, 120)
+        XCTAssertGreaterThan(fast, 0.0)
+        XCTAssertLessThan(fast, 1.0 / 240.0)
+    }
+
+    func testSchedulePresentHoldsExactQuantizedCadenceOver100Frames() {
+        // Simulates a fast client calling presentDrawable:atTime: across 60, 90, and 120 Hz grids from
+        // multiple off-grid start offsets (0, 1, 4, and 7.5 ms) and verifies exact refresh gaps and zero
+        // drift over 100 frames.
+        let cases: [(hz: Int32, fps: Int32, expectedRefreshes: Int)] = [
+            (120, 60, 2), (120, 40, 3), (120, 30, 4), (120, 20, 6),
+            (60, 60, 1), (60, 40, 2), (60, 30, 2), (60, 20, 3),
+            (90, 45, 2), (90, 40, 3), (90, 30, 3),
+        ]
+        for c in cases {
+            let r = 1.0 / Double(c.hz)
+            let wantStep = Double(c.expectedRefreshes) * r
+            for offset in [0.000, 0.001, 0.004, 0.0075] {
+                var st = sp_thermal_state()
+                sp_thermal_init(&st, c.fps, 0, SP_THERMAL_NOMINAL, c.hz)
+                var now = 100.0
+                var prevVsync = 0
+                var presentedTimes = [Double]()
+
+                for i in 0..<100 {
+                    let req = i == 0 ? 100.0 + offset : now + offset
+                    var arg = 0.0
+                    let action = sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, req, now, 0, 1, &arg)
+                    XCTAssertNotEqual(action, SP_THERMAL_PACE_DEFER)
+                    let id = sp_thermal_begin_present(&st)
+                    let vsync: Int
+                    if i == 0 || action == SP_THERMAL_PACE_PASSTHROUGH_AT_TIME {
+                        vsync = Int(ceil((arg - 1e-9) / r))
+                    } else {
+                        XCTAssertEqual(action, SP_THERMAL_PACE_AFTER_MIN_DURATION)
+                        XCTAssertGreaterThan(arg, 0.0)
+                        vsync = Int(ceil((Double(prevVsync) * r + arg - 1e-9) / r))
+                    }
+                    if i > 0 {
+                        XCTAssertEqual(vsync - prevVsync, c.expectedRefreshes,
+                                       "gap mismatch at frame \(i) offset \(offset) for \(c.hz) Hz @ \(c.fps) fps")
+                    }
+                    prevVsync = vsync
+                    now = Double(vsync) * r
+                    presentedTimes.append(now)
+                    sp_thermal_on_presented(&st, id, now)
+                }
+                let avgStep = (presentedTimes.last! - presentedTimes.first!) / Double(presentedTimes.count - 1)
+                XCTAssertEqual(avgStep, wantStep, accuracy: 0.0001,
+                               "drift at offset \(offset) for \(c.hz) Hz @ \(c.fps) fps")
+            }
+        }
+    }
+
+    func testLateDrawablePreventsAtTimeBypass() {
+        // Regression test (60 Hz @ 30 fps): Frame 0 requested at 100.001 misses its deadline and presents
+        // late at 100.03333 (refresh 2). Frame 1 requesting 100.050 (refresh 3 = 16.7 ms later) must NOT
+        // pass through unchecked — both when Frame 0 has already reported its late presentedTime AND when
+        // Frame 0 is still pending on the GPU.
+        let hz: Int32 = 60
+        let fps: Int32 = 30
+        let r = 1.0 / Double(hz)
+        let latePresented = 100.0 + 2.0 * r
+        let vsyncLate = Int(round(latePresented / r))
+
+        // Case A: Frame 0 has already reported its late presentedTime.
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, fps, 0, SP_THERMAL_NOMINAL, hz)
+        var arg = 0.0
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.001, 100.000, 0, 1, &arg),
+                       SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+        let id0 = sp_thermal_begin_present(&st)
+        sp_thermal_on_presented(&st, id0, latePresented)
+        XCTAssertEqual(st.pending_count, 0)
+
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.050, latePresented + 0.001, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION, "must not pass through 16.7 ms after a late drawable")
+        XCTAssertEqual(Int(ceil((latePresented + arg - 1e-9) / r)) - vsyncLate, 2)
+
+        // Case B: Frame 0 is still in flight when Frame 1 (100.050) is scheduled -> defers until Frame 0
+        // finishes, then sees Frame 0's late presentedTime and clamps to afterMinimumDuration:.
+        var inflight = sp_thermal_state()
+        sp_thermal_init(&inflight, fps, 0, SP_THERMAL_NOMINAL, hz)
+        _ = sp_thermal_schedule_present(&inflight, SP_THERMAL_PRESENT_AT_TIME, 100.001, 100.000, 0, 1, &arg)
+        let inflightId0 = sp_thermal_begin_present(&inflight)
+        XCTAssertEqual(sp_thermal_schedule_present(&inflight, SP_THERMAL_PRESENT_AT_TIME, 100.050, 100.005, 0, 1, &arg),
+                       SP_THERMAL_PACE_DEFER, "future atTime: while predecessor is pending must defer")
+        sp_thermal_on_presented(&inflight, inflightId0, latePresented)
+        XCTAssertEqual(sp_thermal_schedule_present(&inflight, SP_THERMAL_PRESENT_AT_TIME, 100.050, latePresented + 0.001, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertEqual(Int(ceil((latePresented + arg - 1e-9) / r)) - vsyncLate, 2)
+
+        // Case C: Once Frame 0 presents on time (refresh 1) and Frame 1 requests 100.120, passthrough works.
+        var safe = sp_thermal_state()
+        sp_thermal_init(&safe, fps, 0, SP_THERMAL_NOMINAL, hz)
+        _ = sp_thermal_schedule_present(&safe, SP_THERMAL_PRESENT_AT_TIME, 100.001, 100.000, 0, 1, &arg)
+        let safeId = sp_thermal_begin_present(&safe)
+        sp_thermal_on_presented(&safe, safeId, 100.0 + r)
+        XCTAssertEqual(sp_thermal_schedule_present(&safe, SP_THERMAL_PRESENT_AT_TIME, 100.120, 100.020, 0, 1, &arg),
+                       SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+        XCTAssertEqual(arg, 100.120, accuracy: 1e-9)
+    }
+
+    func testEarlierEnqueuedBufferRunningFirstCannotBypassCap() {
+        // Regression test (60 Hz @ 30 fps): last frame presented at 100.000. Buffer A encoded atTime:100.050
+        // first, while Buffer B encoded presentDrawable: later but was enqueued ahead of A so Metal schedules
+        // B first. Schedule-time pacing runs B first (presents at 100.03333), defers A while B is pending,
+        // and then clamps A to afterMinimumDuration: so A presents at 100.06667 (full 2-refresh gap, never 16.7 ms).
+        let hz: Int32 = 60
+        let fps: Int32 = 30
+        let r = 1.0 / Double(hz)
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, fps, 0, SP_THERMAL_NOMINAL, hz)
+        let prevId = sp_thermal_begin_present(&st)
+        sp_thermal_on_presented(&st, prevId, 100.000)
+
+        var arg = 0.0
+        // B (enqueued earlier) is scheduled first via relative present.
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_RELATIVE, 0.0, 100.005, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        let idB = sp_thermal_begin_present(&st)
+        let bVsync = Int(ceil((100.000 + arg - 1e-9) / r))
+        let bPresented = Double(bVsync) * r  // 100.03333
+
+        // A (atTime:100.050) is scheduled second while B is still pending -> defers instead of passing through.
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.050, 100.006, 0, 1, &arg),
+                       SP_THERMAL_PACE_DEFER)
+
+        // B presents at 100.03333 -> draining A re-evaluates against B's actual presentedTime and clamps to 2 refreshes.
+        sp_thermal_on_presented(&st, idB, bPresented)
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.050, bPresented + 0.001, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        let aVsync = Int(ceil((bPresented + arg - 1e-9) / r))
+        XCTAssertEqual(aVsync - bVsync, 2, "A must wait full 2 refreshes (33.3 ms) after B, never 16.7 ms")
+    }
+
+    func testDiscardedFarFuturePredecessorDoesNotAdvanceLaterTarget() {
+        // Regression test (60 Hz @ 30 fps): last frame presented at 100.000. Pending A targets 103.000,
+        // B requests 103.100, and C requests plain presentDrawable: behind B. B and C defer in strict FIFO.
+        let hz: Int32 = 60
+        let fps: Int32 = 30
+        let r = 1.0 / Double(hz)
+
+        func makeQueued() -> (sp_thermal_state, UInt64) {
+            var st = sp_thermal_state()
+            sp_thermal_init(&st, fps, 0, SP_THERMAL_NOMINAL, hz)
+            let p0 = sp_thermal_begin_present(&st)
+            sp_thermal_on_presented(&st, p0, 100.000)
+
+            var arg = 0.0
+            XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 103.000, 100.001, 0, 1, &arg),
+                           SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+            XCTAssertEqual(arg, 103.000, accuracy: 1e-9)
+            let idA = sp_thermal_begin_present(&st)
+
+            // B (103.100) defers while A is pending; C (relative) behind B also defers to preserve FIFO order.
+            XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 103.100, 100.005, 0, 1, &arg),
+                           SP_THERMAL_PACE_DEFER)
+            XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_RELATIVE, 0.0, 100.006, 1, 1, &arg),
+                           SP_THERMAL_PACE_DEFER)
+            return (st, idA)
+        }
+
+        var arg = 0.0
+        // Subcase 1: A is discarded before presentation (presentedTime == 0.0) at 100.010.
+        // B must still present at its requested 103.100 (NOT advance 3 s early to 100.100!), and C drains
+        // behind B as afterMinimumDuration: once B is handed to WindowServer.
+        var (stDiscard, idADiscard) = makeQueued()
+        sp_thermal_on_presented(&stDiscard, idADiscard, 0.0)
+        XCTAssertEqual(stDiscard.pending_count, 0)
+        XCTAssertEqual(sp_thermal_schedule_present(&stDiscard, SP_THERMAL_PRESENT_AT_TIME, 103.100, 100.010, 0, 1, &arg),
+                       SP_THERMAL_PACE_PASSTHROUGH_AT_TIME, "discarding A must not advance B to 100.100")
+        XCTAssertEqual(arg, 103.100, accuracy: 1e-9)
+        _ = sp_thermal_begin_present(&stDiscard)
+        XCTAssertEqual(sp_thermal_schedule_present(&stDiscard, SP_THERMAL_PRESENT_RELATIVE, 0.0, 100.010, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertGreaterThan(arg, r)
+        XCTAssertLessThan(arg, 2.0 * r)
+
+        // Subcase 2: A presents on time at 103.000 -> B preserves its exact 103.100 deadline (100 ms gap).
+        var (stOnTime, idAOnTime) = makeQueued()
+        sp_thermal_on_presented(&stOnTime, idAOnTime, 103.000)
+        XCTAssertEqual(sp_thermal_schedule_present(&stOnTime, SP_THERMAL_PRESENT_AT_TIME, 103.100, 103.001, 0, 1, &arg),
+                       SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+        XCTAssertEqual(arg, 103.100, accuracy: 1e-9)
+
+        // Subcase 3: A presents late at 103.08333 (16.7 ms before B) -> B clamps to afterMinimumDuration: (2 refreshes).
+        var (stLate, idALate) = makeQueued()
+        let lateA = 103.0 + 5.0 * r  // 103.08333
+        sp_thermal_on_presented(&stLate, idALate, lateA)
+        XCTAssertEqual(sp_thermal_schedule_present(&stLate, SP_THERMAL_PRESENT_AT_TIME, 103.100, lateA + 0.001, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertEqual(Int(ceil((lateA + arg - 1e-9) / r)) - Int(round(lateA / r)), 2)
+    }
+
+    func testOutOfOrderCompletionAndOverflowTracking() {
+        let hz: Int32 = 60
+        let fps: Int32 = 30
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, fps, 0, SP_THERMAL_NOMINAL, hz)
+        var arg = 0.0
+
+        // Two concurrent pending drawables; newer id2 completes first while older id1 remains pending.
+        let id1 = sp_thermal_begin_present(&st)
+        let id2 = sp_thermal_begin_present(&st)
+        XCTAssertEqual(st.pending_count, 2)
+        sp_thermal_on_presented(&st, id2, 100.01667)
+        XCTAssertEqual(st.pending_count, 1, "completing newer id2 must leave older id1 pending")
+        // Duplicate completion for id2 is idempotent and must not clear id1.
+        sp_thermal_on_presented(&st, id2, 100.01667)
+        XCTAssertEqual(st.pending_count, 1)
+        // Future atTime: clearing id2's floor must still defer while id1 is pending.
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.100, 100.020, 0, 1, &arg),
+                       SP_THERMAL_PACE_DEFER)
+        // Once id1 finishes, pending_count drops to 0 and slow passthrough succeeds.
+        sp_thermal_on_presented(&st, id1, 100.03333)
+        XCTAssertEqual(st.pending_count, 0)
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.100, 100.035, 0, 1, &arg),
+                       SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+
+        // Overflow beyond SP_THERMAL_PENDING_SLOTS stays exact and immune to duplicate slotted callbacks.
+        var many = sp_thermal_state()
+        sp_thermal_init(&many, fps, 0, SP_THERMAL_NOMINAL, hz)
+        var ids = [UInt64]()
+        for _ in 0..<(Int(SP_THERMAL_PENDING_SLOTS) + 2) {
+            ids.append(sp_thermal_begin_present(&many))
+        }
+        XCTAssertEqual(many.pending_count, SP_THERMAL_PENDING_SLOTS + 2)
+        XCTAssertEqual(many.pending_overflow, 2)
+        sp_thermal_on_presented(&many, ids[0], 100.016)
+        sp_thermal_on_presented(&many, ids[0], 100.016)
+        XCTAssertEqual(many.pending_count, SP_THERMAL_PENDING_SLOTS + 1)
+        XCTAssertEqual(many.pending_overflow, 2)
+        for id in ids.dropFirst().reversed() {
+            sp_thermal_on_presented(&many, id, 100.050)
+        }
+        XCTAssertEqual(many.pending_count, 0)
+        XCTAssertEqual(many.pending_overflow, 0)
+    }
+
+    func testSchedulePresentEdgeCases() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 0, SP_THERMAL_NOMINAL, 120)
+        st.last_presented_s = 100.0
+        var arg = 0.0
+
+        // Uncapped passes through and resets timing state.
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.005, 100.005, 0, 1, &arg),
+                       SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+        XCTAssertEqual(arg, 100.005, accuracy: 1e-9)
+        XCTAssertEqual(st.last_presented_s, 0.0)
+
+        // Relative presents preserve longer client durations and safely clamp NaN/short durations to min_dur.
+        sp_thermal_init(&st, 30, 0, SP_THERMAL_NOMINAL, 60)
+        let minDur30 = sp_thermal_present_duration(30, 60)
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_RELATIVE, 0.0, 100.0, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertEqual(arg, minDur30, accuracy: 1e-9)
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_RELATIVE, Double.nan, 100.0, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertEqual(arg, minDur30, accuracy: 1e-9)
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_RELATIVE, 0.100, 100.0, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertEqual(arg, 0.100, accuracy: 1e-9)
+
+        // Fast pipelined atTime: <= max(now_s, last_presented_s + step_s) while a predecessor is pending
+        // converts immediately to afterMinimumDuration: without deferring (cannot present early).
+        let id0 = sp_thermal_begin_present(&st)
+        sp_thermal_on_presented(&st, id0, 100.000)
+        let id1 = sp_thermal_begin_present(&st)
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.020, 100.005, 0, 1, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertEqual(arg, minDur30, accuracy: 1e-9)
+        sp_thermal_on_presented(&st, id1, 100.03333)
+
+        // Invalid/non-positive/non-finite atTime: timestamps and !can_track fall back to afterMinimumDuration:.
+        for bad in [0.0, -1.0, Double.nan, Double.infinity] {
+            XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, bad, 100.040, 0, 1, &arg),
+                           SP_THERMAL_PACE_AFTER_MIN_DURATION)
+            XCTAssertEqual(arg, minDur30, accuracy: 1e-9)
+        }
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 100.500, 100.040, 0, 0, &arg),
+                       SP_THERMAL_PACE_AFTER_MIN_DURATION)
+        XCTAssertEqual(arg, minDur30, accuracy: 1e-9)
+
+        // After a > 2 s pause (backgrounding), stale last_presented_s does not stall the next frame.
+        XCTAssertEqual(sp_thermal_schedule_present(&st, SP_THERMAL_PRESENT_AT_TIME, 105.008, 105.000, 0, 1, &arg),
+                       SP_THERMAL_PACE_PASSTHROUGH_AT_TIME)
+        XCTAssertEqual(arg, 105.008, accuracy: 1e-9)
+
+        // Aborted drawable with presentedTime == 0 clears pending_count without overwriting last_presented_s.
+        let beforePresented = st.last_presented_s
+        let abortId = sp_thermal_begin_present(&st)
+        sp_thermal_on_presented(&st, abortId, 0.0)
+        XCTAssertEqual(st.pending_count, 0)
+        XCTAssertEqual(st.last_presented_s, beforePresented)
+    }
+
+    func testNegativeEnumValueClampsToNominal() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 1, sp_thermal_level(rawValue: UInt32(bitPattern: -1)), 60)
+        XCTAssertEqual(st.level, SP_THERMAL_NOMINAL)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 0)
+    }
+
+    // MARK: - Log summary compatibility
+
+    func testStatsAndThermalLinesSummarizeCleanly() throws {
+        // Include >5 trailing lines so the thermal: line cannot appear in `last lines:`, proving the
+        // `events:` filter matched it directly.
+        let log = """
+            22:12:26 [sp:AppKit] thermal: state SERIOUS -> capping at 30 fps (Thermal Saver)
+            22:12:26 [sp:AppKit] lifecycle: thermal state changed | footprint 4006 MB (peak 4335), 2100 MB left | thermal SERIOUS, low power, cap 30 fps
+            22:12:56 [sp:AppKit] stats: 29.4 fps, worst 34 ms, 0 over 50 ms | gpu 120% (40.8 ms/frame, 1800 buffers) | cpu 45% (57 threads: ? 14%) | footprint 3900 MB (peak 4335), 2200 MB left | thermal SERIOUS, low power, cap 30 fps
+            22:12:57 [sp:Metal] stub hit: -[CAMetalLayer nextDrawable] #600 1902x1338 -> ok
+            22:12:58 [sp:Metal] stub hit: -[CAMetalLayer nextDrawable] #1200 1902x1338 -> ok
+            22:12:59 [sp:Metal] stub hit: -[CAMetalLayer nextDrawable] #1800 1902x1338 -> ok
+            22:13:00 [sp:Metal] stub hit: -[CAMetalLayer nextDrawable] #2400 1902x1338 -> ok
+            22:13:01 [sp:Metal] stub hit: -[CAMetalLayer nextDrawable] #3000 1902x1338 -> ok
+            """
+        let summary = DeviceLogs.summarize(log, name: "spconsole.log")
+        // Distinct measured FPS (29.4) vs cap (30) proves the summary parses measured FPS, not the cap suffix.
+        XCTAssertTrue(summary.contains("29.4 fps average, 29.4 lowest 30 s, worst frame 34 ms, 0 frames over 50 ms"), summary)
+        XCTAssertTrue(summary.contains("footprint peak 4335 MB, least left 2200 MB, thermal SERIOUS"), summary)
+
+        let eventsStart = try XCTUnwrap(summary.range(of: "  events:\n"))
+        let lastStart = try XCTUnwrap(summary.range(of: "\n  last lines:"))
+        let eventsSection = String(summary[eventsStart.upperBound..<lastStart.lowerBound])
+        XCTAssertTrue(eventsSection.contains("thermal: state SERIOUS -> capping at 30 fps (Thermal Saver)"), eventsSection)
+        XCTAssertTrue(eventsSection.contains("lifecycle: thermal state changed"), eventsSection)
+    }
+}

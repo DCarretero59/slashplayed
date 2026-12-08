@@ -1,0 +1,139 @@
+// Frame-rate cap and Thermal Saver policy shared by the AppKit shim (spthermal.m), the launcher's
+// Settings sheet (apps/client/spsettings.swift, through spswift.h), and the companion's unit tests
+// (apps/companion/Tests/ThermalReliefTests.swift). Pure C with no UIKit or Metal dependencies so
+// macOS unit tests compile and exercise the exact code that runs on device.
+#ifndef SP_THERMAL_H
+#define SP_THERMAL_H
+
+#include <stdint.h>
+
+#ifndef SP_THERMAL_API
+#define SP_THERMAL_API extern
+#endif
+
+// NSUserDefaults keys (device-wide Display settings, like sp_scale).
+#define SP_FPS_CAP_KEY "sp_fps_cap"
+#define SP_THERMAL_SAVER_KEY "sp_thermal_saver"
+
+// Thermal Saver step-down targets and recovery hysteresis.
+#define SP_THERMAL_SERIOUS_FPS 30
+#define SP_THERMAL_CRITICAL_FPS 20
+#define SP_THERMAL_RECOVERY_FPS 40
+#define SP_THERMAL_COOLDOWN_NS (30ULL * 1000000000ULL)
+
+// Individual in-flight drawable tracking table size (CAMetalLayer holds 2-3 drawables at once).
+#define SP_THERMAL_PENDING_SLOTS 16
+
+// Mirrors NSProcessInfoThermalState (0..3) without pulling in Foundation.
+typedef enum {
+    SP_THERMAL_NOMINAL = 0,
+    SP_THERMAL_FAIR = 1,
+    SP_THERMAL_SERIOUS = 2,
+    SP_THERMAL_CRITICAL = 3,
+} sp_thermal_level;
+
+typedef enum {
+    SP_THERMAL_PRESENT_RELATIVE = 0,  // presentDrawable: or presentDrawable:afterMinimumDuration:
+    SP_THERMAL_PRESENT_AT_TIME = 1,   // presentDrawable:atTime:
+} sp_thermal_present_mode;
+
+typedef enum {
+    SP_THERMAL_PACE_PASSTHROUGH_AT_TIME = 0,  // presentAtTime:arg_s (safe: no pending drawables, clears floor)
+    SP_THERMAL_PACE_AFTER_MIN_DURATION = 1,   // presentAfterMinimumDuration:arg_s
+    SP_THERMAL_PACE_DEFER = 2,                // hold in FIFO until earlier pending drawables complete
+} sp_thermal_pace_action;
+
+typedef struct {
+    int user_fps_cap;          // 0 = Unlimited, else frames per second
+    int saver_enabled;         // 0 = off (default), 1 = on
+    int display_max_hz;        // effective display cadence ceiling (60 on iPhone without CADisableMinimumFrameDurationOnPhone)
+    sp_thermal_level level;    // latest observed thermal level
+    int thermal_cap;           // 0 = none, 40 = 120 Hz recovery, 30 = serious, 20 = critical
+    int cooldown_active;       // 1 while waiting SP_THERMAL_COOLDOWN_NS before stepping up
+    uint64_t cooldown_since_ns;
+    double last_presented_s;   // latest actual hardware MTLDrawable.presentedTime (0 until reported)
+    uint64_t next_present_id;  // monotonic generator for individual outstanding drawable IDs
+    uint64_t pending_ids[SP_THERMAL_PENDING_SLOTS];  // 0 = empty; nonzero = outstanding drawable ID
+    int pending_count;         // total outstanding paced drawables (slotted + overflow)
+    int pending_overflow;      // outstanding drawables beyond SP_THERMAL_PENDING_SLOTS
+} sp_thermal_state;
+
+// Settings presets accepted in NSUserDefaults: 30, 40, 60, or 0 (Unlimited). Takes full-width 64-bit
+// NSInteger/Int so out-of-range plist values neither trap in Swift nor truncate in C.
+SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw);
+
+// Effective Core Animation cadence ceiling in Hz. On iPhone without CADisableMinimumFrameDurationOnPhone,
+// iOS caps apps at 60 Hz even when UIScreen.maximumFramesPerSecond reports 120.
+SP_THERMAL_API int sp_thermal_effective_display_hz(int screen_max_hz, int is_phone, int phone_high_refresh_enabled);
+
+// Dev environment overrides (apps/client/run.sh): SP_FPS_CAP ("0" for Unlimited, or 15..240) and
+// SP_THERMAL_SAVER ("1"/"true"/"on"/"yes" or "0"/"false"/"off"/"no"). Return -1 when unset or invalid.
+SP_THERMAL_API int sp_thermal_parse_env_fps_cap(const char *env);
+SP_THERMAL_API int sp_thermal_parse_env_bool(const char *env);
+
+// Precedence: dev env override > Settings (NSUserDefaults) > default (0 = Unlimited / off).
+// When source_out is non-NULL, sets *source_out to "SP_FPS_CAP"/"SP_THERMAL_SAVER", "Settings", or "default".
+SP_THERMAL_API int sp_thermal_resolve_fps_cap(const char *env, int64_t defaults_cap, const char **source_out);
+SP_THERMAL_API int sp_thermal_resolve_saver(const char *env, int defaults_on, const char **source_out);
+
+// Initializes state for a game session at the device's current thermal level and effective display Hz.
+SP_THERMAL_API void sp_thermal_init(sp_thermal_state *st, int user_fps_cap, int saver_enabled,
+                                    sp_thermal_level initial_level, int display_max_hz);
+
+// Updates effective display Hz (e.g. when a window moves across displays). Returns 1 if effective FPS changed.
+SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_max_hz);
+
+// Advances the state machine for thermal level `new_level` at monotonic timestamp `now_ns`.
+// Steps down immediately when thermal pressure rises; requires SP_THERMAL_COOLDOWN_NS before stepping
+// back up so borderline sessions do not oscillate. On displays >= 120 Hz, cooling from Serious to Fair
+// steps to a 40 fps recovery cap; on <= 60 Hz displays (where 40 fps has no native divisor), Fair holds
+// 30 fps until Nominal. Returns 1 if the effective FPS cap changed, else 0.
+SP_THERMAL_API int sp_thermal_update(sp_thermal_state *st, sp_thermal_level new_level, uint64_t now_ns);
+
+// Active presentation cap in fps (0 = Unlimited): the stricter of user_fps_cap and Thermal Saver's cap.
+SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st);
+
+// Quantized display cadence interval in seconds (ceil(hz / fps) / hz when fps <= hz, else 1 / fps),
+// or 0 when uncapped.
+SP_THERMAL_API double sp_thermal_cadence_step(int effective_fps, int display_max_hz);
+
+// Minimum previous-frame display duration (seconds) for presentAfterMinimumDuration:, or 0 when uncapped.
+// Subtracts a small vsync margin (at most 2.5 ms and at most 1/4 of a display refresh or cadence step) so
+// ProMotion (120 Hz), 90 Hz, and 60 Hz displays hit exact refresh multiples cleanly.
+SP_THERMAL_API double sp_thermal_present_duration(int effective_fps, int display_max_hz);
+
+// Evaluates a scheduled drawable present on the client's layer (invoked in Metal command-buffer schedule
+// order, serialized with any deferred FIFO drain):
+// - If `has_earlier_deferred` is nonzero and `can_track` is nonzero, returns SP_THERMAL_PACE_DEFER to
+//   preserve strict FIFO presentation order across all selectors.
+// - For SP_THERMAL_PRESENT_RELATIVE (`value_s` is client min duration or 0), returns
+//   SP_THERMAL_PACE_AFTER_MIN_DURATION with `*arg_out = max(min_dur_s, value_s)`.
+// - For SP_THERMAL_PRESENT_AT_TIME (`value_s` is requested host uptime seconds):
+//   - Invalid timestamps or `!can_track` return SP_THERMAL_PACE_AFTER_MIN_DURATION (`min_dur_s`).
+//   - When `pending_count == 0`, returns SP_THERMAL_PACE_PASSTHROUGH_AT_TIME (`value_s`) if `value_s`
+//     clears `last_presented_s + step_s` (or no recent presentation exists), else
+//     SP_THERMAL_PACE_AFTER_MIN_DURATION (`min_dur_s`).
+//   - When `pending_count > 0`, returns SP_THERMAL_PACE_AFTER_MIN_DURATION (`min_dur_s`) if
+//     `value_s <= max(now_s, recent_presented_s + step_s)` (guaranteed never to present early even if
+//     every pending predecessor is discarded), else SP_THERMAL_PACE_DEFER until pending drawables finish.
+SP_THERMAL_API sp_thermal_pace_action sp_thermal_schedule_present(
+    sp_thermal_state *st, sp_thermal_present_mode mode, double value_s, double now_s,
+    int has_earlier_deferred, int can_track, double *arg_out);
+
+// Registers an individual outstanding paced drawable at schedule/present time and returns its nonzero
+// tracking ID for sp_thermal_on_presented.
+SP_THERMAL_API uint64_t sp_thermal_begin_present(sp_thermal_state *st);
+
+// Records completion (from MTLDrawable.addPresentedHandler: or drawable guard dealloc if skipped) for
+// `present_id`. Removes only that drawable's outstanding entry (idempotent for slotted duplicates) and
+// updates st->last_presented_s when `presented_s` is finite and > 0.
+SP_THERMAL_API void sp_thermal_on_presented(sp_thermal_state *st, uint64_t present_id, double presented_s);
+
+// Clears all presentation timing state (last presented time and outstanding drawable set), e.g. on
+// layer detach/replace or when releasing back to Unlimited. Preserves next_present_id monotonically.
+SP_THERMAL_API void sp_thermal_reset_timing(sp_thermal_state *st);
+
+// Human-readable name matching spstats.m ("nominal", "fair", "SERIOUS", "CRITICAL").
+SP_THERMAL_API const char *sp_thermal_level_name(sp_thermal_level level);
+
+#endif

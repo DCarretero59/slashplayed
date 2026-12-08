@@ -6,6 +6,7 @@
 // Swift only shows what these return.
 #import <UIKit/UIKit.h>
 #import "splogo.h"  // the start screen's logo (spstartscreen.swift)
+#import "../../shims/appkit/spthermal.h"  // Display > Frame Rate and Thermal Saver keys and normalization
 
 NS_ASSUME_NONNULL_BEGIN
 

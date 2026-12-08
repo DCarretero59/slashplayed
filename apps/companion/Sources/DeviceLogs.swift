@@ -115,7 +115,7 @@ enum DeviceLogs {
             out.append("  footprint peak \(peak) MB, least left \(left) MB, thermal \(thermal.joined(separator: "/"))")
         }
         let events = lines.filter {
-            $0.range(of: #"lifecycle: |MEMORY|crash: |FAULT|hasn.t pumped|objc exception|Fatal|signal"#, options: .regularExpression) != nil
+            $0.range(of: #"lifecycle: |thermal: |MEMORY|crash: |FAULT|hasn.t pumped|objc exception|Fatal|signal"#, options: .regularExpression) != nil
         }
         out.append("  events:")
         out += events.suffix(40).map { "    " + $0.prefix(160) }

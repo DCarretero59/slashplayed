@@ -174,33 +174,51 @@ static void sp_hover_capture(id<MTLCommandBuffer> cb, id drawable) {
     }];
 }
 
-static void (*sp_present_orig)(id, SEL, id);
+typedef void (*sp_present_fn)(id, SEL, id);
+typedef void (*sp_present_time_fn)(id, SEL, id, CFTimeInterval);
+
+// Published with release semantics before method_setImplementation and read with acquire semantics in
+// each hook so concurrent presents on another thread observe the original IMPs with defined ordering.
+static _Atomic(void *) sp_present_orig_imp;
+static _Atomic(void *) sp_present_at_orig_imp;
+static _Atomic(void *) sp_present_after_orig_imp;
+
 static void sp_present(id self, SEL _cmd, id drawable) {
     sp_loading_frame();
     sp_stats_frame();
     sp_hover_capture(self, drawable);
-    sp_present_orig(self, _cmd, drawable);
+    if (sp_thermal_intercept_present(self, drawable, SP_THERMAL_PRESENT_RELATIVE, NO, 0.0)) return;
+    sp_present_fn orig = (sp_present_fn)atomic_load_explicit(&sp_present_orig_imp, memory_order_acquire);
+    if (orig) orig(self, _cmd, drawable);
 }
-static void (*sp_present_at_orig)(id, SEL, id, CFTimeInterval);
 static void sp_present_at(id self, SEL _cmd, id drawable, CFTimeInterval t) {
     sp_loading_frame();
     sp_stats_frame();
     sp_hover_capture(self, drawable);
-    sp_present_at_orig(self, _cmd, drawable, t);
+    if (sp_thermal_intercept_present(self, drawable, SP_THERMAL_PRESENT_AT_TIME, NO, t)) return;
+    sp_present_time_fn orig = (sp_present_time_fn)atomic_load_explicit(&sp_present_at_orig_imp, memory_order_acquire);
+    if (orig) orig(self, _cmd, drawable, t);
 }
-static void (*sp_present_after_orig)(id, SEL, id, CFTimeInterval);
 static void sp_present_after(id self, SEL _cmd, id drawable, CFTimeInterval t) {
     sp_loading_frame();
     sp_stats_frame();
     sp_hover_capture(self, drawable);
-    sp_present_after_orig(self, _cmd, drawable, t);
+    if (sp_thermal_intercept_present(self, drawable, SP_THERMAL_PRESENT_RELATIVE, YES, t)) return;
+    sp_present_time_fn orig = (sp_present_time_fn)atomic_load_explicit(&sp_present_after_orig_imp, memory_order_acquire);
+    if (orig) orig(self, _cmd, drawable, t);
 }
 
 // Called with the client's CAMetalLayer when it goes on screen (-[NSView setLayer:]). The client makes
 // a new one when it comes back from the background; the presents stay hooked, the strip moves to it.
-// SP_HOVER_OFF=1 leaves the client's presents alone (so there's no loading screen: sploading.m).
+// SP_HOVER_OFF=1 leaves the client's presents alone (so there's no loading screen, fps count, or
+// frame-rate pacing: sploading.m, spstats.m, spthermal.m).
 static void sp_hover_attach(CALayer *layer) {
-    if (![layer respondsToSelector:@selector(nextDrawable)] || getenv("SP_HOVER_OFF")) return;
+    if (![layer respondsToSelector:@selector(nextDrawable)]) return;
+    if (getenv("SP_HOVER_OFF")) {
+        sp_thermal_note_hover_off();
+        return;
+    }
+    sp_thermal_attach_layer(layer);
     if (sp_hover_metal_layer) {
         sp_hover_metal_layer = layer;
         sp_hover_cropped = NO;  // the new layer shows the whole drawable until a strip is seen
@@ -220,13 +238,17 @@ static void sp_hover_attach(CALayer *layer) {
     id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
     Class c = object_getClass(cb);
     sp_stats_hook_gpu(c);
-    Method m;
-    if ((m = class_getInstanceMethod(c, @selector(presentDrawable:))))
-        sp_present_orig = (void *)method_setImplementation(m, (IMP)sp_present);
-    if ((m = class_getInstanceMethod(c, @selector(presentDrawable:atTime:))))
-        sp_present_at_orig = (void *)method_setImplementation(m, (IMP)sp_present_at);
-    if ((m = class_getInstanceMethod(c, @selector(presentDrawable:afterMinimumDuration:))))
-        sp_present_after_orig = (void *)method_setImplementation(m, (IMP)sp_present_after);
+    Method m_after = class_getInstanceMethod(c, @selector(presentDrawable:afterMinimumDuration:));
+    Method m_plain = class_getInstanceMethod(c, @selector(presentDrawable:));
+    Method m_at = class_getInstanceMethod(c, @selector(presentDrawable:atTime:));
+    // Capture and release-publish all original IMPs before installing any replacement so a concurrent
+    // present on another thread acquires the original IMP with defined C11 memory ordering.
+    if (m_after) atomic_store_explicit(&sp_present_after_orig_imp, (void *)method_getImplementation(m_after), memory_order_release);
+    if (m_plain) atomic_store_explicit(&sp_present_orig_imp, (void *)method_getImplementation(m_plain), memory_order_release);
+    if (m_at) atomic_store_explicit(&sp_present_at_orig_imp, (void *)method_getImplementation(m_at), memory_order_release);
+    if (m_after) method_setImplementation(m_after, (IMP)sp_present_after);
+    if (m_plain) method_setImplementation(m_plain, (IMP)sp_present);
+    if (m_at) method_setImplementation(m_at, (IMP)sp_present_at);
     sp_stub_log([NSString stringWithFormat:@"hover: reading the strip from presents on %s",
                  class_getName(c)].UTF8String);
 }
