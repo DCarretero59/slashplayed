@@ -1,6 +1,7 @@
 // Decoder for the SPHover and SPKeyboard addons' pixel strip (addon/SPHover/SPHover.lua has the format;
-// SPKeyboard's frames are 'V' 'K', and its message holds at most one rect, then a byte the decoder skips).
-// Plain C, so addon/test can run it on the Mac against the addon's own output.
+// SPKeyboard's frames are 'V' 'K', and its message holds at most one rect, plus a trailing SetFocus
+// counter byte that sphover.m reads from data[8]). Plain C, so addon/test can run it on the Mac against
+// the addon's own output.
 
 #include <stdint.h>
 #include <string.h>

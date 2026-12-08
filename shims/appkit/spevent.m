@@ -44,6 +44,7 @@ enum {
     BOOL precise;
     NSUInteger phase;
     id trackingArea;
+    uint64_t pasteSeq;  // non-zero on keyboard-bar paste events and presses queued behind them (spkeyboard.m); 0 otherwise
 }
 @end
 
@@ -729,7 +730,8 @@ static void sp_pointer_lock_update(void) {
 #if !TARGET_OS_VISION
 // spkeyboard.m: the on-screen keyboard, for the focused box or the edit menu's Keyboard.
 static void sp_keyboard_menu(CGPoint at);
-static void sp_keyboard_focus(BOOL known, CGRect box);  // sphover.m: from the SPKeyboard addon's strip
+static void sp_keyboard_focus(BOOL known, CGRect box, int focusCalls);  // sphover.m: from the SPKeyboard addon's strip
+static void sp_keyboard_strip_frame(BOOL valid);                        // sphover.m: per-frame strip presence (pauses/resumes paste)
 static BOOL sp_keyboard_up(void);
 static void sp_keyboard_forget(void);
 static void sp_keyboard_touched(CGPoint at);  // UIKit, in this view
@@ -1770,7 +1772,12 @@ static SEL sp_command_for_key(SPEvent *e) {
     case 0x79: return @selector(scrollPageDown:);
     }
     if (e->modifierFlags & (SPCommand | SPControl)) return @selector(noop:);
-    if (e->characters.length && [e->characters characterAtIndex:0] >= 0xF700) return @selector(noop:);
+    if (e->characters.length) {
+        unichar c = [e->characters characterAtIndex:0];
+        // AppKit's function-key PUA (matches sp_kb_is_function_key_char; kept inline here because
+        // spevent.m compiles on visionOS too and is included before spkeyboard.m).
+        if (c >= 0xF700 && c <= 0xF8FF) return @selector(noop:);
+    }
     return NULL;
 }
 

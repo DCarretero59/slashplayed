@@ -95,12 +95,23 @@ struct SignInView: View {
     }
 
     private var words: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: compact ? 10 : 20) {
             Text("Sign in").font(goodmountain(30, .title)).foregroundStyle(gold)
-            Text("Slashplayed signs into the game with your Battle.net email and password. They stay in this \(model.noun)'s keychain. If your account has an authenticator, the game client will ask for a code.")
+            Text("Slashplayed signs into the game with your Battle.net email and password. They stay in this \(model.noun)’s keychain, so you don’t type them into the game.")
                 .foregroundStyle(gold.opacity(0.85))
+            Text(signInHint)
+                .font(.footnote)
+                .foregroundStyle(gold.opacity(0.7))
         }
         .multilineTextAlignment(.center)
+    }
+
+    private var signInHint: String {
+#if os(visionOS)
+        "If your account has an authenticator, type its code on a hardware keyboard. To change or forget this sign-in, use Settings on the start screen; with the Mac companion, Play with My Mac’s Battle.net also works."
+#else
+        "If your account has an authenticator, tap its box, then the keyboard button, and type or paste the code. To change or forget this sign-in, use Settings on the start screen; with the Mac companion, Play with My Mac’s Battle.net also works."
+#endif
     }
 
     // With a compact height (an iPhone in landscape) the keyboard leaves about 175 points: the form fits

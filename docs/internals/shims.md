@@ -21,7 +21,7 @@ The hand-written families:
 | Directory | Library | What it does |
 |---|---|---|
 | `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
-| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
+| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
@@ -213,24 +213,38 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   strip SPHover uses (frames marked `K` rather than `W`), with a count of edit boxes' `SetFocus` calls,
   so focusing the same box again (Say with chat open) is news too. `spkeyboard.m` brings the system
   keyboard up when a box gains focus and closes it when no box has it, unless a hardware keyboard is
-  connected; Done on the bar above it closes it too. That Done is a plain `UIButton`, not a toolbar's:
-  pressing a Liquid Glass bar button moves UIKit's touch delivery onto its frame-paced update cycle,
-  which under the shared main thread held every touch, app-wide, until a backup timer fired about 20 s
-  later (iOS 27.2.1). The keyboard belongs to a hidden `UITextInput` view
-  over a buffer of what was typed; after each run-loop turn's changes the game gets Backspaces back to
-  where the buffer and what it was sent differ, then the rest as key presses (unlogged), so autocorrect
-  and dictation end with the box holding the same text. The presses go out 30 ms apart, so the game lags
-  a dictated phrase; when dictation revises it, the presses not yet sent are taken back and the diff is
-  against what the game will hold, so it isn't typed only to be deleted. Its beginning sorts before the
-  buffer's first character, since the box may hold text from before the buffer: UIKit stops a held
-  Delete's repeat once the caret is at the beginning. A full `UITextInput` gets the keyboard's mic key; the app itself
-  never asks for the microphone. On an iPhone the input view's transform magnifies the box (2x, or less
-  to fit its width) above the keyboard, and UIKit maps touches through it. The menu's Keyboard brings the
-  keyboard up for the focused box, presses Return when none has focus (opening chat), and with no strip
-  (the login and character screens, where addons don't run) brings it up at the hold. Since the menu is
-  out of sight there and a tap on a box brings nothing up (GitHub issue #158, an authenticator's code),
-  a Keyboard button sits in the game's top right until the strip first shows, while no keyboard is up
-  and none is connected; it opens the keyboard at the last touch on the game, or the game's middle.
+  connected; **Done** on the bar above it closes it too, and **Paste** beside Done pastes into the
+  focused box. Both Done and Paste are plain `UIButton`s, not toolbar bar buttons: pressing a Liquid
+  Glass bar button moves UIKit's touch delivery onto its frame-paced update cycle, which under the
+  shared main thread held every touch, app-wide, until a backup timer fired about 20 s later (iOS
+  27.2.1). `UIPasteControl` wasn't used so Paste stays a plain `UIButton` matching Done and feeds the
+  key queue directly on explicit tap, at the cost of iOS's Allow Paste prompt on cross-app copies
+  (which `UIPasteControl` would avoid). Paste reads `UIPasteboard.generalPasteboard` only on tap (never
+  passively polling), sanitizes control characters, line breaks, tabs, and surrounding spaces, caps
+  length and pending queue depth (`spkeyboardpaste.h`/`.m`), refuses in-game paste when no box is
+  focused or while a Return is pending or settling across strip frames, commits active composition and
+  resets the hidden `UITextInput` buffer before queuing unlogged presses (which pause immediately on a
+  missing focus-strip frame, survive a same-box multi-line resize identified by an unchanged `SetFocus`
+  counter and matching box position and width, and cancel, including unread paste key-downs and queued
+  presses behind them still in `sp_events`, if focus, the target box, or app background state changes,
+  while preserving the paired key-up for any key the game already received), best-effort zeroes its
+  transient UTF-16 stack buffers with `memset_s` (immutable `NSString` copies from UIKit and Foundation
+  are freed unzeroed by ARC), and logs only fixed content-free messages (never pasted text, lengths, or
+  counts). The keyboard belongs to a hidden `UITextInput` view over a buffer of what was typed; after
+  each run-loop turn's changes the game gets Backspaces back to where the buffer and what it was sent
+  differ, then the rest as key presses (unlogged), so autocorrect and dictation end with the box holding
+  the same text. The presses go out 30 ms apart, so the game lags a dictated phrase; when dictation
+  revises it, the presses not yet sent are taken back and the diff is against what the game will hold,
+  so it isn't typed only to be deleted. Its beginning sorts before the buffer's first character, since
+  the box may hold text from before the buffer: UIKit stops a held Delete's repeat once the caret is at
+  the beginning. A full `UITextInput` gets the keyboard's mic key; the app itself never asks for the
+  microphone. On an iPhone the input view's transform magnifies the box (2x, or less to fit its width)
+  above the keyboard, and UIKit maps touches through it. The menu's Keyboard brings the keyboard up for
+  the focused box, presses Return when none has focus (opening chat), and with no strip (the login and
+  character screens, where addons don't run) brings it up at the hold. Since the menu is out of sight
+  there and a tap on a box brings nothing up (GitHub issue #158, an authenticator's code), a Keyboard
+  button sits in the game's top right until the strip first shows, while no keyboard is up and none is
+  connected; it opens the keyboard at the last touch on the game, or the game's middle.
 - **Mouselook.** The client hides the cursor, dissociates it from the mouse and reads drag deltas. The
   CoreGraphics shim's cursor calls go to the AppKit shim; while dissociated, deltas come from
   `GCMouse`'s raw movement and the position stays put. iPadOS honours pointer lock, so it's on by
