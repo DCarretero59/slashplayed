@@ -82,9 +82,39 @@ screen.
 ### The start screen and Settings
 
 Every launch that doesn't name a game (a launch from the home screen) opens on the start screen
-(`spstart.m`, its screen in SwiftUI, `spstartscreen.swift`): the app icon's medallion and a framed
+(`spstart.m`, its screen in SwiftUI, `spstartscreen.swift`, with pure Foundation status formatting in
+`spstartstatus.swift`): the app icon's medallion and a framed
 button per game in `flavors.plist`'s order, all drawn in code (**Install <game>** for one the device
-has nothing of yet, [below](#installing-a-game-on-the-device)). Its face is Goodmountain, which the app
+has nothing of yet, [below](#installing-a-game-on-the-device)). Below the `SLASHPLAYED` mark, status pills
+show:
+
+- **Connected controller and battery:** `StartModel` observes `GCControllerDidConnectNotification`,
+  `GCControllerDidDisconnectNotification`, and `GCControllerDidBecomeCurrentNotification`, plus live
+  `GCDeviceBattery` updates via KVO and a local-only 5 s in-memory refresh while a controller is
+  connected. Observation runs only while the start screen is visible and the app is active: timers and
+  probes pause on deactivation or backgrounding, and all observers and timers tear down on game pick,
+  disappear, and deinit. Input element handlers and wireless discovery are never touched, so nothing leaks
+  into the game session.
+- **LocalDevVPN readiness (iPhone and iPad):** `spvpn.m`'s `sp_vpn_probe_start` runs a single bounded
+  one-shot TCP connect to the current loopback endpoint (`10.7.0.1:<port>`) off the main thread when the
+  start screen appears and when the app becomes active. It never polls in the background, never browses
+  Bonjour, and skips probing when `sp_traced()` is set; `sp_vpn_probe_cancel` aborts any in-flight probe on
+  deactivation, backgrounding, or dismiss. A refused connect shows that LocalDevVPN is on without assuming
+  cellular data, leaving alternate-port lookup to `sp_vpn_wait` at game launch. When off, **Open
+  LocalDevVPN** opens `localdevvpn://enable?scheme=slashplayed` via `sp_vpn_open_app` and notes how to open
+  or install LocalDevVPN if `openURL` returns `NO`.
+- **Signing-profile expiry countdown:** reads the effective expiry, limiting profile TTL, and whether the
+  signing certificate itself caps expiry from `spapple.m`'s `sp_profile_expiry_details`, along with
+  `sp_apple_token_expiry` and `sp_profiles_renew_failed` (never exposing team IDs, certificate hashes, or
+  account identifiers). Both the start screen and **Settings > Signing** share
+  `SPStartScreenStatus`'s renewal outcome so neither screen promises auto-renewal when signing has expired,
+  the certificate caps expiry, the last renewal failed, or the Apple token is refused, expired, or expires
+  before the next 3-day window; **Settings > Signing** keeps **Sign In to Apple…** and **Forget Apple
+  Token** tied to token presence and validity and refreshes on foreground activation. The start-screen
+  badge appears at `<= 7` days for free teams or `<= 30` days for paid teams, opens Settings scrolled
+  directly to Signing, and ticks across hour, day, token-expiry, and expiry boundaries while visible.
+
+The start screen's face is Goodmountain, which the app
 ships unmodified with its license (`scripts/fetch-font.sh`; it's never committed). The gear opens
 Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one for iOS and visionOS.
 [The guide](../guide.md#settings) lists what's in it. What's behind it:

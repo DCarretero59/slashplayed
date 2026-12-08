@@ -203,6 +203,18 @@ BOOL sp_apple_token_present(void) {
     return ok;
 }
 
+// Apple's stated expiry date for the saved keychain token, or nil when there's no well-formed token
+// (returns the stated date even after expiry so Settings still offers Forget Apple Token). Both the start
+// screen's signing badge and Settings read this so an expired token never promises auto-renewal. Stated
+// expiry date only (CLAUDE.md).
+NSDate *sp_apple_token_expiry(void) {
+    NSMutableData *blob = keychain_get();
+    NSDictionary *t = parse(blob);
+    NSDate *until = t ? stated_expiry(t) : nil;
+    zero(blob);
+    return until;
+}
+
 static void signed_out(void);
 
 // Whether the app carries its own loopback VPN (PlugIns/SPTunnel.appex, a paid team's: spvpn.m), whose profile
@@ -386,26 +398,45 @@ NSString *sp_signer_record(void) {
 
 // The latest expiry of the profiles the launcher knows for one App ID: the embedded ones (the app's and its
 // helper's) and the renewals' copies. Only those listing the certificate the app is signed with (`signer`,
-// any when nil): iOS opens the app on no other. Nil when there's none.
-static NSDate *latest_for(NSString *appid, NSData *signer, NSArray<NSString *> *paths) {
+// any when nil): iOS opens the app on no other. Nil when there's none. When `ttlDaysOut` is non-NULL,
+// records that winning profile's TimeToLive (or ExpirationDate - CreationDate) in days, or 0 if unknown.
+static NSDate *latest_for(NSString *appid, NSData *signer, NSArray<NSString *> *paths, NSInteger *ttlDaysOut) {
     NSDate *latest = nil;
+    NSInteger ttlDays = 0;
     for (NSString *path in paths) {
         NSData *d = [NSData dataWithContentsOfFile:path];
         if (!appid || ![sp_profile_app_id(d) isEqual:appid]) continue;
         NSDictionary *p = sp_profile_plist(d);
         if (signer && !([p[@"DeveloperCertificates"] isKindOfClass:NSArray.class] && [p[@"DeveloperCertificates"] containsObject:signer])) continue;
         NSDate *e = p[@"ExpirationDate"];
-        if ([e isKindOfClass:NSDate.class] && (!latest || [e compare:latest] == NSOrderedDescending)) latest = e;
+        if ([e isKindOfClass:NSDate.class] && (!latest || [e compare:latest] == NSOrderedDescending)) {
+            latest = e;
+            NSInteger days = 0;
+            id ttl = p[@"TimeToLive"];
+            if ([ttl isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)ttl) != CFBooleanGetTypeID()) {
+                NSInteger v = [ttl integerValue];
+                if (v > 0) days = v;
+            }
+            if (!days && [p[@"CreationDate"] isKindOfClass:NSDate.class]) {
+                double span = [e timeIntervalSinceDate:p[@"CreationDate"]] / 86400.0;
+                if (span > 0.5 && span < 36500.0) days = (NSInteger)llround(span);
+            }
+            ttlDays = days;
+        }
     }
+    if (ttlDaysOut) *ttlDaysOut = ttlDays;
     return latest;
 }
 
 // When the app stops opening: the earliest of its own profiles' last day, its helper's, and its tunnel's (when
 // it has one), since without the helper's (PlugIns/SPJitHelper.appex, App ID <app>.helper) no game loads, nor
 // without the tunnel's (PlugIns/SPTunnel.appex, <app>.tunnel) on a device that has no other loopback VPN. All
-// come from one renewal, so they match in practice. And no later than its signing certificate's notAfter, which no renewal extends
-// (only a re-sign from a computer does). Nil when the app's can't be told; the app's alone when the helper's can't.
-NSDate *sp_profile_expiry(void) {
+// come from one renewal, so they match in practice. And no later than its signing certificate's notAfter, which
+// no renewal extends (only a re-sign from a computer does). Nil when the app's can't be told; the app's alone
+// when the helper's can't. When non-NULL, `*ttlDaysOut` gets the limiting profile's TTL in days (e.g. 7 for a
+// free Personal Team, 365 for a paid team, 0 if unknown) and `*certLimitsOut` is YES when the signing certificate
+// itself caps the expiry. Never exposes team IDs, certificate hashes, or account identifiers.
+NSDate *sp_profile_expiry_details(NSInteger *ttlDaysOut, BOOL *certLimitsOut) {
     NSString *appid = sp_app_id();
     NSData *signer = signer_certificate();
     NSMutableArray *paths = [NSMutableArray arrayWithObjects:[app_dir() stringByAppendingPathComponent:@"embedded.mobileprovision"],
@@ -413,15 +444,28 @@ NSDate *sp_profile_expiry(void) {
     [paths addObjectsFromArray:sp_profile_copies()];
     if (has_tunnel_appex())
         [paths addObject:[app_dir() stringByAppendingPathComponent:@"PlugIns/SPTunnel.appex/embedded.mobileprovision"]];
-    NSDate *app = latest_for(appid, signer, paths), *until = app;
+    NSInteger ttl = 0;
+    NSDate *until = latest_for(appid, signer, paths, &ttl);
     NSMutableArray *extensions = [NSMutableArray arrayWithObject:@".helper"];
     if (has_tunnel_appex()) [extensions addObject:@".tunnel"];
     for (NSString *suffix in extensions) {
-        NSDate *e = latest_for([appid stringByAppendingString:suffix], signer, paths);
-        if (until && e && [e compare:until] == NSOrderedAscending) until = e;
+        NSInteger extTtl = 0;
+        NSDate *e = latest_for([appid stringByAppendingString:suffix], signer, paths, &extTtl);
+        if (until && e && [e compare:until] == NSOrderedAscending) {
+            until = e;
+            ttl = extTtl;
+        }
     }
     NSDate *cert = certificate_expiry(signer);
-    return until && cert && [cert compare:until] == NSOrderedAscending ? cert : until;
+    BOOL certEarlier = until && cert && [cert compare:until] != NSOrderedDescending;
+    NSDate *effective = (until && cert && [cert compare:until] == NSOrderedAscending) ? cert : until;
+    if (ttlDaysOut) *ttlDaysOut = effective ? ttl : 0;
+    if (certLimitsOut) *certLimitsOut = (effective && certEarlier) ? YES : NO;
+    return effective;
+}
+
+NSDate *sp_profile_expiry(void) {
+    return sp_profile_expiry_details(NULL, NULL);
 }
 
 // The start screen's word on the renewal (Library/sprenew.txt, one line): "ok <time>" (the app's profiles
@@ -454,6 +498,13 @@ static NSString *read_state(NSDate **until) {
 BOOL sp_profiles_need_signin(void) {
     NSDate *until = nil;
     return [read_state(&until) isEqual:@"signin"];
+}
+
+// Whether the last profile renewal attempt failed (transient network/Apple/helper error): the start screen's
+// signing badge avoids promising "Auto-renews" while a failure is recorded in Library/sprenew.txt.
+BOOL sp_profiles_renew_failed(void) {
+    NSDate *until = nil;
+    return [read_state(&until) isEqual:@"failed"];
 }
 
 // A sign-in here answers a "signin" word, and forgetting the token takes that back.

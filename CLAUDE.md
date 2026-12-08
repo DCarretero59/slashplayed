@@ -37,7 +37,8 @@ the owner asks for it.
   (that reflector, a WireGuard peer on 127.0.0.1 that sends 10.7.0.1 back; the helper builds it in too), `spstyle.swift` (the launcher's look, shared by every
   SwiftUI screen: one game button, `GameButtonStyle`), `splogin.m` (the Battle.net sign-in: the keychain and `login.txt`; its screen is `spsignin.swift`),
   `spstart.m` (the start screen, every launch that doesn't name a game: the wait for a tap, `SP_START_TEXT_SIZE`, Goodmountain's
-  registration, `sp_face`; its screen is `spstartscreen.swift`; its logo is the icon's own vectors, `splogo.h`, and its face
+  registration, `sp_face`; its screen is `spstartscreen.swift`, with pure Foundation status formatting in `spstartstatus.swift`,
+  tested in the companion's `StartScreenStatusTests`; its logo is the icon's own vectors, `splogo.h`, and its face
   Goodmountain, never committed: `scripts/fetch-font.sh`), `spsettings.swift` (the start screen's Settings sheet: the sign-in's forget,
   each game's build and where it came from (`spsource-<flavor>`), Open in Files, and Reset Game Settings, Acknowledgements, and the `SP_START_DRILL` states), `spaddons.m` (each
   game's addons: the catalog, `paulstraw/slashplayed-addons`, GitHub links, a zip reader over zlib, and the record of what it

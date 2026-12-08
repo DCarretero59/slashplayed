@@ -39,15 +39,18 @@ NSArray<NSString *> *sp_regions(void);
 NSString *sp_region_name(NSString *region);
 
 // spapple.m. The renewal's word for the start screen (sp_profiles_note: nil when there's nothing to say), when
-// the app stops opening (sp_profile_expiry, nil when it can't tell), and Settings' Forget Apple Token: whether
-// there's a token and forgetting it (a line for the log). Never the token or anything in it.
+// the app stops opening (sp_profile_expiry_details, nil when it can't tell, plus limiting profile TTL and
+// whether the signing certificate caps expiry), and the saved Apple token's stated expiry and forget action
+// (a line for the log). Never the token, team ID, certificate hash, or anything personal.
 NSString *_Nullable sp_profiles_note(void);
-NSDate *_Nullable sp_profile_expiry(void);
-BOOL sp_apple_token_present(void);
+NSDate *_Nullable sp_profile_expiry_details(NSInteger *_Nullable ttlDaysOut, BOOL *_Nullable certLimitsOut);
+NSDate *_Nullable sp_apple_token_expiry(void);
 NSString *sp_apple_token_forget(void);
 // spapple.m. Whether the start screen's note offers the Apple sign-in (the last renewal had no token it could
-// use), and the sign-in's screen, to present full screen: `done` gets whether a token was kept, once it's gone.
+// use), whether the last renewal failed (so the signing badge doesn't promise auto-renewal), and the sign-in's
+// screen, to present full screen: `done` gets whether a token was kept, once it's gone.
 BOOL sp_profiles_need_signin(void);
+BOOL sp_profiles_renew_failed(void);
 UIViewController *sp_apple_signin(void (^done)(BOOL signedIn));
 
 // spaddons.m (spaddons.h says more): Settings' Addons pages. Each game's rows and the catalog's addons for it
@@ -77,6 +80,12 @@ NSArray<NSString *> *sp_vpn_others(void);
 // runs it as a game's Exit Game does), which hands it to the JIT helper and returns: the caller then exits.
 NSString *sp_device_noun(void);
 void sp_relaunch(void);
+
+// spvpn.m: one-shot LocalDevVPN readiness probe (no polling, no Bonjour), cancellation when the start screen
+// dismisses, and opening LocalDevVPN via its verified enable URL (completion says whether it opened).
+void sp_vpn_probe_start(void (^done)(int err));
+void sp_vpn_probe_cancel(void);
+void sp_vpn_open_app(void (^done)(BOOL opened));
 
 // splogin.m. The email is the one sign-in value that leaves it, for Show Email: never logged.
 BOOL sp_login_saved(void);

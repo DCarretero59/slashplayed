@@ -6,8 +6,10 @@
 // whether the email shows and where it's navigated to.
 //
 // Battle.net: whether a sign-in is saved, Show Email, Forget My Sign-In, or Sign In…. Signing: until when the
-// app opens (sp_profile_expiry), Forget Apple Token, when the app has the token it renews that with, and Sign
-// In to Apple…, the launcher's own sign-in for one (spapple.m), when it has none or Apple stopped taking it. The email is the one
+// app opens (sp_profile_expiry_details), Forget Apple Token whenever a token is saved, and Sign In to Apple…,
+// the launcher's own sign-in for one (spapple.m), when there is no usable token (missing, refused by Apple,
+// expired, or expiring before the next renewal window), with footer guidance shared with the start screen's
+// signing badge (spstartstatus.swift). The email is the one
 // value shown, only on a tap (no Face ID, Optic ID, or passcode: it's the person's own device), and only
 // until the app goes to the background, the sheet closes, or a game starts (sp_settings_hide_email). The
 // forget acts at the tap, after an alert whose default is Cancel. Display: the backing scale (sp_scale),
@@ -143,9 +145,15 @@ struct Snapshot {
         var picked: Bool { regionSource == "picked" }
     }
     var saved = false
-    var appleToken = false  // spapple.m's: the token the app renews its own profiles with
-    var needsSignIn = false  // spapple.m's: the last renewal had no token it could use
-    var signedUntil: Date?  // when the app stops opening, unless it's renewed (sp_profile_expiry)
+    var signedUntil: Date?  // when the app stops opening, unless it's renewed (sp_profile_expiry_details)
+    // Signing guidance and token actions, sharing SPStartScreenStatus's renewal outcome with the start screen.
+    var signing = SPStartScreenStatus.formatSigningSettings(
+        signingExpiry: nil,
+        appleTokenExpiry: nil,
+        needsAppleSignIn: false,
+        lastRenewalFailed: false,
+        certificateLimitsExpiry: false
+    )
     var scale = 0
     #if !os(visionOS)
     var fpsCap = 0
@@ -170,6 +178,12 @@ final class Settings: ObservableObject {
     var drill: String?
     // Each game's Addons pages' state, made when one first opens and kept while the sheet's up.
     private var addonsByFlavor: [String: Addons] = [:]
+    private var lastActiveReloadUptime: TimeInterval = 0
+    private var cachedSigning: (expiry: Date?, tokenExpiry: Date?, needsSignIn: Bool,
+                                renewFailed: Bool, certLimits: Bool)?
+    private var signingTimer: Timer?
+    private var isForegroundActive = true
+    private var isVisible = false
 
     // The sheet that's up, for sp_settings_hide_email.
     static weak var shown: Settings?
@@ -177,10 +191,19 @@ final class Settings: ObservableObject {
     init(flavors: [String], drill: String?) {
         self.flavors = flavors
         self.drill = drill
+        self.isForegroundActive = UIApplication.shared.applicationState == .active
         reload()
-        // The email hides when the app leaves the foreground (the app switcher's snapshot included).
+        // The email hides when the app leaves the foreground (the app switcher's snapshot included), and
+        // any foreground signing-expiry timer pauses on deactivation or backgrounding.
         for name in [UIApplication.didEnterBackgroundNotification, UIScene.didEnterBackgroundNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(hideEmail), name: name, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(handleDidEnterBackground), name: name, object: nil)
+        }
+        for name in [UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(handleWillResignActive), name: name, object: nil)
+        }
+        // Re-check signing and token validity when returning to the foreground while the sheet stays open.
+        for name in [UIApplication.didBecomeActiveNotification, UIScene.didActivateNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(handleDidBecomeActive), name: name, object: nil)
         }
         // Reload when returning from another app (such as Open in Files) so edits or fixes to WTF/Config.wtf
         // show up immediately and stale write errors clear.
@@ -189,15 +212,32 @@ final class Settings: ObservableObject {
         }
     }
 
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit {
+        signingTimer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+    }
 
     func reload() {
         var s = Snapshot()
         s.saved = sp_login_saved()
         if !s.saved { email = nil }
-        s.appleToken = sp_apple_token_present()
-        s.needsSignIn = sp_profiles_need_signin()
-        s.signedUntil = sp_profile_expiry()
+        var certLimits = ObjCBool(false)
+        let signedUntil = sp_profile_expiry_details(nil, &certLimits)
+        let tokenExpiry = sp_apple_token_expiry()
+        let needsSignIn = sp_profiles_need_signin()
+        let renewFailed = sp_profiles_renew_failed()
+        let nowDate = Date()
+        cachedSigning = (expiry: signedUntil, tokenExpiry: tokenExpiry, needsSignIn: needsSignIn,
+                         renewFailed: renewFailed, certLimits: certLimits.boolValue)
+        s.signedUntil = signedUntil
+        s.signing = SPStartScreenStatus.formatSigningSettings(
+            signingExpiry: signedUntil,
+            now: nowDate,
+            appleTokenExpiry: tokenExpiry,
+            needsAppleSignIn: needsSignIn,
+            lastRenewalFailed: renewFailed,
+            certificateLimitsExpiry: certLimits.boolValue
+        )
         let scale = UserDefaults.standard.integer(forKey: scaleKey)
         s.scale = scale == 1 || scale == 2 ? scale : 0
         #if !os(visionOS)
@@ -223,6 +263,58 @@ final class Settings: ObservableObject {
         }
         s.version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
         now = s
+        scheduleSigningRefresh(now: nowDate)
+    }
+
+    func setVisible(_ visible: Bool) {
+        isVisible = visible
+        if visible {
+            isForegroundActive = UIApplication.shared.applicationState == .active
+            if isForegroundActive {
+                refreshCachedSigning()
+            }
+        } else {
+            signingTimer?.invalidate()
+            signingTimer = nil
+        }
+    }
+
+    private func refreshCachedSigning() {
+        signingTimer?.invalidate()
+        signingTimer = nil
+        guard let cached = cachedSigning else { return }
+        let nowDate = Date()
+        let nextSigning = SPStartScreenStatus.formatSigningSettings(
+            signingExpiry: cached.expiry,
+            now: nowDate,
+            appleTokenExpiry: cached.tokenExpiry,
+            needsAppleSignIn: cached.needsSignIn,
+            lastRenewalFailed: cached.renewFailed,
+            certificateLimitsExpiry: cached.certLimits
+        )
+        if now.signing != nextSigning {
+            var updated = now
+            updated.signing = nextSigning
+            now = updated
+        }
+        scheduleSigningRefresh(now: nowDate)
+    }
+
+    private func scheduleSigningRefresh(now nowDate: Date) {
+        signingTimer?.invalidate()
+        signingTimer = nil
+        guard isVisible, isForegroundActive, let cached = cachedSigning,
+              let delay = SPStartScreenStatus.nextSigningSettingsRefreshDelay(
+                  signingExpiry: cached.expiry,
+                  now: nowDate,
+                  appleTokenExpiry: cached.tokenExpiry
+              ) else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, self.isVisible, self.isForegroundActive else { return }
+            self.refreshCachedSigning()
+        }
+        timer.tolerance = min(1.0, delay * 0.1)
+        signingTimer = timer
     }
 
     // ---- the actions
@@ -260,6 +352,27 @@ final class Settings: ObservableObject {
 
     @objc func refreshOnForeground() {
         configErrorByFlavor.removeAll()
+        reload()
+    }
+
+    @objc private func handleWillResignActive() {
+        isForegroundActive = false
+        lastActiveReloadUptime = 0
+        signingTimer?.invalidate()
+        signingTimer = nil
+    }
+
+    @objc private func handleDidEnterBackground() {
+        handleWillResignActive()
+        hideEmail()
+    }
+
+    @objc private func handleDidBecomeActive() {
+        isForegroundActive = true
+        guard isVisible, host?.viewIfLoaded?.window != nil else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if uptime - lastActiveReloadUptime < 0.25 { return }
+        lastActiveReloadUptime = uptime
         reload()
     }
 
@@ -581,29 +694,32 @@ struct SettingsView: View {
     }
 
     // Signing: until when the app opens, and the Apple token it renews that with (spapple.m), which
-    // slashplayed-companion pushes or the launcher's own sign-in makes: Sign In to Apple… when there's none
-    // (or Apple stopped taking it), opt-in, its screen saying what it is. The token's forget acts at the tap,
-    // after an alert whose default is Cancel.
+    // slashplayed-companion pushes or the launcher's own sign-in makes: Sign In to Apple… whenever there's no
+    // usable token (missing, refused by Apple, expired, or expiring before the next renewal window), opt-in,
+    // its screen saying what it is. Forget Apple Token stays available whenever a token is saved and acts at
+    // the tap, after an alert whose default is Cancel. Footer guidance shares the start screen's outcome.
     private var signing: some View {
         Section {
             if let until = settings.now.signedUntil {
                 LabeledContent("Signed Until", value: until.formatted(date: .abbreviated, time: .omitted))
                     .id("signing")
             }
-            if !settings.now.appleToken || settings.now.needsSignIn {
+            if settings.now.signing.showsSignInButton {
                 Button("Sign In to Apple…") { settings.appleSignIn() }
             }
-            if settings.now.appleToken {
+            if settings.now.signing.showsForgetTokenButton {
                 Button("Forget Apple Token", role: .destructive) { settings.confirmation = .forgetAppleToken }
             }
         } header: {
-            Text("Signing")
+            // Both $SP_START_DRILL=signing and the start screen's Signing badge scroll to "signing"; keep
+            // the anchor on the header when there's no Signed Until row.
+            if settings.now.signedUntil == nil {
+                Text("Signing").id("signing")
+            } else {
+                Text("Signing")
+            }
         } footer: {
-            Text(settings.now.appleToken && !settings.now.needsSignIn
-                 ? "Slashplayed renews its signing itself in the last 3 days, when a game starts, with an Apple token kept on this device. It isn’t your Apple ID password."
-                 : settings.now.appleToken
-                 ? "Apple no longer takes this device’s Apple token. Sign in to Apple again, or run Slashplayed Companion before then, to keep Slashplayed opening."
-                 : "Run Slashplayed Companion again before then to keep Slashplayed opening. Or sign in to Apple here, optionally, so Slashplayed renews its signing itself: a second sign-in to your Apple ID, through a third-party server.")
+            Text(settings.now.signing.footerText)
         }
     }
 
@@ -874,6 +990,7 @@ final class SettingsHost: UIHostingController<SettingsView> {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        settings.setVisible(true)
         #if !os(visionOS)
         if settings.now.displayMaxHz != effectiveDisplayHz(for: self) { settings.reload() }
         #endif
@@ -883,6 +1000,7 @@ final class SettingsHost: UIHostingController<SettingsView> {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        settings.setVisible(false)
         if isBeingDismissed || presentingViewController?.isBeingDismissed == true || presentingViewController == nil {
             settings.hideEmail()
             closed?()

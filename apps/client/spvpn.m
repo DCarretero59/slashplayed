@@ -43,8 +43,10 @@
 #import <NetworkExtension/NetworkExtension.h>
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -52,10 +54,14 @@
 #include <poll.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 void sp_launch_say(NSString *s);  // launcher.m
 void (^sp_launch_uikit(void))(double);  // launcher.m
+int sp_traced(void);  // spjit.m
+
+static NSString *const localdevvpn_enable_url = @"localdevvpn://enable?scheme=slashplayed";
 
 static void say(NSString *s) { sp_launch_say([@"vpn: " stringByAppendingString:s]); }
 
@@ -87,26 +93,66 @@ static void set_endpoints(NSArray<NSString *> *list) {
 
 static int port_of(NSString *endpoint) { return [endpoint substringFromIndex:@"10.7.0.1:".length].intValue; }
 
-// 0 when a TCP connect to `a` goes through within 3 s, else the errno.
-static int connect_addr(const struct sockaddr *a, socklen_t size) {
+// 0 when a TCP connect to `a` goes through within `timeout_ms`, else the errno (ECANCELED if `cancel_gen`
+// changes from `expected_gen` while waiting).
+static int connect_addr_timeout(const struct sockaddr *a, socklen_t size, int timeout_ms,
+                                atomic_uint *cancel_gen, unsigned int expected_gen) {
     int fd = socket(a->sa_family, SOCK_STREAM, 0);
     if (fd < 0) return errno;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
     int r = connect(fd, a, size);
     int err = r == 0 ? 0 : errno;
     if (err == EINPROGRESS) {
-        struct pollfd p = {.fd = fd, .events = POLLOUT};
-        socklen_t len = sizeof err;
-        err = poll(&p, 1, 3000) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 ? err : ETIMEDOUT;
+        if (timeout_ms < 0) timeout_ms = 0;
+        uint64_t deadline_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + (uint64_t)timeout_ms * 1000000ULL;
+        for (;;) {
+            if (cancel_gen && atomic_load(cancel_gen) != expected_gen) {
+                err = ECANCELED;
+                break;
+            }
+            uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            if (t >= deadline_ns) {
+                err = ETIMEDOUT;
+                break;
+            }
+            int rem_ms = (int)MIN((deadline_ns - t + 999999ULL) / 1000000ULL, (uint64_t)INT_MAX);
+            int slice = (cancel_gen && rem_ms > 100) ? 100 : rem_ms;
+            struct pollfd p = {.fd = fd, .events = POLLOUT};
+            int pr = poll(&p, 1, slice);
+            if (pr == 1) {
+                socklen_t len = sizeof err;
+                err = getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 ? err : errno;
+                break;
+            }
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                err = errno;
+                break;
+            }
+        }
     }
     close(fd);
     return err;
 }
 
-static int connect_errno(int port) {
-    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(port)};
+// 0 when a TCP connect to `a` goes through within 3 s, else the errno.
+static int connect_addr(const struct sockaddr *a, socklen_t size) {
+    return connect_addr_timeout(a, size, 3000, NULL, 0);
+}
+
+static int connect_errno_timeout(int port, int timeout_ms, atomic_uint *cancel_gen, unsigned int expected_gen) {
+    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     inet_pton(AF_INET, "10.7.0.1", &a.sin_addr);
-    return connect_addr((struct sockaddr *)&a, sizeof a);
+    return connect_addr_timeout((struct sockaddr *)&a, sizeof a, timeout_ms, cancel_gen, expected_gen);
+}
+
+static int connect_errno(int port) {
+    return connect_errno_timeout(port, 3000, NULL, 0);
 }
 
 void sp_wg_ensure(void);  // spwireguard.swift
@@ -120,6 +166,62 @@ void sp_vpn_wireguard(UIViewController *screen, BOOL on);  // spvpnscreen.swift
 int sp_vpn_errno(void) {
     sp_wg_ensure();
     return connect_errno(port_of(sp_vpn_endpoints().firstObject));
+}
+
+static atomic_uint start_probe_gen;
+
+static BOOL has_tunnel(void);
+static BOOL pref(NSString *key);
+static NSString *const mine_key = @"sp_vpn_mine", *const declined_key = @"sp_vpn_declined";
+
+// One-shot, non-blocking loopback VPN readiness check for the start screen (no background polling loop and no
+// Bonjour browse): tries one bounded connect to the current loopback endpoint on a serial queue and calls
+// `done` on the main queue with 0 (ready), ECONNREFUSED (VPN on; cellular data or RemotePairing on another
+// port, diagnosed at game launch), ECANCELED (debugger already attached or Slashplayed's own built-in VPN
+// will start automatically at game launch, so no pre-launch warning is needed), or another errno (VPN off).
+// Superseded or cancelled probes (sp_vpn_probe_cancel) drop silently.
+void sp_vpn_probe_start(void (^done)(int err)) {
+    unsigned int gen = atomic_fetch_add(&start_probe_gen, 1) + 1;
+    if (sp_traced() || (has_tunnel() && !pref(mine_key) && !pref(declined_key))) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load(&start_probe_gen) == gen) done(ECANCELED);
+        });
+        return;
+    }
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("slashplayed.start-vpn-probe", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{
+        if (atomic_load(&start_probe_gen) != gen) return;
+        sp_wg_ensure();
+        int port = port_of(sp_vpn_endpoints().firstObject);
+        if (port <= 0 || port > 65535) port = 49152;
+        int err = connect_errno_timeout(port, 1000, &start_probe_gen, gen);
+        if (err == ECANCELED || atomic_load(&start_probe_gen) != gen) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load(&start_probe_gen) == gen) done(err);
+        });
+    });
+}
+
+void sp_vpn_probe_cancel(void) {
+    atomic_fetch_add(&start_probe_gen, 1);
+}
+
+// Opens LocalDevVPN via its verified enable URL (returning to slashplayed:// once on), for the start screen's
+// shortcut. Calls `done` on the main queue with whether an app took the URL (NO when LocalDevVPN isn't installed).
+void sp_vpn_open_app(void (^done)(BOOL opened)) {
+    NSURL *url = [NSURL URLWithString:localdevvpn_enable_url];
+    if (!url) {
+        dispatch_async(dispatch_get_main_queue(), ^{ done(NO); });
+        return;
+    }
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL ok) {
+        say(ok ? @"start screen: opened LocalDevVPN to turn it on" : @"start screen: couldn't open LocalDevVPN");
+        dispatch_async(dispatch_get_main_queue(), ^{ done(ok); });
+    }];
 }
 
 // The endpoints from a Bonjour search for _remotepairing._tcp: each advertised port that connects through
@@ -255,7 +357,6 @@ enum { MODE_ANY = 0, MODE_OWN = 1, MODE_CHOICE = 2 };
 
 // The person chose their own VPN (Keep Mine, Use Another VPN), and Don't Allow on iOS's prompt. Each cleared by
 // choosing Slashplayed's again (Use Slashplayed's VPN, Turn On).
-static NSString *const mine_key = @"sp_vpn_mine", *const declined_key = @"sp_vpn_declined";
 static BOOL pref(NSString *key) { return [NSUserDefaults.standardUserDefaults boolForKey:key]; }
 static void set_pref(NSString *key, BOOL on) {
     if (on) [NSUserDefaults.standardUserDefaults setBool:YES forKey:key];

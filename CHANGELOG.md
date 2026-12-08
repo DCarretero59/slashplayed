@@ -8,6 +8,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- Slashplayed's start screen now shows at-a-glance launch readiness below the logo: your connected
+  controller's name, battery level, and charging state; LocalDevVPN readiness on iPhone and iPad, with a
+  quick **Open LocalDevVPN** button when it's off; and a signing-expiry countdown badge (always shown on a
+  7-day free Apple ID, and within 30 days of expiry on a paid team), tapping through to **Settings >
+  Signing**.
 - Settings > Addons now shows each installed addon's repository, asset name, and fingerprint, previews
   the release, asset, and SHA-256 fingerprint before installing or updating, and warns if a GitHub
   release's file changes after you installed it.
@@ -37,6 +42,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- **Settings > Signing** now checks your saved Apple token's expiry, signing-certificate limits, and
+  recorded renewal failures, keeping **Sign In to Apple…** available and showing matching guidance when a
+  token has expired, expires before the next 3-day renewal window, or cannot extend an expiring signing
+  certificate.
 - Addon downloads are checked more strictly before installing: a file that doesn't match its published
   fingerprint, a republished GitHub release, a replaced GitHub repository, an unexpected redirect or
   response type, an unsafe zip, or a folder conflict with another addon is refused, and failed updates

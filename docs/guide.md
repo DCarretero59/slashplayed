@@ -24,6 +24,17 @@ each device you pick. **Help > Setup Assistant…** runs the checks again later.
 
 Open Slashplayed on the device and tap a game. The Mac can be asleep or away.
 
+Before you tap a game, the start screen shows launch readiness below the logo:
+
+- **Controller:** when a gamepad is connected, its name, battery percentage, and charging state appear
+  automatically (when the controller reports battery).
+- **LocalDevVPN (iPhone and iPad):** shows whether LocalDevVPN is ready, on with developer services not
+  answering on the default port yet, or off, with an **Open LocalDevVPN** button when it's off so you can
+  turn it on and return before starting a game.
+- **Signing countdown:** shows the days remaining on a 7-day free Apple ID, or within 30 days of expiry on
+  a paid team, and notes whether an on-device Apple renewal token is active; tap it to open **Settings >
+  Signing**.
+
 Or press **Play** in the companion, with the game picked in the menu next to it. Battle.net doesn't
 need to be running. After a game patch, Play copies just the new game program to the device (about
 50 MB). It rebuilds the app itself only after a companion update, when you switch Apple ID or team,

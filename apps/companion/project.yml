@@ -150,6 +150,8 @@ targets:
       - Sources/TokenRelay.swift
       - Sources/UpdateGate.swift
       - Sources/USBLink.swift
+      # The launcher's start-screen status formatting (Foundation only), tested in StartScreenStatusTests.
+      - ../client/spstartstatus.swift
       # The launcher's CDN client and bind check (Foundation only), tested against BlizzardCDN and BindCheck,
       # its addon manager, and its per-game Config.wtf CVar manager.
       - ../client/spaddons.m
