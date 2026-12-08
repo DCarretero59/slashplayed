@@ -27,6 +27,8 @@ final class Pipeline {
         var detail: String?
         /// 0...1, for a step that copies.
         var progress: Double?
+        /// True when a failed step came from a connection-drop problem (which carries its own USB guidance).
+        var isConnectionDrop = false
     }
 
     /// UserDefaults keys: the Device menu's choice (a UDID, or "" for Automatic), and the device last used.
@@ -103,6 +105,29 @@ final class Pipeline {
         USBLink.slowCable(usbLinks[device.udid], kind: device.kind, model: models[device.udid],
                           copying: copiesGameFiles && !Flavor.installed.isEmpty, copyRate: copyRates[device.udid])
     }
+    /// Tracks devicectl drops per device so repeated Wi-Fi drops on an iPad or iPhone surface a USB cable
+    /// hint until USB connects or a fresh action runs.
+    private var dropTracker = WirelessDropTracker()
+    /// Whether to show the non-intrusive USB cable hint after repeated wireless drops on this device.
+    /// Suppressed when the active failed step already came from a connection-drop problem (which carries
+    /// its own USB cable guidance).
+    var wirelessDropHint: Bool {
+        guard dropTracker.shouldSuggestUSB(for: device, usbLink: usbLinks[device.udid]) else { return false }
+        if current?.state == .failed && current?.isConnectionDrop == true { return false }
+        return true
+    }
+    /// How many wireless drops the current device hit in the current or last action.
+    var wirelessDropCount: Int {
+        dropTracker.state(for: device.udid).wirelessDrops
+    }
+    /// Tooltip for the wireless drop USB cable hint in ContentView and OnboardingView.
+    var wirelessDropHelp: String {
+        let count = wirelessDropCount
+        let times = count > 0 ? " and dropped \(SetupStatus.count(count, "time"))" : ""
+        let usb3 = USBLink.supportsUSB3(kind: device.kind, model: models[device.udid])
+            ? " A USB 3 cable is fastest for large game copies." : ""
+        return "The \(device.noun) is connected over Wi-Fi\(times). Connecting it with a USB cable gives a faster, uninterrupted connection.\(usb3)"
+    }
     /// Space the last sync listed for deletion (unticked games' archives, old indexes), freed when the
     /// client next starts.
     private(set) var pendingFree: Int64 = 0
@@ -153,10 +178,30 @@ final class Pipeline {
     private let logFile = LogFile(Paths.logs.appending(path: "companion.txt"), t0: Date())
     /// GameFiles.size by games and install date.
     private var sizeCache: [String: Int64] = [:]
+    /// True while GameFiles.Transfer owns the `.files` step detail, so handleDrop doesn't overwrite it.
+    private var isCopyingFiles = false
+    /// Incremented whenever the active device's USB link changes, so Transfer resets throughput measurement
+    /// and queued progress snapshots never reinstate an old link's measured rate.
+    private let usbLinkEpoch = Locked(0)
+    /// Guards main-actor progress callbacks against stale or out-of-order deliveries across passes.
+    private var transferGeneration = 0
+    private var lastProgressSequence = 0
+    /// When refreshUSBLink last polled IOKit during a running multi-file copy.
+    private var lastCopyUSBRefresh = Date.distantPast
+    /// Temporarily replaces an active step's detail while devicectl retries a drop, restoring it once the
+    /// last overlapping retry clears.
+    private var retryOverlay = StepRetryOverlay<StepID>()
 
     init() {
         // A devicectl call that's tried again after a dropped connection says so here, wherever it ran.
         Device.log = { line in Task { @MainActor in Pipeline.shared.appendLog(line) } }
+        let (dropStream, dropContinuation) = AsyncStream<Device.DropEvent>.makeStream()
+        Device.setDropObserver { event in dropContinuation.yield(event) }
+        Task { @MainActor in
+            for await event in dropStream {
+                Pipeline.shared.handleDrop(event)
+            }
+        }
         let last = UserDefaults.standard.string(forKey: Self.lastDeviceKey)
         let devices = Device.cached
         // Before anything lists devices again, so only ones known before this version keep copying.
@@ -439,7 +484,7 @@ final class Pipeline {
                     throw StepFailure(.device, "Press Play: it installs Slashplayed on the headset, which pairs when it first opens.",
                                       title: "Slashplayed isn't on the headset")
                 } catch {
-                    throw StepFailure(.device, error.localizedDescription)
+                    throw self.fail(.device, error)
                 }
                 self.set(.device, .done, title: "Cleared \(self.device.name)'s pairing",
                          detail: "The next time Slashplayed opens on the headset, it asks to pair: open Settings > General > Remote Devices and type the code it shows. The old Slashplayed entry there can be removed; leave this Mac's.")
@@ -458,7 +503,7 @@ final class Pipeline {
                                   title: "Slashplayed isn't on the \(self.device.noun)")
             } catch {
                 // Not "<device> not found": waitForDevice found it, and over Wi-Fi the record just can't be made.
-                throw StepFailure(.device, error.localizedDescription, title: "Couldn't pair with the \(self.device.noun)")
+                throw self.fail(.device, error, title: "Couldn't pair with the \(self.device.noun)")
             }
             self.set(.device, .done, title: "Paired with \(self.device.name)")
         }
@@ -577,6 +622,8 @@ final class Pipeline {
         run {
             await self.chooseDevice()
             self.target = nil
+            self.dropTracker.reset(for: self.device.udid)
+            self.retryOverlay.clear()
             self.steps = Self.freshSteps(self.device, ids)
             if !anyModel, let reason = self.unsupportedReason(self.device) {
                 self.appendLog("[companion] \(self.device.name) (\(self.models[self.device.udid] ?? "?")): \(reason)")
@@ -603,7 +650,7 @@ final class Pipeline {
                 try await Signing.checkXcode()
                 self.teamID = try await Signing.resolveTeam(fetchingWith: Paths.resource("signing")) { self.appendLog("[companion] \($0)") }.id
             } catch let p as Signing.Problem {
-                throw StepFailure(.device, p.message, title: p.title)
+                throw self.fail(.device, p)
             }
             guard self.device != .none else {
                 throw StepFailure(.device, "No device is paired with this Mac. Pair your iPad, iPhone, or Vision Pro in Xcode " +
@@ -616,6 +663,9 @@ final class Pipeline {
     func retryLaunch() {
         guard !isBusy, let launch else { return }
         canRetryLaunch = false
+        refreshUSBLink()
+        dropTracker.reset(for: device.udid)
+        retryOverlay.clear()
         for id in [StepID.start, .prepare, .running] { reset(id) }
         run { try await self.launchSteps(launch) }
     }
@@ -687,7 +737,7 @@ final class Pipeline {
         } catch let e as CancellationError {
             throw e
         } catch {
-            throw StepFailure(.sendLogin, error.localizedDescription)
+            throw fail(.sendLogin, error)
         }
         set(.sendLogin, .done, title: tokenFile == nil ? "Login files in place" : "Login token sent")
     }
@@ -773,6 +823,10 @@ final class Pipeline {
             try await launcher.launch(launch.flavor, on: device, arguments: launch.arguments)
         } catch let e as CancellationError {
             throw e
+        } catch let p as Signing.Problem {
+            canRetryLaunch = true
+            throw StepFailure(steps.first { $0.state == .active }?.id ?? .start, p.message, title: p.title,
+                              isConnectionDrop: p.isConnectionDrop)
         } catch {
             canRetryLaunch = true
             // A free team's app opens only once its developer is trusted on the device, a step Xcode can't do.
@@ -826,10 +880,8 @@ final class Pipeline {
             }) { [weak self] in self?.appendLog($0) }
         } catch let e as CancellationError {
             throw e
-        } catch let p as Signing.Problem {
-            throw StepFailure(.build, p.message, title: p.title)
         } catch {
-            throw StepFailure(.build, error.localizedDescription)
+            throw fail(.build, error)
         }
         profileExpires = ClientBuild.profile(device)?.expires
         set(.build, .done, title: "Built the app", detail: "In \(Self.duration(Date().timeIntervalSince(start))).")
@@ -874,10 +926,8 @@ final class Pipeline {
             try await ClientBuild.install(device) { [weak self] in self?.appendLog($0) }
         } catch let e as CancellationError {
             throw e
-        } catch let p as Signing.Problem {
-            throw StepFailure(.install, p.message, title: p.title)
         } catch {
-            throw StepFailure(.install, error.localizedDescription)
+            throw fail(.install, error)
         }
         setAppMissing(false, on: device)
         set(.install, .done, title: "Installed the app")
@@ -1036,7 +1086,7 @@ final class Pipeline {
         } catch let e as CancellationError {
             throw e
         } catch {
-            throw StepFailure(.install, error.localizedDescription, title: "Couldn't copy the developer disk image to the \(device.noun)")
+            throw fail(.install, error, title: "Couldn't copy the developer disk image to the \(device.noun)")
         }
         do {
             // Missing, or emptied (a headset's Pair Again, or an iPad or iPhone whose launcher found it rejected).
@@ -1049,7 +1099,7 @@ final class Pipeline {
         } catch let e as CancellationError {
             throw e
         } catch {
-            throw StepFailure(.install, error.localizedDescription, title: "Couldn't pair with the \(device.noun)")
+            throw fail(.install, error, title: "Couldn't pair with the \(device.noun)")
         }
         if let installed, let i = steps.firstIndex(where: { $0.id == .install }) { steps[i] = installed }
     }
@@ -1060,7 +1110,10 @@ final class Pipeline {
     /// an hour into a 112 GB copy, after a newer one replaced it. So a file gone from the Mac is skipped,
     /// and the files are compared again after the pass and the new differences copied (`pass`, up to 3),
     /// so the device ends with what the Mac has now, and that pass's plan sends the deletions.
-    private func syncGameFiles(_ flavors: [Flavor], copy asked: Bool, pass: Int = 1) async throws {
+    private func syncGameFiles(_ flavors: [Flavor], copy asked: Bool, pass: Int = 1,
+                               confirmed: GameFiles.Transfer.ConfirmedLedger = .init(),
+                               priorDuration: TimeInterval = 0,
+                               forceCopy: Set<String> = []) async throws {
         set(.files, .active, title: "Checking game files…")
         // A copy reads the install throughout; a drive that doesn't answer now is said now, not left to hang.
         if asked && pass == 1 { _ = try await readInstall(for: .files, fix: copyFix) }
@@ -1094,18 +1147,22 @@ final class Pipeline {
             }
             // Asked only when the device's last copy stopped and copying is off: finishing it needs the install.
             let finishFix = "The last copy of game files to the \(device.noun) stopped before it finished, and finishing it reads the install. Press Play again once the drive answers."
-            plan = try await GameFiles.plan(flavors, on: device, copy: asked, builds: builds, clients: clients, ahead: aheadProducts,
+            plan = try await GameFiles.plan(flavors, on: device, copy: asked, builds: builds, clients: clients,
+                                            ahead: aheadProducts, forceCopy: forceCopy,
                                             macInstall: { try await self.readInstall(for: .files, fix: finishFix).hasBuildInfo })
         } catch let e as CancellationError {
             throw e
         } catch let e as StepFailure {
             throw e
         } catch {
-            throw StepFailure(.files, error.localizedDescription)
+            throw fail(.files, error)
         }
         let copies = plan.copies
         // A copy finishing the one before it copies, whatever the device's setting (GameFiles.copyMarker).
         let copy = asked || plan.finishing
+        // Confirmed user-facing files carried across replan passes and through finalization so a drop
+        // during markDone or sendDeletions never loses earlier passes' progress.
+        var finalized = confirmed
         // After the copies, so the indexes that replace the deleted ones are on the device.
         func sendDeletions() async throws {
             do {
@@ -1113,7 +1170,10 @@ final class Pipeline {
             } catch let e as CancellationError {
                 throw e
             } catch {
-                throw StepFailure(.files, "Sending the list of old files to delete failed: \(error.localizedDescription)")
+                let message = GameFiles.Transfer.finalizationFailureMessage(
+                    underlying: error, prefix: "Sending the list of old files to delete failed",
+                    completedFiles: finalized.count, completedBytes: finalized.bytes)
+                throw fail(.files, error, detail: message, progress: finalized.isEmpty ? nil : 1.0)
             }
             if !plan.staleIndexes.isEmpty {
                 appendLog("[companion] \(SetupStatus.count(plan.staleIndexes.count, "old index file")) (\(Self.bytes(plan.staleIndexBytes))) \(plan.staleIndexes.count == 1 ? "is" : "are") deleted when the client next starts")
@@ -1166,83 +1226,144 @@ final class Pipeline {
         let notes = [finishing, kept ?? streaming, deleting.isEmpty ? nil : deleting].compactMap { $0 }.joined(separator: "\n")
         let deletingDetail = notes.isEmpty ? nil : notes
         try await checkSpace(plan, send: sendDeletions)
+        let journalStore = GameFiles.CopyJournal.Store(udid: device.udid)
+        func replanForBattleNet(_ diff: GameFiles.Transfer.SnapshotDiff, duration: TimeInterval) async throws {
+            let stale = diff.all
+            appendLog("[companion] \(SetupStatus.count(stale.count, "file")) changed, added, or went from the Mac during the copy (Battle.net updated them): \(stale.map { $0.split(separator: "/").last! }.joined(separator: " "))")
+            finalized.invalidate(diff.gone + diff.changed)
+            guard pass < 3 else {
+                let base = "Battle.net kept changing the game files during the copy. Wait for it to finish updating, then press Play again."
+                let note = GameFiles.Transfer.completedSummaryNote(completedFiles: finalized.count, completedBytes: finalized.bytes)
+                throw StepFailure(.files, note.map { "\(base) \($0)" } ?? base)
+            }
+            // The next pass's plan has the replacements, and the deletions for what this one copied.
+            try await syncGameFiles(flavors, copy: asked, pass: pass + 1,
+                                    confirmed: finalized, priorDuration: duration,
+                                    forceCopy: Set(diff.changed))
+        }
         // Once every copy succeeded: a copy cut short before this is finished at the next sync.
-        func markDone() async throws {
-            guard let done = plan.markDone else { return }
+        // Revalidates the store snapshot off the main actor before EVERY attempt (including retries
+        // after drop backoff) so a Battle.net change during backoff replans instead of writing `done`.
+        func markDone(extraCopied: [GameFiles.Transfer.WatchedSource]) async throws -> GameFiles.Transfer.SnapshotDiff? {
+            guard let done = plan.markDone else { return nil }
+            let markDevice = device
             do {
-                try await device.copy(done.source, to: done.destination)
+                try await GameFiles.Transfer.writeDoneMarker(done, snapshot: plan.storeSnapshot,
+                                                             extraCopied: extraCopied,
+                                                             journal: journalStore) { marker, beforeAttempt in
+                    try await markDevice.copy(marker.source, to: marker.destination, beforeAttempt: beforeAttempt)
+                }
+                return nil
+            } catch let stale as GameFiles.Transfer.StaleSnapshot {
+                return stale.diff
             } catch let e as CancellationError {
                 throw e
             } catch {
-                throw StepFailure(.files, "Marking the copy of game files finished failed: \(error.localizedDescription)")
+                let message = GameFiles.Transfer.finalizationFailureMessage(
+                    underlying: error, prefix: "Marking the copy of game files finished failed",
+                    completedFiles: finalized.count, completedBytes: finalized.bytes)
+                throw fail(.files, error, detail: message, progress: finalized.isEmpty ? nil : 1.0)
             }
         }
         guard !copies.isEmpty else {
-            try await markDone()
+            if let stale = try await markDone(extraCopied: []) {
+                return try await replanForBattleNet(stale, duration: priorDuration)
+            }
             try await sendDeletions()
-            set(.files, .done, title: copy ? "Game files are up to date" : "The game's build files are up to date", detail: deletingDetail)
+            // Clear any leftover journal only when a store sync is confirmed up to date (never when
+            // copying was skipped or the store was kept while an earlier copy may still be unfinished).
+            if copy && !plan.unfinished && plan.storeKept == nil {
+                journalStore.clear()
+            }
+            if !finalized.isEmpty {
+                let rate = priorDuration > 0 ? Double(finalized.bytes) / priorDuration : 0
+                set(.files, .done, title: copy ? "Copied \(Self.bytes(finalized.bytes)) of game files" : "Sent the game's build files (\(Self.bytes(finalized.bytes)))",
+                    detail: "\(SetupStatus.count(finalized.count, "file")) in \(Self.duration(priorDuration)) (\(Self.bytes(Int64(rate)))/s)" +
+                        (deletingDetail.map { "\n" + $0 } ?? ""))
+                await refreshFreeSpace()
+            } else {
+                set(.files, .done, title: copy ? "Game files are up to date" : "The game's build files are up to date", detail: deletingDetail)
+            }
             return
         }
-        let total = copies.reduce(Int64(0)) { $0 + $1.size }
-        appendLog("[companion] copying \(SetupStatus.count(copies.count, "file")), \(Self.bytes(total))")
+        let userCopies = copies.filter { $0.destination != GameFiles.copyMarker }
+        // Any destination scheduled in this pass supersedes earlier-pass confirmation until this copy succeeds.
+        finalized.invalidate(userCopies.map(\.destination))
+        let total = userCopies.reduce(Int64(0)) { $0 + $1.size }
+        appendLog("[companion] copying \(SetupStatus.count(userCopies.count, "file")), \(Self.bytes(total))")
         // Why the store's files go (sizes and dates only), so a large copy can be told apart from a re-send.
         for line in GameFiles.storeSummary(copies) { appendLog("[companion] \(line)") }
-        var done: Int64 = 0
-        var copyTime: TimeInterval = 0
-        var gone: [String] = []  // planned, but no longer on the Mac
-        let copying = copy  // the loop's `copy` is the file
-        for (i, copy) in copies.enumerated() {
-            guard FileManager.default.fileExists(atPath: copy.source.path) else {
-                gone.append(copy.destination)
-                continue
+        let copying = copy
+        let transferDevice = device
+        // Progress within a file is estimated at the rate so far (until there's enough to go on, 27 MB/s
+        // over Wi-Fi, 34 MB/s over USB).
+        let initialRate: Double = (transferDevice.kind == .headset || usbLinks[transferDevice.udid] == nil) ? 27e6 : 34e6
+        let result: GameFiles.Transfer.Result
+        do {
+            isCopyingFiles = true
+            transferGeneration += 1
+            lastProgressSequence = 0
+            let gen = transferGeneration
+            lastCopyUSBRefresh = Date()
+            defer { isCopyingFiles = false }
+            let epoch = usbLinkEpoch
+            result = try await GameFiles.Transfer.run(
+                copies,
+                storeSnapshot: plan.storeSnapshot,
+                journal: journalStore,
+                initialRate: initialRate,
+                rateEpoch: { epoch.value },
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.isCopyingFiles, gen == self.transferGeneration,
+                              progress.sequence > self.lastProgressSequence else { return }
+                        self.lastProgressSequence = progress.sequence
+                        // The cable line follows the link during a copy too (plugged in, another cable): every 5 s.
+                        if Date().timeIntervalSince(self.lastCopyUSBRefresh) >= 5 {
+                            self.lastCopyUSBRefresh = Date()
+                            self.refreshUSBLink()
+                        }
+                        let linkRate: Double = (transferDevice.kind == .headset || self.usbLinks[transferDevice.udid] == nil) ? 27e6 : 34e6
+                        let currentEpoch = self.usbLinkEpoch.value
+                        if let measured = progress.measuredRate, progress.rateEpoch == currentEpoch {
+                            self.copyRates[transferDevice.udid] = measured
+                            self.showCopy(copying: copying, progress: progress, rate: measured)
+                        } else {
+                            self.showCopy(copying: copying, progress: progress, rate: linkRate)
+                        }
+                    }
+                },
+                copyFile: { file, onDrop, onCommandStart in
+                    try await transferDevice.copy(file.source, to: file.destination, onDrop: onDrop, onCommandStart: onCommandStart)
+                })
+        } catch let e as CancellationError {
+            throw e
+        } catch let failure as GameFiles.Transfer.PartialFailure {
+            let combined = GameFiles.Transfer.combine(failure, prior: confirmed, planned: copies)
+            if combined.underlying is Device.AppMissing { setAppMissing(true, on: transferDevice) }
+            if combined.hasRealProgress {
+                appendLog("[companion] copy stopped on \(combined.destination) after \(combined.completedFiles) of \(SetupStatus.count(combined.totalFiles, "file")) (\(Self.bytes(combined.completedBytes)) of \(Self.bytes(combined.totalBytes))): \(combined.underlying.localizedDescription)")
             }
-            // Progress within a file is estimated at the rate so far (until there's enough to go on, 27 MB/s
-            // to the headset over Wi-Fi, 34 MB/s to the iPad over USB; the iPhone is taken to be the same).
-            let measured = done > 100_000_000 ? Double(done) / copyTime : nil
-            let rate = measured ?? (device.kind == .headset ? 27e6 : 34e6)
-            if let measured { copyRates[device.udid] = measured }
-            let start = Date(), doneBefore = done, n = i + 1
-            let ticker = Task { [weak self] in
-                var tick = 0
-                while !Task.isCancelled {
-                    // The cable line follows the link during a copy too (another cable, a step up): every 5 s.
-                    if tick % 10 == 0 { self?.refreshUSBLink() }
-                    tick += 1
-                    let inFile = min(Double(copy.size), Date().timeIntervalSince(start) * rate)
-                    self?.showCopy(copying: copying, done: Double(doneBefore) + inFile, total: total, rate: rate,
-                                   file: "file \(n) of \(copies.count): \(copy.destination.split(separator: "/").suffix(2).joined(separator: "/"))")
-                    try? await Task.sleep(for: .milliseconds(500))
-                }
-            }
-            defer { ticker.cancel() }
-            do {
-                try await device.copy(copy.source, to: copy.destination)
-            } catch let e as CancellationError {
-                throw e
-            } catch {
-                // Deleted while it was being copied: the same as gone before.
-                if !FileManager.default.fileExists(atPath: copy.source.path) {
-                    gone.append(copy.destination)
-                    continue
-                }
-                throw StepFailure(.files, "Copying \(copy.destination) failed: \(error.localizedDescription)")
-            }
-            done += copy.size
-            copyTime += Date().timeIntervalSince(start)
+            throw StepFailure(.files, GameFiles.Transfer.failureMessage(combined),
+                              title: GameFiles.Transfer.failureTitle(combined), progress: combined.confirmedFraction,
+                              isConnectionDrop: (combined.underlying as? Signing.Problem)?.isConnectionDrop == true)
         }
-        if !gone.isEmpty {
-            appendLog("[companion] \(SetupStatus.count(gone.count, "file")) went from the Mac during the copy (Battle.net replaced them): \(gone.map { $0.split(separator: "/").last! }.joined(separator: " "))")
-            guard pass < 3 else {
-                throw StepFailure(.files, "Battle.net kept changing the game files during the copy. Wait for it to finish updating, then press Play again.")
-            }
-            // The next pass's plan has the replacements, and the deletions for what this one copied.
-            return try await syncGameFiles(flavors, copy: asked, pass: pass + 1)
+        finalized.merge(result.confirmed)
+        let totalDuration = priorDuration + result.copyDuration
+        if !result.needsReplan.isEmpty {
+            let diff = GameFiles.Transfer.SnapshotDiff(gone: result.gone, changed: result.changed, added: result.added)
+            return try await replanForBattleNet(diff, duration: totalDuration)
         }
-        try await markDone()
+        if let stale = try await markDone(extraCopied: result.copiedWatched) {
+            return try await replanForBattleNet(stale, duration: totalDuration)
+        }
         try await sendDeletions()
-        let rate = copyTime > 0 ? Double(total) / copyTime : 0
-        set(.files, .done, title: copy ? "Copied \(Self.bytes(total)) of game files" : "Sent the game's build files (\(Self.bytes(total)))",
-            detail: "\(SetupStatus.count(copies.count, "file")) in \(Self.duration(copyTime)) (\(Self.bytes(Int64(rate)))/s)" +
+        if copy && !plan.unfinished && plan.storeKept == nil {
+            journalStore.clear()
+        }
+        let rate = totalDuration > 0 ? Double(finalized.bytes) / totalDuration : 0
+        set(.files, .done, title: copy ? "Copied \(Self.bytes(finalized.bytes)) of game files" : "Sent the game's build files (\(Self.bytes(finalized.bytes)))",
+            detail: "\(SetupStatus.count(finalized.count, "file")) in \(Self.duration(totalDuration)) (\(Self.bytes(Int64(rate)))/s)" +
                 (deletingDetail.map { "\n" + $0 } ?? ""))
         await refreshFreeSpace()
     }
@@ -1275,14 +1396,12 @@ final class Pipeline {
     /// A copy of game files held back by a USB 2 cable says so under its progress (USBLink.slowCable),
     /// unless the main window already says so by the device's status (slowCable: copying is on), so the
     /// line shows once (the rc10 run). That leaves File > Copy Game Files with copying off.
-    private func showCopy(copying: Bool, done: Double, total: Int64, rate: Double, file: String) {
-        let left = Self.duration((Double(total) - done) / rate)
+    private func showCopy(copying: Bool, progress: GameFiles.Transfer.Progress, rate: Double) {
         let slow = !slowCable && USBLink.slowCable(usbLinks[device.udid], kind: device.kind, model: models[device.udid],
                                                    copying: copying, copyRate: copyRates[device.udid])
+        let detail = GameFiles.Transfer.progressDetail(progress, rate: rate, slowCableLine: slow ? USBLink.slowCableLine : nil)
         set(.files, .active, title: copying ? "Copying game files to the \(device.noun)…" : "Sending the game's build files to the \(device.noun)…",
-            detail: "\(Self.bytes(Int64(done))) of \(Self.bytes(total)) · about \(left) left\n\(file)" +
-                (slow ? "\n" + USBLink.slowCableLine : ""),
-            progress: done / Double(total))
+            detail: detail, progress: progress.fractionCompleted)
     }
 
     private static func bytes(_ n: Int64) -> String {
@@ -1357,8 +1476,32 @@ final class Pipeline {
         guard link != usbLinks[device.udid] else { return }
         usbLinks[device.udid] = link
         copyRates[device.udid] = nil  // measured over the old link
+        usbLinkEpoch.withLock { $0 += 1 }
+        dropTracker.usbLinkChanged(link, for: device.udid)
         let usb3 = USBLink.supportsUSB3(kind: device.kind, model: models[device.udid])
         appendLog("[companion] the \(device.noun)'s USB link: " + (link.map { $0.text + (usb3 ? " (the \(device.noun) can do USB 3)" : "") } ?? "none"))
+    }
+
+    /// Tracks devicectl drops per device and updates the active step's detail while retrying a dropped
+    /// file listing, app install, launch, or small copy (multi-file copies render retry status via showCopy).
+    private func handleDrop(_ event: Device.DropEvent) {
+        if event.udid == device.udid { refreshUSBLink() }
+        let link = event.kind == .headset ? nil : (event.udid == device.udid ? usbLinks[event.udid] : USBLink.now(udid: event.udid))
+        let previousHint = wirelessDropHint
+        let state = dropTracker.record(event, usbLink: link)
+        if !previousHint && wirelessDropHint && event.udid == device.udid {
+            appendLog("[companion] repeated Wi-Fi drops on the \(device.noun) (\(wirelessDropCount)); suggesting a USB cable")
+        }
+        guard isBusy, event.udid == device.udid else { return }
+        guard let i = steps.firstIndex(where: { $0.state == .active }) else {
+            retryOverlay.clear()
+            return
+        }
+        if steps[i].id == .files && isCopyingFiles { return }
+        if case .set(let updated) = retryOverlay.sync(activeStep: steps[i].id, currentDetail: steps[i].detail,
+                                                      activeRetryDetail: state.activeRetry?.retryDetail) {
+            steps[i].detail = updated
+        }
     }
 
     // MARK: Plumbing
@@ -1385,11 +1528,32 @@ final class Pipeline {
         var message: String
         /// Instead of the step's failedTitle.
         var title: String?
-        init(_ step: StepID, _ message: String, title: String? = nil) {
+        /// Confirmed progress (0...1) to keep visible on a partial transfer failure.
+        var progress: Double?
+        /// True when this failure already came from a connection-drop problem (which carries USB guidance).
+        var isConnectionDrop: Bool
+        init(_ step: StepID, _ message: String, title: String? = nil, progress: Double? = nil,
+             isConnectionDrop: Bool = false) {
             self.step = step
             self.message = message
             self.title = title
+            self.progress = progress
+            self.isConnectionDrop = isConnectionDrop
         }
+    }
+
+    /// Maps a step's error to a StepFailure while preserving `Signing.Problem` titles and `Device.AppMissing` state.
+    private func fail(_ step: StepID, _ error: Error, title: String? = nil, detail: String? = nil,
+                      progress: Double? = nil) -> StepFailure {
+        if let p = error as? Signing.Problem {
+            return StepFailure(step, detail ?? p.message, title: p.title, progress: progress,
+                               isConnectionDrop: p.isConnectionDrop)
+        }
+        if let m = error as? Device.AppMissing {
+            setAppMissing(true, on: device)
+            return StepFailure(step, m.localizedDescription, title: "Slashplayed isn't installed on the \(m.noun)")
+        }
+        return StepFailure(step, detail ?? error.localizedDescription, title: title, progress: progress)
     }
 
     private func run(_ body: @escaping () async throws -> Void) {
@@ -1398,15 +1562,26 @@ final class Pipeline {
             do {
                 try await body()
             } catch is CancellationError {
+                retryOverlay.clear()
+                dropTracker.clearActiveRetries(for: device.udid)
                 if let step = steps.first(where: { $0.state == .active || $0.state == .waitingOnUser }) {
                     set(step.id, .failed, title: "Cancelled", detail: nil)
                 }
             } catch let f as StepFailure {
-                set(f.step, .failed, title: f.title ?? failedTitle(f.step), detail: f.message)
+                retryOverlay.clear()
+                dropTracker.clearActiveRetries(for: device.udid)
+                set(f.step, .failed, title: f.title ?? failedTitle(f.step), detail: f.message, progress: f.progress,
+                    isConnectionDrop: f.isConnectionDrop)
             } catch {
+                retryOverlay.clear()
+                dropTracker.clearActiveRetries(for: device.udid)
                 let id = steps.first { $0.state == .active || $0.state == .waitingOnUser }?.id ?? steps.first?.id ?? .build
-                set(id, .failed, title: failedTitle(id), detail: error.localizedDescription)
+                let mapped = fail(id, error)
+                set(mapped.step, .failed, title: mapped.title ?? failedTitle(id), detail: mapped.message, progress: mapped.progress,
+                    isConnectionDrop: mapped.isConnectionDrop)
             }
+            retryOverlay.clear()
+            dropTracker.clearActiveRetries(for: device.udid)
             isBusy = false
             isRunning = false
             task = nil
@@ -1428,12 +1603,15 @@ final class Pipeline {
         }
     }
 
-    private func set(_ id: StepID, _ state: StepState, title: String, detail: String? = nil, progress: Double? = nil) {
+    private func set(_ id: StepID, _ state: StepState, title: String, detail: String? = nil, progress: Double? = nil,
+                     isConnectionDrop: Bool = false) {
         guard let i = steps.firstIndex(where: { $0.id == id }) else { return }
+        retryOverlay.stepUpdated(id)
         steps[i].state = state
         steps[i].title = title
         steps[i].detail = detail
         steps[i].progress = progress
+        steps[i].isConnectionDrop = state == .failed && isConnectionDrop
         if state == .done || state == .failed {
             logFile.write("[step] \(state == .done ? "done" : "FAILED"): \(title)" + (detail.map { " — " + $0.replacingOccurrences(of: "\n", with: " / ") } ?? ""))
         }

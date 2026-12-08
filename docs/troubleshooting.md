@@ -391,10 +391,13 @@ Usually a signing problem (see [Apple account and team](#apple-account-and-team)
 
 ### "Lost the connection to the headset" (or iPad, or iPhone)
 
-The connection over Wi-Fi was cut off four times in a row, during the install, a copy, or the launch.
+The connection was cut off repeatedly during the install, a copy, or the launch.
 A headset that isn't worn drops its connection to the Mac every minute or so, and the companion already
-waits for it to come back and tries again. Put the headset on, or keep the iPad or iPhone unlocked (or
-connect it with a USB cable), and press **Play** again.
+waits for it to come back and tries again. When an iPad or iPhone drops repeatedly over Wi-Fi, the
+companion shows retry progress in place and suggests plugging in a USB cable (the hint clears once USB is
+detected). Put the headset on, or keep the iPad or iPhone unlocked (or connect it with a USB cable), and
+press **Play** again: if a game-file copy stopped partway, already-copied files stay on the device and
+aren't copied again.
 
 ### "Slashplayed isn't installed on the iPad" (or iPhone, or headset)
 

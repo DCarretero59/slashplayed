@@ -122,7 +122,9 @@ If the game is installed on the Mac through Battle.net, turn on **Copy Game File
 a device, and the companion copies the game's data before Play, instead of the device fetching it.
 That helps on a slow connection. The first copy takes a while: Classic Era is ~25 GB, at ~33 MB/s over
 the USB 2 cable an iPad or iPhone comes with (a USB 3 cable is several times faster). Later copies
-send only what a patch changed.
+send only what a patch changed. If an iPad or iPhone drops repeatedly over Wi-Fi during a file listing,
+app install, launch, or copy, the companion suggests connecting a USB cable; if a copy stops partway,
+pressing Play resumes without re-copying finished files.
 
 The games share one store of data on the Mac, and Mists of Pandaria Classic's files are spread across
 all of it, so copying it takes the whole store (~150 GB), though only about 23 GB is its own. Fetched

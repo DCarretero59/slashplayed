@@ -17,7 +17,7 @@ import Foundation
 /// store, a copy never mixes them: the store goes whole or not at all. A copy of the store cut short is
 /// finished at the next sync whether or not the device copies (copyMarker).
 enum GameFiles {
-    struct Copy {
+    struct Copy: Sendable {
         var source: URL
         var destination: String
         var size: Int64
@@ -25,13 +25,15 @@ enum GameFiles {
         var replacing: Int64
         /// Why it's copied, for the log (Reason.summary).
         var reason: Reason = .missing
+        /// Modification date of `source` when planned, so Transfer can detect same-path replacements mid-copy.
+        var sourceDate: Date? = nil
     }
 
     /// Why a file is copied: the device has none, its copy is another size, or (a file not named by its
     /// content) the same size with another date. Sizes and dates only, so the log says what a copy was
     /// for without reading a file: the acceptance run's 24 GB copy of a streamed store read, from the
     /// log alone, like a full store re-sent.
-    enum Reason: Equatable {
+    enum Reason: Equatable, Sendable {
         case missing
         case size(device: Int64)
         case date(device: Date)
@@ -69,16 +71,16 @@ enum GameFiles {
 
     /// The copies in the order they go: the configs, the CDN indexes, the archives, and the rest, then the
     /// store's indexes, then .build.info (the old indexes stay readable for as long as they can), and, when
-    /// any of the store goes, `marker` (the copy marker saying `copying`) just before its first file: a
-    /// copy stopped before that left the store as it was, and finishing it would copy a whole store to a
-    /// device that doesn't copy. The `done` marker isn't among them: the sync sends it once every copy
-    /// succeeded (Plan.markDone).
-    static func ordered(_ copies: [Copy], marker: () throws -> Copy) rethrows -> [Copy] {
+    /// any of the store goes and `includeMarker` is true (false when resuming a copy whose marker already
+    /// says `copying`), `marker` just before its first file: a copy stopped before that left the store as
+    /// it was, and finishing it would copy a whole store to a device that doesn't copy. The `done` marker
+    /// isn't among them: the sync sends it once every copy succeeded (Plan.markDone).
+    static func ordered(_ copies: [Copy], includeMarker: Bool = true, marker: () throws -> Copy) rethrows -> [Copy] {
         func rank(_ c: Copy) -> Int {
             c.destination.hasSuffix("/.build.info") ? 2 : c.destination.hasSuffix(".idx") ? 1 : 0
         }
         var sorted = copies.enumerated().sorted { (rank($0.1), $0.0) < (rank($1.1), $1.0) }.map(\.1)
-        if let first = sorted.firstIndex(where: isStore) { sorted.insert(try marker(), at: first) }
+        if includeMarker, let first = sorted.firstIndex(where: isStore) { sorted.insert(try marker(), at: first) }
         return sorted
     }
 
@@ -94,7 +96,8 @@ enum GameFiles {
     /// The most recently changed file in Data/ and .build.info, and when, if it changed within the quiet period.
     static func recentWrite() -> (path: String, date: Date)? {
         var newest: (String, Date)?
-        for (url, info) in macFiles(Flavor.installRoot.appending(path: "Data")) + [(buildInfo, attributes(buildInfo))] {
+        for (url, info) in macFiles(Flavor.installRoot.appending(path: "Data")).map({ ($0.url, Optional($0.info)) })
+            + [(buildInfo, attributes(buildInfo))] {
             // Battle.net rewrites each CASC folder's shmem whenever it starts or checks versions.
             guard url.lastPathComponent != "shmem", let date = info?.date else { continue }
             if newest == nil || date > newest!.1 { newest = (url.lastPathComponent, date) }
@@ -129,6 +132,10 @@ enum GameFiles {
         /// the store's copy finished. Nil when the store isn't copied, or nothing of it goes and no copy
         /// of it was left unfinished.
         var markDone: Copy?
+        /// Snapshot of the Mac install's `.build.info` and non-volatile store files at plan time,
+        /// re-validated (including newly added store files) before each `markDone` attempt so a Battle.net
+        /// update mid-copy triggers a replan instead of marking a mixed store done.
+        var storeSnapshot: Transfer.StoreSnapshot = Transfer.StoreSnapshot()
 
         var deletions: [String] { staleIndexes + unusedArchives }
 
@@ -191,34 +198,55 @@ enum GameFiles {
     /// (readsInstall): without `copy` and an unfinished copy, nothing here touches the Mac's install.
     static func plan(_ flavors: [Flavor], on device: Device, copy asked: Bool, builds: [Build],
                      clients: [String: String], ahead: [String] = [],
-                     macInstall: () async throws -> Bool) async throws -> Plan {
-        let onDevice = try await device.files(in: "Documents", recursive: true)
+                     forceCopy: Set<String> = [],
+                     journal: CopyJournal.Store? = nil,
+                     installRoot: URL = Flavor.installRoot,
+                     installedFlavors: [Flavor]? = nil,
+                     holdsDataSubset: Bool? = nil,
+                     macRegionSnapshot: () -> (rows: [String: [String: String]], date: Date?)? = { GameInstall.known.map { ($0.rows, $0.buildInfoDate) } },
+                     macInstall: () async throws -> Bool,
+                     listFiles: ((_ subdirectory: String?, _ recursive: Bool) async throws -> [String: (size: Int64, date: Date)])? = nil,
+                     fetchBuildInfo: ((_ destination: URL) async throws -> Void)? = nil) async throws -> Plan {
+        let list: (_ subdirectory: String?, _ recursive: Bool) async throws -> [String: (size: Int64, date: Date)] = listFiles ?? { sub, rec in
+            try await device.files(in: sub, recursive: rec)
+        }
+        let onDevice = try await list("Documents", true)
             .reduce(into: [:]) { $0["Documents/" + $1.key] = $1.value }
-        let library = try await device.files(in: "Library", recursive: false)
+        let library = try await list("Library", false)
         let unfinished = copyUnfinished(markerSize: library[(copyMarker as NSString).lastPathComponent]?.size)
+        let savedJournal = (journal ?? CopyJournal.Store(udid: device.udid)).load()
         let copy = copies(asked: asked, unfinished: unfinished,
                           macInstall: readsInstall(asked: asked, unfinished: unfinished) ? try await macInstall() : false)
         let finishing = copy && !asked
-        var mac: (date: Date, table: GameStore.BuildInfo)?
+        let rootBuildInfo = installRoot.appending(path: ".build.info")
+        var mac: (size: Int64, date: Date, table: GameStore.BuildInfo)?
         if copy {
-            guard let date = attributes(buildInfo)?.date, let table = try? GameStore.installTable(Flavor.installRoot) else {
-                throw Failure("There's no game install on this Mac to copy game files from (no \(buildInfo.path)).")
+            guard let info = attributes(rootBuildInfo), let table = try? GameStore.installTable(installRoot) else {
+                throw Failure("There's no game install on this Mac to copy game files from (no \(rootBuildInfo.path)).")
             }
-            mac = (date, table)
+            mac = (info.size, info.date, table)
         }
         let deviceDate = onDevice["Documents/.build.info"]?.date
         var deviceText: String?
         if deviceDate != nil {
             let url = try staging("device-build-\(device.udid).info")
             try? FileManager.default.removeItem(at: url)
-            try await Device.retrying { try await device.fetch("Documents/.build.info", to: url) }
+            if let fetchBuildInfo {
+                try await fetchBuildInfo(url)
+            } else {
+                try await Device.retrying { try await device.fetch("Documents/.build.info", to: url) }
+            }
             deviceText = try String(contentsOf: url, encoding: .utf8)
         }
         let merged = builds.isEmpty ? nil
             : GameStore.deviceBuildInfo(mac: GameStore.buildInfoText(builds.map(\.line)), device: deviceText)
         let newer = Set((merged?.newer ?? []) + ahead).sorted()
-        let data = Flavor.installRoot.appending(path: "Data")
-        let macData = mac == nil ? [] : macFiles(data).map { (url: $0.0, relative: String($0.0.path.dropFirst(data.path.count + 1))) }
+        let data = installRoot.appending(path: "Data")
+        let macData = mac == nil ? [] : macFiles(data)
+            .sorted {
+                let a = namedByContent($0.relative), b = namedByContent($1.relative)
+                return a != b ? a : $0.relative < $1.relative
+            }
 
         // Indexes the device's client wrote since the last copy (newer than its .build.info, which
         // devicectl gave the Mac's date): never deleted, and if they'd outrank the Mac's, the store stays.
@@ -233,22 +261,45 @@ enum GameFiles {
         let outranking = unfinished ? []
             : GameStore.outranking(device: written, mac: macData.map(\.relative).filter { $0.hasSuffix(".idx") })
         let macRows = mac?.table.byProduct ?? [:]
-        let differs = device.installedFlavors.map(\.product).filter { p in macRows[p]?["Build Key"] != clients[p] }
-        let unplayed = !copy ? [] : unplayedSincePatch(root: Flavor.installRoot, rows: macRows, games:
-            device.installedFlavors.filter { !differs.contains($0.product) }.map { ($0.product, $0.folder) })
+        let chosenInstalled = installedFlavors ?? device.installedFlavors
+        let differs = chosenInstalled.map(\.product).filter { p in macRows[p]?["Build Key"] != clients[p] }
+        let unplayed = !copy ? [] : unplayedSincePatch(root: installRoot, rows: macRows, games:
+            chosenInstalled.filter { !differs.contains($0.product) }.map { ($0.product, $0.folder) })
         let storeKept = storeKept(copy: copy, newer: newer, differs: differs, unplayed: unplayed.map(\.product),
                                   outranking: outranking.count)
         let copyStore = copy && storeKept == nil
 
         var copies: [Copy] = [], considered: Set<String> = []
+        var watchedSources: [Transfer.WatchedSource] = []
+        if copyStore, let mac {
+            watchedSources.append(Transfer.WatchedSource(
+                source: rootBuildInfo, destination: "Documents/.build.info",
+                stamp: Transfer.Stamp(size: mac.size, date: mac.date)))
+        }
         /// Copied when the device's copy is missing or differs in size or, unless `sizeOnly`, date
         /// (`sizeOnly`: a file named by its content, or one the companion generates that only changes with
-        /// its size). The first source for a destination wins (a config from Blizzard over the Mac's).
+        /// its size), when `forceCopy` or an interrupted-copy journal marks a destination dirty, or when
+        /// the Mac file's full-precision stamp differs from what the unfinished journal recorded as sent.
+        /// The first source for a destination wins (a config from Blizzard over the Mac's).
         func consider(_ source: URL, _ destination: String, sizeOnly: Bool = false) {
-            guard considered.insert(destination).inserted, let info = attributes(source),
-                  let reason = whyCopy(have: onDevice[destination], source: info, sizeOnly: sizeOnly) else { return }
+            let have = destination.hasPrefix("Library/")
+                ? library[String(destination.dropFirst("Library/".count))]
+                : onDevice[destination]
+            guard considered.insert(destination).inserted, let info = attributes(source) else { return }
+            let reason: Reason
+            if let why = whyCopy(have: have, source: info, sizeOnly: sizeOnly) {
+                reason = why
+            } else if forceCopy.contains(destination) || savedJournal.dirty.contains(destination) {
+                reason = .date(device: have?.date ?? info.date)
+            } else if !sizeOnly, !isVolatileSource(destination),
+                      let sent = savedJournal.copiedStamps[destination],
+                      (info.size != sent.size || info.date != sent.date) {
+                reason = .date(device: sent.date)
+            } else {
+                return
+            }
             copies.append(Copy(source: source, destination: destination, size: info.size,
-                               replacing: onDevice[destination]?.size ?? 0, reason: reason))
+                               replacing: have?.size ?? 0, reason: reason, sourceDate: info.date))
         }
         let current = flavors.filter { !newer.contains($0.product) }
         // The configs the builds' rows name, from Blizzard: named by their content, so one the device
@@ -260,8 +311,9 @@ enum GameFiles {
                 consider(url, prefix + configPath(key), sizeOnly: true)
             }
         }
-        let archives = copyStore && device.holdsDataSubset ? try await archives(device.installedFlavors) : nil
-        for (url, relative) in macData {
+        let subset = holdsDataSubset ?? device.holdsDataSubset
+        let archives = copyStore && subset ? try await archives(chosenInstalled) : nil
+        for (url, relative, info) in macData {
             // Configs and CDN indexes are named by their content, so a copy only ever adds, and one the
             // device has is the same file whatever its date; the rest of Data/ is the store.
             let byContent = namedByContent(relative)
@@ -269,6 +321,11 @@ enum GameFiles {
                 guard copyStore else { continue }
                 if let archives, let n = relative.firstMatch(of: /^data\/data\.([0-9]{3})$/), !archives.contains(Int(n.1)!) {
                     continue
+                }
+                if !isVolatileSource(relative) {
+                    watchedSources.append(Transfer.WatchedSource(
+                        source: url, destination: prefix + relative,
+                        stamp: Transfer.Stamp(size: info.size, date: info.date)))
                 }
             }
             consider(url, prefix + relative, sizeOnly: byContent)
@@ -288,11 +345,16 @@ enum GameFiles {
             try planFlavor(flavor, onDevice: onDevice, consider: { consider($0, $1, sizeOnly: $2) })
         }
         // The Mac's region for each game (macRegion), every Play: the launcher follows it unless a region was picked on
-        // the device. Only from a read of the install (GameInstall's snapshot): without one, what the device has stays.
-        if let rows = GameInstall.known?.rows {
+        // the device. Only from a read of the install (GameInstall's snapshot, evaluated after `macInstall()` may have
+        // refreshed it): without one, what the device has stays. Dated to the install's .build.info so unchanged region
+        // files aren't re-copied when resuming or re-playing.
+        if let region = macRegionSnapshot() {
             for flavor in flavors {
                 let url = try staging("spmacregion-\(flavor.rawValue)")
-                try macRegion(flavor.product, row: rows[flavor.product]).write(to: url, atomically: true, encoding: .utf8)
+                try macRegion(flavor.product, row: region.rows[flavor.product]).write(to: url, atomically: true, encoding: .utf8)
+                if let date = region.date {
+                    try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+                }
                 consider(url, "Library/" + macRegionFile(flavor))
             }
         }
@@ -300,18 +362,23 @@ enum GameFiles {
             let url = try staging("spcopying-\(device.udid)-\(text.dropLast()).txt")
             try text.write(to: url, atomically: true, encoding: .utf8)
             return Copy(source: url, destination: copyMarker, size: Int64(text.utf8.count),
-                        replacing: library[(copyMarker as NSString).lastPathComponent]?.size ?? 0)
+                        replacing: library[(copyMarker as NSString).lastPathComponent]?.size ?? 0,
+                        sourceDate: attributes(url)?.date)
         }
-        let sorted = try ordered(copies, marker: { try marker(copyMarkerCopying) })
+        let sorted = try ordered(copies, includeMarker: !unfinished, marker: { try marker(copyMarkerCopying) })
         let stale = copyStore ? staleIndexes(onDevice: onDevice, data: data, before: min(mac!.date, deviceDate ?? .distantPast)) : []
         let keptArchives = archives != nil && !device.missingFlavors.isEmpty
         let unused = keptArchives ? [] : archives.map { unusedArchives(onDevice: onDevice, using: $0, data: data) } ?? []
         let bytes = { (paths: [String]) in paths.reduce(Int64(0)) { $0 + (onDevice[$1]?.size ?? 0) } }
+        let snapshot = copyStore
+            ? Transfer.StoreSnapshot(installRoot: installRoot, watched: watchedSources, selectedArchives: archives)
+            : Transfer.StoreSnapshot()
         return Plan(copies: sorted, staleIndexes: stale, staleIndexBytes: bytes(stale),
                     unusedArchives: unused, unusedArchiveBytes: bytes(unused), keptArchives: keptArchives,
                     storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
                     // Also when nothing of the store is left to copy: a copy stopped after its last file.
-                    markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil)
+                    markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil,
+                    storeSnapshot: snapshot)
     }
 
     /// Whether the device's copy of a file (`have`, nil when it has none) is replaced by `source`: when it's
@@ -447,12 +514,11 @@ enum GameFiles {
         return try await Task.detached {
             let data = Flavor.installRoot.appending(path: "Data")
             var total = attributes(buildInfo)?.size ?? 0
-            for (url, info) in macFiles(data) {
-                let relative = String(url.path.dropFirst(data.path.count + 1))
+            for (_, relative, info) in macFiles(data) {
                 if let used, let n = relative.firstMatch(of: /^data\/data\.([0-9]{3})$/), !used.contains(Int(n.1)!) {
                     continue
                 }
-                total += info?.size ?? 0
+                total += info.size
             }
             try Task.checkCancellation()
             return total
@@ -578,19 +644,776 @@ enum GameFiles {
 
     private static var buildInfo: URL { Flavor.installRoot.appending(path: ".build.info") }
 
-    private static func attributes(_ url: URL) -> (size: Int64, date: Date)? {
-        guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]),
-              v.isRegularFile == true, let size = v.fileSize, let date = v.contentModificationDate else { return nil }
-        return (Int64(size), date)
+    /// Files rewritten harmlessly by Battle.net (`shmem`) or Finder (`.DS_Store`) that shouldn't
+    /// trigger mid-copy replans (matching `recentWrite`'s `shmem` skip).
+    static func isVolatileSource(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent
+        return name == "shmem" || name == ".DS_Store"
     }
 
-    /// Every regular file under `dir`.
-    private static func macFiles(_ dir: URL) -> [(URL, (size: Int64, date: Date)?)] {
-        guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys:
-            [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]) else { return [] }
-        var files: [(URL, (size: Int64, date: Date)?)] = []
-        for case let url as URL in e {
-            if let info = attributes(url) { files.append((url, info)) }
+    private static func attributes(_ url: URL) -> (size: Int64, date: Date)? {
+        var attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        if attrs?[.type] as? FileAttributeType == .typeSymbolicLink {
+            attrs = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+        }
+        guard let attrs,
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              let date = attrs[.modificationDate] as? Date else { return nil }
+        return (size, date)
+    }
+
+    /// A file's live size and modification date on disk (uncached: URL.resourceValues caches across
+    /// calls on the same URL, which would miss mid-copy deletes or Battle.net updates), or nil if it
+    /// isn't a regular file.
+    static func fileStamp(_ url: URL) -> Transfer.Stamp? {
+        attributes(url).map { Transfer.Stamp(size: $0.size, date: $0.date) }
+    }
+
+    /// Persists full-precision Mac source stamps and known-dirty destinations per device across
+    /// interrupted, cancelled, or force-quit transfers (cleared only once the store copy finishes
+    /// cleanly). Lets the next fresh Play catch sub-second same-size rewrites that `whyCopy`'s 1 s
+    /// Mac-vs-device timestamp tolerance would otherwise skip.
+    struct CopyJournal: Equatable, Sendable {
+        /// Sendable handle for loading, saving, and clearing one device's `CopyJournal` in UserDefaults
+        /// (pass an isolated `suiteName` in tests).
+        struct Store: Equatable, Sendable {
+            let udid: String
+            let suiteName: String?
+
+            init(udid: String, suiteName: String? = nil) {
+                self.udid = udid
+                self.suiteName = suiteName
+            }
+
+            private func defaults() -> UserDefaults {
+                suiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+            }
+
+            func load() -> CopyJournal {
+                CopyJournal.load(for: udid, defaults: defaults())
+            }
+
+            func save(_ journal: CopyJournal) {
+                journal.save(for: udid, defaults: defaults())
+            }
+
+            func clear() {
+                CopyJournal.clear(for: udid, defaults: defaults())
+            }
+        }
+
+        /// Exact Mac `(size, date)` copied to the device during an unfinished sync.
+        var copiedStamps: [String: Transfer.Stamp] = [:]
+        /// Destinations known to have changed on the Mac before an interrupted sync finished.
+        var dirty: Set<String> = []
+
+        private struct Stored: Codable {
+            struct Entry: Codable {
+                var size: Int64
+                var referenceTime: Double
+            }
+            var copied: [String: Entry]
+            var dirty: [String]
+        }
+
+        private static func key(for udid: String) -> String { "copyJournal.\(udid)" }
+
+        static func load(for udid: String, defaults: UserDefaults = .standard) -> CopyJournal {
+            guard let data = defaults.data(forKey: key(for: udid)),
+                  let decoded = try? JSONDecoder().decode(Stored.self, from: data) else { return CopyJournal() }
+            let stamps = decoded.copied.mapValues {
+                Transfer.Stamp(size: $0.size, date: Date(timeIntervalSinceReferenceDate: $0.referenceTime))
+            }
+            return CopyJournal(copiedStamps: stamps, dirty: Set(decoded.dirty))
+        }
+
+        func save(for udid: String, defaults: UserDefaults = .standard) {
+            if copiedStamps.isEmpty && dirty.isEmpty {
+                defaults.removeObject(forKey: Self.key(for: udid))
+                return
+            }
+            let stored = Stored(
+                copied: copiedStamps.mapValues { .init(size: $0.size, referenceTime: $0.date.timeIntervalSinceReferenceDate) },
+                dirty: dirty.sorted())
+            if let data = try? JSONEncoder().encode(stored) {
+                defaults.set(data, forKey: Self.key(for: udid))
+            }
+        }
+
+        static func clear(for udid: String, defaults: UserDefaults = .standard) {
+            defaults.removeObject(forKey: key(for: udid))
+        }
+
+        mutating func recordCopied(_ stamps: [String: Transfer.Stamp]) {
+            for (dest, stamp) in stamps where dest != GameFiles.copyMarker && !GameFiles.isVolatileSource(dest) {
+                copiedStamps[dest] = stamp
+                dirty.remove(dest)
+            }
+        }
+
+        mutating func markDirty(_ destinations: [String]) {
+            for dest in destinations where dest != GameFiles.copyMarker && !GameFiles.isVolatileSource(dest) {
+                copiedStamps.removeValue(forKey: dest)
+                dirty.insert(dest)
+            }
+        }
+
+        mutating func invalidate(_ destinations: [String]) {
+            for dest in destinations {
+                copiedStamps.removeValue(forKey: dest)
+            }
+        }
+    }
+
+    /// Executes a planned batch of game-file copies with drop-retry-aware progress and throughput
+    /// measurement (freezing in-flight estimates while waiting on a drop, measuring only the winning
+    /// command over a monotonic clock, resetting rate across USB link changes), full-precision source
+    /// and store-path validation across the whole transfer and before each `markDone` attempt so
+    /// Battle.net updates trigger a replan before marking `done`, and clean partial/finalization failure
+    /// reporting across replan passes. Across Play presses, `GameFiles.plan` avoids re-copying finished
+    /// files by comparing against the device's file listing and `CopyJournal`.
+    enum Transfer {
+        /// A Mac source file's live size and modification date on disk.
+        struct Stamp: Equatable, Sendable {
+            var size: Int64
+            var date: Date
+        }
+
+        /// A Mac source file whose full-precision identity must remain unchanged until the transfer pass
+        /// finishes, preventing `markDone` from running over a store modified mid-copy.
+        struct WatchedSource: Equatable, Sendable {
+            var source: URL
+            var destination: String
+            var stamp: Stamp
+        }
+
+        /// Plan-time snapshot of the Mac store (both file stamps and live path set), used to detect
+        /// modified, deleted, or newly added store files before finalizing `done`.
+        struct StoreSnapshot: Equatable, Sendable {
+            /// Mac install root (`Data/` lives underneath), nil when no store copy is active.
+            var installRoot: URL?
+            /// Plan-time full-precision stamps for `.build.info` and all relevant non-volatile store files.
+            var watched: [WatchedSource] = []
+            /// Selected archive numbers (`data.NNN`) for subset devices, or nil for all archives.
+            var selectedArchives: Set<Int>?
+        }
+
+        /// Differences detected between a snapshotted store and live Mac disk state.
+        struct SnapshotDiff: Equatable, Sendable {
+            var gone: [String] = []
+            var changed: [String] = []
+            var added: [String] = []
+            var all: [String] { gone + changed + added }
+            var isEmpty: Bool { gone.isEmpty && changed.isEmpty && added.isEmpty }
+        }
+
+        /// Thrown before a `markDone` attempt (including retries after drop backoff) when the Mac store
+        /// changed, aborting retries immediately so the caller replans instead of writing `done`.
+        struct StaleSnapshot: Error, NonRetryableError {
+            var diff: SnapshotDiff
+        }
+
+        /// Confirmed user-facing files carried across replan passes, keyed by destination so a file
+        /// re-copied on a later pass is counted once at its latest size.
+        struct ConfirmedLedger: Equatable, Sendable {
+            private(set) var files: [String: Int64] = [:]
+            var count: Int { files.count }
+            var bytes: Int64 { files.values.reduce(0, +) }
+            var isEmpty: Bool { files.isEmpty }
+
+            mutating func record(_ destination: String, bytes: Int64) {
+                guard destination != GameFiles.copyMarker else { return }
+                files[destination] = bytes
+            }
+
+            mutating func invalidate(_ destinations: [String]) {
+                for dest in destinations { files.removeValue(forKey: dest) }
+            }
+
+            mutating func merge(_ other: ConfirmedLedger) {
+                for (dest, size) in other.files { files[dest] = size }
+            }
+        }
+
+        struct ActiveFile: Equatable, Sendable {
+            var index: Int
+            var destination: String
+        }
+
+        /// Live snapshot of a running or finished transfer, for the window's progress bar and detail.
+        /// Excludes the internal `Library/spcopying.txt` marker from user-facing file and byte counts.
+        struct Progress: Equatable, Sendable {
+            /// Monotonic snapshot sequence number so main-actor UI updates ignore out-of-order deliveries.
+            var sequence: Int
+            /// Link revision when this snapshot's `measuredRate` was computed.
+            var rateEpoch: Int
+            var completedFiles: Int
+            var goneFiles: Int
+            var totalFiles: Int
+            var completedBytes: Int64
+            var inFlightBytes: Int64
+            var totalBytes: Int64
+            var currentFile: ActiveFile?
+            var retrying: Device.DropEvent?
+            /// Throughput (bytes/s) across files transferred on the current link, nil until enough bytes have gone.
+            var measuredRate: Double?
+
+            var fractionCompleted: Double {
+                guard totalBytes > 0 else {
+                    return totalFiles > 0 ? min(1, max(0, Double(completedFiles) / Double(totalFiles))) : 1
+                }
+                return min(1, max(0, Double(completedBytes + inFlightBytes) / Double(totalBytes)))
+            }
+
+            var confirmedFraction: Double {
+                guard totalBytes > 0 else {
+                    return totalFiles > 0 ? min(1, max(0, Double(completedFiles) / Double(totalFiles))) : 1
+                }
+                return min(1, max(0, Double(completedBytes) / Double(totalBytes)))
+            }
+        }
+
+        struct Result: Equatable, Sendable {
+            /// User-facing files copied cleanly in this pass (excluding the internal copy marker, gone, and changed files).
+            var copiedFiles: Int
+            /// User-facing bytes copied cleanly in this pass.
+            var copiedBytes: Int64
+            /// Per-destination confirmed sizes from this pass (excluding invalidated files).
+            var confirmed: ConfirmedLedger = ConfirmedLedger()
+            /// Exact full-precision Mac source stamps for files copied cleanly in this pass.
+            var copiedStamps: [String: Stamp] = [:]
+            /// Non-volatile files copied in this pass, for revalidation before each `markDone` attempt.
+            var copiedWatched: [WatchedSource] = []
+            /// Destinations whose Mac source disappeared before, during, or after their copy in this pass.
+            var gone: [String]
+            /// Destinations whose Mac source was modified in place before, during, or after their copy in this pass.
+            var changed: [String]
+            /// New store destinations that appeared on the Mac during this pass.
+            var added: [String] = []
+            /// Wall time (monotonic) spent in winning copy commands across cleanly copied files.
+            var copyDuration: TimeInterval
+
+            /// Destinations that require a replan pass before the store can be marked done.
+            var needsReplan: [String] { gone + changed + added }
+        }
+
+        /// Thrown when a copy fails partway (never wraps CancellationError). Carries exact confirmed
+        /// user-file progress (excluding the internal copy marker and any file that already changed on
+        /// the Mac before the failure) for failure UI, diagnostics, and interrupted-copy journaling.
+        struct PartialFailure: Error {
+            var destination: String
+            var underlying: Error
+            var completedFiles: Int
+            var totalFiles: Int
+            var completedBytes: Int64
+            var totalBytes: Int64
+            var confirmed: ConfirmedLedger = ConfirmedLedger()
+            var copiedStamps: [String: Stamp] = [:]
+            var gone: [String]
+            var changed: [String]
+            var added: [String] = []
+
+            /// True once at least one user-facing (non-marker) file completed before the failure.
+            var hasRealProgress: Bool { completedFiles > 0 }
+
+            /// Confirmed fraction completed (0...1) for the failed step's progress bar, or nil if no
+            /// user-facing file finished yet.
+            var confirmedFraction: Double? {
+                guard hasRealProgress else { return nil }
+                guard totalBytes > 0 else {
+                    return totalFiles > 0 ? min(1, max(0, Double(completedFiles) / Double(totalFiles))) : nil
+                }
+                return min(1, max(0, Double(completedBytes) / Double(totalBytes)))
+            }
+        }
+
+        private struct AttemptState: Sendable {
+            var started: TimeInterval
+            var waitingToRetry = false
+            var retrying: Device.DropEvent?
+        }
+
+        /// Re-checks `snapshot.watched` (first) plus `extraCopied` at full local precision, and when
+        /// `snapshot.installRoot` is present also enumerates live store files under `Data/` to detect
+        /// newly added store archives or indexes (always skipping volatile `shmem`).
+        static func validateSnapshot(
+            _ snapshot: StoreSnapshot,
+            extraCopied: [WatchedSource] = [],
+            sourceStamp: @Sendable (URL) -> Stamp? = { GameFiles.fileStamp($0) }
+        ) -> SnapshotDiff {
+            var gone: [String] = [], changed: [String] = [], added: [String] = []
+            var seenGone: Set<String> = [], seenChanged: Set<String> = []
+            var checkedKeys: Set<String> = []
+            for item in snapshot.watched + extraCopied where !GameFiles.isVolatileSource(item.destination) {
+                let key = "\(item.source.path)\0\(item.destination)"
+                guard checkedKeys.insert(key).inserted else { continue }
+                guard let live = sourceStamp(item.source) else {
+                    if seenGone.insert(item.destination).inserted {
+                        gone.append(item.destination)
+                        if seenChanged.remove(item.destination) != nil {
+                            changed.removeAll { $0 == item.destination }
+                        }
+                    }
+                    continue
+                }
+                if live != item.stamp, !seenGone.contains(item.destination),
+                   seenChanged.insert(item.destination).inserted {
+                    changed.append(item.destination)
+                }
+            }
+            if let root = snapshot.installRoot {
+                let known = Set(snapshot.watched.map(\.destination))
+                let prefix = "Documents/Data/"
+                let data = root.appending(path: "Data")
+                var seenAdded: Set<String> = []
+                for (_, relative, _) in GameFiles.macFiles(data) {
+                    guard !GameFiles.namedByContent(relative), !GameFiles.isVolatileSource(relative) else { continue }
+                    if let archives = snapshot.selectedArchives,
+                       let n = relative.firstMatch(of: /^data\/data\.([0-9]{3})$/),
+                       !archives.contains(Int(n.1)!) {
+                        continue
+                    }
+                    let dest = prefix + relative
+                    if !known.contains(dest), seenAdded.insert(dest).inserted {
+                        added.append(dest)
+                    }
+                }
+                added.sort()
+            }
+            return SnapshotDiff(gone: gone, changed: changed, added: added)
+        }
+
+        /// Writes the `done` copy marker through `copyFile`, revalidating `snapshot` + `extraCopied`
+        /// off the main actor before EVERY attempt (including retries after drop backoff). Persists any
+        /// detected dirty/gone changes into `journal` and throws `StaleSnapshot` if the store changed
+        /// before an attempt so callers replan instead of marking a stale store done; clears `journal`
+        /// once `done` succeeds.
+        static func writeDoneMarker(
+            _ marker: Copy,
+            snapshot: StoreSnapshot,
+            extraCopied: [WatchedSource] = [],
+            journal: CopyJournal.Store? = nil,
+            sourceStamp: @escaping @Sendable (URL) -> Stamp? = { GameFiles.fileStamp($0) },
+            copyFile: (_ marker: Copy, _ beforeAttempt: @escaping @Sendable () async throws -> Void) async throws -> Void
+        ) async throws {
+            try await copyFile(marker) {
+                let diff = await Task.detached {
+                    validateSnapshot(snapshot, extraCopied: extraCopied, sourceStamp: sourceStamp)
+                }.value
+                try Task.checkCancellation()
+                if !diff.isEmpty {
+                    if let journal {
+                        var current = journal.load()
+                        current.markDirty(diff.changed)
+                        current.invalidate(diff.gone)
+                        journal.save(current)
+                    }
+                    throw StaleSnapshot(diff: diff)
+                }
+            }
+            journal?.clear()
+        }
+
+        /// Merges confirmed files from earlier replan passes into a current-pass `PartialFailure`,
+        /// removing any destination superseded by `planned` (or invalidated by `gone`/`changed`) before
+        /// merging the current pass's completed files so a failed replacement never stays confirmed.
+        static func combine(_ failure: PartialFailure, prior: ConfirmedLedger, planned: [Copy]) -> PartialFailure {
+            guard !prior.isEmpty else { return failure }
+            var completed = prior
+            let plannedDestinations = planned.compactMap { $0.destination == GameFiles.copyMarker ? nil : $0.destination }
+            completed.invalidate(plannedDestinations)
+            completed.invalidate(failure.gone + failure.changed)
+            completed.merge(failure.confirmed)
+            var plannedAll = completed.files
+            let skipped = Set(failure.gone + failure.changed)
+            for copy in planned where copy.destination != GameFiles.copyMarker && !skipped.contains(copy.destination) {
+                plannedAll[copy.destination] = copy.size
+            }
+            let totalFiles = max(completed.count, plannedAll.count)
+            let totalBytes = max(completed.bytes, plannedAll.values.reduce(0, +))
+            return PartialFailure(
+                destination: failure.destination, underlying: failure.underlying,
+                completedFiles: completed.count, totalFiles: totalFiles,
+                completedBytes: completed.bytes, totalBytes: totalBytes,
+                confirmed: completed, copiedStamps: failure.copiedStamps,
+                gone: failure.gone, changed: failure.changed, added: failure.added)
+        }
+
+        /// Copies `copies` in order through `copyFile`. `now` is a monotonic clock in seconds (defaulting
+        /// to `ProcessInfo.processInfo.systemUptime`), `rateEpoch` increments whenever the transport link
+        /// changes so throughput resets cleanly, `storeSnapshot` is re-validated along with every copied
+        /// file immediately before returning (and before throwing `PartialFailure` or `CancellationError`),
+        /// `journal` persists copied stamps and dirty destinations continuously as each file finishes or
+        /// changes (surviving failures, cancellations, `markDone` drops, and unexpected exits), and
+        /// `CancellationError` is always rethrown unwrapped.
+        static func run(
+            _ copies: [Copy],
+            storeSnapshot: StoreSnapshot = StoreSnapshot(),
+            journal: CopyJournal.Store? = nil,
+            initialRate: Double = 34e6,
+            tickInterval: Duration = .milliseconds(500),
+            now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+            rateEpoch: @escaping @Sendable () -> Int = { 0 },
+            sourceStamp: @escaping @Sendable (URL) -> Stamp? = { GameFiles.fileStamp($0) },
+            onProgress: (@Sendable (Progress) -> Void)? = nil,
+            copyFile: (_ copy: Copy,
+                       _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void,
+                       _ onCommandStart: @escaping @Sendable () -> Void) async throws -> Void
+        ) async throws -> Result {
+            func isMarker(_ c: Copy) -> Bool { c.destination == GameFiles.copyMarker }
+            var totalFiles = copies.filter { !isMarker($0) }.count
+            var totalBytes = copies.filter { !isMarker($0) }.reduce(Int64(0)) { $0 + $1.size }
+            var confirmed = ConfirmedLedger()
+            var copiedStamps: [String: Stamp] = [:]
+            var activeJournal = journal?.load() ?? CopyJournal()
+            var copyDuration: TimeInterval = 0
+            var currentRateEpoch = rateEpoch()
+            var rateBytes: Int64 = 0
+            var rateDuration: TimeInterval = 0
+            var gone: [String] = []
+            var changed: [String] = []
+            var copiedWatched: [WatchedSource] = []
+            let seq = Locked(0)
+            let nextSeq: @Sendable () -> Int = { seq.withLock { $0 += 1; return $0 } }
+
+            func persistJournal() {
+                journal?.save(activeJournal)
+            }
+
+            func mergeSnapshotDiff(_ diff: SnapshotDiff) -> [String] {
+                var seenGone = Set(gone), seenChanged = Set(changed)
+                for dest in diff.gone where seenGone.insert(dest).inserted {
+                    gone.append(dest)
+                    if seenChanged.remove(dest) != nil { changed.removeAll { $0 == dest } }
+                }
+                for dest in diff.changed where !seenGone.contains(dest) && seenChanged.insert(dest).inserted {
+                    changed.append(dest)
+                }
+                let invalidated = diff.gone + diff.changed
+                confirmed.invalidate(invalidated)
+                for dest in invalidated {
+                    copiedStamps.removeValue(forKey: dest)
+                }
+                activeJournal.markDirty(diff.changed)
+                activeJournal.invalidate(diff.gone)
+                return diff.added
+            }
+
+            for copy in copies {
+                try Task.checkCancellation()
+                let marker = isMarker(copy)
+                let volatile = GameFiles.isVolatileSource(copy.destination)
+
+                let beforeStamp: Stamp?
+                if marker {
+                    beforeStamp = sourceStamp(copy.source)
+                } else {
+                    guard let stamp = sourceStamp(copy.source) else {
+                        gone.append(copy.destination)
+                        totalFiles = max(0, totalFiles - 1)
+                        totalBytes = max(0, totalBytes - copy.size)
+                        activeJournal.invalidate([copy.destination])
+                        persistJournal()
+                        continue
+                    }
+                    if !volatile {
+                        let dateChanged = copy.sourceDate.map { stamp.date != $0 } ?? false
+                        if stamp.size != copy.size || dateChanged {
+                            changed.append(copy.destination)
+                            totalFiles = max(0, totalFiles - 1)
+                            totalBytes = max(0, totalBytes - copy.size)
+                            activeJournal.markDirty([copy.destination])
+                            persistJournal()
+                            continue
+                        }
+                    }
+                    beforeStamp = stamp
+                }
+
+                let epochNow = rateEpoch()
+                if epochNow != currentRateEpoch {
+                    currentRateEpoch = epochNow
+                    rateBytes = 0
+                    rateDuration = 0
+                }
+                let rawMeasured = rateBytes > 100_000_000 && rateDuration > 0 ? Double(rateBytes) / rateDuration : nil
+                let measured = rawMeasured.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+                let rate = measured ?? initialRate
+                let doneFiles = confirmed.count, doneGone = gone.count
+                let active = marker ? nil : ActiveFile(index: doneFiles + 1, destination: copy.destination)
+                let effTotalFiles = totalFiles, doneBytes = confirmed.bytes, effTotalBytes = totalBytes
+                let fileSize = marker ? Int64(0) : copy.size
+                let fileEpoch = currentRateEpoch
+                let attemptState = Locked(AttemptState(started: now()))
+
+                let buildProgress: @Sendable (AttemptState, Int) -> Progress = { st, sequence in
+                    let raw = max(0, (now() - st.started) * rate)
+                    let inFlight: Int64 = (marker || st.waitingToRetry || !raw.isFinite) ? 0
+                        : Int64(min(Double(fileSize), raw))
+                    return Progress(
+                        sequence: sequence, rateEpoch: fileEpoch,
+                        completedFiles: doneFiles, goneFiles: doneGone,
+                        totalFiles: effTotalFiles, completedBytes: doneBytes, inFlightBytes: inFlight,
+                        totalBytes: effTotalBytes, currentFile: active, retrying: st.retrying,
+                        measuredRate: measured)
+                }
+
+                // Always read attempt state and allocate sequence in one lock order (attemptState -> seq)
+                // so a ticker read can never overtake a drop or recovery transition with a higher sequence.
+                let makeProgress: @Sendable () -> Progress = {
+                    let (st, sequence) = attemptState.withLock { ($0, nextSeq()) }
+                    return buildProgress(st, sequence)
+                }
+
+                onProgress?(makeProgress())
+                var ticker: Task<Void, Never>?
+                if let onProgress, tickInterval > .zero {
+                    ticker = Task {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(for: tickInterval)
+                            guard !Task.isCancelled else { break }
+                            onProgress(makeProgress())
+                        }
+                    }
+                }
+
+                do {
+                    try await copyFile(copy, { event in
+                        let (st, sequence) = attemptState.withLock { st -> (AttemptState, Int) in
+                            switch event.phase {
+                            case .retrying:
+                                st.waitingToRetry = true
+                                st.retrying = event
+                            case .recovered, .exhausted, .aborted:
+                                st.waitingToRetry = false
+                                st.retrying = nil
+                            }
+                            return (st, nextSeq())
+                        }
+                        onProgress?(buildProgress(st, sequence))
+                    }, {
+                        let update = attemptState.withLock { st -> (AttemptState, Int)? in
+                            st.started = now()
+                            let wasWaiting = st.waitingToRetry
+                            st.waitingToRetry = false
+                            return wasWaiting ? (st, nextSeq()) : nil
+                        }
+                        if let (st, sequence) = update {
+                            onProgress?(buildProgress(st, sequence))
+                        }
+                    })
+                } catch let e as CancellationError {
+                    ticker?.cancel()
+                    await ticker?.value
+                    // Persist any dirty/changed files seen so far plus the interrupted in-flight file
+                    // (and revalidate watched sources) before propagating CancellationError.
+                    let cancelDiff = validateSnapshot(storeSnapshot, extraCopied: copiedWatched, sourceStamp: sourceStamp)
+                    _ = mergeSnapshotDiff(cancelDiff)
+                    if !marker {
+                        if sourceStamp(copy.source) == nil {
+                            activeJournal.invalidate([copy.destination])
+                        } else {
+                            activeJournal.markDirty([copy.destination])
+                        }
+                    }
+                    persistJournal()
+                    throw e
+                } catch {
+                    ticker?.cancel()
+                    await ticker?.value
+                    // Preserve typed and fatal device failures even if the Mac source disappeared at the same time.
+                    if !marker, !(error is Device.AppMissing), !(error is Signing.Problem),
+                       !Device.isFatalDevicectlError(error), sourceStamp(copy.source) == nil {
+                        gone.append(copy.destination)
+                        totalFiles = max(0, totalFiles - 1)
+                        totalBytes = max(0, totalBytes - copy.size)
+                        activeJournal.invalidate([copy.destination])
+                        persistJournal()
+                        continue
+                    }
+                    // Re-validate already-copied and watched files before reporting PartialFailure so any
+                    // file Battle.net modified before the drop is neither counted as confirmed nor missed
+                    // on the next fresh Play, and mark the failed destination dirty so a journal-scheduled
+                    // rewrite isn't dropped on Play 3.
+                    let failDiff = validateSnapshot(storeSnapshot, extraCopied: copiedWatched, sourceStamp: sourceStamp)
+                    let addedOnFail = mergeSnapshotDiff(failDiff)
+                    if !marker && !gone.contains(copy.destination) {
+                        activeJournal.markDirty([copy.destination])
+                    }
+                    persistJournal()
+                    throw PartialFailure(
+                        destination: copy.destination, underlying: error,
+                        completedFiles: confirmed.count, totalFiles: totalFiles,
+                        completedBytes: confirmed.bytes, totalBytes: totalBytes,
+                        confirmed: confirmed, copiedStamps: copiedStamps,
+                        gone: gone, changed: changed, added: addedOnFail)
+                }
+
+                ticker?.cancel()
+                await ticker?.value
+
+                if marker {
+                    try Task.checkCancellation()
+                    continue
+                }
+
+                // Re-validate source identity BEFORE checking cancellation so a file rewritten during its
+                // copy is marked dirty in the persisted journal even if cancellation arrives concurrently.
+                guard let afterStamp = sourceStamp(copy.source) else {
+                    gone.append(copy.destination)
+                    totalFiles = max(0, totalFiles - 1)
+                    totalBytes = max(0, totalBytes - copy.size)
+                    activeJournal.invalidate([copy.destination])
+                    persistJournal()
+                    try Task.checkCancellation()
+                    continue
+                }
+                if !volatile, let beforeStamp, afterStamp != beforeStamp {
+                    changed.append(copy.destination)
+                    totalFiles = max(0, totalFiles - 1)
+                    totalBytes = max(0, totalBytes - copy.size)
+                    activeJournal.markDirty([copy.destination])
+                    persistJournal()
+                    try Task.checkCancellation()
+                    continue
+                }
+
+                let elapsed = max(0, now() - attemptState.value.started)
+                confirmed.record(copy.destination, bytes: copy.size)
+                if !volatile {
+                    copiedStamps[copy.destination] = afterStamp
+                    copiedWatched.append(WatchedSource(source: copy.source, destination: copy.destination, stamp: afterStamp))
+                    activeJournal.recordCopied([copy.destination: afterStamp])
+                    persistJournal()
+                }
+                try Task.checkCancellation()
+                copyDuration += elapsed
+                let epochAfter = rateEpoch()
+                if epochAfter == currentRateEpoch {
+                    rateBytes += copy.size
+                    rateDuration += elapsed
+                } else {
+                    currentRateEpoch = epochAfter
+                    rateBytes = 0
+                    rateDuration = 0
+                }
+            }
+
+            try Task.checkCancellation()
+
+            // Final pass-wide check over plan-watched store files (first), every copied file, and live
+            // store paths so a Battle.net modification or newly added store file triggers a replan before
+            // `markDone`. Always persist the final journal state before returning so a drop or cancel
+            // during `markDone` never loses this pass's copied stamps.
+            let finalDiff = validateSnapshot(storeSnapshot, extraCopied: copiedWatched, sourceStamp: sourceStamp)
+            let added = mergeSnapshotDiff(finalDiff)
+            persistJournal()
+
+            let finalRaw = rateBytes > 100_000_000 && rateDuration > 0 ? Double(rateBytes) / rateDuration : nil
+            let finalMeasured = finalRaw.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            onProgress?(Progress(
+                sequence: nextSeq(), rateEpoch: currentRateEpoch,
+                completedFiles: confirmed.count, goneFiles: gone.count,
+                totalFiles: totalFiles, completedBytes: confirmed.bytes, inFlightBytes: 0,
+                totalBytes: totalBytes, currentFile: nil, retrying: nil, measuredRate: finalMeasured))
+
+            return Result(
+                copiedFiles: confirmed.count, copiedBytes: confirmed.bytes,
+                confirmed: confirmed, copiedStamps: copiedStamps, copiedWatched: copiedWatched,
+                gone: gone, changed: changed, added: added, copyDuration: copyDuration)
+        }
+
+        /// Formats the files step's detail line for a live transfer snapshot.
+        static func progressDetail(_ progress: Progress, rate: Double, slowCableLine: String? = nil) -> String {
+            let done = min(progress.totalBytes, progress.completedBytes + progress.inFlightBytes)
+            let remaining = max(0, Double(progress.totalBytes - done))
+            let eta = rate > 0 ? duration(remaining / rate) : nil
+            var lines = ["\(formatBytes(done)) of \(formatBytes(progress.totalBytes))" + (eta.map { " · about \($0) left" } ?? "")]
+            if let current = progress.currentFile {
+                let short = current.destination.split(separator: "/").suffix(2).joined(separator: "/")
+                lines.append("file \(current.index) of \(progress.totalFiles): \(short)")
+            }
+            if let retry = progress.retrying?.retryDetail {
+                lines.append(retry)
+            }
+            if let slowCableLine {
+                lines.append(slowCableLine)
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        /// Heading for a partial transfer failure: preserves connection-drop and missing-app titles.
+        static func failureTitle(_ failure: PartialFailure) -> String? {
+            if let problem = failure.underlying as? Signing.Problem { return problem.title }
+            if let missing = failure.underlying as? Device.AppMissing { return "Slashplayed isn't installed on the \(missing.noun)" }
+            return nil
+        }
+
+        /// Detail message for a partial transfer failure, including exact confirmed progress when at least
+        /// one user-facing file finished so the user knows completed files won't be copied again.
+        static func failureMessage(_ failure: PartialFailure) -> String {
+            if let missing = failure.underlying as? Device.AppMissing { return missing.localizedDescription }
+            let isDrop = (failure.underlying as? Signing.Problem)?.isConnectionDrop == true
+            let progressNote: String? = if failure.hasRealProgress {
+                confirmedProgressNote(completedFiles: failure.completedFiles, totalFiles: failure.totalFiles,
+                                      completedBytes: failure.completedBytes, totalBytes: failure.totalBytes,
+                                      isDrop: isDrop)
+            } else {
+                nil
+            }
+            if let problem = failure.underlying as? Signing.Problem {
+                return progressNote.map { "\(problem.message) \($0)" } ?? problem.message
+            }
+            let base = "Copying \(failure.destination) failed: \(failure.underlying.localizedDescription)"
+            return progressNote.map { "\(base) \($0)" } ?? base
+        }
+
+        /// Detail message when finalization (`markDone` or `sendDeletions`) fails after game files finished,
+        /// preserving the confirmed progress so users know those files won't be copied again.
+        static func finalizationFailureMessage(underlying: Error, prefix: String,
+                                               completedFiles: Int, completedBytes: Int64) -> String {
+            if let missing = underlying as? Device.AppMissing { return missing.localizedDescription }
+            let isDrop = (underlying as? Signing.Problem)?.isConnectionDrop == true
+            let note = completedFiles > 0
+                ? "\(completedFiles == 1 ? "1 file" : "All \(completedFiles) files") (\(formatBytes(completedBytes))) copied before the \(isDrop ? "drop" : "failure") and won't be copied again."
+                : nil
+            if let problem = underlying as? Signing.Problem {
+                return note.map { "\(problem.message) \($0)" } ?? problem.message
+            }
+            let base = "\(prefix): \(underlying.localizedDescription)"
+            return note.map { "\(base) \($0)" } ?? base
+        }
+
+        /// Short confirmed-progress sentence appended to non-transfer errors (e.g. Battle.net changing
+        /// files across 3 passes) when earlier files already completed cleanly.
+        static func completedSummaryNote(completedFiles: Int, completedBytes: Int64) -> String? {
+            guard completedFiles > 0 else { return nil }
+            return "\(SetupStatus.count(completedFiles, "file")) (\(formatBytes(completedBytes))) already copied and won't be copied again."
+        }
+
+        private static func confirmedProgressNote(completedFiles: Int, totalFiles: Int,
+                                                  completedBytes: Int64, totalBytes: Int64, isDrop: Bool) -> String {
+            "\(completedFiles) of \(SetupStatus.count(totalFiles, "file")) (\(formatBytes(completedBytes)) of \(formatBytes(totalBytes))) copied before the \(isDrop ? "drop" : "failure") and won't be copied again."
+        }
+
+        private static func formatBytes(_ n: Int64) -> String {
+            ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+        }
+
+        private static func duration(_ seconds: TimeInterval) -> String {
+            seconds < 90 ? "\(max(Int(seconds), 1)) s" : "\(Int((seconds / 60).rounded())) min"
+        }
+    }
+
+    /// Every regular file under `dir`, with its path relative to `dir`.
+    private static func macFiles(_ dir: URL) -> [(url: URL, relative: String, info: (size: Int64, date: Date))] {
+        let base = dir.resolvingSymlinksInPath()
+        guard let e = FileManager.default.enumerator(atPath: base.path) else { return [] }
+        var files: [(url: URL, relative: String, info: (size: Int64, date: Date))] = []
+        for case let relative as String in e {
+            let url = base.appending(path: relative)
+            if let info = attributes(url) { files.append((url, relative, info)) }
         }
         return files
     }

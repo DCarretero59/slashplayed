@@ -136,8 +136,30 @@ delete, so the copy is made to finish instead: just before the store's first fil
 (`GameFiles.copyMarker`). The next Play that finds `copying` finishes the copy whether or not the device
 copies game files (only the ticked games' archives, as any copy), ignoring the client's indexes (they
 can't be trusted over a half-copied store), or, with no game install on the Mac or a store it can't copy
-(above), says why at the files step. The launcher won't load a game over `copying`: it says the copy
-stopped and that a Play finishes it, before the sign-in, and it deletes a `done` marker.
+(above), says why at the files step. When resuming an unfinished copy, `GameFiles.plan` omits the
+redundant `copying` marker write and skips files already matching on the device (including unchanged
+`Library/spmacregion-*` files dated to the install's `.build.info`). The launcher won't load a game over
+`copying`: it says the copy stopped and that a Play finishes it, before the sign-in, and it deletes a
+`done` marker.
+
+Transient Wi-Fi `devicectl` tunnel drops during file listings, app installs, and copies are retried by
+`Device.retryingDrops`, and drops during launches by `ClientLauncher`; both emit operation-scoped
+`Device.DropEvent` notifications (`.retrying`, `.recovered`, `.exhausted`, and `.aborted`) without
+retrying fatal errors or masking user cancellation. `Pipeline` consumes those events in FIFO order via
+an `AsyncStream` into `WirelessDropTracker` and `StepRetryOverlay` alongside polled IOKit USB status
+(`USBLink.now`, checked every 15 s in `watchDevice`, every 5 s during a copy, on each drop event, and at
+action start or launch retry), updating the active step's retry detail and surfacing a non-intrusive USB
+cable hint once an iPad or iPhone drops repeatedly over Wi-Fi (`USBLink.shouldSuggestUSB`; never shown
+for Vision Pro or a device already on USB, and cleared once USB is detected or a new action starts).
+Multi-file game copies run through `GameFiles.Transfer`, which excludes the internal `copying` marker
+from user-facing counts, freezes in-flight byte estimates during retry waits, and measures throughput
+only over winning commands on a monotonic clock (resetting on USB link changes). Before every `done`
+marker attempt—including retries after drop backoff—it re-validates full-precision local source stamps
+and live store paths across copied files, the store, and `.build.info` (ignoring volatile `shmem` and
+`.DS_Store`), triggering a replan instead of marking a mixed store done. `GameFiles.Transfer` also
+persists copied stamps and dirty destinations continuously to a per-device `GameFiles.CopyJournal`
+(cleared once `done` succeeds) so interrupted, cancelled, or resumed Plays catch sub-second same-size
+rewrites, and carries confirmed progress by destination across replan passes and finalization failures.
 
 Either way the `.build.info` rows and configs come from Blizzard, not the Mac: for each game whose image
 is Blizzard's current build, the row (`BlizzardCDN.buildInfoLine`: the version row's keys and version,

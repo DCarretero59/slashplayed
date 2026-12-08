@@ -456,6 +456,13 @@ private struct PipelineProgress: View {
                     Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
+                if pipeline.wirelessDropHint {
+                    Label(USBLink.wirelessDropHintLine(noun: pipeline.device.noun), systemImage: "cable.connector")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(pipeline.wirelessDropHelp)
+                }
                 if let progress = step.progress { ProgressView(value: progress) }
             }
             .padding(10)

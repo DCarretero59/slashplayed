@@ -22,6 +22,10 @@ All notable changes to Slashplayed are documented here. The format is based on
   Apps** is set to **Allow** in Settings > Slashplayed.
 - The Battle.net sign-in screen now notes how to paste an authenticator code, manage a saved
   sign-in in Settings, or use **Play with My Mac's Battle.net** instead.
+- Over Wi-Fi, the Mac companion now shows in-place retry progress when the connection drops during a file
+  listing, app install, launch, or game-file copy. On an iPad or iPhone, repeated drops suggest plugging
+  in a USB cable (clearing the hint once USB is detected). If a multi-file copy stops partway, it reports
+  how many files and bytes finished; they aren't copied again when you press Play.
 
 ### Changed
 
@@ -46,6 +50,9 @@ All notable changes to Slashplayed are documented here. The format is based on
   when a server stalls or closes early, and SMS 2FA error details no longer include raw Apple response text.
 - Fullwidth punctuation and digits, halfwidth katakana, and CJK compatibility characters typed on a
   hardware or on-screen keyboard, or pasted, now reach the game's text box instead of being dropped.
+- Game-file copies now detect when Battle.net modifies, removes, or adds store files while a copy or drop
+  retry is underway (including across an interrupted Play), re-planning before marking the copy finished
+  instead of leaving a half-updated store on the device.
 
 ## [1.12.3] - 2026-12-06
 

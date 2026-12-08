@@ -5,9 +5,9 @@ import Foundation
 /// on it, through `xcrun devicectl`. The devices are the ones paired with this Mac (Device.paired). Each
 /// has its own platform (scripts/platform.sh's SP_PLATFORM), build (Paths.clientDir) and the games
 /// (flavors) the user chose to hold on it (File > Games on).
-struct Device: Identifiable, Hashable {
+struct Device: Identifiable, Hashable, Sendable {
     /// The raw value is cached (Device.cached). The iPad and the iPhone share the ios platform and build.
-    enum Kind: String { case headset, iPad, iPhone }
+    enum Kind: String, Sendable { case headset, iPad, iPhone }
 
     let name: String
     let udid: String
@@ -184,7 +184,8 @@ struct Device: Identifiable, Hashable {
     func launcherFreeSpace() async throws(AppMissing) -> FreeSpace.Launcher? {
         let library: [String: (size: Int64, date: Date)]
         do {
-            library = try await files(in: "Library", recursive: false)
+            // Silent background poll: don't surface transfer drop hints while the window is idle.
+            library = try await files(in: "Library", recursive: false, onDrop: { _ in })
         } catch let e as AppMissing {
             throw e
         } catch {
@@ -195,30 +196,46 @@ struct Device: Identifiable, Hashable {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appending(path: "spfree.txt")
         try? FileManager.default.removeItem(at: url)
-        guard (try? await fetch("Library/spfree.txt", to: url)) != nil,
+        guard (try? await fetch("Library/spfree.txt", to: url, onDrop: { _ in })) != nil,
               let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         return FreeSpace.Launcher(text)
     }
 
-    /// Runs `body` up to 3 times, 3 s apart, for calls that are safe to repeat. The connection sometimes
-    /// fails once (as the headset was taken off: "The system failed to get a list of files on the remote
-    /// device"); the same call works a moment later. A dropped connection is thrown at once, for the
-    /// retryingDrops around it, which waits long enough for a new tunnel.
-    static func retrying<T>(_ body: () async throws -> T) async throws -> T {
+    /// Known non-transient devicectl failures that retrying won't fix (locked device or unreachable device).
+    /// CoreDeviceError 7000 is intentionally excluded: it wraps generic copy failures as well as missing
+    /// containers (which `inContainer` turns into `AppMissing`), so transient copy errors keep retrying.
+    static let fatalDevicectlSigns = [
+        "CoreDeviceError error 10003", "RemotePairingError 1016",
+        "CoreDeviceError error 4016",
+    ]
+
+    static func isFatalDevicectlError(text: String) -> Bool {
+        fatalDevicectlSigns.contains { text.contains($0) }
+    }
+
+    static func isFatalDevicectlError(_ error: Error) -> Bool {
+        let text = (error as? CommandFailed).map { $0.result.stderr } ?? error.localizedDescription
+        return isFatalDevicectlError(text: text)
+    }
+
+    /// Runs `body` up to 3 times, `wait` (3 s) apart, for calls that are safe to repeat. The connection
+    /// sometimes fails once; the same call works a moment later. A dropped connection, Signing.Problem,
+    /// AppMissing, CancellationError, or known fatal devicectl error is thrown at once (drops go to the
+    /// retryingDrops around it, which waits long enough for a new tunnel).
+    static func retrying<T>(wait: Duration = .seconds(3), _ body: () async throws -> T) async throws -> T {
         for _ in 1..<3 {
+            try Task.checkCancellation()
             do {
                 return try await body()
             } catch let e as CancellationError {
                 throw e
-            } catch let e as AppMissing {
-                // It won't come back by itself.
-                throw e
-            } catch where connectionDropped(error) || error is Signing.Problem {
+            } catch where error is NonRetryableError || connectionDropped(error) || isFatalDevicectlError(error) {
                 throw error
             } catch {
-                try await Task.sleep(for: .seconds(3))
+                try await Task.sleep(for: wait)
             }
         }
+        try Task.checkCancellation()
         return try await body()
     }
 
@@ -276,7 +293,7 @@ struct Device: Identifiable, Hashable {
     /// What a copy into, or a read of, the app's data container fails with when the app isn't installed
     /// (deleted on the device, or never installed from this Mac), instead of devicectl's "The specified file
     /// could not be transferred (CoreDeviceError 7000) … (ContainerLookupErrorDomain error -1.)".
-    struct AppMissing: LocalizedError {
+    struct AppMissing: LocalizedError, NonRetryableError {
         var noun: String
         var errorDescription: String? {
             "Slashplayed isn't installed on the \(noun). It may have been deleted there. Press Play to install it again."
@@ -321,15 +338,74 @@ struct Device: Identifiable, Hashable {
     }
 
     static func connectionDropped(text: String) -> Bool {
-        dropSigns.contains { text.contains($0) }
+        guard !isFatalDevicectlError(text: text) else { return false }
+        return dropSigns.contains { text.contains($0) }
     }
 
     /// What a devicectl call (`what`: "the install", "a copy", "the launch") says when the connection
-    /// dropped every time it was tried, instead of devicectl's dump.
-    func connectionDroppedProblem(during what: String) -> Signing.Problem {
-        let keep = kind == .headset ? "Keep it nearby and awake" : "Keep it nearby and unlocked, or connect it with a USB cable"
+    /// dropped every time it was tried, instead of devicectl's dump. When `onUSB` is true for an iPad or
+    /// iPhone, tells the user to check the cable rather than connect one.
+    func connectionDroppedProblem(during what: String, onUSB: Bool = false) -> Signing.Problem {
+        let keep: String = switch kind {
+        case .headset: "Keep it nearby and awake"
+        case .iPad, .iPhone: onUSB ? "Keep it nearby and unlocked, and check the USB cable" : "Keep it nearby and unlocked, or connect it with a USB cable"
+        }
         return Signing.Problem(title: "Lost the connection to the \(noun)",
-                               message: "The connection to the \(noun) dropped during \(what). \(keep), then press Play again.")
+                               message: "The connection to the \(noun) dropped during \(what). \(keep), then press Play again.",
+                               isConnectionDrop: true)
+    }
+
+    /// One transient devicectl drop lifecycle event caught by retryingDrops (or ClientLauncher), scoped by
+    /// `operationID` so parallel calls (such as DeviceLogs.pull) don't clobber each other's retry status.
+    struct DropEvent: Equatable, Sendable {
+        enum Phase: Equatable, Sendable {
+            /// An attempt dropped and retryingDrops is waiting before trying `nextAttempt`.
+            case retrying(nextAttempt: Int)
+            /// A retried attempt succeeded after at least one drop.
+            case recovered(attempt: Int)
+            /// Every attempt dropped and retryingDrops is about to throw connectionDroppedProblem.
+            case exhausted
+            /// A previously dropped operation exited via cancellation or a non-drop error.
+            case aborted
+        }
+
+        let operationID: UUID
+        let udid: String
+        let noun: String
+        let kind: Kind
+        let operation: String
+        let attempt: Int
+        let maxAttempts: Int
+        let phase: Phase
+
+        init(operationID: UUID = UUID(), udid: String, noun: String, kind: Kind, operation: String,
+             attempt: Int, maxAttempts: Int, phase: Phase) {
+            self.operationID = operationID
+            self.udid = udid
+            self.noun = noun
+            self.kind = kind
+            self.operation = operation
+            self.attempt = attempt
+            self.maxAttempts = maxAttempts
+            self.phase = phase
+        }
+
+        var isExhausted: Bool { phase == .exhausted }
+
+        /// Step detail shown while waiting to retry, or nil once recovered, exhausted, or aborted.
+        var retryDetail: String? {
+            guard case .retrying(let next) = phase else { return nil }
+            let toSuffix = " to the \(noun)"
+            let fromSuffix = " from the \(noun)"
+            let activity: String = if operation.hasSuffix(toSuffix) {
+                String(operation.dropLast(toSuffix.count))
+            } else if operation.hasSuffix(fromSuffix) {
+                String(operation.dropLast(fromSuffix.count))
+            } else {
+                operation
+            }
+            return "The connection to the \(noun) dropped during \(activity); trying again (\(next) of \(maxAttempts))."
+        }
     }
 
     /// How many times retryingDrops tries a call, and how long it waits between: 30 s in all, past the
@@ -339,22 +415,73 @@ struct Device: Identifiable, Hashable {
     static let dropWait: Duration = .seconds(10)
     /// Where retryingDrops says it's trying again: companion.txt, set by Pipeline.
     static var log: (String) -> Void = { _ in }
+    /// Where retryingDrops reports structured drop lifecycle events (set by Pipeline). Guarded by a lock
+    /// because DeviceLogs.pull runs parallel devicectl calls.
+    private static let dropObserver = Locked<(@Sendable (DropEvent) -> Void)?>(nil)
+
+    static func setDropObserver(_ observer: (@Sendable (DropEvent) -> Void)?) {
+        dropObserver.value = observer
+    }
+
+    static func notifyDrop(_ event: DropEvent) {
+        dropObserver.value?(event)
+    }
 
     /// Runs `body`, a devicectl call on this device, up to `attempts` times while devicectl says the
     /// connection dropped (connectionDropped), `wait` apart, then fails with connectionDroppedProblem.
-    /// Any other error is thrown as it is.
+    /// Any other error (including CancellationError, AppMissing, and fatal devicectl errors) is thrown
+    /// as it is without retrying. `onAttempt` runs before each attempt (1...attempts), and `onDrop`
+    /// reports each caught drop, recovery, exhaustion, or post-drop abort (defaulting to Device.notifyDrop).
+    @discardableResult
     func retryingDrops<T>(during what: String, attempts: Int = Device.dropAttempts, wait: Duration = Device.dropWait,
-                          log: (String) -> Void = Device.log, _ body: () async throws -> T) async throws -> T {
-        for attempt in 1...attempts {
-            do {
-                return try await body()
-            } catch where Self.connectionDropped(error) {
-                guard attempt < attempts else { break }
-                log("[companion] the connection to the \(noun) dropped during \(what); trying again (\(attempt + 1) of \(attempts))")
-                try await Task.sleep(for: wait)
+                          log: (String) -> Void = Device.log,
+                          onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) },
+                          onAttempt: (@Sendable (Int) -> Void)? = nil,
+                          isOnUSB: (() -> Bool)? = nil,
+                          _ body: () async throws -> T) async throws -> T {
+        let total = max(1, attempts)
+        let operationID = UUID()
+        var dropped = false
+        var resolved = false
+        var lastAttempt = 1
+        defer {
+            if dropped && !resolved {
+                onDrop(DropEvent(operationID: operationID, udid: udid, noun: noun, kind: kind, operation: what,
+                                 attempt: lastAttempt, maxAttempts: total, phase: .aborted))
             }
         }
-        throw connectionDroppedProblem(during: what)
+        for attempt in 1...total {
+            lastAttempt = attempt
+            try Task.checkCancellation()
+            onAttempt?(attempt)
+            do {
+                let value = try await body()
+                try Task.checkCancellation()
+                if dropped {
+                    resolved = true
+                    onDrop(DropEvent(operationID: operationID, udid: udid, noun: noun, kind: kind, operation: what,
+                                     attempt: attempt, maxAttempts: total, phase: .recovered(attempt: attempt)))
+                }
+                return value
+            } catch let e as CancellationError {
+                throw e
+            } catch where Self.connectionDropped(error) {
+                try Task.checkCancellation()
+                dropped = true
+                if attempt < total {
+                    onDrop(DropEvent(operationID: operationID, udid: udid, noun: noun, kind: kind, operation: what,
+                                     attempt: attempt, maxAttempts: total, phase: .retrying(nextAttempt: attempt + 1)))
+                    log("[companion] the connection to the \(noun) dropped during \(what); trying again (\(attempt + 1) of \(total))")
+                    try await Task.sleep(for: wait)
+                } else {
+                    resolved = true
+                    onDrop(DropEvent(operationID: operationID, udid: udid, noun: noun, kind: kind, operation: what,
+                                     attempt: attempt, maxAttempts: total, phase: .exhausted))
+                }
+            }
+        }
+        let onUSB = isOnUSB?() ?? (kind != .headset && USBLink.now(udid: udid) != nil)
+        throw connectionDroppedProblem(during: what, onUSB: onUSB)
     }
 
     /// Runs a devicectl call on the app's data container, with a missing app's error made AppMissing. A copy
@@ -364,11 +491,25 @@ struct Device: Identifiable, Hashable {
     /// (dropSigns). So an error that looks like a drop asks the device for its apps (~1 s): an app that isn't
     /// listed is AppMissing, at once, rather than a drop retried for 30 s (rc19's run, with the app deleted
     /// on the iPhone, on Wi-Fi and on USB). A real drop usually cuts that listing too (unknown), and stays one.
+    @discardableResult
     private func inContainer<T>(_ domain: Domain, _ body: () async throws -> T) async throws -> T {
+        try await Self.inContainer(domain, noun: noun, app: { await app(Self.bundleID) }, body)
+    }
+
+    /// Testable seam for `inContainer`: maps missing-container errors to `AppMissing` while honoring task
+    /// cancellation before and after the missing-app probe.
+    @discardableResult
+    static func inContainer<T>(_ domain: Domain, noun: String, app: () async -> AppState,
+                               _ body: () async throws -> T) async throws -> T {
         do {
             return try await body()
+        } catch let e as CancellationError {
+            throw e
         } catch where domain == .app {
-            if await Self.appMissing(error, app: { await app(Self.bundleID) }) { throw AppMissing(noun: noun) }
+            try Task.checkCancellation()
+            let missing = await appMissing(error, app: app)
+            try Task.checkCancellation()
+            if missing { throw AppMissing(noun: noun) }
             throw error
         }
     }
@@ -534,9 +675,9 @@ struct Device: Identifiable, Hashable {
         set { UserDefaults.standard.set(newValue.map { [$0.name, $0.udid, $0.kind.rawValue] }, forKey: "devices") }
     }
 
-    /// Where on the device a file is: the app's data container, or the system's crash, jetsam and
+    /// Where on the device a file is: the app's data container, or the system's crash, jetsam, and
     /// resource reports (all apps', read-only).
-    enum Domain {
+    enum Domain: Sendable {
         case app, crashLogs
 
         var args: [String] {
@@ -548,9 +689,21 @@ struct Device: Identifiable, Hashable {
     }
 
     /// Copies a Mac file into the app's data container, at `destination` (e.g. Library/x.plist).
-    func copy(_ source: URL, to destination: String) async throws {
-        try await retryingDrops(during: "a copy to the \(noun)") {
+    /// `beforeAttempt` (if provided) runs before every devicectl invocation (including drop retries) so
+    /// callers such as `markDone` can abort cleanly if a snapshot changed during retry backoff.
+    /// `onCommandStart` runs right before each individual devicectl invocation (including inner retries
+    /// inside `Device.retrying`), so callers can measure only the winning command's duration.
+    func copy(_ source: URL, to destination: String,
+              onDrop: (@Sendable (DropEvent) -> Void)? = nil,
+              onCommandStart: (@Sendable () -> Void)? = nil,
+              beforeAttempt: (@Sendable () async throws -> Void)? = nil) async throws {
+        try await retryingDrops(during: "a copy to the \(noun)", onDrop: { event in
+            Self.notifyDrop(event)
+            onDrop?(event)
+        }) {
             try await Self.retrying {
+                try await beforeAttempt?()
+                onCommandStart?()
                 try await inContainer(.app) {
                     try await Shell.run(Self.xcrun, ["devicectl", "device", "copy", "to", "--device", udid] + Domain.app.args +
                                         ["--source", source.path, "--destination", destination])
@@ -560,8 +713,9 @@ struct Device: Identifiable, Hashable {
     }
 
     /// Copies a device file (a path in `domain`, e.g. Documents/spconsole.log) to `destination` on the Mac.
-    func fetch(_ source: String, to destination: URL, from domain: Domain = .app) async throws {
-        try await retryingDrops(during: "a copy from the \(noun)") {
+    func fetch(_ source: String, to destination: URL, from domain: Domain = .app,
+               onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) }) async throws {
+        try await retryingDrops(during: "a copy from the \(noun)", onDrop: onDrop) {
             try await inContainer(domain) {
                 try await Shell.run(Self.xcrun, ["devicectl", "device", "copy", "from", "--device", udid] + domain.args +
                                     ["--source", source, "--destination", destination.path])
@@ -571,8 +725,9 @@ struct Device: Identifiable, Hashable {
 
     /// The files under `subdirectory` of the app's data container (Documents, Library), or of `domain`
     /// (nil: all of it), by path relative to it.
-    func files(in subdirectory: String?, recursive: Bool, domain: Domain = .app) async throws -> [String: (size: Int64, date: Date)] {
-        let result = try await retryingDrops(during: "a file listing") {
+    func files(in subdirectory: String?, recursive: Bool, domain: Domain = .app,
+               onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) }) async throws -> [String: (size: Int64, date: Date)] {
+        let result = try await retryingDrops(during: "a file listing", onDrop: onDrop) {
             try await Self.retrying {
                 try await inContainer(domain) {
                     try await Self.json(["device", "info", "files", "--device", udid] + domain.args +

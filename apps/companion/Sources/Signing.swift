@@ -312,9 +312,15 @@ enum Signing {
     }
 
     /// Something the user has to fix before anything is signed, said for the window.
-    struct Problem: LocalizedError {
+    struct Problem: LocalizedError, NonRetryableError {
         let title: String
         let message: String
+        let isConnectionDrop: Bool
+        init(title: String, message: String, isConnectionDrop: Bool = false) {
+            self.title = title
+            self.message = message
+            self.isConnectionDrop = isConnectionDrop
+        }
         var errorDescription: String? { message }
     }
 

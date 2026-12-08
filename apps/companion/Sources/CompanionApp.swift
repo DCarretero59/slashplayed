@@ -176,6 +176,12 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                     .help("The \(pipeline.device.noun) is connected at USB 2 speed (480 Mbit/s), and the cable in its box is USB 2. If this cable is USB 3, try another port: some Macs have a USB 2 port.")
+            } else if pipeline.wirelessDropHint {
+                Label(USBLink.wirelessDropHintLine(noun: pipeline.device.noun), systemImage: "cable.connector")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(pipeline.wirelessDropHelp)
             }
             Headline(step: pipeline.current, busy: pipeline.isBusy, noun: pipeline.device.noun,
                      appMissing: pipeline.deviceAppMissing)
