@@ -270,6 +270,8 @@ SP_STUB_CLASS_BODY
 
 #include "../appkit/spevent.m"
 
+#include "../appkit/spthermal.m"
+
 #include "../appkit/spstats.m"
 
 #include "../appkit/sploading.m"

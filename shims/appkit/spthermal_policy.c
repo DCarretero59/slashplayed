@@ -1,0 +1,335 @@
+// Pure C implementation of frame-rate cap and Thermal Saver policy (spthermal.h).
+// Compiled into the launcher (build-launcher.sh) and companion unit tests (project.yml), and
+// #included with SP_THERMAL_API=static in shims/appkit/spthermal.m so libspAppKit exports no extra symbols.
+#include "spthermal.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SP_THERMAL_OVERFLOW_BIT (1ULL << 63)
+
+static sp_thermal_level sp_thermal_clamp_level(sp_thermal_level level) {
+    int v = (int)level;
+    if (v < SP_THERMAL_NOMINAL) return SP_THERMAL_NOMINAL;
+    if (v > SP_THERMAL_CRITICAL) return SP_THERMAL_CRITICAL;
+    return (sp_thermal_level)v;
+}
+
+// Whether cap `a` is stricter (lower FPS) than cap `b`, where 0 means uncapped (infinity).
+static int sp_thermal_cap_stricter(int a, int b) {
+    return a > 0 && (b <= 0 || a < b);
+}
+
+static int sp_thermal_target_for_level(sp_thermal_level level, int currently_throttled, int display_max_hz) {
+    switch (level) {
+    case SP_THERMAL_CRITICAL: return SP_THERMAL_CRITICAL_FPS;
+    case SP_THERMAL_SERIOUS: return SP_THERMAL_SERIOUS_FPS;
+    case SP_THERMAL_FAIR:
+        if (!currently_throttled) return 0;
+        // 40 fps divides 120 Hz evenly (3 refreshes). On <= 60 Hz displays (including iPhone without
+        // CADisableMinimumFrameDurationOnPhone), 40 fps quantizes to 30 fps anyway, so hold 30 fps at
+        // Fair until Nominal rather than reporting a spurious 40 fps step.
+        return display_max_hz >= 120 ? SP_THERMAL_RECOVERY_FPS : SP_THERMAL_SERIOUS_FPS;
+    case SP_THERMAL_NOMINAL:
+    default: return 0;
+    }
+}
+
+static double sp_thermal_present_margin(double step_s, int display_max_hz) {
+    double hz = display_max_hz > 0 ? (double)display_max_hz : 60.0;
+    double margin = 0.25 / hz;
+    if (margin > 0.0025) margin = 0.0025;
+    if (margin > step_s * 0.25) margin = step_s * 0.25;
+    return margin;
+}
+
+SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw) {
+    return (raw == 30 || raw == 40 || raw == 60) ? (int)raw : 0;
+}
+
+SP_THERMAL_API int sp_thermal_effective_display_hz(int screen_max_hz, int is_phone, int phone_high_refresh_enabled) {
+    int hz = screen_max_hz > 0 ? screen_max_hz : 60;
+    if (is_phone && !phone_high_refresh_enabled && hz > 60) return 60;
+    return hz;
+}
+
+SP_THERMAL_API int sp_thermal_parse_env_fps_cap(const char *env) {
+    if (!env || !*env) return -1;
+    // Reject leading whitespace or signs so only clean non-negative decimals match.
+    if (!isdigit((unsigned char)env[0])) return -1;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(env, &end, 10);
+    if (errno || !end || *end != '\0') return -1;
+    if (v == 0) return 0;
+    if (v >= 15 && v <= 240) return (int)v;
+    return -1;
+}
+
+static int sp_thermal_streq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+SP_THERMAL_API int sp_thermal_parse_env_bool(const char *env) {
+    if (!env || !*env) return -1;
+    if (sp_thermal_streq_ci(env, "1") || sp_thermal_streq_ci(env, "true") ||
+        sp_thermal_streq_ci(env, "on") || sp_thermal_streq_ci(env, "yes"))
+        return 1;
+    if (sp_thermal_streq_ci(env, "0") || sp_thermal_streq_ci(env, "false") ||
+        sp_thermal_streq_ci(env, "off") || sp_thermal_streq_ci(env, "no"))
+        return 0;
+    return -1;
+}
+
+SP_THERMAL_API int sp_thermal_resolve_fps_cap(const char *env, int64_t defaults_cap, const char **source_out) {
+    int env_cap = sp_thermal_parse_env_fps_cap(env);
+    if (env_cap >= 0) {
+        if (source_out) *source_out = "SP_FPS_CAP";
+        return env_cap;
+    }
+    int saved = sp_thermal_normalize_fps_cap(defaults_cap);
+    if (saved > 0) {
+        if (source_out) *source_out = "Settings";
+        return saved;
+    }
+    if (source_out) *source_out = "default";
+    return 0;
+}
+
+SP_THERMAL_API int sp_thermal_resolve_saver(const char *env, int defaults_on, const char **source_out) {
+    int env_on = sp_thermal_parse_env_bool(env);
+    if (env_on >= 0) {
+        if (source_out) *source_out = "SP_THERMAL_SAVER";
+        return env_on;
+    }
+    if (defaults_on) {
+        if (source_out) *source_out = "Settings";
+        return 1;
+    }
+    if (source_out) *source_out = "default";
+    return 0;
+}
+
+SP_THERMAL_API void sp_thermal_init(sp_thermal_state *st, int user_fps_cap, int saver_enabled,
+                                    sp_thermal_level initial_level, int display_max_hz) {
+    if (!st) return;
+    memset(st, 0, sizeof *st);
+    st->user_fps_cap = user_fps_cap > 0 ? user_fps_cap : 0;
+    st->saver_enabled = saver_enabled ? 1 : 0;
+    st->display_max_hz = display_max_hz > 0 ? display_max_hz : 60;
+    st->level = sp_thermal_clamp_level(initial_level);
+    if (st->saver_enabled) {
+        // Apply immediate relief if the device is already hot at launch; nominal/fair start uncapped.
+        st->thermal_cap = sp_thermal_target_for_level(st->level, 0, st->display_max_hz);
+    }
+}
+
+SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_max_hz) {
+    if (!st) return 0;
+    int prev_effective = sp_thermal_effective_fps(st);
+    st->display_max_hz = display_max_hz > 0 ? display_max_hz : 60;
+    if (st->saver_enabled && st->thermal_cap == SP_THERMAL_RECOVERY_FPS && st->display_max_hz < 120) {
+        // Moved from a 120 Hz screen to a <= 60 Hz screen while in 40 fps recovery: align cap to 30 fps.
+        st->thermal_cap = SP_THERMAL_SERIOUS_FPS;
+    }
+    return sp_thermal_effective_fps(st) != prev_effective;
+}
+
+SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
+    if (!st) return 0;
+    int u = st->user_fps_cap;
+    int t = st->saver_enabled ? st->thermal_cap : 0;
+    if (u <= 0) return t;
+    if (t <= 0) return u;
+    return u < t ? u : t;
+}
+
+SP_THERMAL_API int sp_thermal_update(sp_thermal_state *st, sp_thermal_level new_level, uint64_t now_ns) {
+    if (!st) return 0;
+    sp_thermal_level prev_level = st->level;
+    int prev_effective = sp_thermal_effective_fps(st);
+    st->level = sp_thermal_clamp_level(new_level);
+
+    if (!st->saver_enabled) {
+        st->thermal_cap = 0;
+        st->cooldown_active = 0;
+        st->cooldown_since_ns = 0;
+        return 0;
+    }
+
+    int target = sp_thermal_target_for_level(st->level, st->thermal_cap > 0, st->display_max_hz);
+    if (sp_thermal_cap_stricter(target, st->thermal_cap)) {
+        // Thermal pressure escalated: step down immediately.
+        st->thermal_cap = target;
+        st->cooldown_active = 0;
+        st->cooldown_since_ns = 0;
+    } else if (target == st->thermal_cap) {
+        // Returned to the level matching our active cap (e.g. brief fair -> serious spike): cancel step-up wait.
+        st->cooldown_active = 0;
+        st->cooldown_since_ns = 0;
+    } else {
+        // Cooler than our active cap: hold through a full cooldown before stepping up.
+        // If temperature ticked upward during cooldown (e.g. nominal -> fair), restart the timer.
+        if (!st->cooldown_active || st->level > prev_level) {
+            st->cooldown_active = 1;
+            st->cooldown_since_ns = now_ns;
+        }
+        if (now_ns >= st->cooldown_since_ns && now_ns - st->cooldown_since_ns >= SP_THERMAL_COOLDOWN_NS) {
+            st->thermal_cap = target;
+            st->cooldown_active = 0;
+            st->cooldown_since_ns = 0;
+        }
+    }
+    return sp_thermal_effective_fps(st) != prev_effective;
+}
+
+SP_THERMAL_API double sp_thermal_cadence_step(int effective_fps, int display_max_hz) {
+    if (effective_fps <= 0) return 0.0;
+    int hz = display_max_hz > 0 ? display_max_hz : 60;
+    if (effective_fps <= hz) {
+        int refreshes = (hz + effective_fps - 1) / effective_fps;
+        return (double)refreshes / (double)hz;
+    }
+    return 1.0 / (double)effective_fps;
+}
+
+SP_THERMAL_API double sp_thermal_present_duration(int effective_fps, int display_max_hz) {
+    if (effective_fps <= 0) return 0.0;
+    double step_s = sp_thermal_cadence_step(effective_fps, display_max_hz);
+    // Subtract a small vsync margin so CoreAnimation hits the intended refresh multiple (e.g. 2/3/4
+    // refreshes at 120 Hz for 60/40/30 fps, and 2 refreshes at 60 Hz for 30 fps) instead of missing a
+    // vsync by microseconds.
+    return step_s - sp_thermal_present_margin(step_s, display_max_hz);
+}
+
+SP_THERMAL_API void sp_thermal_reset_timing(sp_thermal_state *st) {
+    if (!st) return;
+    st->last_presented_s = 0.0;
+    memset(st->pending_ids, 0, sizeof st->pending_ids);
+    st->pending_count = 0;
+    st->pending_overflow = 0;
+}
+
+SP_THERMAL_API uint64_t sp_thermal_begin_present(sp_thermal_state *st) {
+    if (!st) return 0;
+    uint64_t id = (st->next_present_id + 1) & ~SP_THERMAL_OVERFLOW_BIT;
+    if (id == 0) id = 1;
+    st->next_present_id = id;
+    int slotted = 0;
+    for (int i = 0; i < SP_THERMAL_PENDING_SLOTS; i++) {
+        if (st->pending_ids[i] == 0) {
+            st->pending_ids[i] = id;
+            slotted = 1;
+            break;
+        }
+    }
+    if (!slotted) {
+        st->pending_overflow++;
+        id |= SP_THERMAL_OVERFLOW_BIT;
+    }
+    st->pending_count++;
+    return id;
+}
+
+SP_THERMAL_API void sp_thermal_on_presented(sp_thermal_state *st, uint64_t present_id, double presented_s) {
+    if (!st) return;
+    if (present_id != 0) {
+        if (present_id & SP_THERMAL_OVERFLOW_BIT) {
+            if (st->pending_overflow > 0) {
+                st->pending_overflow--;
+                if (st->pending_count > 0) st->pending_count--;
+            }
+        } else {
+            for (int i = 0; i < SP_THERMAL_PENDING_SLOTS; i++) {
+                if (st->pending_ids[i] == present_id) {
+                    st->pending_ids[i] = 0;
+                    if (st->pending_count > 0) st->pending_count--;
+                    break;
+                }
+            }
+        }
+    }
+    if (!isfinite(presented_s) || presented_s <= 0.0) return;
+    if (presented_s > st->last_presented_s) st->last_presented_s = presented_s;
+}
+
+SP_THERMAL_API sp_thermal_pace_action sp_thermal_schedule_present(
+    sp_thermal_state *st, sp_thermal_present_mode mode, double value_s, double now_s,
+    int has_earlier_deferred, int can_track, double *arg_out) {
+    if (arg_out) *arg_out = 0.0;
+    if (!st) {
+        if (arg_out) *arg_out = value_s;
+        return mode == SP_THERMAL_PRESENT_AT_TIME ? SP_THERMAL_PACE_PASSTHROUGH_AT_TIME
+                                                  : SP_THERMAL_PACE_AFTER_MIN_DURATION;
+    }
+
+    int fps = sp_thermal_effective_fps(st);
+    if (fps <= 0) {
+        sp_thermal_reset_timing(st);
+        if (arg_out) *arg_out = (isfinite(value_s) && value_s > 0.0) ? value_s : 0.0;
+        return mode == SP_THERMAL_PRESENT_AT_TIME ? SP_THERMAL_PACE_PASSTHROUGH_AT_TIME
+                                                  : SP_THERMAL_PACE_AFTER_MIN_DURATION;
+    }
+
+    double step_s = sp_thermal_cadence_step(fps, st->display_max_hz);
+    double min_dur_s = sp_thermal_present_duration(fps, st->display_max_hz);
+
+    if (has_earlier_deferred && can_track) return SP_THERMAL_PACE_DEFER;
+
+    if (mode == SP_THERMAL_PRESENT_RELATIVE) {
+        double dur = min_dur_s;
+        if (isfinite(value_s) && value_s > dur) dur = value_s;
+        if (arg_out) *arg_out = dur;
+        return SP_THERMAL_PACE_AFTER_MIN_DURATION;
+    }
+
+    // SP_THERMAL_PRESENT_AT_TIME:
+    if (!isfinite(value_s) || value_s <= 0.0 || !isfinite(now_s) || !can_track) {
+        if (arg_out) *arg_out = min_dur_s;
+        return SP_THERMAL_PACE_AFTER_MIN_DURATION;
+    }
+
+    double recent_presented_s = 0.0;
+    if (st->last_presented_s > 0.0 && fabs(now_s - st->last_presented_s) < 2.0)
+        recent_presented_s = st->last_presented_s;
+    double floor_s = recent_presented_s > 0.0 ? recent_presented_s + step_s : 0.0;
+
+    // While earlier drawables are still awaiting hardware presentation, convert immediately to
+    // afterMinimumDuration: only when value_s <= max(now_s, recent_presented_s + step_s) (so it can
+    // never show early even if every pending predecessor is discarded). Any strictly later future
+    // target defers until pending drawables finish so its real deadline and cadence are both exact.
+    if (st->pending_count > 0) {
+        double earliest_s = floor_s > now_s ? floor_s : now_s;
+        if (value_s <= earliest_s) {
+            if (arg_out) *arg_out = min_dur_s;
+            return SP_THERMAL_PACE_AFTER_MIN_DURATION;
+        }
+        return SP_THERMAL_PACE_DEFER;
+    }
+
+    if (floor_s > 0.0 && value_s < floor_s) {
+        if (arg_out) *arg_out = min_dur_s;
+        return SP_THERMAL_PACE_AFTER_MIN_DURATION;
+    }
+
+    if (arg_out) *arg_out = value_s;
+    return SP_THERMAL_PACE_PASSTHROUGH_AT_TIME;
+}
+
+SP_THERMAL_API const char *sp_thermal_level_name(sp_thermal_level level) {
+    switch (level) {
+    case SP_THERMAL_NOMINAL: return "nominal";
+    case SP_THERMAL_FAIR: return "fair";
+    case SP_THERMAL_SERIOUS: return "SERIOUS";
+    case SP_THERMAL_CRITICAL: return "CRITICAL";
+    }
+    return "?";
+}

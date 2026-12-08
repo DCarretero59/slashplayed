@@ -37,6 +37,7 @@ done
 # spguest, the loader (spguestlaunch.m runs it); guesttest/ is its test.
 xcrun --sdk "$SP_SDK" clang -target "$SP_TARGET" -O1 -Wall -c spguest.c -o "$TMP/spguest.o"
 xcrun --sdk "$SP_SDK" clang -target "$SP_TARGET" -c spguest_tlv.S -o "$TMP/spguest_tlv.o"
+xcrun --sdk "$SP_SDK" clang -target "$SP_TARGET" -O1 -Wall -c ../../shims/appkit/spthermal_policy.c -o "$TMP/spthermal_policy.o"
 # swiftc links, so the Swift runtime (the OS's, in /usr/lib/swift) and its rpath come with it. Security is
 # splogin.m's and spapple.m's keychain (and the older identity's cleanup, launcher.m); zlib is spcdn.m's and spaddons.m's.
 # -S: no debug map, whose entries name each object's path on this Mac (spapple's archive holds C and

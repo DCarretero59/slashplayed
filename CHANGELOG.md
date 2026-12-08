@@ -11,6 +11,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Settings > Addons now shows each installed addon's repository, asset name, and fingerprint, previews
   the release, asset, and SHA-256 fingerprint before installing or updating, and warns if a GitHub
   release's file changes after you installed it.
+- On iPhone and iPad, **Settings > Display** adds a **Frame Rate** cap (Unlimited or 30 fps on 60 Hz
+  screens and iPhone; Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads) and an opt-in **Thermal
+  Saver** toggle to reduce heat and GPU throttling during long sessions. Unlimited with Thermal Saver off
+  remains the default; with Thermal Saver on, Slashplayed steps the frame rate down to 30 fps when the
+  device gets hot (20 fps if critical) and steps back up once it cools.
 
 ### Changed
 

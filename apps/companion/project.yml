@@ -159,6 +159,8 @@ targets:
       # its thread-local trampoline it links, are guesttest's to run).
       - ../client/spguest.c
       - ../client/spguest_tlv.S
+      # Frame-rate cap and Thermal Saver policy shared by the AppKit shim and launcher Settings.
+      - ../../shims/appkit/spthermal_policy.c
       - path: ../client/flavors.plist
         buildPhase: resources
       - path: ../client/devices.plist

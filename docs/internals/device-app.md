@@ -91,7 +91,10 @@ Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one 
   game asks); [the shims page](shims.md#sandbox-redirects) says how it reaches the client. Forget My Sign-In
   forgets every game's.
 - **Scale** is the backing scale for every launch on this device ([Render
-  scale](shims.md#window-screen-and-scene-tracking)).
+  scale](shims.md#window-screen-and-scene-tracking)). On iPhone and iPad, Display also offers **Frame
+  Rate** (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz displays and iPhone; Unlimited, 60, 40, or 30 fps
+  on 120 Hz ProMotion iPads) and **Thermal Saver** (`sp_thermal_saver`, off by default), which pace
+  Metal presentation without changing backing scale or input geometry ([Heat](shims.md#heat)).
 - **Each game's section** names where its client came from, from `spsource-<flavor>` (a client with no
   word reads as the device's own), and its **Region** ([A game's region](#a-games-region)).
 - **Reset Game Settings** deletes the game's `WTF/Config.wtf` and `Library/sprenderscale-<flavor>`, so the

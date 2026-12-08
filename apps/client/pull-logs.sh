@@ -73,7 +73,7 @@ print(f"  {len(rows)} stats lines: {sum(fps)/len(fps):.1f} fps average, {min(fps
       f"worst frame {worst} ms, {slow} frames over 50 ms")
 print(f"  footprint peak {peak} MB, least left {left} MB, thermal {therm}")'
   echo "  events:"
-  /usr/bin/grep -E 'lifecycle: |MEMORY|crash: |FAULT|hasn.t pumped|objc exception|Fatal|signal' "$log" \
+  /usr/bin/grep -E 'lifecycle: |thermal: |MEMORY|crash: |FAULT|hasn.t pumped|objc exception|Fatal|signal' "$log" \
     | cut -c1-160 | sed 's/^/    /' | tail -40
   echo "  last lines:"
   tail -5 "$log" | cut -c1-160 | sed 's/^/    /'

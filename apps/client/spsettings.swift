@@ -10,7 +10,8 @@
 // In to Apple…, the launcher's own sign-in for one (spapple.m), when it has none or Apple stopped taking it. The email is the one
 // value shown, only on a tap (no Face ID, Optic ID, or passcode: it's the person's own device), and only
 // until the app goes to the background, the sheet closes, or a game starts (sp_settings_hide_email). The
-// forget acts at the tap, after an alert whose default is Cancel. Display: the backing scale (sp_scale). Then a
+// forget acts at the tap, after an alert whose default is Cancel. Display: the backing scale (sp_scale),
+// and on iPad and iPhone the frame-rate cap (sp_fps_cap) and opt-in Thermal Saver (sp_thermal_saver). Then a
 // section per game (the start screen's, in its order): the build it starts with and where its client came
 // from (spsource-<flavor>: from the Mac, or updated or installed on this device), its region (a picker for every game, sp_game_set_region: Follow Mac
 // or Automatic, its region without a pick, first, then the regions), its WoW Account (splogin.m's, for a Battle.net
@@ -33,6 +34,42 @@ private func setScale(_ scale: Int) {
     else { UserDefaults.standard.removeObject(forKey: scaleKey) }
     say("display scale: " + (scale == 1 || scale == 2 ? "\(scale)x" : "Automatic"))
 }
+
+#if !os(visionOS)
+// Display > Frame Rate and Thermal Saver keys, read by the AppKit shim (shims/appkit/spthermal.m).
+private let fpsCapKey = SP_FPS_CAP_KEY
+private let thermalSaverKey = SP_THERMAL_SAVER_KEY
+
+// 0 (Unlimited: removes the key), 60, 40, or 30 fps. Applies from the next game started.
+private func setFrameRateCap(_ fps: Int) {
+    let cap = Int(sp_thermal_normalize_fps_cap(Int64(fps)))
+    if cap > 0 { UserDefaults.standard.set(cap, forKey: fpsCapKey) }
+    else { UserDefaults.standard.removeObject(forKey: fpsCapKey) }
+    say("display frame rate: " + (cap > 0 ? "\(cap) fps" : "Unlimited"))
+}
+
+// Effective Core Animation cadence ceiling in Hz, matching spthermal.m. Prefers the hosting window's
+// scene, then the foreground-active key-window scene, so an iPad driving an external monitor picks the
+// screen actually showing Settings.
+private func effectiveDisplayHz(for host: UIViewController?) -> Int {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let scene = host?.viewIfLoaded?.window?.windowScene
+        ?? scenes.first { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) }
+        ?? scenes.first { $0.activationState == .foregroundActive }
+        ?? scenes.first
+    let rawHz = scene?.screen.maximumFramesPerSecond ?? 60
+    let isPhone: Int32 = UIDevice.current.userInterfaceIdiom == .phone ? 1 : 0
+    let highRefresh: Int32 = (Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool == true) ? 1 : 0
+    return Int(sp_thermal_effective_display_hz(Int32(clamping: rawHz), isPhone, highRefresh))
+}
+
+// Opt-in Thermal Saver: steps presentation cadence down when the thermal state reaches serious or critical.
+private func setThermalSaver(_ on: Bool) {
+    if on { UserDefaults.standard.set(true, forKey: thermalSaverKey) }
+    else { UserDefaults.standard.removeObject(forKey: thermalSaverKey) }
+    say("display thermal saver: " + (on ? "on" : "off"))
+}
+#endif
 
 // Touch > Click With's key, read by the AppKit shim (spevent.m's sp_chord_resolve, which has the same
 // literal): whether a two- or three-finger press clicks where the rightmost finger is, not the leftmost.
@@ -96,6 +133,11 @@ struct Snapshot {
     var needsSignIn = false  // spapple.m's: the last renewal had no token it could use
     var signedUntil: Date?  // when the app stops opening, unless it's renewed (sp_profile_expiry)
     var scale = 0
+    #if !os(visionOS)
+    var fpsCap = 0
+    var thermalSaver = false
+    var displayMaxHz = 60
+    #endif
     var chordRightFinger = false
     var games: [Game] = []
     var version = "Unknown"
@@ -137,6 +179,11 @@ final class Settings: ObservableObject {
         s.signedUntil = sp_profile_expiry()
         let scale = UserDefaults.standard.integer(forKey: scaleKey)
         s.scale = scale == 1 || scale == 2 ? scale : 0
+        #if !os(visionOS)
+        s.fpsCap = Int(sp_thermal_normalize_fps_cap(Int64(UserDefaults.standard.integer(forKey: fpsCapKey))))
+        s.thermalSaver = UserDefaults.standard.bool(forKey: thermalSaverKey)
+        s.displayMaxHz = effectiveDisplayHz(for: host)
+        #endif
         s.chordRightFinger = UserDefaults.standard.bool(forKey: chordRightFingerKey)
         s.games = flavors.map { flavor in
             var source: NSString?
@@ -239,7 +286,9 @@ final class Settings: ObservableObject {
     // whatever's saved, so they can be screenshotted without a credential; Cancel is what a drill expects to
     // be tapped, if anything). `reset-<flavor>` is Reset's Reset tapped: it resets that game's settings with
     // no alert, so a test can check what it deletes and the next start's seeding. `scale-<0|1|2>` picks that
-    // Display > Scale (0 is Automatic), so a test can set it without taps; it's saved, as a tap's is.
+    // Display > Scale (0 is Automatic), `fps-<0|60|40|30>` picks Frame Rate (iOS/iPadOS), and
+    // `thermal-saver-<0|1>` toggles Thermal Saver (iOS/iPadOS), so tests can set them without taps; each is
+    // saved, as a tap's is.
     // `files-<flavor>` is that game's Open in Files tapped. `region-<flavor>-<us|eu|kr|tw|follow>` picks that game's
     // Region, saved as a pick is (follow: Follow Mac, or Automatic, which deletes the pick). `addons-<flavor>` is that game's Addons
     // page, `addons-browse-<flavor>` its catalog, and `addons-link-<flavor>` Add from GitHub's field;
@@ -316,6 +365,14 @@ final class Settings: ObservableObject {
         if open == nil, let i = ["scale-0", "scale-1", "scale-2"].firstIndex(of: state) {
             open = { setScale(i); self.reload(); self.scrollTo?("display") }
         }
+        #if !os(visionOS)
+        if open == nil, let fps = ["fps-0": 0, "fps-60": 60, "fps-40": 40, "fps-30": 30][state] {
+            open = { setFrameRateCap(fps); self.reload(); self.scrollTo?("display") }
+        }
+        if open == nil, let on = ["thermal-saver-0": false, "thermal-saver-1": true][state] {
+            open = { setThermalSaver(on); self.reload(); self.scrollTo?("display") }
+        }
+        #endif
         if open == nil, let name = suffix("license-") {
             open = {
                 if let l = License.all().first(where: { (($0.path as NSString).lastPathComponent as NSString).deletingPathExtension == name }) {
@@ -455,6 +512,19 @@ struct SettingsView: View {
         }
     }
 
+    private var displayFooter: String {
+        let base = "This device only. Automatic is 1x on Vision Pro and iPad, and 2x on iPhone. On an iPhone at 1x, set the game’s render scale to 100% in its graphics settings."
+        #if os(visionOS)
+        return base
+        #else
+        let noun = sp_device_noun()
+        if settings.now.displayMaxHz >= 120 {
+            return base + " Frame Rate caps presentation speed to cut heat and GPU load; 60, 40, and 30 fps divide a 120 Hz screen evenly. Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), steps up to 40 fps while warm, and restores your setting once cool. Changes apply the next time a game starts."
+        }
+        return base + " Frame Rate caps presentation speed to cut heat and GPU load (this \(noun) runs at up to 60 fps). Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), and restores your setting once it cools. Changes apply the next time a game starts."
+        #endif
+    }
+
     private var display: some View {
         Section {
             LabeledContent("Scale") {
@@ -467,10 +537,23 @@ struct SettingsView: View {
                 .fixedSize()
             }
             .id("display")
+            #if !os(visionOS)
+            LabeledContent("Frame Rate") {
+                Picker("Frame Rate", selection: Binding(get: { settings.now.fpsCap }, set: { setFrameRateCap($0); settings.reload() })) {
+                    Text("Unlimited").tag(0)
+                    if settings.now.displayMaxHz >= 120 || settings.now.fpsCap == 60 { Text("60 fps").tag(60) }
+                    if settings.now.displayMaxHz >= 120 || settings.now.fpsCap == 40 { Text("40 fps").tag(40) }
+                    Text("30 fps").tag(30)
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+            }
+            Toggle("Thermal Saver", isOn: Binding(get: { settings.now.thermalSaver }, set: { setThermalSaver($0); settings.reload() }))
+            #endif
         } header: {
             Text("Display")
         } footer: {
-            Text("This device only. Automatic is 1x on Vision Pro and iPad, and 2x on iPhone. On an iPhone at 1x, set the game’s render scale to 100% in its graphics settings.")
+            Text(displayFooter)
         }
     }
 
@@ -654,6 +737,9 @@ final class SettingsHost: UIHostingController<SettingsView> {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        #if !os(visionOS)
+        if settings.now.displayMaxHz != effectiveDisplayHz(for: self) { settings.reload() }
+        #endif
         // After this pass, so the list has rows to scroll to.
         DispatchQueue.main.async { [settings] in settings.runDrill() }
     }

@@ -606,11 +606,16 @@ jetsam reports). Export Diagnostics and file a bug if it repeats.
 ### Heat
 
 Heat is the main limit on session length. On the Vision Pro the device reaches a `serious` thermal
-state after a few minutes to about a quarter of an hour, depending on the game, settings and how
-cool it started; on the iPad the game runs
-uncapped by default, at 120 fps, and long sessions get hot. Retail on an M2 iPad reaches
+state after a few minutes to about a quarter of an hour, depending on the game, settings, and how
+cool it started; on the iPad and iPhone the game runs
+uncapped by default, and long sessions get hot. Retail on an M2 iPad reaches
 `serious` within minutes and gets a memory warning, though the system doesn't stop it. What helps:
 
+- On an iPhone or iPad, set **Frame Rate** (30 fps on iPhone and 60 Hz iPads; 60, 40, or 30 fps on
+  120 Hz ProMotion iPads) or turn on **Thermal Saver** in Slashplayed's Settings (the start screen's
+  gear, Display). Capping presentation speed gives the GPU idle time between frames; Thermal Saver
+  steps down automatically to 30 fps when the device gets hot (20 fps if critical), then steps back up
+  once it cools.
 - Scale **1x** in the app's Settings on the device (the start screen's gear, Display; Automatic's
   choice, except on an iPhone) cuts GPU work a
   lot, though measurements show it doesn't delay heat much on the headset. An iPhone defaults to 2x,

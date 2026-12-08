@@ -21,7 +21,7 @@ The hand-written families:
 | Directory | Library | What it does |
 |---|---|---|
 | `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
-| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, cursors), `sphover.m` (look highlights), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
+| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
@@ -434,6 +434,42 @@ Heat is the main limit on session length on the headset. Measured with the shim'
 - iPad, Classic Era at 1x: 120 fps, thermal state nominal for the first minutes; long sessions get
   hot. The game runs uncapped by default; its Max Foreground FPS setting is the next lever.
 - iPad, Retail: `serious` by about 6 min in (see the iPad section above).
+
+**Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
+**Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz displays
+and iPhone, where Core Animation caps apps at 60 Hz without `CADisableMinimumFrameDurationOnPhone`;
+Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads; default Unlimited) and an opt-in **Thermal
+Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
+`SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
+defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
+client attaches its `CAMetalLayer` (after the start screen and Settings close, so changes take effect on
+the game started next). Active caps are enforced in `sphover.m`'s Metal present hooks by intercepting
+all three `presentDrawable*` selectors on the client's `CAMetalLayer` only (failing closed for other
+drawables and resetting on layer detach/replace) and scheduling each committed command buffer through
+`addScheduledHandler:` onto a serial present queue: relative presents (`presentDrawable:` and
+`presentDrawable:afterMinimumDuration:`) pace through `-[MTLDrawable presentAfterMinimumDuration:]`,
+while `presentDrawable:atTime:` requests pass through to `-[MTLDrawable presentAtTime:]` only once
+every earlier tracked drawable (`addPresentedHandler:`) has finished and its actual `presentedTime`
+clears the cadence (clamping fast requests to `presentAfterMinimumDuration:` and holding strictly future
+`atTime:` targets in a FIFO queue until earlier drawables complete or are discarded, so out-of-order
+enqueueing cannot bypass the cap and a discarded predecessor cannot advance a later target early).
+Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
+leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
+(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
+exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. Because pacing acts only on
+presentation cadence, backing scale, touch coordinate mapping, cursor alignment, and Metal drawable
+dimensions stay untouched; with both settings at their defaults, both the present hot path and
+`sp_window_track_scene`'s display-rate check perform only relaxed atomic loads with zero locks or syscalls.
+
+`sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
+`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With
+**Thermal Saver** enabled, `Serious` steps the effective cap down immediately to 30 fps (never raising it
+above the user's explicit cap) and `Critical` steps it down to 20 fps. Stepping back up requires 30 s of
+sustained cooling (`Critical -> Serious` to 30 fps; on 120 Hz displays `Serious -> Fair` to a 40 fps
+recovery cap and `Fair -> Nominal` back to the user's cap; on <= 60 Hz displays including iPhone, `Fair`
+holds 30 fps until `Nominal` so no unachievable 40 fps step is reported). State transitions log concisely
+as `[sp:AppKit] thermal: …` (included in triage `events:` summaries alongside `lifecycle:`), and active
+caps appear at the end of `spstats.m`'s `stats:` and `lifecycle:` lines (`, cap 30 fps`).
 
 ## Logs and diagnostics
 
