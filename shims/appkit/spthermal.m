@@ -29,6 +29,7 @@ static int sp_thermal_deferred_count;     // mirrors sp_thermal_deferred_queue.c
 static _Atomic uint64_t sp_thermal_cached_dur_bits;      // double bit-pattern; 0 when uncapped
 static _Atomic uint64_t sp_thermal_cooldown_deadline_ns; // 0 unless a step-up cooldown is pending
 static _Atomic int sp_thermal_cached_fps;                // effective fps for fast path and spstats.m
+static _Atomic uint32_t sp_thermal_cached_cap_packed;    // (fps | (thermal_capped << 16)) for sphud.m
 static _Atomic int sp_thermal_cached_hz;                 // effective display Hz for zero-lock screen checks
 static _Atomic int sp_thermal_feature_active;            // 1 when user cap > 0 or Thermal Saver enabled
 static _Atomic(void *) sp_thermal_client_layer;          // pointer-equality filter only; retained by sphover.m
@@ -75,6 +76,13 @@ static int sp_thermal_read_display_hz(void) {
 static void *sp_thermal_drawable_layer(id drawable) {
     if (!drawable || ![drawable respondsToSelector:@selector(layer)]) return NULL;
     return (__bridge void *)[(id)drawable layer];
+}
+
+// Resolves a drawable's owning layer and returns it iff it matches the client's active CAMetalLayer.
+// Shared once per present by sphover.m for both client-layer frame counting and Thermal Saver pacing.
+static void *sp_thermal_match_client_layer(id drawable) {
+    void *layer = sp_thermal_drawable_layer(drawable);
+    return (layer && layer == atomic_load_explicit(&sp_thermal_client_layer, memory_order_relaxed)) ? layer : NULL;
 }
 
 static dispatch_queue_t sp_thermal_present_queue(void) {
@@ -299,6 +307,9 @@ static BOOL sp_thermal_publish_locked(void) {
     uint64_t bits = 0;
     memcpy(&bits, &dur, sizeof bits);
     atomic_store_explicit(&sp_thermal_cached_fps, fps, memory_order_relaxed);
+    uint32_t packed_fps = fps > 0 ? (uint32_t)(fps > 0xFFFF ? 0xFFFF : fps) : 0u;
+    uint32_t packed_thermal = (packed_fps > 0 && sp_thermal_is_thermal_capped(&sp_thermal_st)) ? 1u : 0u;
+    atomic_store_explicit(&sp_thermal_cached_cap_packed, packed_fps | (packed_thermal << 16), memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_cached_hz, sp_thermal_st.display_max_hz, memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_cached_dur_bits, bits, memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_feature_active,
@@ -489,21 +500,32 @@ static int sp_thermal_current_effective_fps(void) {
     return atomic_load_explicit(&sp_thermal_cached_fps, memory_order_relaxed);
 }
 
+#if !TARGET_OS_VISION
+// Atomic lock-free snapshot of active cap FPS (0 when uncapped) and whether Thermal Saver owns it (sphud.m).
+static int sp_thermal_current_cap_info(int *thermal_capped_out) {
+    uint32_t packed = atomic_load_explicit(&sp_thermal_cached_cap_packed, memory_order_relaxed);
+    int fps = (int)(packed & 0xFFFFu);
+    if (thermal_capped_out) *thermal_capped_out = (fps > 0 && (packed >> 16) != 0) ? 1 : 0;
+    return fps;
+}
+#endif
+
 static void sp_thermal_check_cooldown(void) {
     uint64_t deadline = atomic_load_explicit(&sp_thermal_cooldown_deadline_ns, memory_order_relaxed);
     if (__builtin_expect(deadline != 0, 0) && sp_thermal_now_ns() >= deadline) sp_thermal_poll();
 }
 
-// Intercepts a presentDrawable* call when a cap is active on the client's layer. Zero locks, zero
-// syscalls, and zero ObjC dispatch when uncapped (returns NO so the caller runs the original IMP).
-// When capped, defers the pacing decision to cb's addScheduledHandler: so uncommitted buffers never
-// enter tracking state and command buffers are paced in Metal's actual enqueue/schedule order.
-static BOOL sp_thermal_intercept_present(id cb, id drawable, sp_thermal_present_mode mode,
-                                         BOOL explicit_dur, double value) {
+// Intercepts a presentDrawable* call when a cap is active on the client's layer (`client_layer` is
+// pre-matched by sphover.m via sp_thermal_match_client_layer so the drawable's layer is queried at
+// most once per present). Zero locks, zero syscalls, and zero ObjC dispatch when uncapped (returns NO
+// so the caller runs the original IMP). When capped, defers the pacing decision to cb's
+// addScheduledHandler: so uncommitted buffers never enter tracking state and command buffers are paced
+// in Metal's actual enqueue/schedule order.
+static BOOL sp_thermal_intercept_present(id cb, id drawable, void *client_layer,
+                                         sp_thermal_present_mode mode, BOOL explicit_dur, double value) {
     sp_thermal_check_cooldown();
     if (!atomic_load_explicit(&sp_thermal_cached_dur_bits, memory_order_relaxed)) return NO;
-    void *layer = sp_thermal_drawable_layer(drawable);
-    if (!layer || layer != atomic_load_explicit(&sp_thermal_client_layer, memory_order_relaxed)) return NO;
+    if (!client_layer) return NO;
     if (![cb respondsToSelector:@selector(addScheduledHandler:)] ||
         ![drawable respondsToSelector:@selector(presentAfterMinimumDuration:)])
         return NO;
@@ -517,7 +539,7 @@ static BOOL sp_thermal_intercept_present(id cb, id drawable, sp_thermal_present_
         if (scheduled.status == MTLCommandBufferStatusError) return;
         dispatch_sync(sp_thermal_present_queue(), ^{
             @autoreleasepool {
-                sp_thermal_handle_scheduled_on_q(d, layer, mode, explicit_dur, value);
+                sp_thermal_handle_scheduled_on_q(d, client_layer, mode, explicit_dur, value);
             }
         });
     }];

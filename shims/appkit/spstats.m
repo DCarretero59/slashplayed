@@ -22,11 +22,17 @@ static void sp_stats_say(const char *s) {
 }
 
 static _Atomic uint64_t sp_stats_frames, sp_stats_slow, sp_stats_worst_ns, sp_stats_last_ns;
+#if !TARGET_OS_VISION
+// Monotonic presented-frame counter shared with sphud.m (~1 Hz deltas without extra per-frame work).
+static uint64_t sp_stats_read_total_frames(void) {
+    return atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
+}
+#endif
 
 static void sp_stats_frame(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t last = atomic_exchange(&sp_stats_last_ns, now);
-    sp_stats_frames++;
+    atomic_fetch_add_explicit(&sp_stats_frames, 1, memory_order_relaxed);
     if (!last) return;
     uint64_t gap = now - last;
     if (gap > 50000000) sp_stats_slow++;
@@ -109,7 +115,13 @@ static NSString *sp_stats_state(void) {
 }
 
 static void sp_stats_line(double secs) {
-    uint64_t frames = atomic_exchange(&sp_stats_frames, 0), slow = atomic_exchange(&sp_stats_slow, 0);
+    // Only called on sp_stats_watch's single thread; compute delta from the monotonic counter so
+    // sphud.m can sample the same counter independently with zero extra per-frame atomic writes.
+    static uint64_t last_frames;
+    uint64_t total_frames = atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
+    uint64_t frames = total_frames - last_frames;
+    last_frames = total_frames;
+    uint64_t slow = atomic_exchange(&sp_stats_slow, 0);
     uint64_t worst = atomic_exchange(&sp_stats_worst_ns, 0);
     uint64_t gpu = atomic_exchange(&sp_stats_gpu_ns, 0), cbs = atomic_exchange(&sp_stats_cbs, 0);
     sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | gpu %.0f%% (%.1f ms/frame, "

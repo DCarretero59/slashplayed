@@ -12,8 +12,9 @@
 # flavor's Battle.net ones (SP_ARGS; grab-token.sh prints the ones Battle.net used).
 # SP_SCALE=1 or 2 sets the AppKit shim's backing scale, over the device's Settings > Display (a dev
 # override; unset, the setting decides: Automatic is 2 on an iPhone, 1 elsewhere). SP_FPS_CAP=0 or
-# 15..240 overrides Settings > Display > Frame Rate (0 for Unlimited), and SP_THERMAL_SAVER=0 or 1
-# overrides Thermal Saver. SP_INPUT_LOG_MAX sets
+# 15..240 overrides Settings > Display > Frame Rate (0 for Unlimited), SP_THERMAL_SAVER=0 or 1
+# overrides Thermal Saver, and SP_PERF_HUD=0 or 1 overrides Performance Overlay (iOS/iPadOS).
+# SP_INPUT_LOG_MAX sets
 # how many input events the AppKit shim logs (default 60, 0 for no cap), and setting it at all logs every
 # key with what it types, which the default leaves out: use made-up text on such a run, never a password.
 # SP_PATCH_SERVICE replaces the patch check's service (sppatch.m) for tests: a base URL, or a path in the
@@ -69,6 +70,7 @@ fi
 [ -n "$SP_SCALE" ] && export DEVICECTL_CHILD_SP_SCALE=$SP_SCALE
 [ -n "$SP_FPS_CAP" ] && export DEVICECTL_CHILD_SP_FPS_CAP=$SP_FPS_CAP
 [ -n "$SP_THERMAL_SAVER" ] && export DEVICECTL_CHILD_SP_THERMAL_SAVER=$SP_THERMAL_SAVER
+[ -n "$SP_PERF_HUD" ] && export DEVICECTL_CHILD_SP_PERF_HUD=$SP_PERF_HUD
 [ -n "$SP_INPUT_LOG_MAX" ] && export DEVICECTL_CHILD_SP_INPUT_LOG_MAX=$SP_INPUT_LOG_MAX
 [ -n "$SP_PATCH_SERVICE" ] && export DEVICECTL_CHILD_SP_PATCH_SERVICE=$SP_PATCH_SERVICE
 [ -n "$SP_PATCH_CELLULAR" ] && export DEVICECTL_CHILD_SP_PATCH_CELLULAR=$SP_PATCH_CELLULAR

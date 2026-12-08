@@ -21,7 +21,7 @@ The hand-written families:
 | Directory | Library | What it does |
 |---|---|---|
 | `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
-| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
+| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
@@ -472,7 +472,7 @@ leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtra
 (at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
 exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. Because pacing acts only on
 presentation cadence, backing scale, touch coordinate mapping, cursor alignment, and Metal drawable
-dimensions stay untouched; with both settings at their defaults, both the present hot path and
+dimensions stay untouched; with both settings at their defaults, Thermal Saver's present check and
 `sp_window_track_scene`'s display-rate check perform only relaxed atomic loads with zero locks or syscalls.
 
 `sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
@@ -484,6 +484,28 @@ recovery cap and `Fair -> Nominal` back to the user's cap; on <= 60 Hz displays 
 holds 30 fps until `Nominal` so no unachievable 40 fps step is reported). State transitions log concisely
 as `[sp:AppKit] thermal: …` (included in triage `events:` summaries alongside `lifecycle:`), and active
 caps appear at the end of `spstats.m`'s `stats:` and `lifecycle:` lines (`, cap 30 fps`).
+
+**Performance Overlay (`sphud.m`, `sphud_format.c`).** On iPhone and iPad, **Settings > Display** adds
+an opt-in **Performance Overlay** toggle (`sp_perf_hud`; default off, overridable in dev runs with
+`SP_PERF_HUD`). Settings doesn't offer it on Vision Pro, where it's compiled out (`#if TARGET_OS_VISION`).
+When the client attaches its `CAMetalLayer` (after the start screen and Settings close), `sp_hud_attach`
+resolves the setting once; when off, it installs zero views, timers, or observers and adds no extra
+frame counters (`spstats.m`'s client-layer frame filter reuses the single `sp_thermal_match_client_layer`
+lookup shared with Thermal Saver). When on, it attaches a compact, non-interactive
+(`userInteractionEnabled = NO`, `hitTest:` and `pointInside:` passthrough) flat translucent pill
+(`zPosition = 500`, above the Metal layer and login Keyboard button, below the loading screen and custom
+cursor, with no `UIVisualEffectView` blur pass over live Metal frames) anchored top-center inside the
+root view's vertically corner-adapted safe-area region (`UIViewLayoutRegion`), clearing WoW's top-left
+player frame and top-right minimap, iPhone's Dynamic Island, iPadOS 26 window controls, and (via a
+higher-priority trailing avoidance constraint on narrow windows) the top-right login Keyboard button;
+the pill hides while iPhone keyboard zoom transforms `SPInputView`. A ~1 Hz `dispatch_source_t` timer on
+`dispatch_get_main_queue()` (disarmed while backgrounded) samples the same client-layer-scoped monotonic
+`presentDrawable*` submission counter in `spstats.m` that drives `stats:` lines (reflecting submitted
+client frames per second), a packed lock-free cap and Thermal Saver snapshot in `spthermal.m`,
+`task_vm_info.phys_footprint`, and `NSProcessInfo.processInfo.thermalState` strictly read-only without
+mutating Thermal Saver timing, formats fixed buffers in pure C (`sphud_format.c`) with zero heap
+allocations, and skips UIKit label/color writes whenever fields are unchanged. With `SP_HOVER_OFF=1`
+presents aren't hooked, so FPS displays `-- fps` while memory and thermal state continue updating.
 
 ## Logs and diagnostics
 

@@ -152,6 +152,11 @@ SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
     return u < t ? u : t;
 }
 
+SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st) {
+    if (!st || !st->saver_enabled || st->thermal_cap <= 0) return 0;
+    return st->user_fps_cap <= 0 || st->thermal_cap < st->user_fps_cap;
+}
+
 SP_THERMAL_API int sp_thermal_update(sp_thermal_state *st, sp_thermal_level new_level, uint64_t now_ns) {
     if (!st) return 0;
     sp_thermal_level prev_level = st->level;

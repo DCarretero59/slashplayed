@@ -276,6 +276,8 @@ SP_STUB_CLASS_BODY
 
 #include "../appkit/sploading.m"
 
+#include "../appkit/sphud.m"
+
 #include "../appkit/sphover.m"
 
 #include "../appkit/spclipboard.m"

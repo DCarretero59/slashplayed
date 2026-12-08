@@ -11,8 +11,9 @@
 // value shown, only on a tap (no Face ID, Optic ID, or passcode: it's the person's own device), and only
 // until the app goes to the background, the sheet closes, or a game starts (sp_settings_hide_email). The
 // forget acts at the tap, after an alert whose default is Cancel. Display: the backing scale (sp_scale),
-// and on iPad and iPhone the frame-rate cap (sp_fps_cap) and opt-in Thermal Saver (sp_thermal_saver). Then a
-// section per game (the start screen's, in its order): the build it starts with and where its client came
+// and on iPad and iPhone the frame-rate cap (sp_fps_cap), opt-in Thermal Saver (sp_thermal_saver), and
+// opt-in Performance Overlay (sp_perf_hud). Then a section per game (the start screen's, in its order):
+// the build it starts with and where its client came
 // from (spsource-<flavor>: from the Mac, or updated or installed on this device), its region (a picker for every game, sp_game_set_region: Follow Mac
 // or Automatic, its region without a pick, first, then the regions), its WoW Account (splogin.m's, for a Battle.net
 // login with several), Addons (spaddonsscreen.swift's pages, for an installed game), Open in Files,
@@ -36,9 +37,11 @@ private func setScale(_ scale: Int) {
 }
 
 #if !os(visionOS)
-// Display > Frame Rate and Thermal Saver keys, read by the AppKit shim (shims/appkit/spthermal.m).
+// Display > Frame Rate, Thermal Saver, and Performance Overlay keys, read by the AppKit shim
+// (shims/appkit/spthermal.m and shims/appkit/sphud.m).
 private let fpsCapKey = SP_FPS_CAP_KEY
 private let thermalSaverKey = SP_THERMAL_SAVER_KEY
+private let perfHudKey = SP_PERF_HUD_KEY
 
 // 0 (Unlimited: removes the key), 60, 40, or 30 fps. Applies from the next game started.
 private func setFrameRateCap(_ fps: Int) {
@@ -68,6 +71,13 @@ private func setThermalSaver(_ on: Bool) {
     if on { UserDefaults.standard.set(true, forKey: thermalSaverKey) }
     else { UserDefaults.standard.removeObject(forKey: thermalSaverKey) }
     say("display thermal saver: " + (on ? "on" : "off"))
+}
+
+// Opt-in Performance Overlay: compact pill at the top of the screen showing live FPS, active cap, memory, and thermal state.
+private func setPerfHud(_ on: Bool) {
+    if on { UserDefaults.standard.set(true, forKey: perfHudKey) }
+    else { UserDefaults.standard.removeObject(forKey: perfHudKey) }
+    say("display performance overlay: " + (on ? "on" : "off"))
 }
 #endif
 
@@ -136,6 +146,7 @@ struct Snapshot {
     #if !os(visionOS)
     var fpsCap = 0
     var thermalSaver = false
+    var perfHud = false
     var displayMaxHz = 60
     #endif
     var chordRightFinger = false
@@ -182,6 +193,7 @@ final class Settings: ObservableObject {
         #if !os(visionOS)
         s.fpsCap = Int(sp_thermal_normalize_fps_cap(Int64(UserDefaults.standard.integer(forKey: fpsCapKey))))
         s.thermalSaver = UserDefaults.standard.bool(forKey: thermalSaverKey)
+        s.perfHud = UserDefaults.standard.bool(forKey: perfHudKey)
         s.displayMaxHz = effectiveDisplayHz(for: host)
         #endif
         s.chordRightFinger = UserDefaults.standard.bool(forKey: chordRightFingerKey)
@@ -287,9 +299,9 @@ final class Settings: ObservableObject {
     // whatever's saved, so they can be screenshotted without a credential; Cancel is what a drill expects to
     // be tapped, if anything). `reset-<flavor>` is Reset's Reset tapped: it resets that game's settings with
     // no alert, so a test can check what it deletes and the next start's seeding. `scale-<0|1|2>` picks that
-    // Display > Scale (0 is Automatic), `fps-<0|60|40|30>` picks Frame Rate (iOS/iPadOS), and
-    // `thermal-saver-<0|1>` toggles Thermal Saver (iOS/iPadOS), so tests can set them without taps; each is
-    // saved, as a tap's is.
+    // Display > Scale (0 is Automatic), `fps-<0|60|40|30>` picks Frame Rate (iOS/iPadOS),
+    // `thermal-saver-<0|1>` toggles Thermal Saver (iOS/iPadOS), and `perf-hud-<0|1>` toggles Performance
+    // Overlay (iOS/iPadOS), so tests can set them without taps; each is saved, as a tap's is.
     // `files-<flavor>` is that game's Open in Files tapped. `region-<flavor>-<us|eu|kr|tw|follow>` picks that game's
     // Region, saved as a pick is (follow: Follow Mac, or Automatic, which deletes the pick). `addons-<flavor>` is that game's Addons
     // page, `addons-browse-<flavor>` its catalog, and `addons-link-<flavor>` Add from GitHub's field;
@@ -402,6 +414,9 @@ final class Settings: ObservableObject {
         }
         if open == nil, let on = ["thermal-saver-0": false, "thermal-saver-1": true][state] {
             open = { setThermalSaver(on); self.reload(); self.scrollTo?("display") }
+        }
+        if open == nil, let on = ["perf-hud-0": false, "perf-hud-1": true][state] {
+            open = { setPerfHud(on); self.reload(); self.scrollTo?("display") }
         }
         #endif
         if open == nil, let name = suffix("license-") {
@@ -549,10 +564,11 @@ struct SettingsView: View {
         return base
         #else
         let noun = sp_device_noun()
+        let overlay = " Performance Overlay shows live frame rate, memory use, and thermal state in a small pill at the top of the screen while playing."
         if settings.now.displayMaxHz >= 120 {
-            return base + " Frame Rate caps presentation speed to cut heat and GPU load; 60, 40, and 30 fps divide a 120 Hz screen evenly. Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), steps up to 40 fps while warm, and restores your setting once cool. Changes apply the next time a game starts."
+            return base + " Frame Rate caps presentation speed to cut heat and GPU load; 60, 40, and 30 fps divide a 120 Hz screen evenly. Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), steps up to 40 fps while warm, and restores your setting once cool." + overlay + " Changes apply the next time a game starts."
         }
-        return base + " Frame Rate caps presentation speed to cut heat and GPU load (this \(noun) runs at up to 60 fps). Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), and restores your setting once it cools. Changes apply the next time a game starts."
+        return base + " Frame Rate caps presentation speed to cut heat and GPU load (this \(noun) runs at up to 60 fps). Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), and restores your setting once it cools." + overlay + " Changes apply the next time a game starts."
         #endif
     }
 
@@ -580,6 +596,7 @@ struct SettingsView: View {
                 .labelsHidden()
             }
             Toggle("Thermal Saver", isOn: Binding(get: { settings.now.thermalSaver }, set: { setThermalSaver($0); settings.reload() }))
+            Toggle("Performance Overlay", isOn: Binding(get: { settings.now.perfHud }, set: { setPerfHud($0); settings.reload() }))
             #endif
         } header: {
             Text("Display")

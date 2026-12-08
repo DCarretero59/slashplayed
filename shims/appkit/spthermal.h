@@ -93,6 +93,10 @@ SP_THERMAL_API int sp_thermal_update(sp_thermal_state *st, sp_thermal_level new_
 // Active presentation cap in fps (0 = Unlimited): the stricter of user_fps_cap and Thermal Saver's cap.
 SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st);
 
+// Returns 1 when Thermal Saver is actively capping presentation below the user's Frame Rate setting
+// (including when the user's setting is Unlimited), else 0.
+SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st);
+
 // Quantized display cadence interval in seconds (ceil(hz / fps) / hz when fps <= hz, else 1 / fps),
 // or 0 when uncapped.
 SP_THERMAL_API double sp_thermal_cadence_step(int effective_fps, int display_max_hz);

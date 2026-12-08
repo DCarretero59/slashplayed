@@ -196,25 +196,28 @@ static _Atomic(void *) sp_present_after_orig_imp;
 
 static void sp_present(id self, SEL _cmd, id drawable) {
     sp_loading_frame();
-    sp_stats_frame();
+    void *client_layer = sp_thermal_match_client_layer(drawable);
+    if (client_layer) sp_stats_frame();
     sp_hover_capture(self, drawable);
-    if (sp_thermal_intercept_present(self, drawable, SP_THERMAL_PRESENT_RELATIVE, NO, 0.0)) return;
+    if (sp_thermal_intercept_present(self, drawable, client_layer, SP_THERMAL_PRESENT_RELATIVE, NO, 0.0)) return;
     sp_present_fn orig = (sp_present_fn)atomic_load_explicit(&sp_present_orig_imp, memory_order_acquire);
     if (orig) orig(self, _cmd, drawable);
 }
 static void sp_present_at(id self, SEL _cmd, id drawable, CFTimeInterval t) {
     sp_loading_frame();
-    sp_stats_frame();
+    void *client_layer = sp_thermal_match_client_layer(drawable);
+    if (client_layer) sp_stats_frame();
     sp_hover_capture(self, drawable);
-    if (sp_thermal_intercept_present(self, drawable, SP_THERMAL_PRESENT_AT_TIME, NO, t)) return;
+    if (sp_thermal_intercept_present(self, drawable, client_layer, SP_THERMAL_PRESENT_AT_TIME, NO, t)) return;
     sp_present_time_fn orig = (sp_present_time_fn)atomic_load_explicit(&sp_present_at_orig_imp, memory_order_acquire);
     if (orig) orig(self, _cmd, drawable, t);
 }
 static void sp_present_after(id self, SEL _cmd, id drawable, CFTimeInterval t) {
     sp_loading_frame();
-    sp_stats_frame();
+    void *client_layer = sp_thermal_match_client_layer(drawable);
+    if (client_layer) sp_stats_frame();
     sp_hover_capture(self, drawable);
-    if (sp_thermal_intercept_present(self, drawable, SP_THERMAL_PRESENT_RELATIVE, YES, t)) return;
+    if (sp_thermal_intercept_present(self, drawable, client_layer, SP_THERMAL_PRESENT_RELATIVE, YES, t)) return;
     sp_present_time_fn orig = (sp_present_time_fn)atomic_load_explicit(&sp_present_after_orig_imp, memory_order_acquire);
     if (orig) orig(self, _cmd, drawable, t);
 }
@@ -227,9 +230,11 @@ static void sp_hover_attach(CALayer *layer) {
     if (![layer respondsToSelector:@selector(nextDrawable)]) return;
     if (getenv("SP_HOVER_OFF")) {
         sp_thermal_note_hover_off();
+        sp_hud_attach();
         return;
     }
     sp_thermal_attach_layer(layer);
+    sp_hud_attach();
     if (sp_hover_metal_layer) {
         sp_hover_metal_layer = layer;
         sp_hover_cropped = NO;  // the new layer shows the whole drawable until a strip is seen

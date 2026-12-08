@@ -154,19 +154,38 @@ static CGAffineTransform sp_kb_zoom_transform(void) {
     return CGAffineTransformMake(s, 0, 0, s, to_x - cx - s * (px - cx), to_y - cy - s * (py - cy));
 }
 
+static NSUInteger sp_kb_zoom_anim_gen;
+static BOOL sp_kb_zoom_animating;
+
 static void sp_kb_apply_zoom(NSDictionary *info) {
     if (!sp_kb_host || sp_kb_rotating) return;
     CGAffineTransform t = sp_kb_zoom_transform();
-    if (CGAffineTransformEqualToTransform(t, sp_kb_host.transform)) return;
-    if (!CGAffineTransformIsIdentity(t))
+    BOOL zoomed = !CGAffineTransformIsIdentity(t);
+    if (zoomed) sp_hud_set_keyboard_zoomed(YES);
+    if (CGAffineTransformEqualToTransform(t, sp_kb_host.transform)) {
+        // UIView animations commit the model transform immediately; wait for an in-flight unzoom
+        // animation to finish so back-to-back WillChangeFrame + WillHide notifications don't reveal
+        // the HUD while the presentation layer is still scaled.
+        if (!zoomed && !sp_kb_zoom_animating) sp_hud_set_keyboard_zoomed(NO);
+        return;
+    }
+    if (zoomed)
         sp_keyboard_say([NSString stringWithFormat:@"zoomed %.2gx onto %.0f,%.0f %.0fx%.0f, the keyboard's top at %.0f", t.a,
                          sp_kb_target.origin.x, sp_kb_target.origin.y, sp_kb_target.size.width,
                          sp_kb_target.size.height, CGRectGetMinY(sp_kb_frame)]);
     NSTimeInterval duration = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     UIViewAnimationOptions curve = [info[UIKeyboardAnimationCurveUserInfoKey] unsignedIntegerValue] << 16;
+    NSUInteger gen = ++sp_kb_zoom_anim_gen;
+    sp_kb_zoom_animating = YES;
     [UIView animateWithDuration:duration delay:0
                         options:curve | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{ sp_kb_host.transform = t; } completion:nil];
+                     animations:^{ sp_kb_host.transform = t; }
+                     completion:^(BOOL finished) {
+                         if (sp_kb_zoom_anim_gen != gen) return;
+                         sp_kb_zoom_animating = NO;
+                         if (!zoomed && sp_kb_host && CGAffineTransformIsIdentity(sp_kb_host.transform))
+                             sp_hud_set_keyboard_zoomed(NO);
+                     }];
 }
 
 // The window sets its root view's frame as it turns, which a transform would throw off: the zoom comes off
@@ -174,8 +193,13 @@ static void sp_kb_apply_zoom(NSDictionary *info) {
 static void sp_keyboard_rotation(BOOL starting) {
     if (!sp_kb_host) return;
     sp_kb_rotating = starting;
-    if (starting) sp_kb_host.transform = CGAffineTransformIdentity;
-    else sp_kb_apply_zoom(nil);
+    if (starting) {
+        sp_kb_zoom_anim_gen++;
+        sp_kb_zoom_animating = NO;
+        sp_kb_host.transform = CGAffineTransformIdentity;
+    } else {
+        sp_kb_apply_zoom(nil);
+    }
 }
 
 // ---- the hidden text input
@@ -794,6 +818,7 @@ static void sp_kb_button_update(void) {
         [sp_kb_button removeFromSuperview];
         sp_kb_button = nil;
     }
+    sp_hud_set_kb_button(show ? sp_kb_button : nil);
 }
 
 // A touch on the game: where the button's keyboard goes, and the box typed in may have lost focus.

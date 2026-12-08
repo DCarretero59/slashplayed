@@ -181,7 +181,7 @@ A paid **Apple Developer Program** membership signs for a year, with none of tho
   prefix makes a new app on each device, with no game files: they're fetched or copied again.
 - **The device** (the gear on Slashplayed's start screen): the saved sign-in, each game's build and
   where it came from, its region, its WoW account, its addons, Open in Files, Reset Game Settings, and
-  Display (backing scale, plus Frame Rate and Thermal Saver on iPhone and iPad).
+  Display (backing scale, plus Frame Rate, Thermal Saver, and Performance Overlay on iPhone and iPad).
 
 ## Updates
 
@@ -221,8 +221,9 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
 - **The window can vanish** after the headset has been off for a few minutes. Press Play again: it
   stops the running client first. [Details](troubleshooting.md#the-window-vanished).
 - **Heat.** On iPhone and iPad, **Settings > Display** offers a **Frame Rate** cap (30 fps on iPhone and
-  60 Hz iPads; 60, 40, or 30 fps on 120 Hz ProMotion iPads) and an opt-in **Thermal Saver** toggle;
-  capping the frame rate in game also helps. [Details](troubleshooting.md#heat).
+  60 Hz iPads; 60, 40, or 30 fps on 120 Hz ProMotion iPads), an opt-in **Thermal Saver** toggle, and an
+  opt-in **Performance Overlay** pill showing live frame rate, memory use, and thermal state; capping
+  the frame rate in game also helps. [Details](troubleshooting.md#heat).
 - **No voice chat yet.** The game shows "Can't connect to a voice chat server right now", and
   Slashplayed doesn't ask for the microphone. [Details](troubleshooting.md#no-voice-chat).
 - **A game patch can break it** until Slashplayed catches up. See [Updates](#updates).

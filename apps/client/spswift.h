@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #import "splogo.h"  // the start screen's logo (spstartscreen.swift)
 #import "../../shims/appkit/spthermal.h"  // Display > Frame Rate and Thermal Saver keys and normalization
+#import "../../shims/appkit/sphud.h"      // Display > Performance Overlay key
 
 NS_ASSUME_NONNULL_BEGIN
 
