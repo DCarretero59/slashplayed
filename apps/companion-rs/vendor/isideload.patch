@@ -1,7 +1,8 @@
 diff --git a/isideload/Cargo.toml b/isideload/Cargo.toml
---- a/isideload/Cargo.toml	2026-12-07 22:46:27
-+++ b/isideload/Cargo.toml	2026-12-07 22:46:27
-@@ -8,12 +8,14 @@
+index 29d385e..e841fe5 100644
+--- a/isideload/Cargo.toml
++++ b/isideload/Cargo.toml
+@@ -8,12 +8,14 @@ edition = "2024"
  repository = "https://github.com/nab138/isideload"
  documentation = "https://docs.rs/isideload"
  keywords = ["ios", "sideload"]
@@ -9,8 +10,8 @@ diff --git a/isideload/Cargo.toml b/isideload/Cargo.toml
  
  [features]
 -default = ["install", "keyring-storage", "tokio-mt"]
-+# Slashplayed: sideload is the high-level Sideloader and its signer, apple-codesign-quick (LGPL-2.1-or-later),
-+# made optional so a binary that only uses the auth and developer-services API links no LGPL code.
++# `sideload` enables the high-level `Sideloader` and its code signer (`apple-codesign-quick`,
++# LGPL-2.1-or-later); disabling it lets consumers use only the auth and developer-services APIs.
 +default = ["install", "keyring-storage", "tokio-mt", "sideload"]
 +sideload = ["dep:apple-codesign-quick"]
  # default = ["wasm"]
@@ -19,7 +20,7 @@ diff --git a/isideload/Cargo.toml b/isideload/Cargo.toml
  install = ["dep:idevice"]
  keyring-storage = ["dep:keyring"]
  wasm = ["idevice/wasm", "dep:getrandom_02", "dep:getrandom_04", "uuid/js", "dep:ws_stream_wasm"]
-@@ -62,7 +64,7 @@
+@@ -62,7 +64,7 @@ futures = "0.3.32"
  ws_stream_wasm = { version = "0.7.5", optional = true}
  web-time = "1"
  x509-cert = "0.2.5"
@@ -29,43 +30,81 @@ diff --git a/isideload/Cargo.toml b/isideload/Cargo.toml
  
  # There is a bug in rustls-platform-verifier that causes an invalid certificate error with apple's root cert.
 diff --git a/isideload/src/anisette/remote_v3/mod.rs b/isideload/src/anisette/remote_v3/mod.rs
---- a/isideload/src/anisette/remote_v3/mod.rs	2026-12-06 13:59:23
-+++ b/isideload/src/anisette/remote_v3/mod.rs	2026-12-07 22:46:27
-@@ -68,19 +68,70 @@
+index 65f05a4..ee622e8 100644
+--- a/isideload/src/anisette/remote_v3/mod.rs
++++ b/isideload/src/anisette/remote_v3/mod.rs
+@@ -29,6 +29,12 @@ use crate::util::storage::{SideloadingStorage, new_storage};
+ pub const DEFAULT_ANISETTE_V3_URL: &str = "https://ani.iloader.app";
+ pub const ANISETTE_STATE_KEY: &str = "anisette_state";
+ 
++const MAX_PROVISIONING_STEPS: usize = 16;
++#[cfg(not(feature = "wasm"))]
++const PROVISIONING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
++#[cfg(not(feature = "wasm"))]
++const PROVISIONING_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
++
+ pub struct RemoteV3AnisetteProvider {
+     pub state: Option<AnisetteState>,
+     url: String,
+@@ -68,19 +74,101 @@ impl RemoteV3AnisetteProvider {
          Ok(self)
      }
  
++    /// Checks syntactically whether `url`'s host literal names a local, loopback, unspecified,
++    /// link-local, or private destination (without performing DNS resolution).
 +    #[cfg(not(feature = "wasm"))]
-+    fn is_local_or_unspecified_host(url: &reqwest::Url) -> bool {
++    fn is_local_or_private_host(url: &reqwest::Url) -> bool {
 +        let Some(raw) = url.host_str() else {
 +            return true;
 +        };
 +        let lower = raw.to_ascii_lowercase();
 +        let host = lower.trim_end_matches('.');
-+        if host.is_empty() || host.contains('%') || host == "localhost" || host.ends_with(".localhost") {
++        if host.is_empty()
++            || host.contains('%')
++            || host == "localhost"
++            || host.ends_with(".localhost")
++        {
 +            return true;
 +        }
 +        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
 +            let canonical = ip.to_canonical();
-+            let is_zero_net = matches!(canonical, std::net::IpAddr::V4(v4) if v4.octets()[0] == 0);
-+            if canonical.is_loopback() || canonical.is_unspecified() || is_zero_net {
++            if canonical.is_loopback() || canonical.is_unspecified() {
 +                return true;
++            }
++            match canonical {
++                std::net::IpAddr::V4(v4) => {
++                    if v4.octets()[0] == 0 || v4.is_private() || v4.is_link_local() {
++                        return true;
++                    }
++                }
++                std::net::IpAddr::V6(v6) => {
++                    let seg0 = v6.segments()[0];
++                    // Unique-local (fc00::/7) and link-local unicast (fe80::/10).
++                    if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
++                        return true;
++                    }
++                }
 +            }
 +        }
 +        false
 +    }
 +
 +    #[cfg(not(feature = "wasm"))]
-+    fn is_disallowed_redirect(next: &reqwest::Url, previous: &[reqwest::Url]) -> Option<&'static str> {
++    fn is_disallowed_redirect(
++        next: &reqwest::Url,
++        previous: &[reqwest::Url],
++    ) -> Option<&'static str> {
++        if !matches!(next.scheme(), "http" | "https") {
++            return Some("refusing redirect to unsupported scheme for anisette server");
++        }
 +        let was_https = previous.iter().any(|u| u.scheme() == "https");
 +        if was_https && next.scheme() != "https" {
 +            return Some("refusing HTTPS-to-HTTP redirect for anisette server");
 +        }
-+        if was_https
-+            && previous.iter().any(|u| !Self::is_local_or_unspecified_host(u))
-+            && Self::is_local_or_unspecified_host(next)
++        if previous.iter().any(|u| !Self::is_local_or_private_host(u))
++            && Self::is_local_or_private_host(next)
 +        {
-+            return Some("refusing redirect to a local or loopback anisette server");
++            return Some("refusing redirect to a local or private anisette server");
 +        }
 +        None
 +    }
@@ -78,10 +117,17 @@ diff --git a/isideload/src/anisette/remote_v3/mod.rs b/isideload/src/anisette/re
 +            .connect_timeout(std::time::Duration::from_secs(15))
 +            .timeout(std::time::Duration::from_secs(30))
 +            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-+                if let Some(reason) = Self::is_disallowed_redirect(attempt.url(), attempt.previous()) {
-+                    attempt.error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason))
-+                } else if attempt.previous().len() >= 5 {
-+                    attempt.stop()
++                if let Some(reason) =
++                    Self::is_disallowed_redirect(attempt.url(), attempt.previous())
++                {
++                    attempt.error(std::io::Error::new(
++                        std::io::ErrorKind::PermissionDenied,
++                        reason,
++                    ))
++                } else if attempt.previous().len() > 5 {
++                    attempt.error(std::io::Error::other(
++                        "too many redirects for anisette server",
++                    ))
 +                } else {
 +                    attempt.follow()
 +                }
@@ -104,81 +150,118 @@ diff --git a/isideload/src/anisette/remote_v3/mod.rs b/isideload/src/anisette/re
  
              Ok(MwClientBuilder::new(client).build())
          }
-@@ -284,9 +335,14 @@
-         let start_provisioning = gs.get_url("midStartProvisioning")?;
-         let end_provisioning = gs.get_url("midFinishProvisioning")?;
+@@ -135,7 +223,7 @@ impl AnisetteProvider for RemoteV3AnisetteProvider {
+         }
+         let info = self
+             .client
+-            .get(format!("{}/v3/client_info", self.url))
++            .get(format!("{}/v3/client_info", self.url.trim_end_matches('/')))
+             .send()
+             .await
+             .context("Failed to request /v3/client_info from anisette server")?
+@@ -178,7 +266,7 @@ impl RemoteV3AnisetteProvider {
  
+         let headers = self
+             .client
+-            .post(format!("{}/v3/get_headers", self.url))
++            .post(format!("{}/v3/get_headers", self.url.trim_end_matches('/')))
+             .header(CONTENT_TYPE, "application/json")
+             .body(body.to_string())
+             .send()
+@@ -275,48 +363,48 @@ impl RemoteV3AnisetteProvider {
+ 
+         Ok(headers)
+     }
+-    async fn provision(
+-        state: &mut AnisetteState,
+-        gs: &Arc<GrandSlam>,
+-        url: &str,
+-        proxy_url: Option<&str>,
+-    ) -> Result<(), Report> {
+-        let start_provisioning = gs.get_url("midStartProvisioning")?;
+-        let end_provisioning = gs.get_url("midFinishProvisioning")?;
+-
 -        let websocket_url = format!("{}/v3/provisioning_session", url)
 -            .replace("https://", "wss://")
 -            .replace("http://", "ws://");
-+        let base = url.trim_end_matches('/');
-+        let websocket_url = if base.len() >= 8 && base[..8].eq_ignore_ascii_case("https://") {
-+            format!("wss://{}/v3/provisioning_session", &base[8..])
-+        } else if base.len() >= 7 && base[..7].eq_ignore_ascii_case("http://") {
-+            format!("ws://{}/v3/provisioning_session", &base[7..])
-+        } else {
-+            format!("{}/v3/provisioning_session", base)
-+        };
- 
-         debug!("Starting provisioning at {}", websocket_url);
-         // let (mut ws_stream, _) = timeout(
-@@ -300,123 +356,152 @@
-         // .context("Failed to connect to provisioning socket")?
-         // .context("Failed to connect to provisioning socket")?;
- 
+-
+-        debug!("Starting provisioning at {}", websocket_url);
+-        // let (mut ws_stream, _) = timeout(
+-        //     Duration::from_secs(30),
+-        //     tokio_tungstenite::connect_async(&websocket_url),
+-        // )
+-        // .await
+-        // .map_err(|_| {
+-        //     report!("Timed out connecting to provisioning socket. Try a different anisette server.")
+-        // })
+-        // .context("Failed to connect to provisioning socket")?
+-        // .context("Failed to connect to provisioning socket")?;
+-
 -        let mut ws = AppWebSocket::connect(&websocket_url, proxy_url.as_deref())
 -            .await
 -            .context("Failed to connect to provisioning socket")?;
-+        let exchange = async {
-+            let mut ws = AppWebSocket::connect(&websocket_url, proxy_url.as_deref())
-+                .await
-+                .context("Failed to connect to provisioning socket")?;
- 
+-
 -        debug!("Connected to provisioning socket");
-+            debug!("Connected to provisioning socket");
++    fn provisioning_websocket_url(url: &str) -> String {
++        let base = url.trim_end_matches('/');
++        format!(
++            "{}/v3/provisioning_session",
++            websocket::to_websocket_scheme(base)
++        )
++    }
  
--        loop {
++    async fn run_provisioning_loop<FStart, FutStart, FEnd, FutEnd>(
++        state: &AnisetteState,
++        ws: &mut AppWebSocket,
++        mut fetch_start: FStart,
++        mut fetch_end: FEnd,
++    ) -> Result<Vec<u8>, Report>
++    where
++        FStart: FnMut() -> FutStart,
++        FutStart: std::future::Future<Output = Result<plist::Dictionary, Report>>,
++        FEnd: FnMut(String) -> FutEnd,
++        FutEnd: std::future::Future<Output = Result<plist::Dictionary, Report>>,
++    {
++        let mut steps = 0usize;
+         loop {
 -            let Some(msg) = ws.next().await else { continue };
--            let msg = msg?;
-+            const MAX_PROVISIONING_STEPS: usize = 16;
-+            let mut steps = 0usize;
-+            loop {
-+                steps += 1;
-+                if steps > MAX_PROVISIONING_STEPS {
-+                    bail!("Anisette provisioning exceeded step limit");
-+                }
-+                let Some(msg) = ws.next().await else {
-+                    bail!("Provisioning socket closed unexpectedly");
-+                };
-+                let msg = msg?;
++            steps += 1;
++            if steps > MAX_PROVISIONING_STEPS {
++                bail!("Anisette provisioning exceeded step limit");
++            }
++            let Some(msg) = ws.next().await else {
++                bail!("Provisioning socket closed unexpectedly");
++            };
+             let msg = msg?;
  
--            let text = match msg {
--                WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
--                WsMessage::Text(t) => t,
--            };
-+                let text = match msg {
-+                    WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
-+                    WsMessage::Text(t) => t,
-+                };
+             let text = match msg {
++                #[cfg(not(feature = "wasm"))]
+                 WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
+                 WsMessage::Text(t) => t,
+             };
  
 -            debug!("Received provisioning message: {}", text);
 -            let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
-+                debug!("Received provisioning message: {}", text);
-+                let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
++            let provision_msg: ProvisioningMessage = serde_json::from_str(&text)
++                .map_err(|_| report!("Invalid provisioning message from anisette server"))?;
++            // Log only the message kind so reusable provisioning payloads (`adi_pb`, `cpim`)
++            // never reach tracing output.
++            debug!("Received provisioning message: {}", provision_msg.kind());
  
--            match provision_msg {
--                ProvisioningMessage::GiveIdentifier => {
--                    ws.send_text(
--                        serde_json::json!({
--                            "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
--                        })
+             match provision_msg {
+                 ProvisioningMessage::GiveIdentifier => {
+@@ -324,28 +412,13 @@ impl RemoteV3AnisetteProvider {
+                         serde_json::json!({
+                             "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
+                         })
 -                        .to_string()
 -                        .into(),
--                    )
--                    .await
--                    .context("Failed to send identifier")?;
--                }
--                ProvisioningMessage::GiveStartProvisioningData => {
++                        .to_string(),
+                     )
+                     .await
+                     .context("Failed to send identifier")?;
+                 }
+                 ProvisioningMessage::GiveStartProvisioningData => {
 -                    let body = plist!(dict {
 -                        "Header": {},
 -                        "Request": {}
@@ -190,220 +273,980 @@ diff --git a/isideload/src/anisette/remote_v3/mod.rs b/isideload/src/anisette/re
 -                            &body,
 -                            Some(Self::provisioning_headers(state).await?),
 -                            None,
-+                match provision_msg {
-+                    ProvisioningMessage::GiveIdentifier => {
-+                        ws.send_text(
-+                            serde_json::json!({
-+                                "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
-+                            })
-+                            .to_string()
-+                            .into(),
-                         )
-                         .await
+-                        )
+-                        .await
 -                        .context("Failed to send start provisioning request")?;
-+                        .context("Failed to send identifier")?;
-+                    }
-+                    ProvisioningMessage::GiveStartProvisioningData => {
-+                        let body = plist!(dict {
-+                            "Header": {},
-+                            "Request": {}
-+                        });
- 
--                    let spim = response
--                        .get_str("spim")
--                        .context("Start provisioning response missing spim")?;
-+                        let response = gs
-+                            .plist_request(
-+                                &start_provisioning,
-+                                &body,
-+                                Some(Self::provisioning_headers(state).await?),
-+                                None,
-+                            )
-+                            .await
-+                            .context("Failed to send start provisioning request")?;
- 
--                    ws.send_text(
--                        serde_json::json!({
--                            "spim": spim,
--                        })
+-
++                    let response = fetch_start().await?;
+                     let spim = response
+                         .get_str("spim")
+                         .context("Start provisioning response missing spim")?;
+@@ -354,29 +427,13 @@ impl RemoteV3AnisetteProvider {
+                         serde_json::json!({
+                             "spim": spim,
+                         })
 -                        .to_string()
 -                        .into(),
--                    )
--                    .await
--                    .context("Failed to send start provisioning data")?;
--                }
--                ProvisioningMessage::GiveEndProvisioningData { cpim } => {
++                        .to_string(),
+                     )
+                     .await
+                     .context("Failed to send start provisioning data")?;
+                 }
+                 ProvisioningMessage::GiveEndProvisioningData { cpim } => {
 -                    let body = plist!(dict {
 -                        "Header": {},
 -                        "Request": {
 -                            "cpim": cpim,
 -                        }
 -                    });
-+                        let spim = response
-+                            .get_str("spim")
-+                            .context("Start provisioning response missing spim")?;
- 
+-
 -                    let response = gs
 -                        .plist_request(
 -                            &end_provisioning,
 -                            &body,
 -                            Some(Self::provisioning_headers(state).await?),
 -                            None,
-+                        ws.send_text(
-+                            serde_json::json!({
-+                                "spim": spim,
-+                            })
-+                            .to_string()
-+                            .into(),
-                         )
-                         .await
+-                        )
+-                        .await
 -                        .context("Failed to send end provisioning request")?;
-+                        .context("Failed to send start provisioning data")?;
-+                    }
-+                    ProvisioningMessage::GiveEndProvisioningData { cpim } => {
-+                        let body = plist!(dict {
-+                            "Header": {},
-+                            "Request": {
-+                                "cpim": cpim,
-+                            }
-+                        });
++                    let response = fetch_end(cpim).await?;
  
--                    ws.send_text(
--                        serde_json::json!({
--                            "ptm": response
--                                .get_str("ptm")
--                                .context("End provisioning response missing ptm")?,
--                            "tk": response
--                                .get_str("tk")
--                                .context("End provisioning response missing tk")?,
--                        })
+                     ws.send_text(
+                         serde_json::json!({
+@@ -387,39 +444,148 @@ impl RemoteV3AnisetteProvider {
+                                 .get_str("tk")
+                                 .context("End provisioning response missing tk")?,
+                         })
 -                        .to_string()
 -                        .into(),
--                    )
--                    .await
++                        .to_string(),
+                     )
+                     .await
 -                    .context("Failed to send start provisioning data")?;
-+                        let response = gs
-+                            .plist_request(
-+                                &end_provisioning,
-+                                &body,
-+                                Some(Self::provisioning_headers(state).await?),
-+                                None,
-+                            )
-+                            .await
-+                            .context("Failed to send end provisioning request")?;
-+
-+                        ws.send_text(
-+                            serde_json::json!({
-+                                "ptm": response
-+                                    .get_str("ptm")
-+                                    .context("End provisioning response missing ptm")?,
-+                                "tk": response
-+                                    .get_str("tk")
-+                                    .context("End provisioning response missing tk")?,
-+                            })
-+                            .to_string()
-+                            .into(),
-+                        )
-+                        .await
-+                        .context("Failed to send start provisioning data")?;
-+                    }
-+                    ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
-+                        let decoded = BASE64_STANDARD.decode(adi_pb)?;
-+                        break Ok::<(Vec<u8>, AppWebSocket), Report>((decoded, ws));
-+                    }
-+                    ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
-+                    ProvisioningMessage::InvalidIdentifier => {
-+                        bail!("Anisette provisioning failed: invalid identifier")
-+                    }
-+                    ProvisioningMessage::StartProvisioningError { message } => {
-+                        return Err(
-+                            report!("Anisette provisioning failed: start provisioning error")
-+                                .attach(message),
-+                        );
-+                    }
-+                    ProvisioningMessage::EndProvisioningError { message } => {
-+                        return Err(
-+                            report!("Anisette provisioning failed: end provisioning error")
-+                                .attach(message),
-+                        );
-+                    }
++                    .context("Failed to send end provisioning data")?;
                  }
--                ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
+                 ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
 -                    state.adi_pb = Some(BASE64_STANDARD.decode(adi_pb)?);
 -                    ws.close().await?;
 -                    info!("Provisioning successful");
 -                    break;
--                }
--                ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
--                ProvisioningMessage::InvalidIdentifier => {
--                    bail!("Anisette provisioning failed: invalid identifier")
--                }
++                    return Ok(BASE64_STANDARD.decode(adi_pb)?);
+                 }
+                 ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
+                 ProvisioningMessage::InvalidIdentifier => {
+                     bail!("Anisette provisioning failed: invalid identifier")
+                 }
 -                ProvisioningMessage::StartProvisioningError { message } => {
 -                    return Err(
 -                        report!("Anisette provisioning failed: start provisioning error")
 -                            .attach(message),
 -                    );
--                }
++                ProvisioningMessage::StartProvisioningError => {
++                    bail!("Anisette provisioning failed: start provisioning error")
+                 }
 -                ProvisioningMessage::EndProvisioningError { message } => {
 -                    return Err(
 -                        report!("Anisette provisioning failed: end provisioning error")
 -                            .attach(message),
 -                    );
--                }
++                ProvisioningMessage::EndProvisioningError => {
++                    bail!("Anisette provisioning failed: end provisioning error")
+                 }
              }
+         }
++    }
++
++    #[cfg(not(feature = "wasm"))]
++    async fn commit_and_close<F>(
++        state: &mut AnisetteState,
++        decoded: Vec<u8>,
++        close_timeout: std::time::Duration,
++        close_fut: F,
++    ) where
++        F: std::future::Future<Output = Result<(), Report>>,
++    {
++        // Commit the provisioned ADI blob before attempting best-effort teardown so a slow or
++        // broken close handshake never discards a completed provisioning session.
++        state.adi_pb = Some(decoded);
++        let _ = tokio::time::timeout(close_timeout, close_fut).await;
++    }
++
++    async fn provision_with_handlers<FStart, FutStart, FEnd, FutEnd>(
++        state: &mut AnisetteState,
++        websocket_url: &str,
++        proxy_url: Option<&str>,
++        #[cfg(not(feature = "wasm"))] overall_timeout: std::time::Duration,
++        #[cfg(not(feature = "wasm"))] close_timeout: std::time::Duration,
++        fetch_start: FStart,
++        fetch_end: FEnd,
++    ) -> Result<(), Report>
++    where
++        FStart: FnMut() -> FutStart,
++        FutStart: std::future::Future<Output = Result<plist::Dictionary, Report>>,
++        FEnd: FnMut(String) -> FutEnd,
++        FutEnd: std::future::Future<Output = Result<plist::Dictionary, Report>>,
++    {
++        let exchange = async {
++            let mut ws = AppWebSocket::connect(websocket_url, proxy_url)
++                .await
++                .context("Failed to connect to provisioning socket")?;
++
++            debug!("Connected to provisioning socket");
++
++            let decoded =
++                Self::run_provisioning_loop(state, &mut ws, fetch_start, fetch_end).await?;
++            Ok::<(Vec<u8>, AppWebSocket), Report>((decoded, ws))
 +        };
 +
 +        #[cfg(not(feature = "wasm"))]
-+        let (decoded, mut ws) =
-+            tokio::time::timeout(std::time::Duration::from_secs(90), exchange)
++        {
++            let (decoded, mut ws) = tokio::time::timeout(overall_timeout, exchange)
 +                .await
 +                .map_err(|_| {
 +                    report!("Anisette provisioning timed out. Try a different anisette server.")
 +                })??;
-+        #[cfg(feature = "wasm")]
-+        let (decoded, mut ws) = exchange.await?;
-+
-+        state.adi_pb = Some(decoded);
-+        #[cfg(not(feature = "wasm"))]
-+        {
-+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws.close()).await;
-         }
++            Self::commit_and_close(state, decoded, close_timeout, ws.close()).await;
++        }
 +        #[cfg(feature = "wasm")]
 +        {
-+            let _ = ws.close().await;
++            let (decoded, ws) = exchange.await?;
++            // Commit the provisioned ADI blob and rely on WsStream's non-blocking Drop close
++            // rather than awaiting a close handshake before persisting state.
++            state.adi_pb = Some(decoded);
++            drop(ws);
 +        }
 +        info!("Provisioning successful");
  
          Ok(())
      }
-@@ -449,4 +534,23 @@
-         #[serde(rename = "X-Apple-I-MD-RINFO")]
-         routing_info: String,
-     },
++
++    async fn provision(
++        state: &mut AnisetteState,
++        gs: &Arc<GrandSlam>,
++        url: &str,
++        proxy_url: Option<&str>,
++    ) -> Result<(), Report> {
++        let start_provisioning = gs.get_url("midStartProvisioning")?;
++        let end_provisioning = gs.get_url("midFinishProvisioning")?;
++        let headers = Self::provisioning_headers(state).await?;
++        let websocket_url = Self::provisioning_websocket_url(url);
++
++        debug!("Starting provisioning at {}", websocket_url);
++
++        Self::provision_with_handlers(
++            state,
++            &websocket_url,
++            proxy_url,
++            #[cfg(not(feature = "wasm"))]
++            PROVISIONING_TIMEOUT,
++            #[cfg(not(feature = "wasm"))]
++            PROVISIONING_CLOSE_TIMEOUT,
++            || {
++                let gs = Arc::clone(gs);
++                let start_provisioning = start_provisioning.clone();
++                let headers = headers.clone();
++                async move {
++                    let body = plist!(dict {
++                        "Header": {},
++                        "Request": {}
++                    });
++                    Ok(gs
++                        .plist_request(&start_provisioning, &body, Some(headers), None)
++                        .await
++                        .context("Failed to send start provisioning request")?)
++                }
++            },
++            |cpim| {
++                let gs = Arc::clone(gs);
++                let end_provisioning = end_provisioning.clone();
++                let headers = headers.clone();
++                async move {
++                    let body = plist!(dict {
++                        "Header": {},
++                        "Request": {
++                            "cpim": cpim,
++                        }
++                    });
++                    Ok(gs
++                        .plist_request(&end_provisioning, &body, Some(headers), None)
++                        .await
++                        .context("Failed to send end provisioning request")?)
++                }
++            },
++        )
++        .await
++    }
+ }
+ 
+ #[derive(Deserialize)]
+@@ -431,8 +597,23 @@ enum ProvisioningMessage {
+     ProvisioningSuccess { adi_pb: String },
+     Timeout,
+     InvalidIdentifier,
+-    StartProvisioningError { message: String },
+-    EndProvisioningError { message: String },
++    StartProvisioningError,
++    EndProvisioningError,
 +}
 +
-+#[cfg(all(test, not(feature = "wasm")))]
++impl ProvisioningMessage {
++    fn kind(&self) -> &'static str {
++        match self {
++            Self::GiveIdentifier => "GiveIdentifier",
++            Self::GiveStartProvisioningData => "GiveStartProvisioningData",
++            Self::GiveEndProvisioningData { .. } => "GiveEndProvisioningData",
++            Self::ProvisioningSuccess { .. } => "ProvisioningSuccess",
++            Self::Timeout => "Timeout",
++            Self::InvalidIdentifier => "InvalidIdentifier",
++            Self::StartProvisioningError => "StartProvisioningError",
++            Self::EndProvisioningError => "EndProvisioningError",
++        }
++    }
+ }
+ 
+ #[derive(Deserialize)]
+@@ -450,3 +631,631 @@ enum AnisetteHeaders {
+         routing_info: String,
+     },
+ }
++
++#[cfg(test)]
 +mod tests {
 +    use super::*;
 +
 +    #[test]
-+    fn redirect_policy_blocks_https_downgrade_and_remote_to_loopback() {
-+        let https_remote = reqwest::Url::parse("https://mac-ani.jkcoxson.com/v3/get_headers").unwrap();
-+        let https_other = reqwest::Url::parse("https://ani2.example.org/v3/get_headers").unwrap();
-+        let http_remote = reqwest::Url::parse("http://mac-ani.jkcoxson.com/v3/get_headers").unwrap();
-+        let https_loopback = reqwest::Url::parse("https://127.0.0.1:6969/v3/get_headers").unwrap();
-+        let http_local = reqwest::Url::parse("http://127.0.0.1:6969/v3/get_headers").unwrap();
-+
-+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&http_remote, &[https_remote.clone()]).is_some());
-+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&https_loopback, &[https_remote.clone()]).is_some());
-+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&https_other, &[https_remote]).is_none());
-+        assert!(RemoteV3AnisetteProvider::is_disallowed_redirect(&http_local, &[http_local.clone()]).is_none());
++    fn provisioning_websocket_url_rewrites_scheme_case_insensitively() {
++        assert_eq!(
++            RemoteV3AnisetteProvider::provisioning_websocket_url("https://ani.example.com"),
++            "wss://ani.example.com/v3/provisioning_session"
++        );
++        assert_eq!(
++            RemoteV3AnisetteProvider::provisioning_websocket_url("HTTPS://ani.example.com///"),
++            "wss://ani.example.com/v3/provisioning_session"
++        );
++        assert_eq!(
++            RemoteV3AnisetteProvider::provisioning_websocket_url("HtTpS://ani.example.com/base/"),
++            "wss://ani.example.com/base/v3/provisioning_session"
++        );
++        assert_eq!(
++            RemoteV3AnisetteProvider::provisioning_websocket_url("HTTP://127.0.0.1:6969/"),
++            "ws://127.0.0.1:6969/v3/provisioning_session"
++        );
++        assert_eq!(
++            RemoteV3AnisetteProvider::provisioning_websocket_url("http://127.0.0.1:6969"),
++            "ws://127.0.0.1:6969/v3/provisioning_session"
++        );
++        assert_eq!(
++            RemoteV3AnisetteProvider::provisioning_websocket_url("wss://ani.example.com/"),
++            "wss://ani.example.com/v3/provisioning_session"
++        );
++        // Scheme-like text in the path must not be rewritten.
++        assert_eq!(
++            RemoteV3AnisetteProvider::provisioning_websocket_url(
++                "https://ani.example.com/http://x"
++            ),
++            "wss://ani.example.com/http://x/v3/provisioning_session"
++        );
 +    }
- }
++
++    #[cfg(not(feature = "wasm"))]
++    mod native {
++        use super::*;
++        use futures::{SinkExt, StreamExt};
++        use std::time::Duration;
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        use tokio::net::TcpListener;
++        use tokio_tungstenite::tungstenite::Message;
++
++        fn block_on<F: std::future::Future>(f: F) -> F::Output {
++            tokio::runtime::Builder::new_current_thread()
++                .enable_all()
++                .build()
++                .unwrap()
++                .block_on(f)
++        }
++
++        #[test]
++        fn redirect_policy_blocks_downgrade_unsupported_schemes_and_remote_to_local_or_private() {
++            let https_remote =
++                reqwest::Url::parse("https://ani.example.com/v3/get_headers").unwrap();
++            let https_other =
++                reqwest::Url::parse("https://ani2.example.org/v3/get_headers").unwrap();
++            let http_remote = reqwest::Url::parse("http://ani.example.com/v3/get_headers").unwrap();
++            let http_local = reqwest::Url::parse("http://127.0.0.1:6969/v3/get_headers").unwrap();
++            let https_local = reqwest::Url::parse("https://localhost:6969/v3/get_headers").unwrap();
++            let http_lan = reqwest::Url::parse("http://192.168.1.50:6969/v3/get_headers").unwrap();
++
++            // HTTPS -> HTTP downgrade (direct and multi-hop) rejected.
++            assert!(
++                RemoteV3AnisetteProvider::is_disallowed_redirect(
++                    &http_remote,
++                    std::slice::from_ref(&https_remote),
++                )
++                .is_some()
++            );
++            assert!(
++                RemoteV3AnisetteProvider::is_disallowed_redirect(
++                    &http_remote,
++                    &[http_remote.clone(), https_other.clone()],
++                )
++                .is_some()
++            );
++
++            // Unsupported schemes rejected.
++            for bad_scheme in ["ftp://ani.example.com/v3", "file:///etc/passwd"] {
++                let url = reqwest::Url::parse(bad_scheme).unwrap();
++                assert!(
++                    RemoteV3AnisetteProvider::is_disallowed_redirect(
++                        &url,
++                        std::slice::from_ref(&https_remote),
++                    )
++                    .is_some(),
++                    "{bad_scheme} should be rejected"
++                );
++            }
++
++            // Remote -> local/loopback/unspecified/link-local/private rejected for HTTPS & HTTP.
++            for local in [
++                "https://127.0.0.1:6969/v3",
++                "https://127.0.1.1:6969/v3",
++                "https://127.1:6969/v3",
++                "https://2130706433:6969/v3",
++                "https://0x7f000001:6969/v3",
++                "https://0177.0.0.1:6969/v3",
++                "https://0.0.0.0:6969/v3",
++                "https://0.1.2.3:6969/v3",
++                "https://10.0.0.1:6969/v3",
++                "https://172.16.0.1:6969/v3",
++                "https://192.168.1.1:6969/v3",
++                "https://169.254.169.254/latest/meta-data/",
++                "https://localhost:6969/v3",
++                "https://localhost.:6969/v3",
++                "https://sub.localhost.:6969/v3",
++                "https://[::1]:6969/v3",
++                "https://[::]:6969/v3",
++                "https://[fc00::1]:6969/v3",
++                "https://[fd12::1]:6969/v3",
++                "https://[fe80::1]:6969/v3",
++                "https://[::ffff:127.0.0.1]:6969/v3",
++                "https://[::ffff:0.1.2.3]:6969/v3",
++                "https://[::ffff:169.254.169.254]/v3",
++                "https://[::ffff:192.168.1.1]:6969/v3",
++            ] {
++                let target = reqwest::Url::parse(local).unwrap();
++                assert!(
++                    RemoteV3AnisetteProvider::is_disallowed_redirect(
++                        &target,
++                        std::slice::from_ref(&https_remote),
++                    )
++                    .is_some(),
++                    "HTTPS remote -> {local} should be rejected"
++                );
++            }
++            for target in [&http_local, &http_lan] {
++                assert!(
++                    RemoteV3AnisetteProvider::is_disallowed_redirect(
++                        target,
++                        std::slice::from_ref(&http_remote),
++                    )
++                    .is_some(),
++                    "HTTP remote -> {target} should be rejected"
++                );
++            }
++
++            // Allowed cases: HTTPS -> HTTPS remote, HTTP -> HTTPS upgrade, local/LAN -> local/LAN.
++            assert!(
++                RemoteV3AnisetteProvider::is_disallowed_redirect(
++                    &https_other,
++                    std::slice::from_ref(&https_remote),
++                )
++                .is_none()
++            );
++            assert!(
++                RemoteV3AnisetteProvider::is_disallowed_redirect(
++                    &https_remote,
++                    std::slice::from_ref(&http_remote),
++                )
++                .is_none()
++            );
++            assert!(
++                RemoteV3AnisetteProvider::is_disallowed_redirect(
++                    &http_local,
++                    std::slice::from_ref(&http_local),
++                )
++                .is_none()
++            );
++            assert!(
++                RemoteV3AnisetteProvider::is_disallowed_redirect(
++                    &https_local,
++                    std::slice::from_ref(&https_local),
++                )
++                .is_none()
++            );
++            assert!(
++                RemoteV3AnisetteProvider::is_disallowed_redirect(
++                    &http_lan,
++                    std::slice::from_ref(&http_lan),
++                )
++                .is_none()
++            );
++        }
++
++        #[test]
++        fn http_client_allows_five_redirects_and_errors_on_sixth() {
++            let _ = rustls::crypto::ring::default_provider().install_default();
++            block_on(async {
++                async fn run_redirect_chain(redirect_count: usize) -> (Result<u16, String>, usize) {
++                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                    let addr = listener.local_addr().unwrap();
++                    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++                    let hits_server = Arc::clone(&hits);
++
++                    let server = tokio::spawn(async move {
++                        loop {
++                            let Ok((mut stream, _)) = listener.accept().await else {
++                                break;
++                            };
++                            let hop = hits_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++                            let mut buf = [0u8; 1024];
++                            let _ = stream.read(&mut buf).await;
++                            let resp = if hop < redirect_count {
++                                format!(
++                                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                                    hop + 1
++                                )
++                            } else {
++                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
++                                    .to_string()
++                            };
++                            let _ = stream.write_all(resp.as_bytes()).await;
++                            let _ = stream.shutdown().await;
++                        }
++                    });
++
++                    let client = RemoteV3AnisetteProvider::build_reqwest_client(None).unwrap();
++                    let result = client
++                        .get(format!("http://{addr}/hop/0"))
++                        .send()
++                        .await
++                        .map(|r| r.status().as_u16())
++                        .map_err(|e| format!("{e:?}"));
++                    server.abort();
++                    (result, hits.load(std::sync::atomic::Ordering::SeqCst))
++                }
++
++                // 5 redirects (6 total HTTP requests, ending in 200 OK) must succeed.
++                let (ok_res, ok_hits) = run_redirect_chain(5).await;
++                assert_eq!(ok_res.unwrap(), 200);
++                assert_eq!(ok_hits, 6);
++
++                // A 6th redirect must fail with an explicit redirect-limit error.
++                let (err_res, err_hits) = run_redirect_chain(6).await;
++                let err = err_res.unwrap_err();
++                assert_eq!(err_hits, 6);
++                assert!(
++                    err.contains("too many redirects"),
++                    "expected redirect limit error, got: {err}"
++                );
++            });
++        }
++
++        #[test]
++        fn commit_and_close_commits_state_even_when_close_stalls_or_errors() {
++            block_on(async {
++                use std::future::Future;
++
++                // Prove commit-before-close ordering at the poll level: poll once until close_fut
++                // is pending, drop the future before the timeout can finish, and confirm adi_pb is
++                // already stored. Moving the assignment after close_fut would fail this assertion.
++                let mut ordering_state = AnisetteState::new();
++                {
++                    let mut fut = std::pin::pin!(RemoteV3AnisetteProvider::commit_and_close(
++                        &mut ordering_state,
++                        vec![9, 10, 11, 12],
++                        Duration::from_secs(60),
++                        std::future::pending::<Result<(), Report>>(),
++                    ));
++                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
++                    assert!(matches!(
++                        fut.as_mut().poll(&mut cx),
++                        std::task::Poll::Pending
++                    ));
++                }
++                assert_eq!(
++                    ordering_state.adi_pb.as_deref(),
++                    Some(&[9u8, 10, 11, 12][..])
++                );
++
++                let mut stalled_state = AnisetteState::new();
++                let start = tokio::time::Instant::now();
++                RemoteV3AnisetteProvider::commit_and_close(
++                    &mut stalled_state,
++                    vec![1, 2, 3, 4],
++                    Duration::from_millis(50),
++                    std::future::pending::<Result<(), Report>>(),
++                )
++                .await;
++                assert!(
++                    start.elapsed() >= Duration::from_millis(40),
++                    "pending close future should hit the close timeout"
++                );
++                assert_eq!(stalled_state.adi_pb.as_deref(), Some(&[1u8, 2, 3, 4][..]));
++
++                let mut errored_state = AnisetteState::new();
++                RemoteV3AnisetteProvider::commit_and_close(
++                    &mut errored_state,
++                    vec![5, 6, 7, 8],
++                    Duration::from_secs(1),
++                    async { Err(report!("close failed")) },
++                )
++                .await;
++                assert_eq!(errored_state.adi_pb.as_deref(), Some(&[5u8, 6, 7, 8][..]));
++            });
++        }
++
++        #[test]
++        fn provisioning_completes_full_exchange_with_interleaved_ping_and_commits_state() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++
++                let mut state = AnisetteState {
++                    keychain_identifier: [0x42; 16],
++                    adi_pb: None,
++                };
++                let expected_identifier = BASE64_STANDARD.encode(state.keychain_identifier);
++
++                let server = tokio::spawn(async move {
++                    let (tcp, _) = listener.accept().await.unwrap();
++                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++
++                    // Interleave a Ping and verify the client responds with a matching Pong.
++                    ws.send(Message::Ping(b"ping-1".as_slice().into()))
++                        .await
++                        .unwrap();
++                    ws.send(Message::Text(
++                        serde_json::json!({ "result": "GiveIdentifier" })
++                            .to_string()
++                            .into(),
++                    ))
++                    .await
++                    .unwrap();
++
++                    let mut saw_pong = false;
++                    let id_msg = loop {
++                        match ws.next().await.unwrap().unwrap() {
++                            Message::Pong(p) => {
++                                assert_eq!(p.as_ref(), b"ping-1");
++                                saw_pong = true;
++                            }
++                            Message::Text(t) => break t,
++                            other => panic!("unexpected client frame: {other:?}"),
++                        }
++                    };
++                    assert!(saw_pong, "client should flush Pong before continuing");
++                    let id_json: serde_json::Value = serde_json::from_str(&id_msg).unwrap();
++                    assert_eq!(id_json["identifier"], expected_identifier);
++
++                    ws.send(Message::Text(
++                        serde_json::json!({ "result": "GiveStartProvisioningData" })
++                            .to_string()
++                            .into(),
++                    ))
++                    .await
++                    .unwrap();
++                    let start_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
++                    let start_json: serde_json::Value = serde_json::from_str(&start_msg).unwrap();
++                    assert_eq!(start_json["spim"], "spim-token");
++
++                    ws.send(Message::Text(
++                        serde_json::json!({
++                            "result": "GiveEndProvisioningData",
++                            "cpim": "cpim-token",
++                        })
++                        .to_string()
++                        .into(),
++                    ))
++                    .await
++                    .unwrap();
++                    let end_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
++                    let end_json: serde_json::Value = serde_json::from_str(&end_msg).unwrap();
++                    assert_eq!(end_json["ptm"], "ptm-token");
++                    assert_eq!(end_json["tk"], "tk-token");
++
++                    ws.send(Message::Text(
++                        serde_json::json!({
++                            "result": "ProvisioningSuccess",
++                            "adi_pb": BASE64_STANDARD.encode([1u8, 2, 3, 4]),
++                        })
++                        .to_string()
++                        .into(),
++                    ))
++                    .await
++                    .unwrap();
++
++                    while ws.next().await.is_some() {}
++                });
++
++                RemoteV3AnisetteProvider::provision_with_handlers(
++                    &mut state,
++                    &format!("ws://{addr}/v3/provisioning_session"),
++                    None,
++                    Duration::from_secs(5),
++                    Duration::from_millis(50),
++                    || async {
++                        Ok(plist!(dict {
++                            "spim": "spim-token",
++                        }))
++                    },
++                    |cpim| async move {
++                        assert_eq!(cpim, "cpim-token");
++                        Ok(plist!(dict {
++                            "ptm": "ptm-token",
++                            "tk": "tk-token",
++                        }))
++                    },
++                )
++                .await
++                .unwrap();
++
++                assert_eq!(state.adi_pb.as_deref(), Some(&[1u8, 2, 3, 4][..]));
++                server.await.unwrap();
++            });
++        }
++
++        #[test]
++        fn provisioning_terminates_on_eof_and_close_without_committing_state() {
++            block_on(async {
++                for send_close_frame in [false, true] {
++                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                    let addr = listener.local_addr().unwrap();
++
++                    let server = tokio::spawn(async move {
++                        let (tcp, _) = listener.accept().await.unwrap();
++                        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++                        if send_close_frame {
++                            ws.send(Message::Close(None)).await.unwrap();
++                            while ws.next().await.is_some() {}
++                        }
++                        // Drop socket abruptly when `send_close_frame` is false.
++                    });
++
++                    let mut state = AnisetteState::new();
++                    let err = RemoteV3AnisetteProvider::provision_with_handlers(
++                        &mut state,
++                        &format!("ws://{addr}/v3/provisioning_session"),
++                        None,
++                        Duration::from_secs(5),
++                        Duration::from_millis(50),
++                        || async { unreachable!("start handler should not run") },
++                        |_| async { unreachable!("end handler should not run") },
++                    )
++                    .await
++                    .unwrap_err();
++
++                    assert!(state.adi_pb.is_none());
++                    if send_close_frame {
++                        assert!(err.to_string().contains("closed unexpectedly"), "{err}");
++                    }
++                    server.await.unwrap();
++                }
++            });
++        }
++
++        #[test]
++        fn provisioning_enforces_step_cap() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++
++                let server = tokio::spawn(async move {
++                    let (tcp, _) = listener.accept().await.unwrap();
++                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++                    for _ in 0..=MAX_PROVISIONING_STEPS {
++                        if ws
++                            .send(Message::Text(
++                                serde_json::json!({ "result": "GiveIdentifier" })
++                                    .to_string()
++                                    .into(),
++                            ))
++                            .await
++                            .is_err()
++                        {
++                            break;
++                        }
++                        if ws.next().await.is_none() {
++                            break;
++                        }
++                    }
++                });
++
++                let mut state = AnisetteState::new();
++                let err = RemoteV3AnisetteProvider::provision_with_handlers(
++                    &mut state,
++                    &format!("ws://{addr}/v3/provisioning_session"),
++                    None,
++                    Duration::from_secs(5),
++                    Duration::from_millis(50),
++                    || async { unreachable!("start handler should not run") },
++                    |_| async { unreachable!("end handler should not run") },
++                )
++                .await
++                .unwrap_err();
++
++                assert!(err.to_string().contains("exceeded step limit"), "{err}");
++                assert!(state.adi_pb.is_none());
++                server.await.unwrap();
++            });
++        }
++
++        #[test]
++        fn provisioning_enforces_overall_deadline() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++                let (release_tx, mut release_rx) = tokio::sync::oneshot::channel::<()>();
++
++                let server = tokio::spawn(async move {
++                    let tcp = match futures::future::select(
++                        std::pin::pin!(listener.accept()),
++                        &mut release_rx,
++                    )
++                    .await
++                    {
++                        futures::future::Either::Left((Ok((tcp, _)), _)) => tcp,
++                        _ => return,
++                    };
++                    let Ok(_ws) = tokio_tungstenite::accept_async(tcp).await else {
++                        return;
++                    };
++                    let _ = release_rx.await;
++                });
++
++                let mut state = AnisetteState::new();
++                let err = RemoteV3AnisetteProvider::provision_with_handlers(
++                    &mut state,
++                    &format!("ws://{addr}/v3/provisioning_session"),
++                    None,
++                    Duration::from_millis(150),
++                    Duration::from_millis(50),
++                    || async { unreachable!("start handler should not run") },
++                    |_| async { unreachable!("end handler should not run") },
++                )
++                .await
++                .unwrap_err();
++
++                assert!(
++                    err.to_string().contains("Anisette provisioning timed out"),
++                    "{err}"
++                );
++                assert!(state.adi_pb.is_none());
++                let _ = release_tx.send(());
++                server.await.unwrap();
++            });
++        }
++
++        #[test]
++        fn provisioning_rejects_invalid_payloads_and_scrubs_server_error_text() {
++            block_on(async {
++                for (text, expected, forbidden) in [
++                    (
++                        serde_json::json!({
++                            "result": "ProvisioningSuccess",
++                            "adi_pb": "!!!not-base64!!!",
++                        })
++                        .to_string(),
++                        "Invalid symbol",
++                        None,
++                    ),
++                    (
++                        serde_json::json!({ "result": "Timeout" }).to_string(),
++                        "Anisette provisioning timed out",
++                        None,
++                    ),
++                    (
++                        serde_json::json!({ "result": "InvalidIdentifier" }).to_string(),
++                        "invalid identifier",
++                        None,
++                    ),
++                    (
++                        serde_json::json!({
++                            "result": "StartProvisioningError",
++                            "message": "server-injected-start-detail",
++                        })
++                        .to_string(),
++                        "start provisioning error",
++                        Some("server-injected-start-detail"),
++                    ),
++                    (
++                        serde_json::json!({
++                            "result": "EndProvisioningError",
++                            "message": "server-injected-end-detail",
++                        })
++                        .to_string(),
++                        "end provisioning error",
++                        Some("server-injected-end-detail"),
++                    ),
++                    (
++                        "{malformed-secret-json".to_string(),
++                        "Invalid provisioning message from anisette server",
++                        Some("malformed-secret-json"),
++                    ),
++                ] {
++                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                    let addr = listener.local_addr().unwrap();
++                    let server_text = text.clone();
++
++                    let server = tokio::spawn(async move {
++                        let (tcp, _) = listener.accept().await.unwrap();
++                        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++                        ws.send(Message::Text(server_text.into())).await.unwrap();
++                        let _ = ws.close(None).await;
++                        while ws.next().await.is_some() {}
++                    });
++
++                    let mut state = AnisetteState::new();
++                    let err = RemoteV3AnisetteProvider::provision_with_handlers(
++                        &mut state,
++                        &format!("ws://{addr}/v3/provisioning_session"),
++                        None,
++                        Duration::from_secs(5),
++                        Duration::from_millis(50),
++                        || async { unreachable!("start handler should not run") },
++                        |_| async { unreachable!("end handler should not run") },
++                    )
++                    .await
++                    .unwrap_err();
++
++                    let display = err.to_string();
++                    assert!(
++                        display.contains(expected),
++                        "expected {expected:?} in error: {display}"
++                    );
++                    if let Some(secret) = forbidden {
++                        let rendered = format!("{err:?}");
++                        assert!(
++                            !rendered.contains(secret),
++                            "error should not echo server detail {secret:?}: {rendered}"
++                        );
++                    }
++                    assert!(state.adi_pb.is_none());
++                    server.await.unwrap();
++                }
++            });
++        }
++    }
++}
 diff --git a/isideload/src/anisette/remote_v3/websocket.rs b/isideload/src/anisette/remote_v3/websocket.rs
---- a/isideload/src/anisette/remote_v3/websocket.rs	2026-12-06 13:59:23
-+++ b/isideload/src/anisette/remote_v3/websocket.rs	2026-12-07 22:46:27
-@@ -59,9 +59,21 @@
+index 2d1cded..94cc9a1 100644
+--- a/isideload/src/anisette/remote_v3/websocket.rs
++++ b/isideload/src/anisette/remote_v3/websocket.rs
+@@ -1,67 +1,102 @@
+ use futures::{SinkExt, StreamExt};
+ use rootcause::prelude::*;
+ 
++#[cfg(not(feature = "wasm"))]
++const WS_OP_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
++// Defense-in-depth alongside the shared per-read deadline so a flood of Ping/Pong control frames
++// within the timeout window cannot spin the loop.
++#[cfg(not(feature = "wasm"))]
++const MAX_CONSECUTIVE_CONTROL_FRAMES: usize = 16;
++
++#[derive(Debug, PartialEq, Eq)]
+ pub enum WsMessage {
+     Text(String),
++    #[cfg(not(feature = "wasm"))]
+     Close,
+ }
+ 
++/// Rewrites a leading `https://` or `http://` scheme to `wss://` or `ws://` case-insensitively,
++/// leaving any other scheme or later path/query substrings untouched.
++pub(super) fn to_websocket_scheme(url: &str) -> String {
++    if let Some(prefix) = url.get(..8)
++        && prefix.eq_ignore_ascii_case("https://")
++    {
++        format!("wss://{}", &url[8..])
++    } else if let Some(prefix) = url.get(..7)
++        && prefix.eq_ignore_ascii_case("http://")
++    {
++        format!("ws://{}", &url[7..])
++    } else {
++        url.to_string()
++    }
++}
++
++fn resolve_target_url(url: &str, proxy_url: Option<&str>) -> String {
++    match proxy_url {
++        Some(proxy_url) => {
++            let proxied = format!("{}{}", proxy_url, urlencoding::encode(url));
++            to_websocket_scheme(&proxied)
++        }
++        None => url.to_string(),
++    }
++}
++
+ pub struct AppWebSocket {
+     #[cfg(not(feature = "wasm"))]
+     inner: tokio_tungstenite::WebSocketStream<
+         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+     >,
++    // Dropping WsStream initiates a non-blocking browser WebSocket close.
+     #[cfg(feature = "wasm")]
+     inner: ws_stream_wasm::WsStream,
+-    #[cfg(feature = "wasm")]
+-    meta: ws_stream_wasm::WsMeta,
+ }
+ 
+ impl AppWebSocket {
+     pub async fn connect(url: &str, proxy_url: Option<&str>) -> Result<Self, Report> {
+-        let target_url = if proxy_url.is_some() {
+-            let proxied = format!(
+-                "{}{}",
+-                proxy_url.unwrap(),
+-                urlencoding::encode(url)
+-            )
+-            .replace("https://", "wss://");
+-            proxied
+-        } else {
+-            url.to_string()
+-        };
++        let target_url = resolve_target_url(url, proxy_url);
+ 
+         #[cfg(not(feature = "wasm"))]
+         {
+-            use tokio::time::{Duration, timeout};
++            use tokio::time::timeout;
+ 
+             let (stream, _) = timeout(
+-                Duration::from_secs(30),
++                WS_OP_TIMEOUT,
+                 tokio_tungstenite::connect_async(&target_url),
+             )
+-            .await?
+-            .context(
+-                "Timed out connecting to provisioning socket. Try a different anisette server.",
+-            )?;
++            .await
++            .map_err(|_| {
++                report!(
++                    "Timed out connecting to provisioning socket. Try a different anisette server."
++                )
++            })??;
+             Ok(Self { inner: stream })
+         }
+         #[cfg(feature = "wasm")]
+         {
+-            let (meta, stream) = ws_stream_wasm::WsMeta::connect(&target_url, None)
++            let (_meta, stream) = ws_stream_wasm::WsMeta::connect(&target_url, None)
+                 .await
+                 .map_err(|e| report!("WS connect failed: {e:?}"))?;
+-            Ok(Self {
+-                meta,
+-                inner: stream,
+-            })
++            Ok(Self { inner: stream })
+         }
+     }
  
      pub async fn send_text(&mut self, text: String) -> Result<(), Report> {
          #[cfg(not(feature = "wasm"))]
@@ -411,10 +1254,10 @@ diff --git a/isideload/src/anisette/remote_v3/websocket.rs b/isideload/src/anise
 -            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
 -            .await?;
 +        {
-+            use tokio::time::{Duration, timeout};
++            use tokio::time::timeout;
 +
 +            timeout(
-+                Duration::from_secs(30),
++                WS_OP_TIMEOUT,
 +                self.inner
 +                    .send(tokio_tungstenite::tungstenite::Message::Text(text.into())),
 +            )
@@ -428,15 +1271,27 @@ diff --git a/isideload/src/anisette/remote_v3/websocket.rs b/isideload/src/anise
          #[cfg(feature = "wasm")]
          self.inner
              .send(ws_stream_wasm::WsMessage::Text(text))
-@@ -73,7 +85,17 @@
-     pub async fn next(&mut self) -> Option<Result<WsMessage, Report>> {
-         #[cfg(not(feature = "wasm"))]
-         {
--            let msg = self.inner.next().await?;
-+            use tokio::time::{Duration, timeout};
+@@ -70,34 +105,402 @@ impl AppWebSocket {
+         Ok(())
+     }
+ 
++    #[cfg(not(feature = "wasm"))]
++    async fn next_with_timeout(
++        &mut self,
++        op_timeout: tokio::time::Duration,
++    ) -> Option<Result<WsMessage, Report>> {
++        use tokio::time::{Instant, timeout_at};
++        use tokio_tungstenite::tungstenite::Message;
 +
-+            let msg = match timeout(Duration::from_secs(30), self.inner.next()).await {
-+                Ok(Some(msg)) => msg,
++        // Share one deadline across any interleaved Ping/Pong control frames so a peer
++        // trickling keepalives cannot bypass the per-read timeout.
++        let deadline = Instant::now() + op_timeout;
++        let mut control_frames = 0usize;
++
++        loop {
++            let msg = match timeout_at(deadline, self.inner.next()).await {
++                Ok(Some(Ok(msg))) => msg,
++                Ok(Some(Err(err))) => return Some(Err(err.into())),
 +                Ok(None) => return None,
 +                Err(_) => {
 +                    return Some(Err(report!(
@@ -444,49 +1299,437 @@ diff --git a/isideload/src/anisette/remote_v3/websocket.rs b/isideload/src/anise
 +                    )));
 +                }
 +            };
-             Some(msg.map_err(Into::into).map(|m| match m {
-                 tokio_tungstenite::tungstenite::Message::Text(t) => WsMessage::Text(t.to_string()),
-                 tokio_tungstenite::tungstenite::Message::Close(_) => WsMessage::Close,
-@@ -92,7 +114,17 @@
- 
-     pub async fn close(&mut self) -> Result<(), Report> {
-         #[cfg(not(feature = "wasm"))]
--        self.inner.close(None).await?;
-+        {
-+            use tokio::time::{Duration, timeout};
 +
-+            timeout(Duration::from_secs(30), self.inner.close(None))
-+                .await
-+                .map_err(|_| {
-+                    report!(
-+                        "Timed out closing provisioning socket. Try a different anisette server."
-+                    )
-+                })??;
++            match msg {
++                Message::Text(t) => return Some(Ok(WsMessage::Text(t.to_string()))),
++                Message::Close(_) => return Some(Ok(WsMessage::Close)),
++                Message::Ping(_) | Message::Pong(_) => {
++                    control_frames += 1;
++                    if control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
++                        return Some(Err(report!(
++                            "Provisioning socket sent too many consecutive control frames"
++                        )));
++                    }
++                    if matches!(msg, Message::Ping(_)) {
++                        // tungstenite queues the Pong reply on read; flush it promptly so
++                        // servers waiting for a keepalive response do not stall.
++                        match timeout_at(deadline, self.inner.flush()).await {
++                            Ok(Ok(())) => {}
++                            Ok(Err(err)) => return Some(Err(err.into())),
++                            Err(_) => {
++                                return Some(Err(report!(
++                                    "Timed out responding to provisioning socket ping. Try a different anisette server."
++                                )));
++                            }
++                        }
++                    }
++                }
++                Message::Binary(_) | Message::Frame(_) => {
++                    return Some(Err(report!(
++                        "Unexpected non-text message on provisioning socket"
++                    )));
++                }
++            }
 +        }
++    }
++
+     pub async fn next(&mut self) -> Option<Result<WsMessage, Report>> {
+         #[cfg(not(feature = "wasm"))]
+         {
+-            let msg = self.inner.next().await?;
+-            Some(msg.map_err(Into::into).map(|m| match m {
+-                tokio_tungstenite::tungstenite::Message::Text(t) => WsMessage::Text(t.to_string()),
+-                tokio_tungstenite::tungstenite::Message::Close(_) => WsMessage::Close,
+-                _ => WsMessage::Close,
+-            }))
++            self.next_with_timeout(WS_OP_TIMEOUT).await
+         }
          #[cfg(feature = "wasm")]
-         self.meta
-             .close()
+         {
+             let msg = self.inner.next().await?;
+-            Some(Ok(match msg {
+-                ws_stream_wasm::WsMessage::Text(t) => WsMessage::Text(t),
+-                ws_stream_wasm::WsMessage::Binary(_) => WsMessage::Close,
+-            }))
++            Some(match msg {
++                ws_stream_wasm::WsMessage::Text(t) => Ok(WsMessage::Text(t)),
++                ws_stream_wasm::WsMessage::Binary(_) => Err(report!(
++                    "Unexpected non-text message on provisioning socket"
++                )),
++            })
+         }
+     }
+ 
++    #[cfg(not(feature = "wasm"))]
+     pub async fn close(&mut self) -> Result<(), Report> {
+-        #[cfg(not(feature = "wasm"))]
+-        self.inner.close(None).await?;
+-        #[cfg(feature = "wasm")]
+-        self.meta
+-            .close()
++        use tokio::time::timeout;
++
++        timeout(WS_OP_TIMEOUT, self.inner.close(None))
+             .await
+-            .map_err(|e| report!("WS close failed: {e:?}"))?;
++            .map_err(|_| {
++                report!("Timed out closing provisioning socket. Try a different anisette server.")
++            })??;
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn to_websocket_scheme_rewrites_prefix_case_insensitively() {
++        assert_eq!(
++            to_websocket_scheme("https://ani.example.com"),
++            "wss://ani.example.com"
++        );
++        assert_eq!(
++            to_websocket_scheme("HTTPS://ani.example.com:8443/path"),
++            "wss://ani.example.com:8443/path"
++        );
++        assert_eq!(
++            to_websocket_scheme("HtTpS://ani.example.com/http://inner"),
++            "wss://ani.example.com/http://inner"
++        );
++        assert_eq!(
++            to_websocket_scheme("http://127.0.0.1:6969"),
++            "ws://127.0.0.1:6969"
++        );
++        assert_eq!(
++            to_websocket_scheme("HTTP://127.0.0.1:6969/https://inner"),
++            "ws://127.0.0.1:6969/https://inner"
++        );
++        assert_eq!(
++            to_websocket_scheme("wss://ani.example.com"),
++            "wss://ani.example.com"
++        );
++        assert_eq!(
++            to_websocket_scheme("ws://127.0.0.1:6969"),
++            "ws://127.0.0.1:6969"
++        );
++        // Multibyte UTF-8 straddling byte indices 7 and 8 must never panic.
++        assert_eq!(to_websocket_scheme("https:/é"), "https:/é");
++        assert_eq!(to_websocket_scheme("http:/é"), "http:/é");
++        assert_eq!(to_websocket_scheme("ééééé"), "ééééé");
++    }
++
++    #[test]
++    fn resolve_target_url_rewrites_proxy_scheme_case_insensitively() {
++        assert_eq!(
++            resolve_target_url("wss://ani.example.com/v3/provisioning_session", None),
++            "wss://ani.example.com/v3/provisioning_session"
++        );
++        assert_eq!(
++            resolve_target_url(
++                "wss://ani.example.com/v3/provisioning_session",
++                Some("HTTPS://proxy.example.com/?url="),
++            ),
++            "wss://proxy.example.com/?url=wss%3A%2F%2Fani.example.com%2Fv3%2Fprovisioning_session"
++        );
++        assert_eq!(
++            resolve_target_url(
++                "wss://ani.example.com/v3/provisioning_session",
++                Some("HTTP://127.0.0.1:8080/?url="),
++            ),
++            "ws://127.0.0.1:8080/?url=wss%3A%2F%2Fani.example.com%2Fv3%2Fprovisioning_session"
++        );
++    }
++
++    #[cfg(not(feature = "wasm"))]
++    mod native {
++        use super::*;
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        use tokio::net::TcpListener;
++        use tokio::time::Duration;
++        use tokio_tungstenite::tungstenite::Message;
++
++        fn block_on<F: std::future::Future>(f: F) -> F::Output {
++            tokio::runtime::Builder::new_current_thread()
++                .enable_all()
++                .build()
++                .unwrap()
++                .block_on(f)
++        }
++
++        #[test]
++        fn connect_non_timeout_error_is_not_labeled_as_timeout() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++
++                let server = tokio::spawn(async move {
++                    let (mut tcp, _) = listener.accept().await.unwrap();
++                    let mut buf = [0u8; 1024];
++                    let _ = tcp.read(&mut buf).await;
++                    let _ = tcp
++                        .write_all(
++                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                        )
++                        .await;
++                    let _ = tcp.shutdown().await;
++                });
++
++                let err = match AppWebSocket::connect(&format!("ws://{addr}/ws"), None).await {
++                    Ok(_) => panic!("expected handshake rejection"),
++                    Err(err) => err.to_string(),
++                };
++                assert!(
++                    !err.contains("Timed out"),
++                    "unexpected timeout label: {err}"
++                );
++                server.await.unwrap();
++            });
++        }
++
++        #[test]
++        fn next_handles_ping_and_pong_before_text() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++
++                let server = tokio::spawn(async move {
++                    let (tcp, _) = listener.accept().await.unwrap();
++                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++
++                    // Send a Ping and wait for the matching Pong before sending Text,
++                    // verifying that AppWebSocket::next flushes tungstenite's Pong reply.
++                    ws.send(Message::Ping(b"keepalive".as_slice().into()))
++                        .await
++                        .unwrap();
++                    let reply = ws.next().await.unwrap().unwrap();
++                    assert_eq!(reply, Message::Pong(b"keepalive".as_slice().into()));
++
++                    // Unsolicited Pong should also be ignored cleanly.
++                    ws.send(Message::Pong(b"heartbeat".as_slice().into()))
++                        .await
++                        .unwrap();
++                    ws.send(Message::Text("{\"result\":\"GiveIdentifier\"}".into()))
++                        .await
++                        .unwrap();
++                    let _ = ws.close(None).await;
++                    while ws.next().await.is_some() {}
++                });
++
++                let mut client = AppWebSocket::connect(&format!("ws://{addr}/ws"), None)
++                    .await
++                    .unwrap();
++                let msg = client.next().await.unwrap().unwrap();
++                assert_eq!(
++                    msg,
++                    WsMessage::Text("{\"result\":\"GiveIdentifier\"}".to_string())
++                );
++                let _ = client.close().await;
++                server.await.unwrap();
++            });
++        }
++
++        #[test]
++        fn next_shared_deadline_is_not_extended_by_trickled_pongs() {
++            block_on(async {
++                use std::sync::{
++                    Arc,
++                    atomic::{AtomicUsize, Ordering},
++                };
++
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++                let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
++                let pongs_sent = Arc::new(AtomicUsize::new(0));
++                let pongs_sent_server = Arc::clone(&pongs_sent);
++
++                // Send 5 Pongs spaced 40 ms apart followed by a Text frame at ~240 ms.
++                // A resettable 150 ms per-frame timeout would receive the Text frame and return Ok;
++                // a shared 150 ms deadline must time out after receiving at least 2 Pongs.
++                let server = tokio::spawn(async move {
++                    let tcp = match futures::future::select(
++                        std::pin::pin!(listener.accept()),
++                        &mut stop_rx,
++                    )
++                    .await
++                    {
++                        futures::future::Either::Left((Ok((tcp, _)), _)) => tcp,
++                        _ => return,
++                    };
++                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
++                        return;
++                    };
++                    for _ in 0..5 {
++                        match futures::future::select(
++                            std::pin::pin!(tokio::time::sleep(Duration::from_millis(40))),
++                            &mut stop_rx,
++                        )
++                        .await
++                        {
++                            futures::future::Either::Left(_) => {
++                                if ws.send(Message::Pong(Vec::new().into())).await.is_err() {
++                                    return;
++                                }
++                                pongs_sent_server.fetch_add(1, Ordering::SeqCst);
++                            }
++                            futures::future::Either::Right(_) => return,
++                        }
++                    }
++                    if matches!(
++                        futures::future::select(
++                            std::pin::pin!(tokio::time::sleep(Duration::from_millis(40))),
++                            &mut stop_rx,
++                        )
++                        .await,
++                        futures::future::Either::Left(_)
++                    ) {
++                        let _ = ws.send(Message::Text("should-not-arrive".into())).await;
++                    }
++                });
++
++                let mut client = AppWebSocket::connect(&format!("ws://{addr}/ws"), None)
++                    .await
++                    .unwrap();
++                let err = client
++                    .next_with_timeout(Duration::from_millis(150))
++                    .await
++                    .unwrap()
++                    .unwrap_err()
++                    .to_string();
++                let _ = stop_tx.send(());
++                drop(client);
++                server.await.unwrap();
++
++                assert!(
++                    err.contains("Timed out waiting for provisioning socket message"),
++                    "{err}"
++                );
++                assert!(
++                    pongs_sent.load(Ordering::SeqCst) >= 2,
++                    "expected multiple Pongs before shared deadline expired, saw {}",
++                    pongs_sent.load(Ordering::SeqCst)
++                );
++            });
++        }
++
++        #[test]
++        fn next_rejects_excessive_consecutive_control_frames() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++
++                let server = tokio::spawn(async move {
++                    let (tcp, _) = listener.accept().await.unwrap();
++                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++                    for _ in 0..=MAX_CONSECUTIVE_CONTROL_FRAMES {
++                        if ws.send(Message::Pong(Vec::new().into())).await.is_err() {
++                            break;
++                        }
++                    }
++                    // Keep the socket open until the client disconnects.
++                    while ws.next().await.is_some() {}
++                });
++
++                let mut client = AppWebSocket::connect(&format!("ws://{addr}/ws"), None)
++                    .await
++                    .unwrap();
++                let err = client.next().await.unwrap().unwrap_err().to_string();
++                assert!(err.contains("too many consecutive control frames"), "{err}");
++                drop(client);
++                server.await.unwrap();
++            });
++        }
++
++        #[test]
++        fn next_rejects_binary_frames_as_error() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++
++                let server = tokio::spawn(async move {
++                    let (tcp, _) = listener.accept().await.unwrap();
++                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++                    ws.send(Message::Binary(vec![0xde, 0xad].into()))
++                        .await
++                        .unwrap();
++                    let _ = ws.close(None).await;
++                    while ws.next().await.is_some() {}
++                });
++
++                let mut client = AppWebSocket::connect(&format!("ws://{addr}/ws"), None)
++                    .await
++                    .unwrap();
++                let err = client.next().await.unwrap().unwrap_err().to_string();
++                assert!(err.contains("Unexpected non-text message"), "{err}");
++                drop(client);
++                server.await.unwrap();
++            });
++        }
++
++        #[test]
++        fn next_returns_close_and_terminates_on_eof() {
++            block_on(async {
++                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let addr = listener.local_addr().unwrap();
++
++                let server = tokio::spawn(async move {
++                    let (tcp, _) = listener.accept().await.unwrap();
++                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++                    ws.send(Message::Close(None)).await.unwrap();
++                    // Wait for the client's Close reply so dropping the socket does not send RST.
++                    while ws.next().await.is_some() {}
++                });
++
++                let mut client = AppWebSocket::connect(&format!("ws://{addr}/ws"), None)
++                    .await
++                    .unwrap();
++                assert_eq!(client.next().await.unwrap().unwrap(), WsMessage::Close);
++                assert!(client.next().await.is_none());
++                server.await.unwrap();
++            });
++        }
++    }
++}
 diff --git a/isideload/src/auth/apple_account.rs b/isideload/src/auth/apple_account.rs
---- a/isideload/src/auth/apple_account.rs	2026-12-06 13:59:23
-+++ b/isideload/src/auth/apple_account.rs	2026-12-07 22:46:27
-@@ -504,8 +504,8 @@
+index 083b673..cc0b833 100644
+--- a/isideload/src/auth/apple_account.rs
++++ b/isideload/src/auth/apple_account.rs
+@@ -80,6 +80,11 @@ pub enum TwoFactorCallbackResponse {
+     Abort,
+ }
+ 
++/// Parsed Apple SMS two-factor service error.
++///
++/// `title` and `message` are retained for struct compatibility and left empty by
++/// `parse_sms_service_error` so Apple's free-form error text (which can include masked phone
++/// numbers or account data) cannot surface through `Display` or `Debug`.
+ #[derive(Debug, Clone)]
+ pub struct SMSTwoFactorError {
+     pub code: String,
+@@ -504,8 +509,11 @@ impl AppleAccount {
              }
              SmsSendOutcome::ServiceError(error) => {
                  if error.code == "-28248" {
 -                    warn!("{} - {}", error.title, error.message);
 -                    self.last_error = format!("{} - {}", error.title, error.message).into();
-+                    warn!("SMS 2FA request needs another verification method (code {})", error.code);
++                    warn!(
++                        "SMS 2FA request needs another verification method (code {})",
++                        error.code
++                    );
 +                    self.last_error = Some(Self::format_sms_send_service_error(&error.code));
                      return Ok(LoginState::NeedsUnknown2FA);
                  }
  
-@@ -513,17 +513,12 @@
+@@ -513,17 +521,15 @@ impl AppleAccount {
                      // Apple refused to send a new SMS, but the last code sent is
                      // still valid: keep the selected number and let the user
                      // enter it without triggering another send.
 -                    warn!("{} - {}", error.title, error.message);
 -                    self.last_error = format!("{} - {}", error.title, error.message).into();
-+                    warn!("SMS 2FA resend declined; existing code still valid (code {})", error.code);
++                    warn!(
++                        "SMS 2FA resend declined; existing code still valid (code {})",
++                        error.code
++                    );
 +                    self.last_error = Some(Self::format_sms_send_service_error(&error.code));
                      return Ok(LoginState::NeedsSMS2FAVerification(id));
                  }
@@ -501,7 +1744,13 @@ diff --git a/isideload/src/auth/apple_account.rs b/isideload/src/auth/apple_acco
              }
          }
  
-@@ -567,17 +562,12 @@
+@@ -562,22 +568,17 @@ impl AppleAccount {
+             .await
+             .context("Failed to read SMS 2FA error response text")?;
+         if !status.is_success() {
+-            // try to parse as json, if it fails, just bail with the text
++            // Parse structured serviceErrors when present; otherwise bail with only the HTTP status.
+             let error = Self::parse_sms_error(text, status.as_u16())?;
  
              if error.code == "-21669" {
                  // Incorrect Verification Code, let the user try again
@@ -522,7 +1771,7 @@ diff --git a/isideload/src/auth/apple_account.rs b/isideload/src/auth/apple_acco
          };
  
          debug!("SMS 2FA completed, need to login again");
-@@ -616,20 +606,27 @@
+@@ -616,11 +617,22 @@ impl AppleAccount {
              return Ok(SmsSendOutcome::ActiveChallenge);
          }
  
@@ -532,67 +1781,121 @@ diff --git a/isideload/src/auth/apple_account.rs b/isideload/src/auth/apple_acco
 -            text
 -        );
 +        bail!("SMS 2FA request failed with HTTP status {}", status);
-     }
- 
++    }
++
 +    fn sanitize_sms_service_code(raw: &str) -> String {
 +        let s = raw.trim();
-+        let digits = s.strip_prefix('-').unwrap_or(s);
-+        if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit()) {
++        // Apple IDMS serviceErrors codes are short negative integers (e.g. -21669, -22979,
++        // -28248). Restricting to `-[0-9]{1,6}` rejects phone numbers and 6-digit OTPs.
++        if let Some(digits) = s.strip_prefix('-')
++            && !digits.is_empty()
++            && digits.len() <= 6
++            && digits.bytes().all(|b| b.is_ascii_digit())
++        {
 +            s.to_string()
 +        } else {
 +            "unknown".to_string()
 +        }
-+    }
-+
+     }
+ 
      fn parse_sms_service_error(text: &str) -> Option<SMSTwoFactorError> {
-         let json = serde_json::from_str::<serde_json::Value>(text).ok()?;
-         let first_error = json.get("serviceErrors")?.as_array()?.first()?;
+@@ -629,31 +641,42 @@ impl AppleAccount {
          let code = first_error
              .get("code")
              .and_then(|c| c.as_str())
 -            .unwrap_or("unknown");
+-        let title = first_error
+-            .get("title")
+-            .and_then(|t| t.as_str())
+-            .unwrap_or("No title provided");
+-        let message = first_error
+-            .get("message")
+-            .and_then(|m| m.as_str())
+-            .unwrap_or("No message provided");
 +            .map(Self::sanitize_sms_service_code)
 +            .unwrap_or_else(|| "unknown".to_string());
-         let title = first_error
-             .get("title")
-             .and_then(|t| t.as_str())
-@@ -640,19 +637,29 @@
-             .unwrap_or("No message provided");
  
++        // Omit Apple's free-form title and message text so masked phone numbers or account
++        // details can never surface through Display or Debug formatting.
          Some(SMSTwoFactorError {
 -            code: code.to_string(),
+-            title: title.to_string(),
+-            message: message.to_string(),
 +            code,
-             title: title.to_string(),
-             message: message.to_string(),
++            title: String::new(),
++            message: String::new(),
          })
      }
  
 +    fn format_sms_send_service_error(code: &str) -> String {
-+        format!(
-+            "SMS 2FA request failed (service error {})",
-+            Self::sanitize_sms_service_code(code)
-+        )
++        let code = Self::sanitize_sms_service_code(code);
++        match code.as_str() {
++            "-28248" => format!(
++                "Apple requires a different two-factor verification method (service error {code})"
++            ),
++            "-22979" | "-22981" => format!(
++                "Apple did not send a new SMS code; enter the code already sent (service error {code})"
++            ),
++            _ => format!("SMS 2FA request failed (service error {code})"),
++        }
 +    }
 +
 +    fn format_sms_verify_service_error(code: &str) -> String {
-+        format!(
-+            "SMS 2FA code submission failed (service error {})",
-+            Self::sanitize_sms_service_code(code)
-+        )
++        let code = Self::sanitize_sms_service_code(code);
++        match code.as_str() {
++            "-21669" => format!("Incorrect verification code (service error {code})"),
++            _ => format!("SMS 2FA code submission failed (service error {code})"),
++        }
 +    }
 +
      fn parse_sms_error(text: String, status: u16) -> Result<SMSTwoFactorError, Report> {
-         Self::parse_sms_service_error(&text).ok_or_else(|| {
+-        Self::parse_sms_service_error(&text).ok_or_else(|| {
 -            report!(
 -                "SMS 2FA code submission failed with http status {}: {}",
 -                status,
 -                text
 -            )
-+            report!("SMS 2FA code submission failed with HTTP status {}", status)
-         })
+-        })
++        Self::parse_sms_service_error(&text)
++            .ok_or_else(|| report!("SMS 2FA code submission failed with HTTP status {}", status))
      }
  
-@@ -705,9 +712,8 @@
+     async fn update_trusted_numbers(&mut self) {
+@@ -690,31 +713,40 @@ impl AppleAccount {
+             .text()
+             .await
+             .context("Failed to read SMS 2FA error response text")?;
+-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
++        let numbers = Self::parse_trusted_numbers(&text, status)?;
++        debug!(
++            "Retrieved {} trusted phone numbers (status {})",
++            numbers.len(),
++            status
++        );
++        Ok(numbers)
++    }
++
++    fn parse_trusted_numbers(text: &str, status: u16) -> Result<Vec<TrustedNumber>, Report> {
++        if let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
+             && let Some(numbers) = json.get("trustedPhoneNumbers")
+         {
+-            let numbers: Vec<TrustedNumber> = serde_json::from_value(numbers.clone())
+-                .context("Failed to parse trusted phone numbers")?;
+-            debug!(
+-                "Retrieved {} trusted phone numbers (status {}): {:?}",
+-                numbers.len(),
+-                status,
+-                numbers
+-            );
++            // Discard serde_json's error detail so malformed field values cannot quote phone data.
++            let numbers: Vec<TrustedNumber> =
++                serde_json::from_value(numbers.clone()).map_err(|_| {
++                    report!(
++                        "Failed to parse trusted phone numbers (HTTP status {})",
++                        status
++                    )
++                })?;
+             return Ok(numbers);
          }
  
          bail!(
@@ -604,54 +1907,229 @@ diff --git a/isideload/src/auth/apple_account.rs b/isideload/src/auth/apple_acco
          );
      }
  
-@@ -1154,5 +1160,43 @@
+     fn select_number(&self, selected_number_id: u32) -> Result<LoginState, Report> {
+         let numbers = self.trusted_phone_numbers.clone().unwrap_or_default();
+         if let Some(number) = numbers.iter().find(|n| n.id == selected_number_id) {
+-            debug!("Selected trusted number: {}", number.number_with_dial_code);
++            debug!("Selected trusted number ID {}", number.id);
+             return Ok(LoginState::NeedsSMS2FA(number.id));
          }
-     } else {
+         bail!("Selected trusted number ID not found in trusted numbers");
+@@ -1156,3 +1188,209 @@ fn censor_email(email: &str) -> String {
          "***".to_string()
-+    }
-+}
+     }
+ }
 +
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
 +
 +    #[test]
-+    fn sms_errors_never_leak_raw_response_body() {
++    fn sanitize_sms_service_code_accepts_only_short_negative_ascii_integers() {
++        assert_eq!(AppleAccount::sanitize_sms_service_code("-21669"), "-21669");
++        assert_eq!(
++            AppleAccount::sanitize_sms_service_code("  -28248  "),
++            "-28248"
++        );
++        assert_eq!(AppleAccount::sanitize_sms_service_code("-1"), "-1");
++        assert_eq!(
++            AppleAccount::sanitize_sms_service_code("-999999"),
++            "-999999"
++        );
++
++        for invalid in [
++            "",
++            "   ",
++            "-",
++            "--22979",
++            "0",
++            "123456",
++            "5550199",
++            "15550109999",
++            "-5550199",
++            "-15550109999",
++            "+15550109999",
++            "-22979 +1 (555) 010-9999",
++            "-22979\nInjected",
++            "abc",
++            "-٢٢٩٧٩",
++        ] {
++            assert_eq!(
++                AppleAccount::sanitize_sms_service_code(invalid),
++                "unknown",
++                "{invalid:?} should be rejected"
++            );
++        }
++    }
++
++    #[test]
++    fn sms_errors_never_leak_raw_response_body_or_phone_numbers() {
 +        let secret_body = r#"{"trustedPhoneNumbers":[{"numberWithDialCode":"+1 (555) 010-9999"}]}"#;
 +        let send_err = AppleAccount::classify_sms_send_response(403, secret_body, 1)
 +            .unwrap_err()
 +            .to_string();
 +        assert!(send_err.contains("403"), "{send_err}");
-+        assert!(!send_err.contains("555") && !send_err.contains("trustedPhoneNumbers"), "{send_err}");
++        assert!(
++            !send_err.contains("555") && !send_err.contains("trustedPhoneNumbers"),
++            "{send_err}"
++        );
 +
 +        let verify_err = AppleAccount::parse_sms_error(secret_body.to_string(), 400)
 +            .unwrap_err()
 +            .to_string();
 +        assert!(verify_err.contains("400"), "{verify_err}");
-+        assert!(!verify_err.contains("555") && !verify_err.contains("trustedPhoneNumbers"), "{verify_err}");
++        assert!(
++            !verify_err.contains("555") && !verify_err.contains("trustedPhoneNumbers"),
++            "{verify_err}"
++        );
 +
-+        // Recognized JSON serviceErrors must never propagate Apple's title or message text.
++        // Recognized JSON serviceErrors must never store or propagate Apple's title/message text.
 +        let service_json = r#"{"serviceErrors":[{"code":"-22979","title":"Cannot Send to +1 (555) 010-9999","message":"Private phone +1 (555) 010-9999"}]}"#;
 +        let parsed = AppleAccount::parse_sms_service_error(service_json).unwrap();
++        assert!(parsed.title.is_empty() && parsed.message.is_empty());
++        let debug_repr = format!("{parsed:?}");
++        assert!(
++            !debug_repr.contains("555") && !debug_repr.contains("Private phone"),
++            "{debug_repr}"
++        );
 +        let send_msg = AppleAccount::format_sms_send_service_error(&parsed.code);
 +        let verify_msg = AppleAccount::format_sms_verify_service_error(&parsed.code);
++        assert!(
++            send_msg.contains("enter the code already sent") && send_msg.contains("-22979"),
++            "{send_msg}"
++        );
++        assert!(
++            verify_msg.contains("SMS 2FA code submission failed") && verify_msg.contains("-22979"),
++            "{verify_msg}"
++        );
 +        for msg in [&send_msg, &verify_msg] {
-+            assert!(msg.contains("-22979"), "{msg}");
-+            assert!(!msg.contains("555") && !msg.contains("Private phone"), "{msg}");
++            assert!(
++                !msg.contains("555") && !msg.contains("Private phone"),
++                "{msg}"
++            );
 +        }
 +
-+        // Unexpected non-numeric text injected into `code` must be sanitized to "unknown".
-+        let injected_json = r#"{"serviceErrors":[{"code":"-22979 +1 (555) 010-9999","title":"t","message":"m"}]}"#;
-+        let injected = AppleAccount::parse_sms_service_error(injected_json).unwrap();
-+        assert_eq!(injected.code, "unknown");
-+        let sanitized = AppleAccount::format_sms_send_service_error("secret +1-555-0100");
-+        assert!(sanitized.contains("unknown") && !sanitized.contains("555"), "{sanitized}");
-     }
- }
++        // Known Apple SMS 2FA codes map to fixed user-facing messages without echoing Apple text.
++        assert_eq!(
++            AppleAccount::format_sms_send_service_error("-28248"),
++            "Apple requires a different two-factor verification method (service error -28248)"
++        );
++        assert_eq!(
++            AppleAccount::format_sms_send_service_error("-22981"),
++            "Apple did not send a new SMS code; enter the code already sent (service error -22981)"
++        );
++        assert_eq!(
++            AppleAccount::format_sms_send_service_error("-20209"),
++            "SMS 2FA request failed (service error -20209)"
++        );
++        assert_eq!(
++            AppleAccount::format_sms_verify_service_error("-21669"),
++            "Incorrect verification code (service error -21669)"
++        );
++
++        // Unformatted phone numbers or text injected into `code` must be sanitized to "unknown".
++        for injected_code in [
++            "-22979 +1 (555) 010-9999",
++            "15550109999",
++            "secret +1-555-0100",
++        ] {
++            let injected_json = serde_json::json!({
++                "serviceErrors": [{ "code": injected_code, "title": "t", "message": "m" }]
++            })
++            .to_string();
++            let injected = AppleAccount::parse_sms_service_error(&injected_json).unwrap();
++            assert_eq!(injected.code, "unknown");
++            let sanitized_send = AppleAccount::format_sms_send_service_error(injected_code);
++            let sanitized_verify = AppleAccount::format_sms_verify_service_error(injected_code);
++            for msg in [&sanitized_send, &sanitized_verify] {
++                assert!(msg.contains("unknown") && !msg.contains("555"), "{msg}");
++            }
++        }
++    }
++
++    #[test]
++    fn parse_trusted_numbers_never_leaks_malformed_field_values() {
++        let malformed = r#"{"trustedPhoneNumbers":[{"id":"+1 (555) 010-9999","numberWithDialCode":"+1 (555) 010-9999","lastTwoDigits":"99","pushMode":"sms"}]}"#;
++        let err = AppleAccount::parse_trusted_numbers(malformed, 200).unwrap_err();
++        let display = err.to_string();
++        let debug = format!("{err:?}");
++        assert!(display.contains("200"), "{display}");
++        for rendered in [&display, &debug] {
++            assert!(
++                !rendered.contains("555") && !rendered.contains("010-9999"),
++                "{rendered}"
++            );
++        }
++
++        let missing = r#"{"error":"account +1 (555) 010-9999"}"#;
++        let missing_err = AppleAccount::parse_trusted_numbers(missing, 401).unwrap_err();
++        assert!(missing_err.to_string().contains("401"));
++        assert!(!format!("{missing_err:?}").contains("555"));
++    }
++
++    #[test]
++    fn classify_sms_send_response_handles_sent_service_error_and_active_challenge() {
++        assert!(matches!(
++            AppleAccount::classify_sms_send_response(200, "", 1).unwrap(),
++            SmsSendOutcome::Sent
++        ));
++
++        let err_json =
++            r#"{"serviceErrors":[{"code":"-28248","title":"Title","message":"Secret"}]}"#;
++        match AppleAccount::classify_sms_send_response(400, err_json, 1).unwrap() {
++            SmsSendOutcome::ServiceError(e) => {
++                assert_eq!(e.code, "-28248");
++                assert!(e.title.is_empty() && e.message.is_empty());
++            }
++            other => panic!("expected ServiceError, got {other:?}"),
++        }
++
++        let active_412 = serde_json::json!({
++            "mode": "sms",
++            "type": "verification",
++            "authenticationType": "hsa2",
++            "trustedPhoneNumbers": [{
++                "numberWithDialCode": "+1 (555) 010-9999",
++                "lastTwoDigits": "99",
++                "pushMode": "sms",
++                "id": 1
++            }],
++            "trustedPhoneNumber": {
++                "numberWithDialCode": "+1 (555) 010-9999",
++                "lastTwoDigits": "99",
++                "pushMode": "sms",
++                "id": 1
++            },
++            "securityCode": {
++                "length": 6,
++                "tooManyCodesSent": false,
++                "tooManyCodesValidated": false,
++                "securityCodeLocked": false,
++                "securityCodeCooldown": false
++            }
++        })
++        .to_string();
++        assert!(matches!(
++            AppleAccount::classify_sms_send_response(412, &active_412, 1).unwrap(),
++            SmsSendOutcome::ActiveChallenge
++        ));
++
++        // Mismatched phone ID on a 412 challenge must fail without leaking the masked number.
++        let mismatch_err = AppleAccount::classify_sms_send_response(412, &active_412, 2)
++            .unwrap_err()
++            .to_string();
++        assert!(mismatch_err.contains("412"), "{mismatch_err}");
++        assert!(
++            !mismatch_err.contains("555") && !mismatch_err.contains("010-9999"),
++            "{mismatch_err}"
++        );
++    }
++}
 diff --git a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
---- a/isideload/src/auth/grandslam.rs	2026-12-07 22:46:27
-+++ b/isideload/src/auth/grandslam.rs	2026-12-07 22:46:27
-@@ -14,7 +14,7 @@
+index cde887b..7cc5a7c 100644
+--- a/isideload/src/auth/grandslam.rs
++++ b/isideload/src/auth/grandslam.rs
+@@ -14,7 +14,7 @@ use tracing::debug;
  use tracing::warn;
  
  #[cfg(not(feature = "wasm"))]
@@ -660,7 +2138,16 @@ diff --git a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
  use crate::{SideloadError, anisette::AnisetteClientInfo, util::plist::PlistDataExtract};
  
  const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
-@@ -248,6 +248,8 @@
+@@ -49,7 +49,7 @@ impl GrandSlam {
+     /// Fetch the URL bag from GrandSlam and cache it
+     pub async fn fetch_url_bag(
+         client: &reqwest_middleware::ClientWithMiddleware,
+-        mut base_headers: HeaderMap,
++        base_headers: HeaderMap,
+     ) -> Result<Dictionary, Report> {
+         debug!("Fetching URL bag from GrandSlam");
+         let resp = client
+@@ -248,6 +248,8 @@ impl GrandSlam {
          let cert = Certificate::from_der(APPLE_ROOT)?;
          #[cfg(not(feature = "wasm"))]
          let client = ClientBuilder::new()
@@ -670,17 +2157,23 @@ diff --git a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
              .http1_title_case_headers()
              .danger_accept_invalid_certs(debug)
 diff --git a/isideload/src/certs.rs b/isideload/src/certs.rs
---- a/isideload/src/certs.rs	2026-12-07 22:46:27
-+++ b/isideload/src/certs.rs	2026-12-07 22:46:27
-@@ -0,0 +1,4 @@
-+// Slashplayed: Apple's root and WWDR G3 certificates, moved here from sideload::cert_identity (which still
-+// re-exports them) so the GrandSlam client, which pins APPLE_ROOT, builds without the sideload feature.
+new file mode 100644
+index 0000000..d8302d2
+--- /dev/null
++++ b/isideload/src/certs.rs
+@@ -0,0 +1,7 @@
++//! Bundled Apple root and WWDR G3 CA certificates.
++//!
++//! Kept outside `sideload::cert_identity` (which re-exports them) so the GrandSlam client can add
++//! `APPLE_ROOT` to its trust store when built without the `sideload` feature.
++
 +pub const APPLE_ROOT: &[u8] = include_bytes!("assets/apple_root.cer");
 +pub const APPLE_WWDR_G3_CERTIFICATE_DER: &[u8] = include_bytes!("assets/AppleWWDRCAG3.cer");
 diff --git a/isideload/src/lib.rs b/isideload/src/lib.rs
---- a/isideload/src/lib.rs	2026-12-07 22:46:27
-+++ b/isideload/src/lib.rs	2026-12-07 22:46:27
-@@ -6,7 +6,9 @@
+index 0463e2f..56aaad8 100644
+--- a/isideload/src/lib.rs
++++ b/isideload/src/lib.rs
+@@ -6,7 +6,9 @@ use rootcause::{
  
  pub mod anisette;
  pub mod auth;
@@ -691,9 +2184,10 @@ diff --git a/isideload/src/lib.rs b/isideload/src/lib.rs
  pub mod util;
  
 diff --git a/isideload/src/sideload/cert_identity.rs b/isideload/src/sideload/cert_identity.rs
---- a/isideload/src/sideload/cert_identity.rs	2026-12-07 22:46:27
-+++ b/isideload/src/sideload/cert_identity.rs	2026-12-07 22:46:27
-@@ -27,8 +27,7 @@
+index 968a955..b2f1a85 100644
+--- a/isideload/src/sideload/cert_identity.rs
++++ b/isideload/src/sideload/cert_identity.rs
+@@ -27,8 +27,7 @@ use crate::{
      util::{callbacks::MaxCertsCallback, storage::SideloadingStorage},
  };
  
@@ -704,8 +2198,9 @@ diff --git a/isideload/src/sideload/cert_identity.rs b/isideload/src/sideload/ce
  pub struct CertificateIdentity {
      pub machine_id: String,
 diff --git a/isideload/src/util/callbacks.rs b/isideload/src/util/callbacks.rs
---- a/isideload/src/util/callbacks.rs	2026-12-07 22:46:27
-+++ b/isideload/src/util/callbacks.rs	2026-12-07 22:46:27
+index 1151acf..6f139fd 100644
+--- a/isideload/src/util/callbacks.rs
++++ b/isideload/src/util/callbacks.rs
 @@ -1,9 +1,10 @@
  use std::pin::Pin;
  
@@ -718,7 +2213,7 @@ diff --git a/isideload/src/util/callbacks.rs b/isideload/src/util/callbacks.rs
  };
  use rootcause::prelude::*;
  
-@@ -44,10 +45,12 @@
+@@ -44,10 +45,12 @@ where
      type Future = Fut;
  }
  
@@ -731,7 +2226,7 @@ diff --git a/isideload/src/util/callbacks.rs b/isideload/src/util/callbacks.rs
  impl<C, Fut> ExtensionsBehaviorCallback for C
  where
      C: Fn(&[Bundle]) -> Fut + Send + Sync,
-@@ -66,11 +69,11 @@
+@@ -66,11 +69,11 @@ pub type MaxCertsCallbackFuture =
      Pin<Box<dyn Future<Output = Result<Option<Vec<String>>, Report>> + 'static>>;
  
  // annoyingly, we can't use MaybeSend here because it isn't an auto trait, so we have to do it manually
@@ -745,7 +2240,7 @@ diff --git a/isideload/src/util/callbacks.rs b/isideload/src/util/callbacks.rs
  pub type ExtensionsBehaviorCallbackFuture =
      Pin<Box<dyn Future<Output = Result<ExtensionsBehavior, Report>> + 'static>>;
  
-@@ -78,5 +81,6 @@
+@@ -78,5 +81,6 @@ pub type ExtensionsBehaviorCallbackFuture =
  pub type MaxCertsCallbackBox =
      Box<dyn Fn(Vec<DevelopmentCertificate>) -> MaxCertsCallbackFuture + Send + Sync + 'static>;
  

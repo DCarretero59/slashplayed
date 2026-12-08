@@ -15,34 +15,90 @@ the dependency out, here in the repository, so the change is reviewed with the r
 ## What changed
 
 `../isideload.patch` is the whole diff from the upstream commit (`patch -p1` in a copy of the upstream
-repository, the folder that holds `isideload/`, applies it and gives this copy):
+repository, the folder that holds `isideload/`, applies it cleanly and reproduces every tracked file here
+except `LICENSE`, `VENDORED.md`, and the omitted `README.md`):
 
-- **Cargo.toml:** `apple-codesign-quick` is optional, behind a new `sideload` feature, which is on by
-  default as before. `slashplayed-companion` turns default features off. `tokio-mt` enables `tokio/time`
-  for the WebSocket timeouts. The `readme` key is gone, since the README isn't copied.
-- **src/lib.rs:** the `sideload` module (the high-level `Sideloader`, its signer, and its install path)
-  builds only with that feature. A new `certs` module holds Apple's root and WWDR G3 certificates, which
-  were `sideload::cert_identity`'s, because the GrandSlam client pins the root (`auth/grandslam.rs`).
-  `cert_identity` re-exports them.
-- **src/util/callbacks.rs:** the callback types that name `sideload`'s types build only with the feature.
-- **src/anisette/remote_v3/{mod.rs,websocket.rs}:** breaks out with an error when the provisioning WebSocket
-  reaches EOF instead of spinning, rewrites `http://`/`https://` schemes case-insensitively, refuses
-  HTTPS-to-HTTP and remote-to-loopback redirects, bounds the provisioning loop to 16 steps and a 90 s
-  overall deadline, and adds connect, request, read, send, and close timeouts on non-wasm targets.
-- **src/auth/grandslam.rs:** adds connect and request timeouts on non-wasm targets.
+- **Cargo.toml:** `apple-codesign-quick` is optional, behind a new `sideload` feature, which stays on by
+  default. `slashplayed-companion` and `spapple` turn default features off (`install` and `tokio-mt` only).
+  `tokio-mt` enables `tokio/time` for the WebSocket timeouts. The `readme` key is removed because `README.md`
+  isn't copied into this repository.
+- **src/lib.rs, src/certs.rs, and src/sideload/cert_identity.rs:** the `sideload` module (the high-level
+  `Sideloader`, its signer, and its install path) builds only with the `sideload` feature. A new `certs`
+  module holds Apple's root and WWDR G3 certificates so the GrandSlam client (`auth/grandslam.rs`) can still
+  add `APPLE_ROOT` to its trust store without `sideload`; `sideload::cert_identity` re-exports both constants.
+- **src/util/callbacks.rs:** the `ExtensionsBehaviorCallback*` traits and type aliases build only with the
+  `sideload` feature.
+- **src/anisette/remote_v3/{mod.rs,websocket.rs}:**
+  - Exits cleanly with an error when the provisioning WebSocket reaches EOF instead of spinning.
+  - Handles interleaved `Ping` (flushing tungstenite's auto-queued `Pong` reply) and `Pong` control frames
+    within a shared 30 s per-read deadline and a 16-frame consecutive control-frame cap, and returns an error
+    on unexpected non-text frames.
+  - Fixes `AppWebSocket::connect` timeout error mapping so non-timeout connect errors aren't misreported as
+    timeouts.
+  - Rewrites leading `http://` and `https://` schemes to `ws://` and `wss://` case-insensitively (prefix-only
+    and UTF-8 boundary safe) for both provisioning URLs and proxy URLs, and trims trailing slashes on base URLs.
+  - Adds an HTTP redirect policy on non-wasm targets refusing non-HTTP(S) schemes, HTTPS-to-HTTP downgrades,
+    redirects exceeding 5 hops (failing with an error instead of returning a 3xx response), and redirects from
+    public hosts to local or private URL host literals (`localhost`, `*.localhost`, loopback, unspecified /
+    `0.0.0.0/8`, link-local, RFC 1918 private, IPv6 unique-local, IPv4-mapped equivalents, and IPv6 zone IDs).
+    This check inspects URL host literals syntactically without DNS resolution, so hostnames that resolve to
+    local addresses are outside URL-level redirect filtering.
+  - Bounds provisioning to 16 steps and a 90 s overall deadline, adds connect, request, read, send, and close
+    timeouts on non-wasm targets, logs only parsed provisioning message kinds from isideload itself (never raw
+    payloads such as `adi_pb` or `cpim`, though downstream consumers that enable `tungstenite`'s own `TRACE`
+    logs can still see raw frames), replaces server-supplied provisioning error text with fixed diagnostics,
+    commits `adi_pb` before a 2 s best-effort close on native targets (or non-blocking `WsStream` drop on
+    WASM), and fixes the `GiveEndProvisioningData` send error context.
+  - Adds unit tests for scheme rewriting, redirect policy, redirect-limit boundaries, WebSocket connect/frame/
+    deadline handling, poll-level commit-before-close ordering under stalled or failing closes, step limits,
+    overall deadlines, and scrubbed server errors.
+- **src/auth/grandslam.rs:** imports `crate::certs::APPLE_ROOT`, adds 15 s connect and 60 s request timeouts
+  on non-wasm targets, and removes an unused `mut` on `fetch_url_bag`'s `base_headers` parameter.
 - **src/auth/apple_account.rs:** stops embedding raw HTTP response bodies, Apple SMS `title`/`message`
-  strings, or non-numeric service codes in SMS 2FA and trusted-number error messages so masked phone numbers
-  or account data cannot reach `Copy Details` or `spapple` logs.
+  strings, malformed `trustedPhoneNumbers` field values, or arbitrary service-code strings (restricting
+  sanitized codes to short negative ASCII integers `-[0-9]{1,6}` and mapping known codes `-28248`, `-22979`,
+  `-22981`, and `-21669` to fixed user-facing prompts) in SMS 2FA and trusted-number errors, omits Apple's
+  `title`/`message` from `SMSTwoFactorError`, removes masked phone numbers from SMS `debug!` logs, and adds
+  unit tests for service-code sanitization, trusted-number parsing, and response classification. (Trusted-device
+  2FA error handling in `verify_trusted_device_2fa`, which echoes Apple's GrandSlam `em` message on `-21669`,
+  is left unchanged as a follow-up outside this SMS-focused patch.)
 
 `scripts/check-tree.sh` fails if `Cargo.toml` stops making the signer optional, and `scripts/crate-notices.py --deny-copyleft` (run by
-`apps/companion-rs/package.sh` for every release build) fails if any GPL-family crate is linked.
+`apps/companion-rs/package.sh` and `scripts/build-spapple.sh`) fails if any GPL-family crate is linked.
+
+## Upstream PR readiness
+
+The cleaner long-term fix is upstreaming this patchset to `nab138/isideload` so Slashplayed can return to a
+pinned git dependency. Every hunk in `../isideload.patch` except removing `readme = "../README.md"` in
+`Cargo.toml` (vendoring-only, because `README.md` isn't copied here) is upstream-ready and splits cleanly into
+three independent PRs:
+
+1. **Optional `sideload` feature:** `Cargo.toml` (`sideload` feature and optional `apple-codesign-quick`),
+   `src/certs.rs`, `src/lib.rs`, `src/sideload/cert_identity.rs`, `src/auth/grandslam.rs` (`crate::certs::APPLE_ROOT`),
+   and `src/util/callbacks.rs`. Preserves default features and re-exports for backward compatibility.
+2. **Networking, timeout, and WebSocket provisioning hardening:** `Cargo.toml` (`tokio/time` under `tokio-mt`),
+   `src/auth/grandslam.rs` (timeouts and `unused_mut` cleanup), and `src/anisette/remote_v3/{mod.rs,websocket.rs}`
+   (EOF fix, `Ping`/`Pong` handling, connect timeout error mapping, scheme rewriting, redirect policy,
+   provisioning bounds, payload-free provisioning logs/errors, and unit tests). Note that native tests use
+   `tokio`'s `net`, `io-util`, and `sync` features currently pulled in transitively; upstream PR 2 may declare
+   them explicitly under `[dev-dependencies]`.
+3. **SMS 2FA error and log scrubbing:** `src/auth/apple_account.rs` (short negative numeric service-code
+   sanitization, empty `title`/`message` in `SMSTwoFactorError`, status-only fallback and parse errors,
+   phone-free debug logs, and unit tests).
+
+Before opening upstream PRs, verify:
+- `cargo test --locked -p isideload --no-default-features --features "install,tokio-mt"`
+- `cargo test --locked -p isideload` (default features, including `sideload` and `keyring-storage`)
+- `cargo check --locked -p isideload --no-default-features --features "install,tokio-mt,fs-storage"`
+- Zero compiler warnings under `-D warnings` for both default and non-`sideload` native feature sets
+- `cargo check --target wasm32-unknown-unknown --no-default-features --features "install,wasm"` (reviewed
+  statically here; not locally compile-checked because `wasm` feature dependencies are absent from the
+  workspace lockfiles).
 
 ## Updating
 
-1. Copy the new commit's `isideload/` here.
+1. Copy the new commit's `isideload/` here (without `README.md`, keeping `LICENSE` and `VENDORED.md`).
 2. Apply `../isideload.patch`, and fix whatever no longer applies.
-3. Regenerate the patch against the new commit.
-4. Update the commit above, and run `apps/companion-rs`'s tests and a device run.
-
-The cleaner fix is upstream: a PR to isideload that makes the signer optional would let this go back to a
-pinned git dependency.
+3. Regenerate `../isideload.patch` against the new upstream commit and verify a clean round-trip diff.
+4. Update the commit hash above, rebuild `spapple`, and run `isideload`, `spapple`, `companion-rs`, and
+   `scripts/check-tree.sh` checks along with a device run.

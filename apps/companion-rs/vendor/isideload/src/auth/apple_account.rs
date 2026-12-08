@@ -80,6 +80,11 @@ pub enum TwoFactorCallbackResponse {
     Abort,
 }
 
+/// Parsed Apple SMS two-factor service error.
+///
+/// `title` and `message` are retained for struct compatibility and left empty by
+/// `parse_sms_service_error` so Apple's free-form error text (which can include masked phone
+/// numbers or account data) cannot surface through `Display` or `Debug`.
 #[derive(Debug, Clone)]
 pub struct SMSTwoFactorError {
     pub code: String,
@@ -504,7 +509,10 @@ impl AppleAccount {
             }
             SmsSendOutcome::ServiceError(error) => {
                 if error.code == "-28248" {
-                    warn!("SMS 2FA request needs another verification method (code {})", error.code);
+                    warn!(
+                        "SMS 2FA request needs another verification method (code {})",
+                        error.code
+                    );
                     self.last_error = Some(Self::format_sms_send_service_error(&error.code));
                     return Ok(LoginState::NeedsUnknown2FA);
                 }
@@ -513,7 +521,10 @@ impl AppleAccount {
                     // Apple refused to send a new SMS, but the last code sent is
                     // still valid: keep the selected number and let the user
                     // enter it without triggering another send.
-                    warn!("SMS 2FA resend declined; existing code still valid (code {})", error.code);
+                    warn!(
+                        "SMS 2FA resend declined; existing code still valid (code {})",
+                        error.code
+                    );
                     self.last_error = Some(Self::format_sms_send_service_error(&error.code));
                     return Ok(LoginState::NeedsSMS2FAVerification(id));
                 }
@@ -557,7 +568,7 @@ impl AppleAccount {
             .await
             .context("Failed to read SMS 2FA error response text")?;
         if !status.is_success() {
-            // try to parse as json, if it fails, just bail with the text
+            // Parse structured serviceErrors when present; otherwise bail with only the HTTP status.
             let error = Self::parse_sms_error(text, status.as_u16())?;
 
             if error.code == "-21669" {
@@ -611,8 +622,13 @@ impl AppleAccount {
 
     fn sanitize_sms_service_code(raw: &str) -> String {
         let s = raw.trim();
-        let digits = s.strip_prefix('-').unwrap_or(s);
-        if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        // Apple IDMS serviceErrors codes are short negative integers (e.g. -21669, -22979,
+        // -28248). Restricting to `-[0-9]{1,6}` rejects phone numbers and 6-digit OTPs.
+        if let Some(digits) = s.strip_prefix('-')
+            && !digits.is_empty()
+            && digits.len() <= 6
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
             s.to_string()
         } else {
             "unknown".to_string()
@@ -627,40 +643,40 @@ impl AppleAccount {
             .and_then(|c| c.as_str())
             .map(Self::sanitize_sms_service_code)
             .unwrap_or_else(|| "unknown".to_string());
-        let title = first_error
-            .get("title")
-            .and_then(|t| t.as_str())
-            .unwrap_or("No title provided");
-        let message = first_error
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("No message provided");
 
+        // Omit Apple's free-form title and message text so masked phone numbers or account
+        // details can never surface through Display or Debug formatting.
         Some(SMSTwoFactorError {
             code,
-            title: title.to_string(),
-            message: message.to_string(),
+            title: String::new(),
+            message: String::new(),
         })
     }
 
     fn format_sms_send_service_error(code: &str) -> String {
-        format!(
-            "SMS 2FA request failed (service error {})",
-            Self::sanitize_sms_service_code(code)
-        )
+        let code = Self::sanitize_sms_service_code(code);
+        match code.as_str() {
+            "-28248" => format!(
+                "Apple requires a different two-factor verification method (service error {code})"
+            ),
+            "-22979" | "-22981" => format!(
+                "Apple did not send a new SMS code; enter the code already sent (service error {code})"
+            ),
+            _ => format!("SMS 2FA request failed (service error {code})"),
+        }
     }
 
     fn format_sms_verify_service_error(code: &str) -> String {
-        format!(
-            "SMS 2FA code submission failed (service error {})",
-            Self::sanitize_sms_service_code(code)
-        )
+        let code = Self::sanitize_sms_service_code(code);
+        match code.as_str() {
+            "-21669" => format!("Incorrect verification code (service error {code})"),
+            _ => format!("SMS 2FA code submission failed (service error {code})"),
+        }
     }
 
     fn parse_sms_error(text: String, status: u16) -> Result<SMSTwoFactorError, Report> {
-        Self::parse_sms_service_error(&text).ok_or_else(|| {
-            report!("SMS 2FA code submission failed with HTTP status {}", status)
-        })
+        Self::parse_sms_service_error(&text)
+            .ok_or_else(|| report!("SMS 2FA code submission failed with HTTP status {}", status))
     }
 
     async fn update_trusted_numbers(&mut self) {
@@ -697,17 +713,27 @@ impl AppleAccount {
             .text()
             .await
             .context("Failed to read SMS 2FA error response text")?;
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+        let numbers = Self::parse_trusted_numbers(&text, status)?;
+        debug!(
+            "Retrieved {} trusted phone numbers (status {})",
+            numbers.len(),
+            status
+        );
+        Ok(numbers)
+    }
+
+    fn parse_trusted_numbers(text: &str, status: u16) -> Result<Vec<TrustedNumber>, Report> {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
             && let Some(numbers) = json.get("trustedPhoneNumbers")
         {
-            let numbers: Vec<TrustedNumber> = serde_json::from_value(numbers.clone())
-                .context("Failed to parse trusted phone numbers")?;
-            debug!(
-                "Retrieved {} trusted phone numbers (status {}): {:?}",
-                numbers.len(),
-                status,
-                numbers
-            );
+            // Discard serde_json's error detail so malformed field values cannot quote phone data.
+            let numbers: Vec<TrustedNumber> =
+                serde_json::from_value(numbers.clone()).map_err(|_| {
+                    report!(
+                        "Failed to parse trusted phone numbers (HTTP status {})",
+                        status
+                    )
+                })?;
             return Ok(numbers);
         }
 
@@ -720,7 +746,7 @@ impl AppleAccount {
     fn select_number(&self, selected_number_id: u32) -> Result<LoginState, Report> {
         let numbers = self.trusted_phone_numbers.clone().unwrap_or_default();
         if let Some(number) = numbers.iter().find(|n| n.id == selected_number_id) {
-            debug!("Selected trusted number: {}", number.number_with_dial_code);
+            debug!("Selected trusted number ID {}", number.id);
             return Ok(LoginState::NeedsSMS2FA(number.id));
         }
         bail!("Selected trusted number ID not found in trusted numbers");
@@ -1168,35 +1194,203 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sms_errors_never_leak_raw_response_body() {
+    fn sanitize_sms_service_code_accepts_only_short_negative_ascii_integers() {
+        assert_eq!(AppleAccount::sanitize_sms_service_code("-21669"), "-21669");
+        assert_eq!(
+            AppleAccount::sanitize_sms_service_code("  -28248  "),
+            "-28248"
+        );
+        assert_eq!(AppleAccount::sanitize_sms_service_code("-1"), "-1");
+        assert_eq!(
+            AppleAccount::sanitize_sms_service_code("-999999"),
+            "-999999"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "-",
+            "--22979",
+            "0",
+            "123456",
+            "5550199",
+            "15550109999",
+            "-5550199",
+            "-15550109999",
+            "+15550109999",
+            "-22979 +1 (555) 010-9999",
+            "-22979\nInjected",
+            "abc",
+            "-٢٢٩٧٩",
+        ] {
+            assert_eq!(
+                AppleAccount::sanitize_sms_service_code(invalid),
+                "unknown",
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sms_errors_never_leak_raw_response_body_or_phone_numbers() {
         let secret_body = r#"{"trustedPhoneNumbers":[{"numberWithDialCode":"+1 (555) 010-9999"}]}"#;
         let send_err = AppleAccount::classify_sms_send_response(403, secret_body, 1)
             .unwrap_err()
             .to_string();
         assert!(send_err.contains("403"), "{send_err}");
-        assert!(!send_err.contains("555") && !send_err.contains("trustedPhoneNumbers"), "{send_err}");
+        assert!(
+            !send_err.contains("555") && !send_err.contains("trustedPhoneNumbers"),
+            "{send_err}"
+        );
 
         let verify_err = AppleAccount::parse_sms_error(secret_body.to_string(), 400)
             .unwrap_err()
             .to_string();
         assert!(verify_err.contains("400"), "{verify_err}");
-        assert!(!verify_err.contains("555") && !verify_err.contains("trustedPhoneNumbers"), "{verify_err}");
+        assert!(
+            !verify_err.contains("555") && !verify_err.contains("trustedPhoneNumbers"),
+            "{verify_err}"
+        );
 
-        // Recognized JSON serviceErrors must never propagate Apple's title or message text.
+        // Recognized JSON serviceErrors must never store or propagate Apple's title/message text.
         let service_json = r#"{"serviceErrors":[{"code":"-22979","title":"Cannot Send to +1 (555) 010-9999","message":"Private phone +1 (555) 010-9999"}]}"#;
         let parsed = AppleAccount::parse_sms_service_error(service_json).unwrap();
+        assert!(parsed.title.is_empty() && parsed.message.is_empty());
+        let debug_repr = format!("{parsed:?}");
+        assert!(
+            !debug_repr.contains("555") && !debug_repr.contains("Private phone"),
+            "{debug_repr}"
+        );
         let send_msg = AppleAccount::format_sms_send_service_error(&parsed.code);
         let verify_msg = AppleAccount::format_sms_verify_service_error(&parsed.code);
+        assert!(
+            send_msg.contains("enter the code already sent") && send_msg.contains("-22979"),
+            "{send_msg}"
+        );
+        assert!(
+            verify_msg.contains("SMS 2FA code submission failed") && verify_msg.contains("-22979"),
+            "{verify_msg}"
+        );
         for msg in [&send_msg, &verify_msg] {
-            assert!(msg.contains("-22979"), "{msg}");
-            assert!(!msg.contains("555") && !msg.contains("Private phone"), "{msg}");
+            assert!(
+                !msg.contains("555") && !msg.contains("Private phone"),
+                "{msg}"
+            );
         }
 
-        // Unexpected non-numeric text injected into `code` must be sanitized to "unknown".
-        let injected_json = r#"{"serviceErrors":[{"code":"-22979 +1 (555) 010-9999","title":"t","message":"m"}]}"#;
-        let injected = AppleAccount::parse_sms_service_error(injected_json).unwrap();
-        assert_eq!(injected.code, "unknown");
-        let sanitized = AppleAccount::format_sms_send_service_error("secret +1-555-0100");
-        assert!(sanitized.contains("unknown") && !sanitized.contains("555"), "{sanitized}");
+        // Known Apple SMS 2FA codes map to fixed user-facing messages without echoing Apple text.
+        assert_eq!(
+            AppleAccount::format_sms_send_service_error("-28248"),
+            "Apple requires a different two-factor verification method (service error -28248)"
+        );
+        assert_eq!(
+            AppleAccount::format_sms_send_service_error("-22981"),
+            "Apple did not send a new SMS code; enter the code already sent (service error -22981)"
+        );
+        assert_eq!(
+            AppleAccount::format_sms_send_service_error("-20209"),
+            "SMS 2FA request failed (service error -20209)"
+        );
+        assert_eq!(
+            AppleAccount::format_sms_verify_service_error("-21669"),
+            "Incorrect verification code (service error -21669)"
+        );
+
+        // Unformatted phone numbers or text injected into `code` must be sanitized to "unknown".
+        for injected_code in [
+            "-22979 +1 (555) 010-9999",
+            "15550109999",
+            "secret +1-555-0100",
+        ] {
+            let injected_json = serde_json::json!({
+                "serviceErrors": [{ "code": injected_code, "title": "t", "message": "m" }]
+            })
+            .to_string();
+            let injected = AppleAccount::parse_sms_service_error(&injected_json).unwrap();
+            assert_eq!(injected.code, "unknown");
+            let sanitized_send = AppleAccount::format_sms_send_service_error(injected_code);
+            let sanitized_verify = AppleAccount::format_sms_verify_service_error(injected_code);
+            for msg in [&sanitized_send, &sanitized_verify] {
+                assert!(msg.contains("unknown") && !msg.contains("555"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_trusted_numbers_never_leaks_malformed_field_values() {
+        let malformed = r#"{"trustedPhoneNumbers":[{"id":"+1 (555) 010-9999","numberWithDialCode":"+1 (555) 010-9999","lastTwoDigits":"99","pushMode":"sms"}]}"#;
+        let err = AppleAccount::parse_trusted_numbers(malformed, 200).unwrap_err();
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(display.contains("200"), "{display}");
+        for rendered in [&display, &debug] {
+            assert!(
+                !rendered.contains("555") && !rendered.contains("010-9999"),
+                "{rendered}"
+            );
+        }
+
+        let missing = r#"{"error":"account +1 (555) 010-9999"}"#;
+        let missing_err = AppleAccount::parse_trusted_numbers(missing, 401).unwrap_err();
+        assert!(missing_err.to_string().contains("401"));
+        assert!(!format!("{missing_err:?}").contains("555"));
+    }
+
+    #[test]
+    fn classify_sms_send_response_handles_sent_service_error_and_active_challenge() {
+        assert!(matches!(
+            AppleAccount::classify_sms_send_response(200, "", 1).unwrap(),
+            SmsSendOutcome::Sent
+        ));
+
+        let err_json =
+            r#"{"serviceErrors":[{"code":"-28248","title":"Title","message":"Secret"}]}"#;
+        match AppleAccount::classify_sms_send_response(400, err_json, 1).unwrap() {
+            SmsSendOutcome::ServiceError(e) => {
+                assert_eq!(e.code, "-28248");
+                assert!(e.title.is_empty() && e.message.is_empty());
+            }
+            other => panic!("expected ServiceError, got {other:?}"),
+        }
+
+        let active_412 = serde_json::json!({
+            "mode": "sms",
+            "type": "verification",
+            "authenticationType": "hsa2",
+            "trustedPhoneNumbers": [{
+                "numberWithDialCode": "+1 (555) 010-9999",
+                "lastTwoDigits": "99",
+                "pushMode": "sms",
+                "id": 1
+            }],
+            "trustedPhoneNumber": {
+                "numberWithDialCode": "+1 (555) 010-9999",
+                "lastTwoDigits": "99",
+                "pushMode": "sms",
+                "id": 1
+            },
+            "securityCode": {
+                "length": 6,
+                "tooManyCodesSent": false,
+                "tooManyCodesValidated": false,
+                "securityCodeLocked": false,
+                "securityCodeCooldown": false
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            AppleAccount::classify_sms_send_response(412, &active_412, 1).unwrap(),
+            SmsSendOutcome::ActiveChallenge
+        ));
+
+        // Mismatched phone ID on a 412 challenge must fail without leaking the masked number.
+        let mismatch_err = AppleAccount::classify_sms_send_response(412, &active_412, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(mismatch_err.contains("412"), "{mismatch_err}");
+        assert!(
+            !mismatch_err.contains("555") && !mismatch_err.contains("010-9999"),
+            "{mismatch_err}"
+        );
     }
 }
