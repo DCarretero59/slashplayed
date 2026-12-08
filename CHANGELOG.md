@@ -16,6 +16,12 @@ All notable changes to Slashplayed are documented here. The format is based on
   Saver** toggle to reduce heat and GPU throttling during long sessions. Unlimited with Thermal Saver off
   remains the default; with Thermal Saver on, Slashplayed steps the frame rate down to 30 fps when the
   device gets hot (20 fps if critical) and steps back up once it cools.
+- On an iPad or iPhone, the on-screen keyboard's bar now has a **Paste** button beside **Done**, so
+  you can paste an authenticator code, chat text, or a single-line macro straight into the focused
+  box (line breaks become spaces). Pasting from another app may ask first unless **Paste from Other
+  Apps** is set to **Allow** in Settings > Slashplayed.
+- The Battle.net sign-in screen now notes how to paste an authenticator code, manage a saved
+  sign-in in Settings, or use **Play with My Mac's Battle.net** instead.
 
 ### Changed
 
@@ -38,6 +44,8 @@ All notable changes to Slashplayed are documented here. The format is based on
   exports.
 - Anisette provisioning and Apple sign-in network calls now time out cleanly instead of hanging or spinning
   when a server stalls or closes early, and SMS 2FA error details no longer include raw Apple response text.
+- Fullwidth punctuation and digits, halfwidth katakana, and CJK compatibility characters typed on a
+  hardware or on-screen keyboard, or pasted, now reach the game's text box instead of being dropped.
 
 ## [1.12.3] - 2026-12-06
 

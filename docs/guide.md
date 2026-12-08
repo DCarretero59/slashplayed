@@ -40,21 +40,26 @@ each zone needs while the game is on screen.
 ## Signing in
 
 The first time, Slashplayed asks for your **Battle.net email and password**. It keeps them in the
-device's keychain (that device only, never synced) and signs the game in with them at every start.
-If your account has an authenticator, type its code on a hardware keyboard, or on an iPad or iPhone,
-the on-screen keyboard: tap the code's box, then the keyboard button in the top right corner. To sign
-in with another
-account, tap **Forget My Sign-In** in Settings on Slashplayed's start screen (the gear).
+device's keychain (that device only, never synced) and signs the game in with them at every start, so
+you never have to type your password into the game's login screen (typing email and password directly
+into the game's own login screen fails). To save, view, or change it ahead of time, open **Settings >
+Battle.net** on Slashplayed's start screen (the gear) and use **Sign In…**, **Show Email**, or
+**Forget My Sign-In**.
+
+If your account has an authenticator, enter its code on a hardware keyboard, or on an iPad or iPhone,
+use the on-screen keyboard: tap the code's box, tap the keyboard button in the top right corner, and
+type the code or tap **Paste** beside **Done** above the keyboard to paste a copied code.
 
 If your Battle.net account has more than one WoW account (WoW1, WoW2, and so on), type the one to play in
 the game's **WoW Account** in Settings, as the game's account list names it. Left empty, the game asks.
 The device's choice holds for every start, Plays from the Mac included.
 
-If the device's sign-in stops working and the game is installed on the Mac, **Play with My Mac's
-Battle.net** in the menu next to Play signs in through the Mac's Battle.net for that one launch. Click
-the game's Play button in Battle.net when the companion asks. The companion catches the launch, moves
-your Battle.net launch credentials to the device (it never reads their values), and closes the Mac's
-copy of the game. Your saved sign-in stays for the next Play.
+If the device's sign-in stops working, or you'd rather not save your password on the device and the
+game is installed on the Mac, **Play with My Mac's Battle.net** in the menu next to Play signs in
+through the Mac's Battle.net for that one launch. Click the game's Play button in Battle.net when the
+companion asks. The companion catches the launch, moves your Battle.net launch credentials to the
+device (it never reads their values), and closes the Mac's copy of the game. Your saved sign-in stays
+for the next Play.
 
 ## Game patches on the device
 

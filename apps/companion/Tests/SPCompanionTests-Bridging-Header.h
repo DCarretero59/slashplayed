@@ -8,3 +8,5 @@
 #import "../../client/splogo.h"
 // Frame-rate cap and Thermal Saver policy (shims/appkit/spthermal_policy.c), shared by the AppKit shim and launcher Settings.
 #import "../../../shims/appkit/spthermal.h"
+// The on-screen keyboard's paste sanitization, key mapping, and key queue (shims/appkit/spkeyboardpaste.h/.m, Foundation only).
+#import "../../../shims/appkit/spkeyboardpaste.h"

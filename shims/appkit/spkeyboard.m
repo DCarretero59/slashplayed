@@ -33,12 +33,16 @@
 // maps touches through it: a touch lands where the game under it is drawn. An iPad's keyboard can float or
 // split, so it gets no zoom.
 //
-// Nothing here logs what's typed or dictated, or how much: chat, the authenticator code, and a password
-// can all go through it. The key presses go to the queue unlogged (sp_post_quiet), and the log says only
-// that the keyboard came up or closed, where the focused box is and the zoom went, and that dictation
-// started or ended. The buffer is emptied at every Return, at Done, and when the game is touched.
+// Nothing here logs what's typed, pasted, or dictated, or how much: chat, the authenticator code, and a
+// password can all go through it. The key presses go to the queue unlogged (sp_post_quiet), and the log
+// says only that the keyboard came up or closed, that Done or Paste was tapped (or Paste stopped because
+// focus changed during the prompt), where the focused box is and the zoom went, and that dictation
+// started or ended. The buffer is emptied at every Return, Paste, and Done, and when the game is touched.
 
 #if !TARGET_OS_VISION
+#define SP_KB_LINKAGE static
+#include "spkeyboardpaste.m"
+
 static void sp_keyboard_say(NSString *s) {
     static int logged;
     if (logged++ >= 200) return;
@@ -48,131 +52,67 @@ static void sp_keyboard_say(NSString *s) {
 
 // ---- typing: characters to key presses
 //
-// A US key for each ASCII character it types, as the game's bindings know them; the character itself
-// rides in the event, so the game's text is what was typed whatever key it names. No Shift goes with a
-// capital or a symbol: the game's text comes from the characters, and a capital the keyboard made on its
-// own (the start of a sentence) shouldn't turn a binding into its Shift one.
-static const char sp_kb_plain[] = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ ";
-static const char sp_kb_shifted[] = "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>? ";
-static const uint8_t sp_kb_codes[] = {
-    0x32, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19, 0x1D, 0x1B, 0x18,  // ` 1-0 - =
-    0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x10, 0x20, 0x22, 0x1F, 0x23, 0x21, 0x1E, 0x2A,  // q-p [ ] backslash
-    0x00, 0x01, 0x02, 0x03, 0x05, 0x04, 0x26, 0x28, 0x25, 0x29, 0x27,              // a-l ; '
-    0x06, 0x07, 0x08, 0x09, 0x0B, 0x2D, 0x2E, 0x2B, 0x2F, 0x2C, 0x31,              // z-m , . / space
-};
-_Static_assert(sizeof sp_kb_plain - 1 == sizeof sp_kb_codes && sizeof sp_kb_shifted - 1 == sizeof sp_kb_codes,
-               "one key code per character");
-
-// A character no US key types (é, an emoji, a CJK one) goes on a key code no Mac keyboard has, so it can't
-// press a binding: the game takes its text from the characters, as it does a French keyboard's é.
-static const unsigned short sp_kb_no_key = 0x6C;
-
-static unsigned short sp_kb_code(NSString *ch) {
-    if (ch.length != 1) return sp_kb_no_key;
-    unichar c = [ch characterAtIndex:0];
-    if (c == 0 || c > 0x7E) return sp_kb_no_key;
-    const char *p = strchr(sp_kb_plain, c), *q = strchr(sp_kb_shifted, c);
-    return p ? sp_kb_codes[p - sp_kb_plain] : q ? sp_kb_codes[q - sp_kb_shifted] : sp_kb_no_key;
-}
-
 // The presses go out one at a time, each key up 30 ms after its down and the next key's down with it, as
 // a fast typist's would: a down and its up in the same pump could reach a game that reads key state once
 // a frame as nothing (sptouchpad.m), and keys that overlap could read as a key held. A dictated phrase is
 // typed at about 33 characters a second.
 //
-// So the game lags what's typed, and a lot when dictation types a phrase and then revises it. The presses
-// the buffer's text made (sp_sync's) can be taken back until they go out: the next sync drops them and
-// works from sp_kb_sent, what the game holds once what's already gone out lands, rather than typing
-// letters only to delete them. A press of the keyboard's own (Return, a Backspace into the game's text
-// before the buffer) can't be: it, and every press before it, will go out.
-static NSMutableArray<SPEvent *> *sp_kb_pending;  // key downs waiting
-static NSUInteger sp_kb_revocable;                // how many at the end of sp_kb_pending are sp_sync's
-static NSString *sp_kb_sent = @"";                // the buffer's text as the game holds it once the rest of
-                                                  // sp_kb_pending (not sp_kb_revocable's) goes out
-static SPEvent *sp_kb_down;                       // the key down now; its up is the next tick's
-static void sp_kb_button_update(void);            // the Keyboard button (below): shown or not
+// The queue, revocable sync diffing, US key-code mapping, and clipboard paste sanitization live in
+// spkeyboardpaste.h/.m (SPKeyboardQueue) so apps/companion/Tests exercises the exact same production
+// code on the Mac. Every posted SPEvent is created fresh at delivery time and never mutated afterwards.
+static void sp_kb_button_update(void);     // the Keyboard button (below): shown or not
+static BOOL sp_kb_focus_allows_paste(void);
+static void sp_kb_note_return(void);
+static void sp_keyboard_cancel_without_flushing(void);
 
-// s after a press of sp_sync's: Backspace takes off the last Unicode scalar, as the game's box deletes.
-static NSString *sp_kb_after(NSString *s, SPEvent *e) {
-    if (e->keyCode != 0x33) return [s stringByAppendingString:e->characters];
-    NSUInteger n = s.length;
-    if (!n) return s;
-    BOOL pair = n >= 2 && CFStringIsSurrogateLowCharacter([s characterAtIndex:n - 1]) &&
-                CFStringIsSurrogateHighCharacter([s characterAtIndex:n - 2]);
-    return [s substringToIndex:n - (pair ? 2 : 1)];
-}
-
-// The presses still waiting can't be taken back: they'll go out, and sp_kb_sent is what they leave.
-static void sp_kb_keep(void) {
-    for (NSUInteger i = sp_kb_pending.count - sp_kb_revocable; i < sp_kb_pending.count; i++)
-        sp_kb_sent = sp_kb_after(sp_kb_sent, sp_kb_pending[i]);
-    sp_kb_revocable = 0;
-}
-
-static void sp_kb_tick(void) {
-    if (sp_kb_down) {
-        SPEvent *up = sp_event(SPKeyUp);
-        up->keyCode = sp_kb_down->keyCode;
-        up->characters = sp_kb_down->characters;
-        up->charactersIgnoringModifiers = sp_kb_down->charactersIgnoringModifiers;
-        up->modifierFlags |= sp_kb_down->modifierFlags & SPFunction;
-        sp_post_quiet(up);
-        sp_kb_down = nil;
+static SPKeyboardQueue *sp_kb_queue(void) {
+    static SPKeyboardQueue *q;
+    if (!q) {
+        q = [[SPKeyboardQueue alloc] initWithPostEvent:^(BOOL isDown, unsigned short mac, NSString *chars, uint64_t pasteSeq) {
+            SPEvent *e = sp_event(isDown ? SPKeyDown : SPKeyUp);
+            e->modifierFlags &= ~(NSUInteger)(SPShift | SPControl | SPOption | SPCommand);
+            e->keyCode = mac;
+            e->characters = e->charactersIgnoringModifiers = chars;
+            e->pasteSeq = pasteSeq;
+            if (sp_function_char(mac) >= 0xF700) e->modifierFlags |= SPFunction;
+            sp_post_quiet(e);
+        } dropUnreadPaste:^BOOL(uint64_t downPasteSeq, BOOL *outDroppedAny) {
+            return sp_kb_drop_unread_paste_events(sp_events, downPasteSeq,
+                                                  ^uint64_t(id ev) { return ((SPEvent *)ev)->pasteSeq; },
+                                                  ^BOOL(id ev) { return ((SPEvent *)ev)->type == SPKeyDown; },
+                                                  outDroppedAny);
+        } hasUnreadPaste:^BOOL {
+            return sp_kb_has_unread_paste_down(sp_events,
+                                               ^uint64_t(id ev) { return ((SPEvent *)ev)->pasteSeq; },
+                                               ^BOOL(id ev) { return ((SPEvent *)ev)->type == SPKeyDown; });
+        } hasUnreadReturn:^BOOL {
+            return sp_kb_has_unread_return_event(sp_events,
+                                                 ^unsigned short(id ev) { return ((SPEvent *)ev)->keyCode; },
+                                                 ^BOOL(id ev) {
+                                                     NSUInteger t = ((SPEvent *)ev)->type;
+                                                     return t == SPKeyDown || t == SPKeyUp;
+                                                 });
+        } scheduleTick:^(NSUInteger tickGen) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                SPKeyboardQueue *queue = sp_kb_queue();
+                if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground &&
+                    (queue.hasPendingPaste || queue.hasKeyDown)) {
+                    sp_keyboard_cancel_without_flushing();
+                }
+                [queue tickIfGeneration:tickGen];
+            });
+        }];
     }
-    if (!sp_kb_pending.count) return;
-    SPEvent *down = sp_kb_pending.firstObject;
-    if (sp_kb_revocable == sp_kb_pending.count) {  // one of sp_sync's, going out for good
-        sp_kb_sent = sp_kb_after(sp_kb_sent, down);
-        sp_kb_revocable--;
-    }
-    [sp_kb_pending removeObjectAtIndex:0];
-    down->timestamp = NSProcessInfo.processInfo.systemUptime;
-    down->location = sp_mouse;
-    sp_post_quiet(down);
-    sp_kb_down = down;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ sp_kb_tick(); });
-}
-
-// synced: one of sp_sync's, which the next sync can take back.
-static void sp_kb_press(unsigned short mac, NSString *chars, BOOL synced) {
-    SPEvent *e = sp_event(SPKeyDown);
-    e->modifierFlags &= ~(NSUInteger)(SPShift | SPControl | SPOption | SPCommand);
-    e->keyCode = mac;
-    e->characters = e->charactersIgnoringModifiers = chars;
-    if (sp_function_char(mac) >= 0xF700) e->modifierFlags |= SPFunction;
-    if (!sp_kb_pending) sp_kb_pending = [NSMutableArray array];
-    if (synced) sp_kb_revocable++;
-    else sp_kb_keep();
-    [sp_kb_pending addObject:e];
-    if (!sp_kb_down) sp_kb_tick();
+    return q;
 }
 
 static void sp_kb_backspace(BOOL synced) {
-    unichar c = 0x7F;
-    sp_kb_press(0x33, [NSString stringWithCharacters:&c length:1], synced);
+    [sp_kb_queue() pressBackspaceSynced:synced];
 }
 
 static void sp_kb_return(void) {
-    sp_kb_press(0x24, @"\r", NO);
-}
-
-// One press per character as the reader sees it (an emoji with its skin tone is one).
-static void sp_kb_type(NSString *s) {
-    [s enumerateSubstringsInRange:NSMakeRange(0, s.length) options:NSStringEnumerationByComposedCharacterSequences
-                       usingBlock:^(NSString *ch, NSRange r, NSRange er, BOOL *stop) {
-        sp_kb_press(sp_kb_code(ch), ch, YES);
-    }];
-}
-
-// sp_sync's presses not yet gone out, dropped: sp_kb_sent is then what the game will hold.
-static void sp_kb_take_back(void) {
-    [sp_kb_pending removeObjectsInRange:NSMakeRange(sp_kb_pending.count - sp_kb_revocable, sp_kb_revocable)];
-    sp_kb_revocable = 0;
-}
-
-// Backspaces for the end of what was sent: one per Unicode scalar, as the game's box deletes.
-static NSUInteger sp_kb_scalars(NSString *s) {
-    return [s lengthOfBytesUsingEncoding:NSUTF32LittleEndianStringEncoding] / 4;
+    sp_kb_note_return();
+    [sp_kb_queue() pressReturn];
 }
 
 // ---- the iPhone's zoom
@@ -282,6 +222,7 @@ static SPKeyboardView *sp_kb_view;
     NSRange _sel;
     NSRange _marked;         // location NSNotFound when there's none
     BOOL _syncQueued;        // a sp_sync is coming this run-loop turn
+    BOOL _closingWithDone;   // explicit Done tap (vs involuntary resignation)
     UIView *_bar;
     UITextInputStringTokenizer *_tokenizer;
 }
@@ -321,42 +262,97 @@ static SPKeyboardView *sp_kb_view;
     return _bar;
 }
 
-// The bar over the keyboard: Done, the one way to close it. A plain button on a plain view, not a
-// toolbar's Done: pressing a Liquid Glass bar button (its flex interaction) switches UIKit's touch
-// delivery to the frame-paced update cycle (UpdateCycle's driver, the scheduler's "waiting main inputs"
-// step), and under the shared main thread (spuikit.m) that step waits out a backup timer, ~20 s on iOS
-// 27.2.1, before it dispatches anything: the press's lift and every touch after it, app-wide. A plain
-// UIButton's touches take the ordinary path (iPhone 16 Pro: each Done in under 30 ms).
+// The bar over the keyboard: Paste beside Done. Plain UIButtons on a plain view, not a toolbar's bar
+// buttons: pressing a Liquid Glass bar button (its flex interaction) switches UIKit's touch delivery to
+// the frame-paced update cycle (UpdateCycle's driver, the scheduler's "waiting main inputs" step), and
+// under the shared main thread (spuikit.m) that step waits out a backup timer, ~20 s on iOS 27.2.1,
+// before it dispatches anything: the press's lift and every touch after it, app-wide. A plain UIButton's
+// touches take the ordinary path (iPhone 16 Pro: each Done in under 30 ms). UIPasteControl was not used
+// here so Paste matches Done's plain control and feeds the key queue directly only on an explicit tap
+// (never passively polling UIPasteboard in the background).
 - (void)sp_make_bar {
     _bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
     _bar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     _bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    UIButtonConfiguration *c = [UIButtonConfiguration plainButtonConfiguration];
-    c.title = @"Done";
-    c.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
+
+    UIButtonConfiguration *pc = [UIButtonConfiguration plainButtonConfiguration];
+    pc.title = @"Paste";
+    pc.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
+        NSMutableDictionary *m = [a mutableCopy];
+        m[NSFontAttributeName] = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+        return m;
+    };
+    UIButton *paste = [UIButton buttonWithConfiguration:pc primaryAction:nil];
+    [paste addTarget:self action:@selector(sp_paste) forControlEvents:UIControlEventPrimaryActionTriggered];
+    paste.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIButtonConfiguration *dc = [UIButtonConfiguration plainButtonConfiguration];
+    dc.title = @"Done";
+    dc.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
         NSMutableDictionary *m = [a mutableCopy];
         m[NSFontAttributeName] = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
         return m;
     };
-    UIButton *done = [UIButton buttonWithConfiguration:c primaryAction:nil];
+    UIButton *done = [UIButton buttonWithConfiguration:dc primaryAction:nil];
     [done addTarget:self action:@selector(sp_done) forControlEvents:UIControlEventPrimaryActionTriggered];
     done.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [_bar addSubview:paste];
     [_bar addSubview:done];
+    NSLayoutConstraint *pasteLeading =
+        [paste.leadingAnchor constraintGreaterThanOrEqualToAnchor:_bar.layoutMarginsGuide.leadingAnchor];
+    pasteLeading.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [done.trailingAnchor constraintEqualToAnchor:_bar.layoutMarginsGuide.trailingAnchor],
         [done.centerYAnchor constraintEqualToAnchor:_bar.centerYAnchor],
+        [done.heightAnchor constraintEqualToAnchor:_bar.heightAnchor],
+        [paste.trailingAnchor constraintEqualToAnchor:done.leadingAnchor constant:-8],
+        pasteLeading,
+        [paste.centerYAnchor constraintEqualToAnchor:_bar.centerYAnchor],
+        [paste.heightAnchor constraintEqualToAnchor:_bar.heightAnchor],
     ]];
+}
+
+// Explicit user-initiated paste: reads UIPasteboard only here, sanitizes and caps it, commits any active
+// composition and resets the UITextInput buffer so autocorrect never reads pasted text and subsequent
+// Backspace or typing stays synchronized, queues unlogged paste presses (cancelled if focus or target
+// changes), and best-effort zeroes transient stack buffers. Logs only fixed content-free messages.
+- (void)sp_paste {
+    [sp_kb_queue() pasteWithIsActive:^BOOL {
+        return self.isFirstResponder &&
+               UIApplication.sharedApplication.applicationState != UIApplicationStateBackground &&
+               sp_kb_focus_allows_paste();
+    } readClipboard:^NSString *{
+        UIPasteboard *pb = UIPasteboard.generalPasteboard;
+        return pb.hasStrings ? pb.string : nil;
+    } beforeDispatch:^{
+        [self unmarkText];
+        [self sp_forget];
+    } log:^(NSString *msg) {
+        sp_keyboard_say(msg);
+    }];
 }
 
 - (void)sp_done {
     sp_keyboard_say(@"Done");
+    _closingWithDone = YES;
     [self resignFirstResponder];
+    _closingWithDone = NO;
 }
 
 - (BOOL)resignFirstResponder {
     if (![super resignFirstResponder]) return NO;
     sp_keyboard_say(@"closed");
-    [self sp_forget];
+    // Only an explicit Done tap lets an already-queued short paste finish draining into the still-focused
+    // box (such as an authenticator code on the login screen); involuntary resignation discards unflushed
+    // and revocable pending typing and cancels remaining unsent paste presses.
+    if (_closingWithDone) {
+        [sp_kb_queue() bumpTargetGen];
+        [self sp_forget];
+    } else {
+        [self sp_forget_flushing:NO];
+        [sp_kb_queue() targetChanged];
+    }
     // Hardware keys need the input view to be first responder again, unless a launcher screen took over
     // (it hands the input view back itself when it's done).
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -369,10 +365,14 @@ static SPKeyboardView *sp_kb_view;
 
 // Empties the buffer, telling the keyboard (its autocorrect and capitals read the text before the caret):
 // the game's box has changed under it, or what was typed is done with.
-- (void)sp_forget {
-    [self sp_flush];  // what was typed before reaches the game first
-    sp_kb_keep();
-    sp_kb_sent = @"";
+- (void)sp_forget_flushing:(BOOL)flush {
+    if (flush) {
+        [self sp_flush];  // what was typed before reaches the game first
+        [sp_kb_queue() forgetSent];
+    } else {
+        _syncQueued = NO;
+        [sp_kb_queue() discardSent];
+    }
     if (!_text.length && _marked.location == NSNotFound) return;
     [self.inputDelegate selectionWillChange:self];
     [self.inputDelegate textWillChange:self];
@@ -381,6 +381,10 @@ static SPKeyboardView *sp_kb_view;
     _marked = NSMakeRange(NSNotFound, 0);
     [self.inputDelegate textDidChange:self];
     [self.inputDelegate selectionDidChange:self];
+}
+
+- (void)sp_forget {
+    [self sp_forget_flushing:YES];
 }
 
 // The buffer less the text still being composed.
@@ -397,17 +401,10 @@ static SPKeyboardView *sp_kb_view;
 // with what's after it.
 - (void)sp_sync {
     _syncQueued = NO;
-    sp_kb_take_back();
-    NSString *sent = sp_kb_sent;
     NSString *now = [self sp_committed];
     NSRange nl = [now rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet];
     NSString *line = nl.location == NSNotFound ? now : [now substringToIndex:nl.location];
-    NSUInteger p = 0, n = MIN(line.length, sent.length);
-    while (p < n && [line characterAtIndex:p] == [sent characterAtIndex:p]) p++;
-    if (p < sent.length) p = MIN(p, [sent rangeOfComposedCharacterSequenceAtIndex:p].location);
-    if (p < line.length) p = MIN(p, [line rangeOfComposedCharacterSequenceAtIndex:p].location);
-    for (NSUInteger i = sp_kb_scalars([sent substringFromIndex:p]); i > 0; i--) sp_kb_backspace(YES);
-    sp_kb_type([line substringFromIndex:p]);
+    [sp_kb_queue() syncLine:line];
     if (nl.location == NSNotFound) return;
     sp_kb_return();
     NSString *rest = [now substringFromIndex:NSMaxRange(nl)];
@@ -673,10 +670,19 @@ static BOOL sp_keyboard_up(void) {
     return sp_kb_view.isFirstResponder;
 }
 
+// Clears the hidden UITextInput buffer without flushing (discarding revocable pending typing) before
+// cancelling queued paste presses: used on backgrounding and when a launcher screen or hardware
+// keyboard preempts focus while SPKeyboardView may still be first responder.
+static void sp_keyboard_cancel_without_flushing(void) {
+    if (sp_keyboard_up()) [sp_kb_view sp_forget_flushing:NO];
+    [sp_kb_queue() targetChanged];
+}
+
 // A touch on the game, or the edit menu's Paste: the box being typed in may have changed, or another one
-// have focus, so autocorrect mustn't reach back into it.
+// have focus, so autocorrect mustn't reach back into it and any unsent keyboard-bar paste is cancelled.
 static void sp_keyboard_forget(void) {
     if (sp_keyboard_up()) [sp_kb_view sp_forget];
+    [sp_kb_queue() targetChanged];
 }
 
 // target: the focused box, or (no size) the menu's point; UIKit, in the game's view. Again while it's up,
@@ -704,6 +710,14 @@ static void sp_keyboard_open(CGRect target) {
         [nc addObserverForName:GCKeyboardDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *n) {
             if (sp_keyboard_up()) [sp_kb_view resignFirstResponder];
+            else [sp_kb_queue() targetChanged];
+        }];
+        // Cancel running paste if the app backgrounds. (We deliberately do not cancel on
+        // WillResignActive: overlays like Control Center leave the same box focused, and iOS's
+        // Allow Paste alert can resign active around a synchronous clipboard read.)
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) {
+            sp_keyboard_cancel_without_flushing();
         }];
     }
     sp_kb_host = host;
@@ -713,9 +727,11 @@ static void sp_keyboard_open(CGRect target) {
     if (sp_kb_view.superview != host) [host addSubview:sp_kb_view];
     if (sp_keyboard_up()) {
         [sp_kb_view sp_forget];
+        [sp_kb_queue() targetChanged];
         sp_kb_apply_zoom(nil);
         return;
     }
+    [sp_kb_queue() targetChanged];
     sp_keyboard_say(target.size.width ? @"shown for the focused box" : @"shown at the edit menu's point");
     [sp_kb_view becomeFirstResponder];
     sp_kb_button_update();
@@ -789,7 +805,39 @@ static void sp_keyboard_touched(CGPoint at) {
 // ---- the focused box (the SPKeyboard addon's strip, sphover.m)
 
 static BOOL sp_kb_focus_known;            // the strip is showing: in game, with the UI on
+static BOOL sp_kb_strip_missing;          // true after a missing strip frame while still inside debounce
+static int sp_kb_return_settle_frames;    // valid strip frames to wait after Return leaves sp_events
+static int sp_kb_focus_calls = -1;        // SPKeyboard.lua's SetFocus counter (0..255), or -1 when unfocused
 static CGRect sp_kb_focus = {{INFINITY, INFINITY}, {0, 0}};  // the focused box, UIKit; CGRectNull for none
+
+// Wait a few presented strip frames after Return leaves sp_events when in game, so a Paste tapped in
+// the 1-2 frame gap before SPKeyboard reports chat closing cannot land on gameplay bindings (while a
+// multi-line box that keeps focus after Return re-enables Paste as soon as those frames pass).
+static void sp_kb_note_return(void) {
+    if (sp_kb_focus_known) sp_kb_return_settle_frames = 3;
+}
+
+// Per-frame strip presence from sphover.m: pauses in-game paste delivery on the very first missing
+// frame (while keeping sphover.m's 30-frame debounce before declaring the strip gone) and resumes on
+// the next valid strip frame (after sp_keyboard_focus handles any focus change in that frame).
+static void sp_keyboard_strip_frame(BOOL valid) {
+    sp_kb_strip_missing = !valid;
+    if (!valid) {
+        if (sp_kb_focus_known) [sp_kb_queue() setPastePaused:YES];
+        return;
+    }
+    if (sp_kb_return_settle_frames > 0 && ![sp_kb_queue() hasPendingReturn]) sp_kb_return_settle_frames--;
+    [sp_kb_queue() setPastePaused:NO];
+}
+
+// When the SPKeyboard strip is showing (in game with the UI visible), paste only while a box has
+// focus, the strip isn't currently missing, and any recent Return has had a chance to update focus.
+// Without a strip (login and character screens, where addons don't run, or a hidden UI, which looks
+// the same to sphover.m), manual keyboard mode allows paste whenever the keyboard is up.
+static BOOL sp_kb_focus_allows_paste(void) {
+    if (!sp_kb_focus_known) return YES;
+    return !CGRectIsNull(sp_kb_focus) && !sp_kb_strip_missing && sp_kb_return_settle_frames == 0;
+}
 
 // The edit menu's Keyboard: the focused box's keyboard; with none focused in game, Return, which opens
 // the chat box, and the keyboard follows its focus; outside the game (the login and character screens,
@@ -811,7 +859,7 @@ static void sp_keyboard_menu(CGPoint at) {
 // it there, and the box losing focus (Return sent a chat line, Escape) closes it, so letters don't go to
 // the game's key bindings. A keyboard closed with Done stays closed while the box keeps focus, until the
 // UI focuses it again (Say chosen with chat open: the addon's message changes, the rect the same).
-static void sp_keyboard_focus(BOOL known, CGRect box) {
+static void sp_keyboard_focus(BOOL known, CGRect box, int focusCalls) {
     CGRect r = CGRectNull;
     if (!CGRectIsNull(box)) {
         CGRect g = sp_game_rect();
@@ -819,21 +867,49 @@ static void sp_keyboard_focus(BOOL known, CGRect box) {
                        box.size.width * g.size.width, box.size.height * g.size.height);
     }
     BOOL had = !CGRectIsNull(sp_kb_focus);
+    BOOL wasKnown = sp_kb_focus_known;
+    BOOL sameBox = had && !CGRectIsNull(r) &&
+                   sp_kb_is_same_box_resize(had, sp_kb_focus_calls, focusCalls,
+                                            CGRectGetMinX(sp_kb_focus), CGRectGetMinY(sp_kb_focus),
+                                            CGRectGetMaxY(sp_kb_focus), CGRectGetWidth(sp_kb_focus),
+                                            CGRectGetMinX(r), CGRectGetMinY(r), CGRectGetMaxY(r), CGRectGetWidth(r));
     if (known != sp_kb_focus_known) sp_keyboard_say(known ? @"the SPKeyboard addon's strip is showing" : @"no SPKeyboard strip");
     sp_kb_focus_known = known;
+    if (!known || CGRectIsNull(r) || (!sameBox && ![sp_kb_queue() hasPendingReturn])) sp_kb_return_settle_frames = 0;
+    if (!known) sp_kb_strip_missing = NO;
     sp_kb_strip_seen |= known;
     sp_kb_button_update();
     sp_kb_focus = r;
+    sp_kb_focus_calls = CGRectIsNull(r) ? -1 : focusCalls;
     if (CGRectIsNull(r)) {
-        if (!had) return;
-        sp_keyboard_say(@"no box has focus");
-        if (sp_keyboard_up()) [sp_kb_view resignFirstResponder];
+        // Close or cancel if a focused box lost focus, if the strip just appeared or disappeared
+        // (entering the world, a loading screen, or hidden UI, including cancelling a post-Done
+        // draining paste), or if the manual keyboard was left up while known unfocused.
+        if (sp_kb_unfocused_should_cancel(had, wasKnown, known, sp_keyboard_up())) {
+            if (had || (known && sp_keyboard_up())) sp_keyboard_say(@"no box has focus");
+            if (sp_keyboard_up()) [sp_kb_view resignFirstResponder];
+            else [sp_kb_queue() targetChanged];
+        }
+        if (!known) [sp_kb_queue() setPastePaused:NO];
+        return;
+    }
+    if (GCKeyboard.coalescedKeyboard || sp_window.rootViewController.presentedViewController) {
+        sp_keyboard_cancel_without_flushing();
+        return;
+    }
+    if (sameBox) {
+        // The same edit box resized (e.g. a multi-line chat, macro, or mail box wrapping during a
+        // paste): track the new rect and zoom without cancelling the paste or reopening after Done.
+        sp_kb_target = r;
+        if (sp_keyboard_up()) {
+            sp_kb_view.frame = r;
+            sp_kb_apply_zoom(nil);
+        }
         return;
     }
     // A box's rect, never anything of its text.
     sp_keyboard_say([NSString stringWithFormat:@"a box has focus at %.0f,%.0f %.0fx%.0f", r.origin.x, r.origin.y,
                      r.size.width, r.size.height]);
-    if (GCKeyboard.coalescedKeyboard || sp_window.rootViewController.presentedViewController) return;
     sp_keyboard_open(r);
 }
 #endif

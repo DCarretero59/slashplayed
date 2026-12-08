@@ -155,6 +155,8 @@ targets:
       - ../client/spaddons.m
       - ../client/spbind.m
       - ../client/spcdn.m
+      # The on-screen keyboard's paste sanitization and key queue (Foundation only), tested in KeyboardPasteTests.
+      - ../../shims/appkit/spkeyboardpaste.m
       # spguest's own check of a client file, which spcdn.m's sp_slice_problem runs (the loader itself, and
       # its thread-local trampoline it links, are guesttest's to run).
       - ../client/spguest.c

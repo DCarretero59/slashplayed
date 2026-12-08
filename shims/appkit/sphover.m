@@ -91,12 +91,18 @@ static void sp_hover_frame(const uint8_t *rows, CGFloat height) {
     for (int i = 0; i < SPH_ROWS && !kind; i++) kind = sph_frame_from_blocks(rows + i * SPH_BLOCKS, frame);
     if (!kind) {
         // Hidden UI, a loading screen, glue screens (no addons there): no highlights, and no box has focus.
-        if (++sp_hover_misses == 30) {
+        // Pause in-game paste on the first missing frame so queued paste presses don't keep draining during
+        // the 30-frame debounce before the strip is declared gone.
+        int misses = ++sp_hover_misses;
+#if !TARGET_OS_VISION
+        if (misses == 1) sp_keyboard_strip_frame(NO);
+#endif
+        if (misses == 30) {
             sph_reset(&sp_hover_asm);
             sph_reset(&sp_hover_focus_asm);
             if (!sp_hover_testing) sp_hover_set_rects(NULL, 0);
 #if !TARGET_OS_VISION
-            sp_keyboard_focus(NO, CGRectNull);
+            sp_keyboard_focus(NO, CGRectNull, -1);
 #endif
             sp_hover_crop(NO, height);
             sp_stub_log("hover: strip gone");
@@ -110,8 +116,13 @@ static void sp_hover_frame(const uint8_t *rows, CGFloat height) {
     int n;
 #if !TARGET_OS_VISION
     if (kind == 'K') {
-        if (sph_feed(&sp_hover_focus_asm, frame, rects, &n) == SPH_MESSAGE)
-            sp_keyboard_focus(YES, n ? CGRectMake(rects[0].x, rects[0].y, rects[0].w, rects[0].h) : CGRectNull);
+        if (sph_feed(&sp_hover_focus_asm, frame, rects, &n) == SPH_MESSAGE) {
+            int focusCalls = (n == 1 && sp_hover_focus_asm.count * SPH_PAYLOAD_BYTES > 8)
+                             ? (int)sp_hover_focus_asm.data[8] : -1;
+            sp_keyboard_focus(YES, n ? CGRectMake(rects[0].x, rects[0].y, rects[0].w, rects[0].h) : CGRectNull,
+                              focusCalls);
+        }
+        sp_keyboard_strip_frame(YES);
         return;
     }
 #endif
