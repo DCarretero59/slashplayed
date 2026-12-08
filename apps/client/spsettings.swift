@@ -244,8 +244,8 @@ final class Settings: ObservableObject {
     // Region, saved as a pick is (follow: Follow Mac, or Automatic, which deletes the pick). `addons-<flavor>` is that game's Addons
     // page, `addons-browse-<flavor>` its catalog, and `addons-link-<flavor>` Add from GitHub's field;
     // `addon-install-<flavor>-<catalog id>`, `addon-update-` and `addon-remove-<flavor>-<id>`, and `addon-link-<flavor>-<owner/repo>`
-    // are those taps (a real install or removal, as a tap's is), the install with its dependency ask, the
-    // removal with no confirmation. `relaunch` is a game's Exit Game:
+    // are those taps: install, update, and link stop at their release preview (or dependency) confirmation alert,
+    // and removal acts with no confirmation. `relaunch` is a game's Exit Game:
     // the app opens again on the start screen (sp_relaunch), else it exits. Once, when the sheet has appeared.
     private func presentDrill(_ screen: UIViewController) {
         screen.modalPresentationStyle = .fullScreen

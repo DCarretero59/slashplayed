@@ -6,8 +6,18 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Settings > Addons now shows each installed addon's repository, asset name, and fingerprint, previews
+  the release, asset, and SHA-256 fingerprint before installing or updating, and warns if a GitHub
+  release's file changes after you installed it.
+
 ### Changed
 
+- Addon downloads are checked more strictly before installing: a file that doesn't match its published
+  fingerprint, a republished GitHub release, a replaced GitHub repository, an unexpected redirect or
+  response type, an unsafe zip, or a folder conflict with another addon is refused, and failed updates
+  roll back (keeping staging backups if a restore can't finish).
 - Addons' **Update Automatically** setting now defaults to off so remote addon updates run only when you
   opt in (Settings > Addons).
 - Standalone Battle.net sign-in no longer places `login.txt` in the Files-visible `Documents/` folder: it

@@ -318,18 +318,62 @@ the rebuild the companion's resources digest asks for (`ClientBuild`).
 **Addons people install** (`spaddons.m`, Foundation only and tested in the companion's `AddonsTests`; its
 Settings pages are `spaddonsscreen.swift`). There's no key and no partner: the catalog,
 [paulstraw/slashplayed-addons](https://github.com/paulstraw/slashplayed-addons), is a JSON index rebuilt
-hourly on Pages that names each addon's file where its author publishes it (a GitHub release, Tukui,
+hourly on Pages that names each addon's file where its author publishes it (a GitHub release, Tukui, or
 WoWInterface), its size, SHA-256, games, folders (zip path prefixes to `AddOns/<name>`), and requirements.
-The device downloads the author's file and checks it against the index before unpacking anything. A GitHub
-link not in the catalog installs the repo's latest release: the zip `release.json` (the BigWigs packager's)
-names for the game, else its one zip, checked against the asset's digest and the catalog's Interface range
-for the game. The zip reader is our own over zlib: it refuses absolute paths, `..`, backslashes, symlinks,
-zip64, encryption, and other compression methods, and checks each entry's size and CRC. Each folder is
-unpacked under `Library/spaddons-staging/` and swapped into `AddOns/` in one `renamex_np(RENAME_SWAP)`.
-`Library/spaddons-<flavor>.json` records what Slashplayed installed (id, version, source, file, SHA-256,
-folders, requirements); only those folders are ever updated or removed, never SPMovie, SPHover, or
-SPKeyboard, and a folder added by hand only when the person taps Update on a catalog addon that has it.
-Every operation runs on one serial queue. Update Automatically is off by default; when it's on and at least
-one game has addons Slashplayed installed, the start screen runs a check in the background (at most every
-3 hours: the catalog, GitHub links' latest releases, and the updates). Once a game is picked,
-`sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on.
+Every addon fetch uses an ephemeral `URLSession` delegate (`sp_addons_fetch`) that requires syntactically valid
+non-local ASCII DNS HTTPS URLs on port 443 with no credentials, percent-encoded hosts, local/internal suffixes,
+or literal IPs, bounds redirects to at most 5 hops within explicit allowed hosts (exact host for
+`api.github.com`, `paulstraw.github.io`, and general hosts; trusted GitHub release asset hosts for GitHub
+downloads; and explicit `*.wowinterface.com` / `*.tukui.org` provider subdomains), checks `Content-Type` headers
+before buffering, and enforces streaming byte limits. Catalog entries are allowlisted to catalog schema fields (stripping internal keys, deduplicating IDs, and
+rejecting IDs with whitespace, control characters, or `:` so the `github:`, `hand:`, and `folder:` namespaces
+cannot be claimed) and require a valid 64-hex SHA-256, and the device checks each download against its
+expected size and SHA-256 before unpacking anything. Cross-source replacement (a catalog entry overwriting a
+GitHub-pinned record or vice versa) is refused. A GitHub link not in the catalog resolves the repository's
+immutable numeric ID via `/repos/<owner>/<repo>` and fetches `/repositories/<id>/releases/latest`: `release.json`
+(the BigWigs packager's, strictly type-checked and verified against its GitHub release digest and size when
+present, failing closed on errors), else its one zip, checked against its GitHub download host, API `digest`
+(`sha256:...`, failing closed on empty or malformed digests), and the catalog's Interface range for the game.
+Installs, dependency batches (`install-batch`), and updates preview the resolved repository, release tag, asset
+name, and full SHA-256 (`sp_addons_preview`, staging and hashing digestless GitHub releases in
+`Library/spaddons-staging/` before confirmation so approval always binds to immutable bytes), then install the
+exact pinned entry dictionaries (`sp_addons_install_entries`) without re-querying `/releases/latest`, verifying
+update intent against concurrent removals or changes. Once a GitHub addon is installed, its immutable `repo_id`
+and per-tag SHA-256 `pins` are stored in `Library/spaddons-<flavor>.json`; subsequent checks query
+`/repositories/<repo_id>/releases/latest` directly, `sp_addons_check_github` flags mutated current or historical
+tag digests (`digest_mismatch`, preserved even if the API later omits `digest`) without offering an update,
+automatic background updates skip legacy records without a pinned `repo_id` and GitHub releases without a
+published API SHA-256 until confirmed in Settings, legacy GitHub records preserve their record ID across repo
+renames when binding `repo_id`, and `sp_addons_install` refuses mismatched `repo_id` or pinned tag digests
+before downloading or unpacking. The zip reader is our own over zlib: it refuses packed archives over 100 MB,
+archives with more than 16,384 entries, entries over 64 MB, unpacked totals over 256 MB, trailing data after EOCD,
+absolute paths, `..`, backslashes, control characters, and NUL bytes, paths nested past 32 levels,
+APFS-equivalent duplicate or conflicting paths (case-folded and canonically decomposed), overlapping or
+out-of-bounds local records, local/central header or flag mismatches, invalid data descriptors, symlinks (Unix,
+macOS, or DOS-tagged) and special files, zip64 (including extra-field ID `0x0001`), encryption, and other
+compression methods; it streams deflate in 16 KB chunks against the declared and remaining unpacked budget,
+requires complete consumption of the compressed span (`avail_in == 0`), checks each entry's CRC, and writes files
+with `O_NOFOLLOW | O_EXCL`. Under `swap_lock()`, installs refuse APFS-equivalent collisions with folders owned by other recorded addons
+(and unowned hand-added folders unless each exact folder was approved during an interactive catalog preview),
+unpack into `staging/<tx>/new/` and retire dropped folders (including case-only renames on case-sensitive
+APFS, without touching unapproved hand-added case variants) into `staging/<tx>/retired/`, and persist a
+write-ahead plan journal (`staging/journal-<tx>.json`) with container-relative paths and each folder's
+persistent APFS inode (`st_ino`, verified on the same mounted volume) before performing any
+`renamex_np(RENAME_SWAP)` or `rename`. Removals (`sp_addons_remove`) use the same write-ahead journal, and
+`Library/spaddons-<flavor>.json` records each transaction's `last_tx` commit marker atomically. Any swap,
+retirement, manifest-write failure, or interrupted launch (`sp_addons_recover_staging`, also called
+synchronously by `sp_addons_hold` before a game reads `AddOns/`) rebuilds paths relative to the current
+container (surviving iOS app-update container moves) and idempotently rolls back uncommitted plans by inode
+identity (or rolls forward already-committed transactions); if rollback cannot finish, the record JSON is
+corrupt, or a journal's base `last_tx` was superseded, recovery leaves `AddOns/` untouched, preserves the
+backups and journal, and blocks further addon writes to that game until resolved (with a confirmed **Discard
+Stuck Backups…** option in Settings > Addons if recovery stays stuck).
+`Library/spaddons-<flavor>.json` records what Slashplayed installed (`id`, `version`, `tag`, `source`,
+`repo`, `repo_id`, `file`, `sha256`, `digest_source`, `pins`, `tx`, `folders`, `requires`, and latest release
+metadata) alongside `last_tx`; only those folders are ever updated or removed, never SPMovie, SPHover, or
+SPKeyboard, and a folder added by hand only when the person approves replacing it on a catalog install or
+update. Every operation runs on one serial queue. Update Automatically is off by default; when it's on and at
+least one game has addons Slashplayed installed, the start screen runs a check in the background (at most every
+3 hours: the catalog, GitHub links' latest releases, and the updates). Once a game is picked, `sp_addons_hold`
+reconciles any pending staging journals and stops any further swap under `swap_lock()`, since the game reads
+`AddOns/` from then on.

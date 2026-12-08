@@ -90,13 +90,19 @@ Each game's **Addons** in Slashplayed's Settings (the gear on the start screen) 
 
 - **Browse the Catalog** installs addons from [Slashplayed's catalog](https://github.com/paulstraw/slashplayed-addons),
   filtered to the game. Each one downloads from where its author publishes it (GitHub, WoWInterface, or
-  Tukui) and is checked against the catalog before it's installed. When an addon needs another one the
-  catalog has, Slashplayed offers to install both.
-- **Add from GitHub** installs the latest release of a repository that isn't in the catalog, entered as
-  `owner/repo` (`Stanzilla/AdvancedInterfaceOptions`) or its link, and updates it with each new release.
-- **Update**, **Update All**, and **Remove** work on what Slashplayed installed. **Update Automatically**
-  is off by default; when turned on, Slashplayed updates those addons itself when it opens, at most every
-  few hours.
+  Tukui), previews its release, asset, and SHA-256 fingerprint before installing, and is checked against
+  the catalog's fingerprint before anything is unpacked. When an addon needs another one the catalog has,
+  Slashplayed offers to install both.
+- **Add from GitHub** previews the latest release of a repository that isn't in the catalog, entered as
+  `owner/repo` (`Stanzilla/AdvancedInterfaceOptions`) or its link, showing its release tag, asset name, and
+  SHA-256 fingerprint before installing. Slashplayed pins that repository and each installed release's
+  fingerprint on the device, warns if a release's file later changes, and refuses to overwrite folders
+  owned by another addon.
+- **Update**, **Update All**, and **Remove** work on what Slashplayed installed; each installed addon shows
+  its repository, asset name, and truncated SHA-256 fingerprint, and updates preview the incoming release
+  before installing. **Update Automatically** is off by default; when turned on, Slashplayed updates those
+  addons itself when it opens, at most every few hours (GitHub releases without a published SHA-256
+  fingerprint still wait for confirmation in Settings).
 - Addons you added in Files are listed as updated by hand. One the catalog has (matched by its folder
   names) can be updated from it: its Update replaces your copy with the catalog's.
 - **Open AddOns Folder** opens the folder in Files.
