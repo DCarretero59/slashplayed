@@ -74,7 +74,19 @@ final class ClientLauncher {
         let t0 = Date()
         for n in 1...Self.attempts { try? FileManager.default.removeItem(at: logs.appending(path: "console-fail\(n).txt")) }
 
+        let operationID = UUID()
+        var hadDrop = false
+        var dropResolved = false
+        var lastAttempt = 1
+        defer {
+            if hadDrop && !dropResolved {
+                Device.notifyDrop(Device.DropEvent(operationID: operationID, udid: device.udid, noun: device.noun,
+                                                   kind: device.kind, operation: "the launch", attempt: lastAttempt,
+                                                   maxAttempts: Self.attempts, phase: .aborted))
+            }
+        }
         for attempt in 1...Self.attempts {
+            lastAttempt = attempt
             try Task.checkCancellation()
             onPhase(.starting(attempt: attempt))
             let consoleLog = LogFile(logs.appending(path: "console.txt"), t0: t0)
@@ -160,7 +172,13 @@ final class ClientLauncher {
                     onPhase(.preparing)
                 }
                 if !console.isRunning {
+                    // Drain any remaining buffered lines before classifying the exit (process.isRunning can
+                    // flip false before the pipe readability handler delivers the final error lines).
+                    _ = await console.wait()
                     self.console = nil
+                    try Task.checkCancellation()
+                    if detached.value || noSocket.value { break }
+                    if let problem = problem.value { throw Failure(problem) }
                     // The tunnel to a device over Wi-Fi dropped before the client was attached (Device.dropSigns):
                     // nothing ran yet, so the launch is made again once a new tunnel is up.
                     if !attached.value, Device.connectionDropped(text: errorText.value) {
@@ -177,9 +195,11 @@ final class ClientLauncher {
                 }
                 if Date() > deadline {
                     await stop()
+                    try Task.checkCancellation()
                     // visionOS holds a launch on a locked headset until it's put on (Device.Lock), with nothing
                     // on the console; say that, not the prepare (rc16's run).
                     if !attached.value, await device.lock() == .locked {
+                        try Task.checkCancellation()
                         switch device.kind {
                         case .headset:
                             throw Failure("The client didn't start because the headset is locked. Put it on, then press Retry Launch.")
@@ -187,6 +207,7 @@ final class ClientLauncher {
                             throw Failure("The client didn't start because the \(device.noun) is locked. Unlock it, then press Retry Launch.")
                         }
                     }
+                    try Task.checkCancellation()
                     throw Failure("The client's code wasn't prepared within \(Int(Self.prepareTimeout)) s. The log has its last messages (~/Library/Logs/Slashplayed/console.txt).")
                 }
                 try? await Task.sleep(for: .milliseconds(200))
@@ -195,13 +216,31 @@ final class ClientLauncher {
             // the loop before it saw the attach: "Client started" would never show (2 of 3 Plays did that).
             if detached.value && !preparing { onPhase(.preparing) }
             pid = try? await device.clientPID()
+            try Task.checkCancellation()
             if detached.value {
+                if hadDrop {
+                    dropResolved = true
+                    Device.notifyDrop(Device.DropEvent(operationID: operationID, udid: device.udid, noun: device.noun,
+                                                       kind: device.kind, operation: "the launch", attempt: attempt,
+                                                       maxAttempts: Self.attempts, phase: .recovered(attempt: attempt)))
+                }
                 log("prepared\(pid.map { ", pid \($0)" } ?? "")")
                 return
             }
 
             if dropped {
-                guard attempt < Self.attempts else { throw device.connectionDroppedProblem(during: "the launch") }
+                hadDrop = true
+                guard attempt < Self.attempts else {
+                    dropResolved = true
+                    Device.notifyDrop(Device.DropEvent(operationID: operationID, udid: device.udid, noun: device.noun,
+                                                       kind: device.kind, operation: "the launch", attempt: attempt,
+                                                       maxAttempts: Self.attempts, phase: .exhausted))
+                    let onUSB = device.kind != .headset && USBLink.now(udid: device.udid) != nil
+                    throw device.connectionDroppedProblem(during: "the launch", onUSB: onUSB)
+                }
+                Device.notifyDrop(Device.DropEvent(operationID: operationID, udid: device.udid, noun: device.noun,
+                                                   kind: device.kind, operation: "the launch", attempt: attempt,
+                                                   maxAttempts: Self.attempts, phase: .retrying(nextAttempt: attempt + 1)))
                 log("the connection to the \(device.noun) dropped during the launch; trying again (\(attempt + 1) of \(Self.attempts))")
                 try? FileManager.default.moveItem(at: logs.appending(path: "console.txt"),
                                                   to: logs.appending(path: "console-fail\(attempt).txt"))

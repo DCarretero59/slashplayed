@@ -22,6 +22,9 @@ struct CommandFailed: LocalizedError {
     }
 }
 
+/// An error that transient retry loops (`Device.retrying`) must rethrow immediately without waiting.
+protocol NonRetryableError: Error {}
+
 /// An error with a message for the window.
 struct Failure: LocalizedError {
     var message: String
@@ -151,6 +154,10 @@ final class Locked<Value>: @unchecked Sendable {
     var value: Value {
         get { lock.withLock { stored } }
         set { lock.withLock { stored = newValue } }
+    }
+    @discardableResult
+    func withLock<R>(_ body: (inout Value) throws -> R) rethrows -> R {
+        try lock.withLock { try body(&stored) }
     }
 }
 
