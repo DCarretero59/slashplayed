@@ -325,4 +325,20 @@ final class AddonsTests: XCTestCase {
         XCTAssertEqual(problem, "The addon catalog needs a newer Slashplayed.")
         XCTAssertNil(sp_addons_catalog(Data("<html>".utf8), &problem))
     }
+
+    /// Automatic addon updates default to off until the user opts in.
+    func testAutoUpdateDefaultsToOff() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "sp_addons_auto")
+        defer {
+            if let previous { defaults.set(previous, forKey: "sp_addons_auto") }
+            else { defaults.removeObject(forKey: "sp_addons_auto") }
+        }
+        defaults.removeObject(forKey: "sp_addons_auto")
+        XCTAssertFalse(sp_addons_auto())
+        sp_addons_set_auto(true)
+        XCTAssertTrue(sp_addons_auto())
+        sp_addons_set_auto(false)
+        XCTAssertFalse(sp_addons_auto())
+    }
 }

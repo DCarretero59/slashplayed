@@ -59,9 +59,21 @@ impl AppWebSocket {
 
     pub async fn send_text(&mut self, text: String) -> Result<(), Report> {
         #[cfg(not(feature = "wasm"))]
-        self.inner
-            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
-            .await?;
+        {
+            use tokio::time::{Duration, timeout};
+
+            timeout(
+                Duration::from_secs(30),
+                self.inner
+                    .send(tokio_tungstenite::tungstenite::Message::Text(text.into())),
+            )
+            .await
+            .map_err(|_| {
+                report!(
+                    "Timed out sending provisioning socket message. Try a different anisette server."
+                )
+            })??;
+        }
         #[cfg(feature = "wasm")]
         self.inner
             .send(ws_stream_wasm::WsMessage::Text(text))
@@ -73,7 +85,17 @@ impl AppWebSocket {
     pub async fn next(&mut self) -> Option<Result<WsMessage, Report>> {
         #[cfg(not(feature = "wasm"))]
         {
-            let msg = self.inner.next().await?;
+            use tokio::time::{Duration, timeout};
+
+            let msg = match timeout(Duration::from_secs(30), self.inner.next()).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => return None,
+                Err(_) => {
+                    return Some(Err(report!(
+                        "Timed out waiting for provisioning socket message. Try a different anisette server."
+                    )));
+                }
+            };
             Some(msg.map_err(Into::into).map(|m| match m {
                 tokio_tungstenite::tungstenite::Message::Text(t) => WsMessage::Text(t.to_string()),
                 tokio_tungstenite::tungstenite::Message::Close(_) => WsMessage::Close,
@@ -92,7 +114,17 @@ impl AppWebSocket {
 
     pub async fn close(&mut self) -> Result<(), Report> {
         #[cfg(not(feature = "wasm"))]
-        self.inner.close(None).await?;
+        {
+            use tokio::time::{Duration, timeout};
+
+            timeout(Duration::from_secs(30), self.inner.close(None))
+                .await
+                .map_err(|_| {
+                    report!(
+                        "Timed out closing provisioning socket. Try a different anisette server."
+                    )
+                })??;
+        }
         #[cfg(feature = "wasm")]
         self.meta
             .close()

@@ -647,8 +647,8 @@ static NSSet<NSString *> *others_folders(NSArray<NSDictionary *> *addons, NSStri
     return out;
 }
 
-NSString *sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary *catalog, NSString *game, NSString *record,
-                            NSString *staging, SPFetch fetch, NSString **problem) {
+static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDictionary *catalog, NSString *game, NSString *record,
+                                NSString *staging, SPFetch fetch, BOOL (^allowCommit)(void), NSString **problem) {
     NSString *name = entry[@"name"] ?: entry[@"id"];
     NSDictionary *file = entry[@"file"];
     NSURL *url = [file[@"url"] isKindOfClass:NSString.class] ? [NSURL URLWithString:file[@"url"]] : nil;
@@ -692,9 +692,12 @@ NSString *sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary 
     }
     NSString *dir = addons_dir(game);
     [swap_lock() lock];
-    if (held) {
+    if (held || (allowCommit && !allowCommit())) {
+        BOOL gameStarted = held;
         [swap_lock() unlock];
-        *problem = fail([NSString stringWithFormat:@"%@ wasn’t installed: a game started.", name]);
+        *problem = fail(gameStarted
+            ? [NSString stringWithFormat:@"%@ wasn’t installed: a game started.", name]
+            : [NSString stringWithFormat:@"%@ wasn’t installed: automatic updates were turned off.", name]);
         return nil;
     }
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -748,6 +751,11 @@ NSString *sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary 
     line = [line stringByAppendingFormat:@" (%@, %lu bytes)", [names componentsJoinedByString:@" "], (unsigned long)zip.length];
     if (dropped.count) line = [line stringByAppendingFormat:@"; deleted %@", [dropped componentsJoinedByString:@" "]];
     return line;
+}
+
+NSString *sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary *catalog, NSString *game, NSString *record,
+                            NSString *staging, SPFetch fetch, NSString **problem) {
+    return addons_install(entry, flavor, catalog, game, record, staging, fetch, nil, problem);
 }
 
 NSString *sp_addons_remove(NSString *ident, NSString *game, NSString *record, NSString *staging, NSString **problem) {
@@ -827,15 +835,18 @@ NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor) {
 
 NSString *sp_addons_folder(NSString *flavor) { return addons_dir(game_path(flavor)); }
 
-// "Update addons automatically": on by default (sp_addons_auto_default), for every game.
+// "Update addons automatically": off by default (sp_addons_auto_default), for every game, so unsigned
+// remote Lua updates only run when the player opts in.
 static NSString *const auto_key = @"sp_addons_auto";
-static const BOOL sp_addons_auto_default = YES;
+static const BOOL sp_addons_auto_default = NO;
 BOOL sp_addons_auto(void) {
     id v = [NSUserDefaults.standardUserDefaults objectForKey:auto_key];
     return v ? [v boolValue] : sp_addons_auto_default;
 }
 void sp_addons_set_auto(BOOL on) {
+    [swap_lock() lock];
     [NSUserDefaults.standardUserDefaults setBool:on forKey:auto_key];
+    [swap_lock() unlock];
     say([@"update automatically: " stringByAppendingString:on ? @"on" : @"off"]);
 }
 
@@ -901,20 +912,25 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
     });
 }
 
-// The start screen's check, at most every 3 hours: the catalog, then each game's GitHub links, and with
-// "Update addons automatically" on, every addon Slashplayed installed that has a newer file. In the
-// background; it never holds up the start screen, and says nothing on the screen (offline included).
+// The start screen's check, at most every 3 hours: when "Update addons automatically" is on and at least
+// one game has addons Slashplayed installed, refreshes the catalog and GitHub links and updates those
+// addons. In the background; never makes network requests when automatic updates are off or no managed
+// addons are installed (Settings > Addons still refreshes on demand).
 void sp_addons_background(NSArray<NSString *> *flavors) {
+    BOOL automatic = sp_addons_auto();
+    NSMutableArray *games = [NSMutableArray array];
+    for (NSString *f in flavors)
+        if (record_read(record_path(f)).count) [games addObject:f];
+    dispatch_async(addons_queue(), ^{
+        [NSFileManager.defaultManager removeItemAtPath:staging_path() error:nil];  // what a killed install left
+    });
+    if (!automatic || !games.count) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSDate *last = [defaults objectForKey:@"sp_addons_checked"];
     NSTimeInterval age = [last isKindOfClass:NSDate.class] ? -last.timeIntervalSinceNow : -1;
     if (age >= 0 && age < 3 * 3600) return;
-    NSMutableArray *games = [NSMutableArray array];
-    for (NSString *f in flavors)
-        if (record_read(record_path(f)).count) [games addObject:f];
-    BOOL automatic = sp_addons_auto();
     dispatch_async(addons_queue(), ^{
-        [NSFileManager.defaultManager removeItemAtPath:staging_path() error:nil];  // what a killed install left
+        if (!sp_addons_auto()) return;
         SPFetch fetch = session();
         NSString *problem = nil;
         NSDictionary *catalog = refresh_catalog(fetch, &problem);
@@ -923,15 +939,16 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
         say([NSString stringWithFormat:@"check: catalog of %@, %lu addons; %lu games with addons Slashplayed installed",
                                        catalog[@"generated"], (unsigned long)[catalog[@"addons"] count], (unsigned long)games.count]);
         for (NSString *flavor in games) {
+            if (!sp_addons_auto()) return;
             say([NSString stringWithFormat:@"%@ github: %@", flavor, sp_addons_check_github(record_path(flavor), flavor, fetch)]);
             NSMutableArray *problems = [NSMutableArray array];
             NSArray *pending = updates(flavor, catalog, fetch, nil, YES, problems);
-            say([NSString stringWithFormat:@"%@: %lu with updates%@", flavor, (unsigned long)pending.count,
-                                           pending.count && !automatic ? @" (updating automatically is off)" : @""]);
-            if (!automatic) continue;
+            say([NSString stringWithFormat:@"%@: %lu with updates", flavor, (unsigned long)pending.count]);
             for (NSDictionary *e in pending) {
+                if (!sp_addons_auto()) return;
                 NSString *why = nil;
-                NSString *line = sp_addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, &why);
+                NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch,
+                                                ^BOOL { return sp_addons_auto(); }, &why);
                 say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
             }
         }

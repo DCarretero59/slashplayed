@@ -37,6 +37,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -545,20 +546,114 @@ static void retire_caught_up(NSString *flavor, NSDictionary<NSString *, NSString
 // every start where there is any: updates and installs on the device sign nothing now. Not Library/spidentity,
 // the small identity file login needs from the Mac. Names only in the log, never what they held. Kept for two
 // releases after 1.5, then removed with the files' names.
-// A credential's file overwritten with zeros, then deleted (CLAUDE.md: "zeroed and deleted"), as spsign.m did for
-// the pushed .p12 and its password. Whether there was one.
-static BOOL wipe(NSString *path) {
-    int fd = open(path.fileSystemRepresentation, O_WRONLY);
-    if (fd < 0) return NO;
+// Reads a regular file via O_NOFOLLOW | O_NONBLOCK without TOCTOU; sets *errOut on failure (0 on success).
+NSMutableData *sp_read_regular_file(NSString *path, size_t maxBytes, int *errOut) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) { if (errOut) *errOut = errno; return nil; }
     struct stat st;
-    if (!fstat(fd, &st)) {
-        static const char zero[4096];
-        for (off_t o = 0; o < st.st_size; o += sizeof zero) pwrite(fd, zero, (size_t)MIN((off_t)sizeof zero, st.st_size - o), o);
-        fsync(fd);
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        if (errOut) *errOut = e;
+        return nil;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > maxBytes) {
+        close(fd);
+        if (errOut) *errOut = EFTYPE;
+        return nil;
+    }
+    NSMutableData *out = [NSMutableData dataWithCapacity:(NSUInteger)st.st_size];
+    uint8_t buf[4096];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            int e = errno;
+            close(fd);
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = e;
+            return nil;
+        }
+        if (n == 0) break;
+        if (out.length + (NSUInteger)n > maxBytes) {
+            close(fd);
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = EFBIG;
+            return nil;
+        }
+        [out appendBytes:buf length:(NSUInteger)n];
+    }
+    memset_s(buf, sizeof buf, 0, sizeof buf);
+    close(fd);
+    if (errOut) *errOut = 0;
+    return out;
+}
+
+// A credential's file overwritten with zeros, then deleted (CLAUDE.md: "zeroed and deleted"), refusing to
+// follow symlinks (symlinks are still unlinked without touching their target). Returns YES if an entry
+// existed at `path`; if `wipedOut` is non-NULL, sets it to YES only if overwrite, fsync, and unlink all
+// completed cleanly.
+BOOL sp_wipe_file(NSString *path, BOOL *wipedOut) {
+    const char *p = path.fileSystemRepresentation;
+    struct stat lst;
+    if (lstat(p, &lst) != 0) {
+        if (wipedOut) *wipedOut = (errno == ENOENT);
+        return NO;
+    }
+    BOOL ok = YES;
+    int fail_err = 0;
+    if (S_ISREG(lst.st_mode)) {
+        int fd = open(p, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) != 0) {
+                ok = NO; fail_err = errno;
+            } else if (S_ISREG(st.st_mode)) {
+                if (st.st_size < 0 || st.st_size > (1 << 20)) {
+                    ok = NO; fail_err = EFBIG;
+                } else if (st.st_size > 0) {
+                    static const char zero[4096];
+                    for (off_t o = 0; o < st.st_size;) {
+                        size_t chunk = (size_t)MIN((off_t)sizeof zero, st.st_size - o);
+                        ssize_t w = pwrite(fd, zero, chunk, o);
+                        if (w < 0 && errno == EINTR) continue;
+                        if (w <= 0) { ok = NO; fail_err = (w < 0 && errno) ? errno : EIO; break; }
+                        o += w;
+                    }
+                    if (fsync(fd) != 0) { ok = NO; if (!fail_err) fail_err = errno; }
+                }
+            }
+            close(fd);
+        } else if (errno != ENOENT && errno != ELOOP) {
+            ok = NO; fail_err = errno;
+        }
+    }
+    if (unlink(p) != 0 && errno != ENOENT) { ok = NO; if (!fail_err) fail_err = errno; }
+    if (!ok) errno = fail_err ?: EIO;
+    if (wipedOut) *wipedOut = ok;
+    return YES;
+}
+
+// Hardens a credential file on device through an O_NOFOLLOW descriptor (no path TOCTOU): 0600 permissions,
+// optional Data Protection class (1 = Class A Complete, 3 = Class C CompleteUntilFirstUserAuthentication,
+// 0 = leave unchanged), and best-effort backup exclusion (cfprefsd may rewrite prefs files atomically).
+void sp_protect_credential_file(NSString *path, int protectionClass) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        fchmod(fd, 0600);
+#if !TARGET_OS_OSX
+        if (protectionClass > 0 && fcntl(fd, F_SETPROTECTIONCLASS, protectionClass) < 0) {
+            say([NSString stringWithFormat:@"protect: couldn't set class %d on %@ (errno %d)",
+                                           protectionClass, path.lastPathComponent, errno]);
+        }
+#endif
+        [[NSURL fileURLWithPath:path] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     }
     close(fd);
-    unlink(path.fileSystemRepresentation);
-    return YES;
 }
 
 static void forget_identity(void) {
@@ -570,7 +665,8 @@ static void forget_identity(void) {
     // The .p12 and its password are zeroed first; the rest (the identity's description, the forget request, its
     // profile) are no secret.
     for (NSString *name in @[@"spidentity.p12", @"spidentity.pass"])
-        if (wipe(home_path([@"Library" stringByAppendingPathComponent:name]))) [gone addObject:[@"Library/" stringByAppendingString:name]];
+        if (sp_wipe_file(home_path([@"Library" stringByAppendingPathComponent:name]), NULL))
+            [gone addObject:[@"Library/" stringByAppendingString:name]];
     for (NSString *name in @[@"spidentity.txt", @"spidentity.forget", @"spprofile.mobileprovision"])
         if ([NSFileManager.defaultManager removeItemAtPath:home_path([@"Library" stringByAppendingPathComponent:name]) error:nil])
             [gone addObject:[@"Library/" stringByAppendingString:name]];
@@ -689,6 +785,20 @@ int main(int argc, char **argv) {
     NSString *appleToken = sp_apple_token_import();
     if (appleToken) say(appleToken);
     say(sp_apple_token_describe());
+    // Files pushed over AFC/devicectl arrive without backup exclusion or Data Protection class attributes;
+    // harden them as soon as the app starts (before the start screen sits idle), and wipe any abandoned
+    // spnetbattle.importing.* file from an interrupted crash. Pairing and relayed token files use Class C
+    // (3 = CompleteUntilFirstUserAuthentication) so locked-device Mac launches and sp_relaunch keep working
+    // after first unlock; login.txt uses Class A (1 = Complete) in splogin.m.
+    NSString *libDir = home_path(@"Library");
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:libDir error:nil]) {
+        if ([name hasPrefix:@"spnetbattle.importing."]) {
+            sp_wipe_file([libDir stringByAppendingPathComponent:name], NULL);
+        }
+    }
+    sp_protect_credential_file(home_path(@"Library/sppairing.plist"), 3);
+    sp_protect_credential_file(home_path(@"Library/spnetbattle.plist"), 3);
+    sp_protect_credential_file(home_path(@"Library/Preferences/net.battle.plist"), 0);
     say(sp_signer_record());
     NSString *dir = NSBundle.mainBundle.bundlePath;
     // The games: every one flavors.plist lists, in its order (the start screen's, and its first is the
@@ -808,13 +918,58 @@ int main(int argc, char **argv) {
         if (now != stamp) stamp = image_build(library, flavor);
     }
     // A Battle.net launcher token the companion relayed (Play with My Mac's Battle.net) and the client
-    // hasn't imported yet: just before the client loads, the AppKit shim imports it into net.battle and
-    // deletes the file (sp_net_battle_import, below). Only here, not when UIKit starts (on iOS that's
-    // before this check), so the file is still there to see. Not -launcherlogin, which every launch carries
-    // now (launch_arguments). One left by a launch that stopped before the client loaded is the next
-    // launch's too (Retry Launch counts on that), and then it's gone, so it outlives at most one launch.
-    BOOL token = [NSFileManager.defaultManager fileExistsAtPath:
-                  [NSHomeDirectory() stringByAppendingPathComponent:@"Library/spnetbattle.plist"]];
+    // hasn't imported yet: check file type, size, and plist header bytes only (without deserializing or
+    // reading any credential values, per CLAUDE.md) so a corrupt/symlink file is wiped and never suppresses
+    // standalone sign-in, while EPERM/EACCES prompts to unlock and transient read errors leave the file intact.
+    // Just before the client loads, the AppKit shim claims, imports, and wipes the file after sync.
+    NSString *tokenPath = home_path(@"Library/spnetbattle.plist");
+    BOOL token = NO;
+    int tfd = open(tokenPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (tfd >= 0) {
+        struct stat tst;
+        uint8_t hdr[64] = {0};
+        ssize_t n = 0;
+        BOOL badFile = NO;
+        if (fstat(tfd, &tst) != 0) {
+            say([NSString stringWithFormat:@"login: couldn't stat Library/spnetbattle.plist (errno %d)", errno]);
+        } else if (!S_ISREG(tst.st_mode) || tst.st_size <= 0 || tst.st_size > (1 << 20)) {
+            badFile = YES;
+        } else {
+            do { n = read(tfd, hdr, sizeof hdr); } while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                // Skip leading ASCII whitespace/UTF-8 BOM when checking XML plist header.
+                size_t i = (n >= 3 && hdr[0] == 0xEF && hdr[1] == 0xBB && hdr[2] == 0xBF) ? 3 : 0;
+                while (i < (size_t)n && (hdr[i] == ' ' || hdr[i] == '\t' || hdr[i] == '\r' || hdr[i] == '\n')) i++;
+                BOOL isBinaryPlist = (n >= 6 && memcmp(hdr, "bplist", 6) == 0);
+                BOOL isXmlPlist = (i + 5 <= (size_t)n && memcmp(hdr + i, "<?xml", 5) == 0) ||
+                                  (i + 6 <= (size_t)n && memcmp(hdr + i, "<plist", 6) == 0);
+                if (isBinaryPlist || isXmlPlist) token = YES;
+                else badFile = YES;
+            } else if (n == 0) {
+                badFile = YES;
+            } else {
+                say([NSString stringWithFormat:@"login: transient read error on Library/spnetbattle.plist (errno %d)", errno]);
+            }
+        }
+        memset_s(hdr, sizeof hdr, 0, sizeof hdr);
+        close(tfd);
+        if (badFile) {
+            BOOL wiped = NO;
+            sp_wipe_file(tokenPath, &wiped);
+            say([NSString stringWithFormat:@"login: Library/spnetbattle.plist wasn't a valid plist file; %s",
+                                           wiped ? "wiped" : "wipe incomplete"]);
+        }
+    } else if (errno == EPERM || errno == EACCES) {
+        fail_launch([NSString stringWithFormat:@"Unlock this %@, then open Slashplayed again.", sp_device_noun()]);
+    } else if (errno == ELOOP || errno == EFTYPE || errno == EFBIG) {
+        int err = errno;
+        BOOL wiped = NO;
+        sp_wipe_file(tokenPath, &wiped);
+        say([NSString stringWithFormat:@"login: Library/spnetbattle.plist wasn't usable (errno %d); %s",
+                                       err, wiped ? "wiped" : "wipe incomplete"]);
+    } else if (errno != ENOENT) {
+        say([NSString stringWithFormat:@"login: couldn't open Library/spnetbattle.plist (errno %d); left in place", errno]);
+    }
 
     setenv("SP_SYSTEM_FLAVOR", [NSString stringWithFormat:@"_%@_", flavor].UTF8String, 1);
     NSString *appkit = [dir stringByAppendingPathComponent:@"Frameworks/libspAppKit.dylib"];
@@ -843,9 +998,13 @@ int main(int argc, char **argv) {
     if (loading) loading(sp_flavor_name(flavor).UTF8String);
     else say([NSString stringWithFormat:@"no loading screen: %s", dlerror()]);
     if (token) {
-        void (*import)(void) = ak ? (void (*)(void))dlsym(ak, "sp_net_battle_import") : NULL;
-        if (import) import();
-        else say([NSString stringWithFormat:@"login: can't import the relayed token: %s", dlerror()]);
+        BOOL (*import)(void) = ak ? (BOOL (*)(void))dlsym(ak, "sp_net_battle_import") : NULL;
+        if (!import) {
+            say([NSString stringWithFormat:@"login: can't import the relayed token: %s", dlerror()]);
+            fail_launch(@"Slashplayed couldn't import Battle.net's sign-in token. Try Play with My Mac's Battle.net again.");
+        } else if (!import()) {
+            fail_launch(@"Slashplayed couldn't finish importing Battle.net's sign-in token. Try Play with My Mac's Battle.net again.");
+        }
     }
     // The WoW account to sign in to: Settings' choice for this game, over the Mac's that a relayed token just
     // brought; with none, the Mac's, else none, so the game asks (splogin.m).
@@ -864,12 +1023,15 @@ int main(int argc, char **argv) {
     // (the libSystem shim's delete is set up by the client's first call). On failure sp_login_write says so; the
     // token or the game's login screen is left.
     NSString *region = choice[@"Region"];
+    __block BOOL wroteLogin = NO;
     int status = sp_guest_main(library, argc, argv, ^{
         sp_net_wait(pump, region);
-        if (login) sp_login_write(flavor, login);
+        if (login) wroteLogin = sp_login_write(flavor, login);
     }, &problem);
-    // A load that failed before the wait never wrote the sign-in: its bytes are zeroed here instead.
-    if (login) [login resetBytesInRange:NSMakeRange(0, login.length)];
+    // A load that failed before the wait never wrote the sign-in: its bytes are zeroed here instead. If
+    // login.txt was written and guest linking or execution returned early, scrub any leftover now.
+    if (login && login.length) memset_s(login.mutableBytes, login.length, 0, login.length);
+    if (wroteLogin) sp_login_clear(@[flavor]);
     if (problem)
         fail_launch([NSString stringWithFormat:@"%@ %@ couldn't be loaded on this %@: %@.", sp_flavor_name(flavor), stamp[@"Version"],
                                                sp_device_noun(), problem]);

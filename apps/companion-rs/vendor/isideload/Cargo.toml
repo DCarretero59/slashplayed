@@ -15,7 +15,7 @@ keywords = ["ios", "sideload"]
 default = ["install", "keyring-storage", "tokio-mt", "sideload"]
 sideload = ["dep:apple-codesign-quick"]
 # default = ["wasm"]
-# Slashplayed: tokio/time for the waits between GrandSlam resends (auth/grandslam.rs, wait_busy).
+# Slashplayed: tokio/time for WebSocket timeouts and the waits between GrandSlam resends (auth/grandslam.rs, wait_busy).
 tokio-mt = ["tokio/rt-multi-thread", "tokio/time", "dep:tokio-tungstenite"]
 install = ["dep:idevice"]
 keyring-storage = ["dep:keyring"]

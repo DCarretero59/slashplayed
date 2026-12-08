@@ -754,6 +754,10 @@ int spguest_run(SPGuest *g, int argc, const char **argv, const char **envp, cons
     }
     g->t_init = now() - t0;
     glog(g, "ran %llu initializers in %.3f s; calling main", (unsigned long long)(g->init_size / (g->init_offsets ? 4 : 8)), g->t_init);
+    // Arm libspSystem's atexit login.txt scrub strictly after every static initializer has registered its
+    // C++ destructors (and before main() runs), guaranteeing LIFO cleanup before guest destructors.
+    void (*arm_exit)(void) = dlsym(RTLD_DEFAULT, "sp_login_arm_exit");
+    if (arm_exit) arm_exit();
     int (*m)(int, const char **, const char **, const char **) = (void *)((uintptr_t)g->header + g->entry);
     return m(argc, argv, envp, apple);
 }

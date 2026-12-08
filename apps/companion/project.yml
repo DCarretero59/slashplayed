@@ -5,12 +5,13 @@ options:
   deploymentTarget:
     macOS: "15.0"
 packages:
-  # Sparkle 2 for the companion's own updates. Pinned exactly: the setup below (non-sandboxed, so no XPC
-  # services or entitlements; hardened runtime) follows this version's docs. Re-read
+  # Sparkle 2 for the companion's own updates. Pinned by immutable commit SHA (tag 2.10.0) so a moved tag
+  # cannot alter the binary artifact or sign_update in release builds. The setup below (non-sandboxed, so no
+  # XPC services or entitlements; hardened runtime) follows this version's docs. Re-read
   # sparkle-project.org/documentation before bumping.
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
-    exactVersion: 2.10.0
+    revision: eef1a539a373c1f1a320624b1130fc5de7b2e100 # 2.10.0
 targets:
   SPCompanion:
     type: application
