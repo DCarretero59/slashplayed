@@ -9,18 +9,53 @@ NS_ASSUME_NONNULL_BEGIN
 
 // ---- zips
 
+// Safety caps enforced when reading and unpacking third-party addon zips.
+extern const NSUInteger SPAddonsMaxZipBytes;
+extern const uint64_t SPAddonsMaxUnpackedBytes;
+extern const uint32_t SPAddonsMaxEntryBytes;
+extern const NSUInteger SPAddonsMaxZipEntries;
+
 // The addon folders a zip holds, as the catalog's build finds them: each top-level folder with a TOC named
 // after it ({"name", "path": its prefix in the zip}), with every TOC's Interface numbers (*interfaces) and the
-// dependencies the zip doesn't hold (*requires). nil and *problem when the zip is damaged or unsafe (an
-// absolute path, a "..", a backslash, a symlink, a zip64 or encrypted entry) or holds no addon folder.
+// dependencies the zip doesn't hold (*requires). nil and *problem when the zip is damaged, exceeds safety caps
+// (packed size, unpacked total, per-entry size, or entry count), or is unsafe (an absolute path, a "..", a
+// backslash, a control character, a duplicate/conflicting path, a symlink or special file, a zip64 or
+// encrypted entry) or holds no addon folder.
 NSArray<NSDictionary *> *_Nullable sp_zip_addon_folders(NSData *zip, NSArray<NSNumber *> *_Nullable *_Nullable interfaces,
                                                         NSArray<NSString *> *_Nullable *_Nullable requires,
                                                         NSString *_Nullable *_Nonnull problem);
 
 // Unpacks the entries under each of `folders`' prefixes ({"name", "path"}) into <into>/<name>/, refusing the
 // whole zip as sp_zip_addon_folders does, and a folder name that isn't one WoW loads or is Slashplayed's own
-// (SPMovie, SPHover, SPKeyboard). Entries outside the prefixes are skipped. Each entry's size and CRC are checked.
+// (SPMovie, SPHover, SPKeyboard). Entries outside the prefixes are skipped. Each entry's local header, actual
+// inflated byte count, and CRC are checked, and files are written with O_NOFOLLOW | O_EXCL.
 BOOL sp_zip_unpack(NSData *zip, NSArray<NSDictionary *> *folders, NSString *into, NSString *_Nullable *_Nonnull problem);
+
+// ---- transport validation
+
+typedef NS_ENUM(NSInteger, SPAddonsExpectedKind) {
+    SPAddonsExpectedKindJSON = 0,       // catalog JSON or GitHub Releases API JSON
+    SPAddonsExpectedKindJSONAsset = 1,  // GitHub release.json asset (may be served as octet-stream)
+    SPAddonsExpectedKindZip = 2,        // addon zip archive
+};
+
+// Whether `url` is a syntactically valid non-local ASCII DNS HTTPS URL (port 443, no credentials, no
+// percent-encoded host, no local/internal suffix, and no literal IP).
+BOOL sp_addons_url_ok(NSURL *_Nullable url, NSString *_Nullable *_Nonnull problem);
+
+// Whether an HTTP redirect from `from` to `to` stays on HTTPS within allowed host boundaries (same host,
+// trusted GitHub release asset hosts, or explicit addon-provider subdomains for WoWInterface and Tukui).
+BOOL sp_addons_redirect_ok(NSURL *_Nullable from, NSURL *_Nullable to, NSString *_Nullable *_Nonnull problem);
+
+// Whether an HTTP response's Content-Type header matches `kind` (rejecting HTML/text/unexpected types).
+BOOL sp_addons_content_type_ok(NSString *_Nullable contentType, SPAddonsExpectedKind kind,
+                               NSString *_Nullable *_Nonnull problem);
+
+// Fetches `url` using a hardened ephemeral URLSession (enforcing sp_addons_url_ok, sp_addons_redirect_ok up to
+// 5 hops, sp_addons_content_type_ok, and a streaming `maxBytes` cap before returning). `config` may be nil for
+// the default ephemeral configuration or supplied by tests (e.g., with a custom URLProtocol).
+NSData *_Nullable sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                                  NSURLSessionConfiguration *_Nullable config, NSString *_Nullable *_Nonnull problem);
 
 // ---- the catalog
 
@@ -43,32 +78,69 @@ NSArray<NSDictionary *> *sp_addons_offered(NSDictionary *_Nullable catalog, NSSt
 // catalog addon whose folders were added by hand, then per other folder (with folders named after another's
 // prefix, Details_Compare under Details). Each row: "id", "name", "version" (maybe empty), "source"
 // ("catalog", "github", or "hand"), "folders", and when known "latest" and "update" (@YES: a newer file),
-// "catalog" (the catalog id a hand-added folder matches), "repo", "updated" (when an update last changed it) and
-// "previous" (the version before), and "needs" (required folders that aren't there).
+// "catalog" (the catalog id a hand-added folder matches), "repo", "file" (installed asset name), "sha256"
+// (verified SHA-256 hex digest), "tag" (installed release tag), "digest_source" ("catalog", "github-release",
+// or "downloaded"), "latest_file", "latest_sha256", "digest_mismatch" (@YES when a GitHub tag's remote digest
+// changed after install), "updated" (when an update last changed it), "previous" (the version before), and
+// "needs" (required folders that aren't there).
 NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDictionary *_Nullable catalog, NSString *flavor);
 
 // A GitHub repository link ("https://github.com/owner/repo", "owner/repo") resolved to something to install
 // for `flavor`: the catalog's entry when the catalog has the repo, else its latest release's file, chosen by
-// the BigWigs packager's release.json, else its one zip, else a zip named for the game. nil and *problem when
-// there's none.
+// the BigWigs packager's release.json (verified against its release digest when present), else its one zip,
+// else a zip named for the game. nil and *problem when there's none or release metadata fails validation.
 NSDictionary *_Nullable sp_addons_github(NSString *link, NSString *flavor, NSDictionary *_Nullable catalog, SPFetch fetch,
                                          NSString *_Nullable *_Nonnull problem);
 
 // Installs or updates `entry` (an sp_addons_offered or sp_addons_github one): downloads its file, checks its
-// size and SHA-256 (a GitHub file without one is checked against the game's Interface range instead), unpacks
-// it into `staging`, swaps each folder into place, deletes the folders its last version had and this one
-// doesn't (unless another addon has them), and records it. A line for the log, or nil and *problem.
+// size and SHA-256 (required for catalog entries, verified against the GitHub Release API digest when present,
+// and pinned against a previously installed same-tag GitHub release; a GitHub file without an API digest is
+// checked against the game's Interface range and pinned locally), unpacks it into `staging`, swaps each folder
+// into place, deletes the folders its last version had and this one doesn't (unless another addon has them),
+// and records its verified SHA-256 and release metadata. A line for the log, or nil and *problem.
 NSString *_Nullable sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary *_Nullable catalog, NSString *game,
                                       NSString *record, NSString *staging, SPFetch fetch, NSString *_Nullable *_Nonnull problem);
+
+// Same as sp_addons_install, with an optional `allowCommit` predicate evaluated under swap_lock() (used by
+// background automatic updates to enforce auto-update policies: published/pinned digests, pinned repo_id, no
+// hand-folder takeover, and aborting if automatic updates were turned off mid-flight).
+NSString *_Nullable sp_addons_install_checked(NSDictionary *entry, NSString *flavor, NSDictionary *_Nullable catalog,
+                                              NSString *game, NSString *record, NSString *staging, SPFetch fetch,
+                                              BOOL (^_Nullable allowCommit)(void), NSString *_Nullable *_Nonnull problem);
+
+// Reconciles any interrupted write-ahead swap/removal journals in `staging` under swap_lock(), idempotently
+// rolling back uncommitted swaps, moves, or retirements (or rolling forward already-committed transactions)
+// before cleaning unprotected staging leftovers. Preserves backups and blocks writes to the affected game if
+// any rollback step fails. Returns YES when all pending journals (if any) were cleanly reconciled.
+BOOL sp_addons_recover_staging(NSString *staging);
+
+// Whether `staging` currently holds an unresolved or unreadable journal blocking writes for `game`/`record`.
+BOOL sp_addons_staging_blocked(NSString *game, NSString *record, NSString *staging);
+
+// Explicitly discards stuck journals and backups affecting `game`/`record` in `staging` under swap_lock()
+// (after user confirmation in Settings) so addon changes can resume.
+void sp_addons_discard_stuck_staging(NSString *game, NSString *record, NSString *staging);
 
 // Deletes the recorded addon `ident`'s folders (but those another recorded addon has) and its record. A line
 // for the log, or nil and *problem.
 NSString *_Nullable sp_addons_remove(NSString *ident, NSString *game, NSString *record, NSString *staging,
                                      NSString *_Nullable *_Nonnull problem);
 
-// Stores the latest release of each GitHub-linked addon in `record` as its "latest" (fetching each repo's latest
-// release), for sp_addons_list's update. A line for the log.
+// Stores the latest release (tag, asset name, and digest) of each GitHub-linked addon in `record`, flagging
+// any same-tag digest change, for sp_addons_list's update and provenance display. A line for the log.
 NSString *sp_addons_check_github(NSString *record, NSString *flavor, SPFetch fetch);
+
+// Resolves an action ("install", "install-batch", "update", "link", or "update-all") into pinned entry
+// dictionaries without touching AddOns/ or the record (Foundation-only, testable against an injected fetch).
+// For a GitHub release whose API omitted `digest`, downloads and verifies the archive into `staging` so
+// confirmation displays and binds to its exact SHA-256.
+NSArray<NSDictionary *> *_Nullable sp_addons_resolve_preview(NSString *action, NSString *argument, NSString *flavor,
+                                                             NSDictionary *_Nullable catalog, NSString *game,
+                                                             NSString *record, NSString *staging, SPFetch fetch,
+                                                             NSString *_Nullable *_Nonnull problem);
+
+// Deletes any temporary staged archives attached to previewed entries (e.g., when a confirmation is cancelled).
+void sp_addons_discard_preview_staged(NSArray<NSDictionary *> *entries, NSString *staging);
 
 // ---- the device's: each game's paths in the app's container, the catalog kept in Library/, and one serial
 // queue for everything below (a download and its swap never interleave with another's), each `done` on the
@@ -82,9 +154,23 @@ NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
 // Downloads the catalog and checks the game's GitHub links (sp_addons_check_github).
 void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem));
+// Resolves an action ("install", "install-batch", "update", "link", or "update-all") into pinned entry
+// dictionaries to preview (tag, repo, repo_id, asset name, URL, size, and SHA-256) without modifying AddOns/
+// or the record.
+void sp_addons_preview(NSString *flavor, NSString *action, NSString *argument,
+                       void (^done)(NSArray<NSDictionary *> *_Nullable entries, NSString *_Nullable problem));
+// Installs previously previewed entries in order on the addons queue, verifying against their pinned metadata.
+void sp_addons_install_entries(NSString *flavor, NSArray<NSDictionary *> *entries,
+                               void (^done)(NSString *_Nullable problem));
+// Discards any staged preview downloads when the person cancels a confirmation alert.
+void sp_addons_discard_preview(NSArray<NSDictionary *> *entries);
 // `action` on `argument`: "install" a catalog id, "update" a row's id, "remove" a recorded id, "link" a GitHub
 // link, or "update-all".
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *_Nullable problem));
+// Whether a previous interrupted addon change for `flavor` left stuck staging backups blocking writes, and
+// discarding them after explicit user confirmation in Settings.
+BOOL sp_addons_has_stuck_recovery(NSString *flavor);
+void sp_addons_clear_stuck_recovery(NSString *flavor, void (^done)(void));
 // "Update addons automatically", for every game.
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
@@ -93,9 +179,10 @@ void sp_addons_set_auto(BOOL on);
 // links, and updates of what Slashplayed installed). In the background, logged, never on the screen.
 void sp_addons_background(NSArray<NSString *> *flavors);
 
-// After this, nothing is swapped into any game's AddOns (an install's files are left in staging, and it fails):
-// the launcher calls it once a game is picked, since the game reads its AddOns from then on, in this process.
-// Waits for a swap already under way.
+// Reconciles any pending staging journals under swap_lock() and then blocks any further swaps into any
+// game's AddOns (an install's files are left in staging, and it fails): the launcher calls it once a game is
+// picked (including direct launches), since the game reads its AddOns from then on, in this process. Waits
+// for a swap already under way.
 void sp_addons_hold(void);
 
 NS_ASSUME_NONNULL_END

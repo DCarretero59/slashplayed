@@ -41,14 +41,22 @@ BOOL sp_profiles_need_signin(void);
 UIViewController *sp_apple_signin(void (^done)(BOOL signedIn));
 
 // spaddons.m (spaddons.h says more): Settings' Addons pages. Each game's rows and the catalog's addons for it
-// (dictionaries: sp_addons_list's and sp_addons_offered's), its AddOns folder, the catalog's refresh, an
-// action ("install", "update", "remove", "link", "update-all") on the addons' queue, and the "Update Automatically"
-// switch. `done` comes on the main queue, with what went wrong, if anything.
+// (dictionaries: sp_addons_list's and sp_addons_offered's), its AddOns folder, the catalog's refresh, preview
+// and pinned install of resolved entries, an action ("install", "install-batch", "update", "remove", "link",
+// "update-all") on the addons' queue, and the "Update Automatically" switch. `done` comes on the main queue,
+// with what went wrong, if anything.
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor);
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
 void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem));
+void sp_addons_preview(NSString *flavor, NSString *action, NSString *argument,
+                       void (^done)(NSArray<NSDictionary *> *_Nullable entries, NSString *_Nullable problem));
+void sp_addons_install_entries(NSString *flavor, NSArray<NSDictionary *> *entries,
+                               void (^done)(NSString *_Nullable problem));
+void sp_addons_discard_preview(NSArray<NSDictionary *> *entries);
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *_Nullable problem));
+BOOL sp_addons_has_stuck_recovery(NSString *flavor);
+void sp_addons_clear_stuck_recovery(NSString *flavor, void (^done)(void));
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
 

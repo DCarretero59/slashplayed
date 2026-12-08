@@ -1,25 +1,44 @@
 // Addons on the device: the catalog (https://github.com/paulstraw/slashplayed-addons, whose README has
-// addons.json's schema), GitHub links, a zip reader over zlib, each game's record of what Slashplayed
-// installed, and the installs, updates, and removals (spaddons.h). Settings' Addons screen
-// (spaddonsscreen.swift) and the start screen's check run them on one serial queue (the device's side, at the
-// end), never once a game has started: the game reads its AddOns in this process (sp_addons_hold).
+// addons.json's schema), GitHub links (pinned by immutable repository ID and per-tag SHA-256), a hardened zip
+// reader over zlib, hardened HTTPS transport checks, each game's record of what Slashplayed installed, and the
+// installs, updates, and removals (spaddons.h). Settings' Addons screen (spaddonsscreen.swift) and the start
+// screen's check run them on one serial queue (the device's side, at the end), never once a game has started:
+// the game reads its AddOns in this process (sp_addons_hold).
 //
 // Nothing here hosts or builds an addon: each file is its author's, from the URL the catalog (or the GitHub
-// release) gives, checked against the catalog's size and SHA-256 before a byte of it is unpacked. Zips come
-// from third parties, so the reader refuses any path that could land outside the folder it names, symlinks,
-// and anything it can't check (zip64, encryption, other compression methods), and every entry's size and CRC
-// are checked as it's inflated. Each folder is unpacked under Library/ and swapped into AddOns in one rename
-// (renamex_np's RENAME_SWAP when it's there already), so a game never sees half a folder.
+// release) gives, fetched with redirect, content-type, and wire-size limits and checked against its expected
+// size and SHA-256 before a byte of it is unpacked. Zips come from third parties, so the reader refuses any
+// path that could land outside the folder it names, duplicate or colliding paths (under APFS equivalence),
+// overlapping or out-of-bounds local records, symlinks, special files, zip64, encryption, other compression
+// methods, and archives exceeding entry-count or unpacked-size caps; every entry's local header, data
+// descriptor, actual inflated byte count, complete deflate consumption, and CRC are checked, and files are
+// written with O_NOFOLLOW | O_EXCL. Each folder is unpacked under Library/ and swapped into AddOns under
+// swap_lock() with ownership checks and transactional rollback if any swap or manifest write fails.
 #import "spaddons.h"
 #include <CommonCrypto/CommonDigest.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
-// A zip that big is no addon (All The Things, among the largest, is 19 MB packed): refused before it's
-// read, and its unpacked total too, so a crafted one can't fill the device.
-static const NSUInteger max_zip = 300u << 20, max_unpacked = 1u << 30;
+// Safety caps for third-party addon zips (All The Things, among the largest WoW addons, is ~19 MB packed,
+// ~110 MB unpacked, ~3,000 files): refused before reading or inflating so a crafted zip bomb can't exhaust
+// memory, storage, or inodes on a mobile device.
+const NSUInteger SPAddonsMaxZipBytes = 100u << 20;
+const uint64_t SPAddonsMaxUnpackedBytes = 256u << 20;
+const uint32_t SPAddonsMaxEntryBytes = 64u << 20;
+const NSUInteger SPAddonsMaxZipEntries = 16384;
+
+static const NSUInteger max_json_bytes = 16u << 20;
+static const NSUInteger max_release_json_bytes = 4u << 20;
+static const NSUInteger max_path_bytes = 512;
+static const NSUInteger max_path_depth = 32;
+static const NSUInteger max_tag_pins = 64;
+static const NSInteger max_redirects = 5;
 
 // Slashplayed's own addons (sp_addons_place): never listed, installed over, or removed here.
 static BOOL ours(NSString *folder) {
@@ -37,24 +56,440 @@ static BOOL folder_name_ok(NSString *name) {
            [re numberOfMatchesInString:name options:0 range:NSMakeRange(0, name.length)] == 1;
 }
 
+// Case-folded, canonically decomposed key for comparing filenames across APFS volumes (conservative on
+// case-sensitive iOS APFS, and matching case-insensitive macOS APFS).
+static NSString *apfs_key(NSString *s) {
+    return [s.decomposedStringWithCanonicalMapping
+            stringByFoldingWithOptions:NSCaseInsensitiveSearch
+                                locale:nil];
+}
+
 static NSString *hex(const uint8_t *b, size_t n) {
     NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
     for (size_t i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
     return s;
 }
 
+// Chunked SHA-256 so large buffers never truncate a 32-bit CC_LONG length.
 static NSString *sha256(NSData *d) {
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const uint8_t *p = d.bytes;
+    NSUInteger left = d.length;
+    while (left > 0) {
+        CC_LONG step = (CC_LONG)MIN(left, (NSUInteger)(1u << 28));
+        CC_SHA256_Update(&ctx, p, step);
+        p += step;
+        left -= step;
+    }
     uint8_t md[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(d.bytes, (CC_LONG)d.length, md);
+    CC_SHA256_Final(md, &ctx);
     return hex(md, sizeof md);
 }
 
-// ---- the zip reader: the central directory, then each entry's local header and data (stored or raw deflate)
+static BOOL is_sha256(id value) {
+    if (![value isKindOfClass:NSString.class]) return NO;
+    NSString *s = (NSString *)value;
+    if (s.length != 64) return NO;
+    static NSCharacterSet *notHex;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ notHex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet]; });
+    return [s rangeOfCharacterFromSet:notHex].location == NSNotFound;
+}
+
+// A non-negative whole number from JSON: rejects booleans, negatives, floats, and oversized values.
+static NSNumber *whole_number(id value) {
+    if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return nil;
+    NSString *s = [(NSNumber *)value stringValue];
+    static NSCharacterSet *notDigit;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ notDigit = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]; });
+    if (!s.length || s.length > 19 || [s rangeOfCharacterFromSet:notDigit].location != NSNotFound) return nil;
+    return (NSNumber *)value;
+}
+
+static NSNumber *positive_id(id value) {
+    NSNumber *n = whole_number(value);
+    return (n && n.unsignedLongLongValue > 0) ? n : nil;
+}
+
+// An optional JSON boolean (absent -> NO; true/false -> value; null/array/dict/string/number -> rejected).
+static BOOL parse_json_bool(id value, BOOL *out) {
+    if (!value) { *out = NO; return YES; }
+    if ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
+        *out = [(NSNumber *)value boolValue];
+        return YES;
+    }
+    return NO;
+}
+
+// Parses a GitHub Release API asset `digest` field ("sha256:<64 hex>"). Only absent or JSON null sets
+// *present = NO (valid for legacy GitHub releases). An explicit empty string or any malformed/non-SHA-256
+// value fails closed.
+static NSString *parse_github_digest(id raw, BOOL *present, NSString **problem) {
+    if (present) *present = NO;
+    if (!raw || raw == NSNull.null) return nil;
+    if (present) *present = YES;
+    if (![raw isKindOfClass:NSString.class]) {
+        *problem = @"an unreadable digest field";
+        return nil;
+    }
+    NSString *s = (NSString *)raw;
+    if (!s.length) {
+        *problem = @"an empty digest field";
+        return nil;
+    }
+    if (![s hasPrefix:@"sha256:"]) {
+        *problem = @"an unsupported digest format";
+        return nil;
+    }
+    NSString *digest = [s substringFromIndex:7];
+    if (!is_sha256(digest)) {
+        *problem = @"an invalid SHA-256 digest";
+        return nil;
+    }
+    return digest.lowercaseString;
+}
+
+static BOOL has_control_chars(NSString *s) {
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar ch = [s characterAtIndex:i];
+        if (ch < 0x20 || ch == 0x7f) return YES;
+    }
+    return NO;
+}
+
+// ---- transport validation & hardened fetch
+
+// Returns a syntactically valid, lowercased non-local ASCII DNS hostname (trailing dots removed), or nil
+// for percent-encoded, non-DNS, local/internal, or bare-IP hosts.
+static NSString *normalized_public_host(NSURLComponents *c) {
+    NSString *encoded = c.percentEncodedHost;
+    if (!encoded.length || encoded.length > 255 || [encoded containsString:@"%"] || has_control_chars(encoded)) return nil;
+    NSString *host = encoded.lowercaseString;
+    if ([host rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return nil;
+    while ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
+    if (!host.length || host.length > 253 || ![host containsString:@"."]) return nil;
+    for (NSString *suffix in @[@".localhost", @".local", @".internal", @".lan", @".home.arpa", @".onion"])
+        if ([host hasSuffix:suffix]) return nil;
+    if ([host isEqualToString:@"localhost"]) return nil;
+    // Reject bare IPv4 (including shorthand, octal, hex, and integer forms) and IPv6 literals: addon hosts
+    // always use public DNS names with TLS certificates, never literal IPs.
+    struct in_addr v4;
+    if (inet_aton(host.UTF8String, &v4) == 1) return nil;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host.UTF8String, &v6) == 1) return nil;
+    NSArray<NSString *> *labels = [host componentsSeparatedByString:@"."];
+    for (NSString *label in labels) {
+        if (!label.length || label.length > 63 || [label hasPrefix:@"-"] || [label hasSuffix:@"-"]) return nil;
+        for (NSUInteger i = 0; i < label.length; i++) {
+            unichar ch = [label characterAtIndex:i];
+            BOOL ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-';
+            if (!ok) return nil;
+        }
+    }
+    // RFC 1123 / ICANN: top-level domain cannot be all numeric.
+    NSString *tld = labels.lastObject;
+    BOOL tldHasLetter = NO;
+    for (NSUInteger i = 0; i < tld.length; i++) {
+        unichar ch = [tld characterAtIndex:i];
+        if (ch >= 'a' && ch <= 'z') { tldHasLetter = YES; break; }
+    }
+    return tldHasLetter ? host : nil;
+}
+
+static BOOL is_github_download_host(NSString *host) {
+    static NSSet<NSString *> *hosts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        hosts = [NSSet setWithArray:@[
+            @"github.com",
+            @"www.github.com",
+            @"codeload.github.com",
+            @"objects.githubusercontent.com",
+            @"objects-origin.githubusercontent.com",
+            @"release-assets.githubusercontent.com",
+            @"github-releases.githubusercontent.com",
+        ]];
+    });
+    return [hosts containsObject:host];
+}
+
+static BOOL is_provider_domain(NSString *host, NSString *domain) {
+    return [host isEqualToString:domain] || [host hasSuffix:[@"." stringByAppendingString:domain]];
+}
+
+BOOL sp_addons_url_ok(NSURL *url, NSString **problem) {
+    if (![url isKindOfClass:NSURL.class]) {
+        *problem = @"an invalid URL";
+        return NO;
+    }
+    NSURLComponents *c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
+    if (!c || [c.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) {
+        *problem = @"a non-HTTPS URL";
+        return NO;
+    }
+    if (c.percentEncodedUser != nil || c.percentEncodedPassword != nil) {
+        *problem = @"a URL with embedded credentials";
+        return NO;
+    }
+    if (c.port != nil && c.port.integerValue != 443) {
+        *problem = @"a URL on a non-standard port";
+        return NO;
+    }
+    if (!normalized_public_host(c)) {
+        *problem = @"a disallowed host";
+        return NO;
+    }
+    return YES;
+}
+
+BOOL sp_addons_redirect_ok(NSURL *from, NSURL *to, NSString **problem) {
+    if (!sp_addons_url_ok(from, problem)) return NO;
+    NSString *why = nil;
+    if (!sp_addons_url_ok(to, &why)) {
+        *problem = [NSString stringWithFormat:@"an unexpected redirect (%@)", why];
+        return NO;
+    }
+    NSString *fromHost = normalized_public_host([NSURLComponents componentsWithURL:from resolvingAgainstBaseURL:YES]);
+    NSString *toHost = normalized_public_host([NSURLComponents componentsWithURL:to resolvingAgainstBaseURL:YES]);
+    if ([fromHost isEqualToString:toHost]) return YES;
+    if (is_github_download_host(fromHost) && is_github_download_host(toHost)) return YES;
+    if (is_provider_domain(fromHost, @"wowinterface.com") && is_provider_domain(toHost, @"wowinterface.com")) return YES;
+    if (is_provider_domain(fromHost, @"tukui.org") && is_provider_domain(toHost, @"tukui.org")) return YES;
+    *problem = [NSString stringWithFormat:@"an unexpected redirect from %@ to %@", fromHost, toHost];
+    return NO;
+}
+
+BOOL sp_addons_content_type_ok(NSString *contentType, SPAddonsExpectedKind kind, NSString **problem) {
+    NSString *mime = nil;
+    if ([contentType isKindOfClass:NSString.class]) {
+        NSString *head = [[contentType componentsSeparatedByString:@";"].firstObject
+                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+        if (head.length) mime = head;
+    }
+    if (!mime) {
+        *problem = @"an unexpected content type (missing)";
+        return NO;
+    }
+    BOOL jsonOK = [mime isEqualToString:@"application/json"] || [mime isEqualToString:@"text/json"];
+    if (!jsonOK && [mime hasPrefix:@"application/"] && [mime hasSuffix:@"+json"] && mime.length > 17) {
+        NSString *sub = [mime substringWithRange:NSMakeRange(12, mime.length - 17)];
+        jsonOK = sub.length > 0 && ![sub containsString:@"/"] &&
+                 [sub rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound;
+    }
+    BOOL ok = NO;
+    switch (kind) {
+    case SPAddonsExpectedKindJSON:
+        ok = jsonOK;
+        break;
+    case SPAddonsExpectedKindJSONAsset:
+        ok = jsonOK || [mime isEqualToString:@"application/octet-stream"] || [mime isEqualToString:@"binary/octet-stream"];
+        break;
+    case SPAddonsExpectedKindZip:
+        ok = [mime isEqualToString:@"application/zip"] ||
+             [mime isEqualToString:@"application/x-zip"] ||
+             [mime isEqualToString:@"application/x-zip-compressed"] ||
+             [mime isEqualToString:@"application/octet-stream"] ||
+             [mime isEqualToString:@"binary/octet-stream"] ||
+             [mime isEqualToString:@"application/force-download"] ||
+             [mime isEqualToString:@"application/x-download"];
+        break;
+    }
+    if (!ok) *problem = [NSString stringWithFormat:@"an unexpected content type (%@)", mime];
+    return ok;
+}
+
+// Per-request URLSession delegate enforcing redirect policy, response status, Content-Type, and a streaming
+// wire-size cap before returning bytes.
+@interface SPAddonsFetchDelegate : NSObject <NSURLSessionDataDelegate>
+@property (nonatomic, strong) NSURL *originalURL;
+@property (nonatomic) SPAddonsExpectedKind kind;
+@property (nonatomic) NSUInteger maxBytes;
+@property (nonatomic) NSInteger redirects;
+@property (nonatomic, strong) NSMutableData *buffer;
+@property (nonatomic, copy, nullable) NSString *problem;
+@property (nonatomic, strong) dispatch_semaphore_t done;
+@end
+
+@implementation SPAddonsFetchDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *_Nullable))completionHandler {
+    (void)session;
+    NSString *why = nil;
+    NSURL *currentURL = response.URL ?: task.currentRequest.URL ?: self.originalURL;
+    if (self.redirects >= max_redirects) {
+        why = @"too many redirects";
+    } else if (![[request.HTTPMethod uppercaseString] isEqualToString:@"GET"]) {
+        why = @"an unexpected redirect method";
+    } else if (!sp_addons_redirect_ok(self.originalURL, request.URL, &why) ||
+               !sp_addons_redirect_ok(currentURL, request.URL, &why)) {
+        // why set by sp_addons_redirect_ok
+    }
+    if (why) {
+        if (!self.problem) self.problem = why;
+        completionHandler(nil);
+        [task cancel];
+        return;
+    }
+    self.redirects++;
+    NSMutableURLRequest *next = [NSMutableURLRequest requestWithURL:request.URL];
+    next.HTTPMethod = @"GET";
+    NSString *nextHost = normalized_public_host([NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:YES]);
+    if ([nextHost isEqualToString:@"api.github.com"]) {
+        [next setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+        [next setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
+    }
+    completionHandler(next);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    (void)session;
+    (void)dataTask;
+    if (self.problem) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    if (![response isKindOfClass:NSHTTPURLResponse.class]) {
+        self.problem = @"not an HTTP response";
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+    NSString *why = nil;
+    if (http.URL && !sp_addons_redirect_ok(self.originalURL, http.URL, &why)) {
+        self.problem = why;
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    if (http.statusCode == 404) {
+        self.problem = SPCDNNotFound;
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    if (http.statusCode != 200) {
+        self.problem = [NSString stringWithFormat:@"HTTP %ld", (long)http.statusCode];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    NSString *ct = [http valueForHTTPHeaderField:@"Content-Type"];
+    if (!sp_addons_content_type_ok(ct, self.kind, &why)) {
+        self.problem = why;
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    if (http.expectedContentLength > 0 && (uint64_t)http.expectedContentLength > (uint64_t)self.maxBytes) {
+        self.problem = @"the download exceeds the size limit";
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    self.buffer = [NSMutableData data];
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
+    (void)session;
+    if (self.problem) {
+        [dataTask cancel];
+        return;
+    }
+    if (data.length > self.maxBytes || self.buffer.length > self.maxBytes - data.length) {
+        self.problem = @"the download exceeds the size limit";
+        self.buffer = nil;
+        [dataTask cancel];
+        return;
+    }
+    [self.buffer appendData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    (void)session;
+    (void)task;
+    if (error && !self.problem) {
+        self.problem = [NSString stringWithFormat:@"%@ %ld", error.domain, (long)error.code];
+        self.buffer = nil;
+    } else if (self.problem) {
+        self.buffer = nil;
+    }
+    dispatch_semaphore_signal(self.done);
+}
+@end
+
+NSData *sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                        NSURLSessionConfiguration *config, NSString **problem) {
+    if (!sp_addons_url_ok(url, problem)) return nil;
+    NSURLSessionConfiguration *cfg = config ? [config copy] : NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.URLCache = nil;
+    cfg.URLCredentialStorage = nil;
+    cfg.HTTPCookieStorage = nil;
+    cfg.HTTPShouldSetCookies = NO;
+    cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    cfg.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
+    cfg.waitsForConnectivity = NO;
+    if (!config) {
+        cfg.timeoutIntervalForRequest = 30;
+        cfg.timeoutIntervalForResource = 300;
+    }
+    SPAddonsFetchDelegate *delegate = [SPAddonsFetchDelegate new];
+    delegate.originalURL = url;
+    delegate.kind = kind;
+    delegate.maxBytes = maxBytes;
+    delegate.done = dispatch_semaphore_create(0);
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
+    if ([host isEqualToString:@"api.github.com"]) {
+        [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+        [request setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
+    }
+
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+    [task resume];
+    dispatch_semaphore_wait(delegate.done, DISPATCH_TIME_FOREVER);
+    [session invalidateAndCancel];
+
+    if (delegate.problem || !delegate.buffer) {
+        *problem = delegate.problem ?: @"no response";
+        return nil;
+    }
+    return delegate.buffer;
+}
+
+typedef NSData *_Nullable (^SPAddonsFetch)(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                                           NSString *_Nullable *_Nonnull problem);
+
+static SPAddonsFetch wrap_fetch(SPFetch fetch) {
+    return ^NSData *(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes, NSString **problem) {
+        (void)kind;
+        if (!sp_addons_url_ok(url, problem)) return nil;
+        NSData *d = fetch(url, NSMakeRange(0, 0), problem);
+        if (d && d.length > maxBytes) {
+            *problem = @"the download exceeds the size limit";
+            return nil;
+        }
+        return d;
+    };
+}
+
+static SPAddonsFetch live_fetch(void) {
+    return ^NSData *(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes, NSString **problem) {
+        return sp_addons_fetch(url, kind, maxBytes, nil, problem);
+    };
+}
+
+// ---- the zip reader: the central directory, local headers & non-overlapping spans, then stored or raw deflate
 
 @interface SPZipEntry : NSObject
 @property NSString *name;
 @property uint32_t crc, csize, usize, local;
-@property uint16_t method;
+@property uint16_t method, flags;
+@property uint64_t dataOffset, recordEnd;
 @end
 @implementation SPZipEntry
 @end
@@ -62,30 +497,60 @@ static NSString *sha256(NSData *d) {
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p + 2) << 16; }
 
-// Why `name` can't be unpacked as it stands, or nil (build.py's read_zip refuses the same).
+// Whether a zip extra field blob contains a Zip64 Extended Information extra field (header ID 0x0001).
+static BOOL has_zip64_extra(const uint8_t *extra, NSUInteger len) {
+    NSUInteger q = 0;
+    while (q + 4 <= len) {
+        uint16_t hid = le16(extra + q);
+        uint16_t dsz = le16(extra + q + 2);
+        if (hid == 0x0001) return YES;
+        if (q + 4 + dsz > len) break;
+        q += 4 + dsz;
+    }
+    return NO;
+}
+
+// Why `name` can't be unpacked as it stands, or nil (build.py's read_zip refuses the same, plus control chars,
+// empty interior components, and excessive nesting depth).
 static NSString *unsafe_name(NSString *name) {
     if (!name.length || [name hasPrefix:@"/"] || [name containsString:@"\\"] || [name containsString:@":"] ||
-        [name rangeOfString:@"\0"].location != NSNotFound)
+        has_control_chars(name))
         return @"an unsafe path";
-    for (NSString *part in [name componentsSeparatedByString:@"/"])
-        if ([part isEqual:@"."] || [part isEqual:@".."]) return @"an unsafe path";
+    NSString *trimmed = [name hasSuffix:@"/"] ? [name substringToIndex:name.length - 1] : name;
+    if (!trimmed.length) return @"an unsafe path";
+    NSArray<NSString *> *parts = [trimmed componentsSeparatedByString:@"/"];
+    if (parts.count > max_path_depth) return @"a path nested too deeply";
+    for (NSString *part in parts)
+        if (!part.length || [part isEqual:@"."] || [part isEqual:@".."]) return @"an unsafe path";
     return nil;
 }
 
-// Every entry, in the central directory's order; nil and *problem if any one can't be trusted.
+// Every entry, in the central directory's order; nil and *problem if any record, header, or layout can't be trusted.
 static NSArray<SPZipEntry *> *zip_entries(NSData *zip, NSString **problem) {
+    if (!zip || zip.length < 22) { *problem = @"it isn't a zip"; return nil; }
+    if (zip.length > SPAddonsMaxZipBytes) { *problem = @"the zip is bigger than 100 MB"; return nil; }
     const uint8_t *b = zip.bytes;
     NSUInteger n = zip.length;
     NSInteger eocd = -1;
-    for (NSInteger i = (NSInteger)n - 22; i >= 0 && i >= (NSInteger)n - 22 - 0xFFFF; i--)
-        if (le32(b + i) == 0x06054b50) { eocd = i; break; }
+    for (NSInteger i = (NSInteger)n - 22; i >= 0 && i >= (NSInteger)n - 22 - 0xFFFF; i--) {
+        if (le32(b + i) == 0x06054b50 && (NSUInteger)i + 22 + le16(b + i + 20) == n) {
+            eocd = i;
+            break;
+        }
+    }
     if (eocd < 0) { *problem = @"it isn't a zip"; return nil; }
-    uint16_t count = le16(b + eocd + 10);
+    if (eocd >= 20 && le32(b + eocd - 20) == 0x07064b50) { *problem = @"it's a zip64, which isn't read here"; return nil; }
+    uint16_t disk_count = le16(b + eocd + 8), count = le16(b + eocd + 10);
     uint32_t cd_size = le32(b + eocd + 12), cd_off = le32(b + eocd + 16);
-    if (le16(b + eocd + 4) || le16(b + eocd + 6)) { *problem = @"it's a zip split across files"; return nil; }
+    if (le16(b + eocd + 4) || le16(b + eocd + 6) || disk_count != count) { *problem = @"it's a zip split across files"; return nil; }
     if (count == 0xFFFF || cd_size == 0xFFFFFFFF || cd_off == 0xFFFFFFFF) { *problem = @"it's a zip64, which isn't read here"; return nil; }
+    if (count > SPAddonsMaxZipEntries) { *problem = @"the zip has too many files"; return nil; }
     if ((uint64_t)cd_off + cd_size > (uint64_t)eocd) { *problem = @"the zip is damaged"; return nil; }
+
     NSMutableArray<SPZipEntry *> *entries = [NSMutableArray arrayWithCapacity:count];
+    NSMutableSet<NSString *> *seenFiles = [NSMutableSet setWithCapacity:count];
+    NSMutableSet<NSString *> *seenDirs = [NSMutableSet set];
+    NSMutableSet<NSString *> *impliedDirs = [NSMutableSet set];
     uint64_t unpacked = 0;
     NSUInteger p = cd_off, end = cd_off + cd_size;
     for (uint16_t i = 0; i < count; i++) {
@@ -94,53 +559,252 @@ static NSArray<SPZipEntry *> *zip_entries(NSData *zip, NSString **problem) {
         uint16_t name_len = le16(b + p + 28), extra_len = le16(b + p + 30), comment_len = le16(b + p + 32);
         uint32_t external = le32(b + p + 38);
         if (p + 46 + name_len + extra_len + comment_len > end) { *problem = @"the zip is damaged"; return nil; }
+        if (!name_len || name_len > max_path_bytes) { *problem = @"the zip has an unsafe path"; return nil; }
+        const uint8_t *cdNamePtr = b + p + 46;
+        if (memchr(cdNamePtr, 0, name_len) != NULL) { *problem = @"the zip has an unsafe path"; return nil; }
         SPZipEntry *e = [SPZipEntry new];
         e.crc = le32(b + p + 16);
         e.csize = le32(b + p + 20);
         e.usize = le32(b + p + 24);
         e.local = le32(b + p + 42);
         e.method = method;
-        e.name = [[NSString alloc] initWithBytes:b + p + 46 length:name_len encoding:NSUTF8StringEncoding];
+        e.flags = flags;
+        e.name = [[NSString alloc] initWithBytes:cdNamePtr length:name_len encoding:NSUTF8StringEncoding];
+        const uint8_t *extraPtr = cdNamePtr + name_len;
         p += 46 + name_len + extra_len + comment_len;
         if (!e.name) { *problem = @"a name in the zip isn't UTF-8"; return nil; }
+
         NSString *why = unsafe_name(e.name);
-        if (!why && (made >> 8) == 3 && ((external >> 16) & S_IFMT) == S_IFLNK) why = @"a symlink";
-        if (!why && (flags & 1)) why = @"an encrypted file";
-        if (!why && (e.csize == 0xFFFFFFFF || e.usize == 0xFFFFFFFF || e.local == 0xFFFFFFFF)) why = @"a zip64 entry";
+        uint32_t ftype = (external >> 16) & S_IFMT;
+        uint8_t hostOS = (uint8_t)(made >> 8);
+        if (!why && ftype == S_IFLNK) why = @"a symlink";
+        if (!why && (hostOS == 3 || hostOS == 19) && ftype != 0 && ftype != S_IFREG && ftype != S_IFDIR)
+            why = @"a special file";
+        if (!why && (flags & ((1u << 0) | (1u << 5) | (1u << 6)))) why = @"an encrypted or unsupported entry";
+        if (!why && (e.csize == 0xFFFFFFFF || e.usize == 0xFFFFFFFF || e.local == 0xFFFFFFFF ||
+                     has_zip64_extra(extraPtr, extra_len)))
+            why = @"a zip64 entry";
         if (!why && method != 0 && method != 8) why = [NSString stringWithFormat:@"compression method %u", method];
+        BOOL isDir = [e.name hasSuffix:@"/"];
+        if (!why && isDir && e.usize != 0) why = @"a directory with file data";
+        if (!why && e.usize > SPAddonsMaxEntryBytes) why = @"a file bigger than 64 MB";
         if (why) { *problem = [NSString stringWithFormat:@"the zip has %@ (%@)", why, e.name]; return nil; }
-        if ((unpacked += e.usize) > max_unpacked) { *problem = @"the zip unpacks to more than 1 GB"; return nil; }
+
+        // Validate every entry's local file header, bounds strictly before cd_off, flags, and optional data
+        // descriptor before trusting or extracting anything.
+        uint64_t lat = e.local;
+        if (lat + 30 > (uint64_t)cd_off || le32(b + lat) != 0x04034b50) {
+            *problem = [@"the zip is damaged at " stringByAppendingString:e.name];
+            return nil;
+        }
+        uint16_t lflags = le16(b + lat + 6), lmethod = le16(b + lat + 8);
+        uint32_t lcrc = le32(b + lat + 14), lcsize = le32(b + lat + 18), lusize = le32(b + lat + 22);
+        uint16_t lname_len = le16(b + lat + 26), lextra_len = le16(b + lat + 28);
+        if (lat + 30 + lname_len + lextra_len > (uint64_t)cd_off) {
+            *problem = [@"the zip is cut short at " stringByAppendingString:e.name];
+            return nil;
+        }
+        if (lflags != e.flags || lmethod != e.method || lname_len != name_len ||
+            memcmp(b + lat + 30, cdNamePtr, name_len) != 0 ||
+            has_zip64_extra(b + lat + 30 + lname_len, lextra_len)) {
+            *problem = [@"the zip header doesn't match at " stringByAppendingString:e.name];
+            return nil;
+        }
+        uint64_t dataStart = lat + 30 + lname_len + lextra_len;
+        uint64_t dataEnd = dataStart + (uint64_t)e.csize;
+        if (dataEnd > (uint64_t)cd_off) {
+            *problem = [@"the zip is cut short at " stringByAppendingString:e.name];
+            return nil;
+        }
+        uint64_t recordEnd = dataEnd;
+        if (!(lflags & 8)) {
+            if (lcrc != e.crc || lcsize != e.csize || lusize != e.usize) {
+                *problem = [@"the zip header doesn't match at " stringByAppendingString:e.name];
+                return nil;
+            }
+        } else {
+            BOOL localOK = (lcrc == 0 && lcsize == 0 && lusize == 0) ||
+                           (lcrc == e.crc && lcsize == e.csize && lusize == e.usize);
+            if (!localOK) {
+                *problem = [@"the zip header doesn't match at " stringByAppendingString:e.name];
+                return nil;
+            }
+            if (dataEnd + 16 <= (uint64_t)cd_off && le32(b + dataEnd) == 0x08074b50 &&
+                le32(b + dataEnd + 4) == e.crc && le32(b + dataEnd + 8) == e.csize && le32(b + dataEnd + 12) == e.usize) {
+                recordEnd = dataEnd + 16;
+            } else if (dataEnd + 12 <= (uint64_t)cd_off &&
+                       le32(b + dataEnd) == e.crc && le32(b + dataEnd + 4) == e.csize && le32(b + dataEnd + 8) == e.usize) {
+                recordEnd = dataEnd + 12;
+            } else {
+                *problem = [@"the zip data descriptor doesn't match at " stringByAppendingString:e.name];
+                return nil;
+            }
+        }
+        e.dataOffset = dataStart;
+        e.recordEnd = recordEnd;
+
+        // Detect APFS-equivalent duplicates (case-folded and canonically decomposed) and file/directory collisions.
+        NSString *norm = apfs_key(isDir ? [e.name substringToIndex:e.name.length - 1] : e.name);
+        NSArray<NSString *> *parts = [norm componentsSeparatedByString:@"/"];
+        NSMutableString *ancestor = [NSMutableString string];
+        for (NSUInteger k = 0; k + 1 < parts.count; k++) {
+            if (k) [ancestor appendString:@"/"];
+            [ancestor appendString:parts[k]];
+            if ([seenFiles containsObject:ancestor]) {
+                *problem = [NSString stringWithFormat:@"the zip has conflicting paths (%@)", e.name];
+                return nil;
+            }
+            [impliedDirs addObject:[ancestor copy]];
+        }
+        if (isDir) {
+            if ([seenFiles containsObject:norm]) {
+                *problem = [NSString stringWithFormat:@"the zip has conflicting paths (%@)", e.name];
+                return nil;
+            }
+            [seenDirs addObject:norm];
+        } else {
+            if ([seenFiles containsObject:norm]) {
+                *problem = [NSString stringWithFormat:@"the zip has duplicate paths (%@)", e.name];
+                return nil;
+            }
+            if ([seenDirs containsObject:norm] || [impliedDirs containsObject:norm]) {
+                *problem = [NSString stringWithFormat:@"the zip has conflicting paths (%@)", e.name];
+                return nil;
+            }
+            [seenFiles addObject:norm];
+        }
+
+        if ((unpacked += e.usize) > SPAddonsMaxUnpackedBytes) {
+            *problem = @"the zip unpacks to more than 256 MB";
+            return nil;
+        }
         [entries addObject:e];
+    }
+    if (p != end) { *problem = @"the zip is damaged"; return nil; }
+
+    // Reject overlapping local entry records (prevents shared-header non-recursive zip bombs).
+    if (entries.count > 1) {
+        NSArray<SPZipEntry *> *byOffset = [entries sortedArrayUsingComparator:^NSComparisonResult(SPZipEntry *a, SPZipEntry *b) {
+            if (a.local != b.local) return a.local < b.local ? NSOrderedAscending : NSOrderedDescending;
+            return a.recordEnd < b.recordEnd ? NSOrderedAscending : (a.recordEnd > b.recordEnd ? NSOrderedDescending : NSOrderedSame);
+        }];
+        for (NSUInteger i = 1; i < byOffset.count; i++) {
+            if (byOffset[i - 1].recordEnd > byOffset[i].local) {
+                *problem = @"the zip has overlapping entries";
+                return nil;
+            }
+        }
     }
     return entries;
 }
 
-// An entry's bytes, its size and CRC checked; nil and *problem if they're wrong.
-static NSData *zip_data(NSData *zip, SPZipEntry *e, NSString **problem) {
+// An entry's bytes, with streaming inflate byte budget, complete compressed-span consumption, and CRC checked;
+// nil and *problem if anything doesn't match.
+static NSData *zip_data(NSData *zip, SPZipEntry *e, uint64_t remainingBudget, NSString **problem) {
     const uint8_t *b = zip.bytes;
-    uint64_t at = e.local;
-    if (at + 30 > zip.length || le32(b + at) != 0x04034b50) { *problem = [@"the zip is damaged at " stringByAppendingString:e.name]; return nil; }
-    at += 30 + le16(b + at + 26) + le16(b + at + 28);
-    if (at + e.csize > zip.length) { *problem = [@"the zip is cut short at " stringByAppendingString:e.name]; return nil; }
+    uint64_t at = e.dataOffset;
+    if (at + e.csize > zip.length) {
+        *problem = [@"the zip is cut short at " stringByAppendingString:e.name];
+        return nil;
+    }
+    if (e.usize > SPAddonsMaxEntryBytes || (uint64_t)e.usize > remainingBudget) {
+        *problem = @"the zip unpacks to more than 256 MB";
+        return nil;
+    }
+
     NSData *out = nil;
     if (e.method == 0) {
         if (e.csize == e.usize) out = [zip subdataWithRange:NSMakeRange((NSUInteger)at, e.csize)];
     } else {
-        NSMutableData *buf = [NSMutableData dataWithLength:e.usize];
+        // Stream inflate in 16 KB chunks so a crafted stream or forged usize can't spike memory or exceed the
+        // declared/remaining unpacked budget; also require complete consumption of the declared compressed span.
+        NSMutableData *buf = [NSMutableData dataWithCapacity:MIN(e.usize, (uint32_t)(64u << 10))];
         z_stream z = {0};
         if (inflateInit2(&z, -MAX_WBITS) == Z_OK) {
             z.next_in = (Bytef *)b + at;
             z.avail_in = e.csize;
-            z.next_out = buf.mutableBytes;
-            z.avail_out = e.usize;
-            int r = inflate(&z, Z_FINISH);
-            // An empty entry may end its stream with no output room at all (Z_BUF_ERROR on a zero-length buffer).
-            if ((r == Z_STREAM_END || (r == Z_BUF_ERROR && !e.usize)) && z.total_out == e.usize) out = buf;
+            uint8_t chunk[16384];
+            int r = Z_OK;
+            BOOL ok = YES;
+            while (r == Z_OK) {
+                z.next_out = chunk;
+                z.avail_out = sizeof chunk;
+                r = inflate(&z, Z_NO_FLUSH);
+                NSUInteger produced = sizeof chunk - z.avail_out;
+                if (produced > 0) {
+                    if (produced > e.usize - buf.length || (uint64_t)buf.length + produced > remainingBudget) {
+                        ok = NO;
+                        break;
+                    }
+                    [buf appendBytes:chunk length:produced];
+                }
+                if (r == Z_BUF_ERROR || (r == Z_OK && produced == 0 && z.avail_in == 0)) {
+                    ok = NO;
+                    break;
+                }
+            }
+            if (ok && r == Z_STREAM_END && z.avail_in == 0 && buf.length == e.usize) out = buf;
             inflateEnd(&z);
         }
     }
-    if (out && (uint32_t)crc32(0, out.bytes, (uInt)out.length) != e.crc) out = nil;
+    uint32_t gotCRC = (out && out.length) ? (uint32_t)crc32(0, out.bytes, (uInt)out.length) : 0;
+    if (out && gotCRC != e.crc) out = nil;
     if (!out) *problem = [@"the zip is damaged at " stringByAppendingString:e.name];
+    return out;
+}
+
+// Writes `data` to a brand-new regular file at `dest`, refusing symlinks and pre-existing files.
+static BOOL write_file_strict(NSString *dest, NSData *data) {
+    int fd = open(dest.fileSystemRepresentation, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd < 0) return NO;
+    const uint8_t *p = data.bytes;
+    NSUInteger left = data.length;
+    BOOL ok = YES;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = NO;
+            break;
+        }
+        if (n == 0) {
+            ok = NO;
+            break;
+        }
+        p += (NSUInteger)n;
+        left -= (NSUInteger)n;
+    }
+    if (close(fd) != 0) ok = NO;
+    if (!ok) unlink(dest.fileSystemRepresentation);
+    return ok;
+}
+
+// Reads a regular file with O_NOFOLLOW up to `maxBytes`; nil on error or if not a regular file.
+static NSData *read_regular_file_capped(NSString *path, NSUInteger maxBytes) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return nil;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)maxBytes) {
+        close(fd);
+        return nil;
+    }
+    NSMutableData *out = [NSMutableData dataWithCapacity:(NSUInteger)st.st_size];
+    uint8_t buf[32768];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return nil;
+        }
+        if (n == 0) break;
+        if ((NSUInteger)n > maxBytes || out.length > maxBytes - (NSUInteger)n) {
+            close(fd);
+            return nil;
+        }
+        [out appendBytes:buf length:(NSUInteger)n];
+    }
+    close(fd);
     return out;
 }
 
@@ -209,6 +873,7 @@ NSArray<NSDictionary *> *sp_zip_addon_folders(NSData *zip, NSArray<NSNumber *> *
         if (slash.location != NSNotFound) [tops addObject:[e.name substringToIndex:slash.location]];
     }
     NSMutableArray<NSDictionary *> *folders = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
     NSMutableArray<SPZipEntry *> *tocs = [NSMutableArray array];
     for (NSString *top in case_sorted(tops)) {
         NSString *prefix = [top stringByAppendingString:@"/"];
@@ -220,21 +885,30 @@ NSArray<NSDictionary *> *sp_zip_addon_folders(NSData *zip, NSArray<NSNumber *> *
             if ([rest.stringByDeletingPathExtension hasPrefix:top]) addon = YES;
         }
         if (!addon) continue;
-        if (!folder_name_ok(top)) { *problem = [NSString stringWithFormat:@"the zip has a folder WoW can't load (%@)", top]; return nil; }
+        if (!folder_name_ok(top) || ours(top)) {
+            *problem = [NSString stringWithFormat:@"the zip has a folder WoW can't load (%@)", top];
+            return nil;
+        }
+        NSString *key = apfs_key(top);
+        if ([seenKeys containsObject:key]) {
+            *problem = [NSString stringWithFormat:@"the zip has conflicting addon folders (%@)", top];
+            return nil;
+        }
+        [seenKeys addObject:key];
         [folders addObject:@{@"name": top, @"path": prefix}];
     }
     if (!folders.count) { *problem = @"the zip has no addon folder (one with a TOC named after it)"; return nil; }
     NSMutableSet<NSNumber *> *interfaces = [NSMutableSet set];
     NSMutableSet<NSString *> *deps = [NSMutableSet set], *inside = [NSMutableSet set];
-    for (NSDictionary *f in folders) [inside addObject:[f[@"name"] lowercaseString]];
+    for (NSDictionary *f in folders) [inside addObject:apfs_key(f[@"name"])];
     for (SPZipEntry *e in tocs) {
-        if (![inside containsObject:[e.name componentsSeparatedByString:@"/"][0].lowercaseString]) continue;
-        NSData *data = zip_data(zip, e, problem);
+        if (![inside containsObject:apfs_key([e.name componentsSeparatedByString:@"/"][0])]) continue;
+        NSData *data = zip_data(zip, e, SPAddonsMaxUnpackedBytes, problem);
         if (!data) return nil;
         NSDictionary *fields = toc_fields(data);
         [interfaces addObjectsFromArray:numbers(fields[@"interface"])];
         for (NSString *d in toc_requires(fields))
-            if (![inside containsObject:d.lowercaseString]) [deps addObject:d];
+            if (![inside containsObject:apfs_key(d)]) [deps addObject:d];
     }
     if (interfaces_out) *interfaces_out = [interfaces.allObjects sortedArrayUsingSelector:@selector(compare:)];
     if (requires_out) *requires_out = case_sorted(deps);
@@ -242,6 +916,11 @@ NSArray<NSDictionary *> *sp_zip_addon_folders(NSData *zip, NSArray<NSNumber *> *
 }
 
 BOOL sp_zip_unpack(NSData *zip, NSArray<NSDictionary *> *folders, NSString *into, NSString **problem) {
+    if (![folders isKindOfClass:NSArray.class] || !folders.count) {
+        *problem = @"it has no folders to install";
+        return NO;
+    }
+    NSMutableSet<NSString *> *seenNames = [NSMutableSet set];
     for (NSDictionary *f in folders) {
         if (![f isKindOfClass:NSDictionary.class]) { *problem = @"its folders can't be read"; return NO; }
         NSString *name = f[@"name"], *path = f[@"path"];
@@ -249,6 +928,12 @@ BOOL sp_zip_unpack(NSData *zip, NSArray<NSDictionary *> *folders, NSString *into
             *problem = [NSString stringWithFormat:@"it names a folder that can't be installed (%@)", name];
             return NO;
         }
+        NSString *key = apfs_key(name);
+        if ([seenNames containsObject:key]) {
+            *problem = [NSString stringWithFormat:@"it lists a duplicate folder (%@)", name];
+            return NO;
+        }
+        [seenNames addObject:key];
         if (![path isKindOfClass:NSString.class] || ![path hasSuffix:@"/"] || unsafe_name(path)) {
             *problem = [NSString stringWithFormat:@"it names an unsafe path for %@", name];
             return NO;
@@ -256,31 +941,68 @@ BOOL sp_zip_unpack(NSData *zip, NSArray<NSDictionary *> *folders, NSString *into
     }
     NSArray<SPZipEntry *> *entries = zip_entries(zip, problem);
     if (!entries) return NO;
+
     NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *createdDirs = [NSMutableArray array];
+    void (^cleanup)(void) = ^{
+        for (NSString *d in createdDirs) [fm removeItemAtPath:d error:nil];
+    };
+
+    uint64_t unpackedTotal = 0;
+    NSUInteger fileCount = 0;
     for (NSDictionary *f in folders) {
         NSString *path = f[@"path"], *dir = [into stringByAppendingPathComponent:f[@"name"]];
         if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+            cleanup();
             *problem = [@"couldn't make a folder for " stringByAppendingString:f[@"name"]];
             return NO;
         }
+        [createdDirs addObject:dir];
+        NSString *dirPrefix = [[dir stringByStandardizingPath] stringByAppendingString:@"/"];
         NSUInteger files = 0;
         for (SPZipEntry *e in entries) {
             if (![e.name hasPrefix:path] || e.name.length == path.length) continue;
-            NSString *dest = [dir stringByAppendingPathComponent:[e.name substringFromIndex:path.length]];
+            NSString *rel = [e.name substringFromIndex:path.length];
+            NSString *dest = [dir stringByAppendingPathComponent:rel];
+            if (![[dest stringByStandardizingPath] hasPrefix:dirPrefix]) {
+                cleanup();
+                *problem = [NSString stringWithFormat:@"the zip has an unsafe path (%@)", e.name];
+                return NO;
+            }
             if ([e.name hasSuffix:@"/"]) {
-                [fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil];
+                if (![fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil]) {
+                    cleanup();
+                    *problem = [@"couldn't make a folder for " stringByAppendingString:e.name];
+                    return NO;
+                }
                 continue;
             }
-            NSData *data = zip_data(zip, e, problem);
-            if (!data) return NO;
-            [fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-            if (![data writeToFile:dest options:0 error:nil]) {
+            if (fileCount >= SPAddonsMaxZipEntries) {
+                cleanup();
+                *problem = @"the zip has too many files";
+                return NO;
+            }
+            NSData *data = zip_data(zip, e, SPAddonsMaxUnpackedBytes - unpackedTotal, problem);
+            if (!data) {
+                cleanup();
+                return NO;
+            }
+            unpackedTotal += data.length;
+            fileCount++;
+            if (![fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]) {
+                cleanup();
+                *problem = [@"couldn't make a folder for " stringByAppendingString:e.name];
+                return NO;
+            }
+            if (!write_file_strict(dest, data)) {
+                cleanup();
                 *problem = [@"couldn't write " stringByAppendingString:e.name];
                 return NO;
             }
             files++;
         }
         if (!files) {
+            cleanup();
             *problem = [NSString stringWithFormat:@"it has nothing for %@", f[@"name"]];
             return NO;
         }
@@ -303,16 +1025,50 @@ NSDictionary *sp_addons_catalog(NSData *json, NSString **problem) {
     return d;
 }
 
+// A catalog addon ID: non-empty string (<= 128 chars), no whitespace, control characters, or ':' (reserving
+// the "github:", "hand:", and "folder:" ID namespaces from untrusted catalog JSON).
+static BOOL catalog_id_ok(id raw) {
+    if (![raw isKindOfClass:NSString.class]) return NO;
+    NSString *s = (NSString *)raw;
+    if (!s.length || s.length > 128 || has_control_chars(s)) return NO;
+    if ([s containsString:@":"] ||
+        [s rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound)
+        return NO;
+    return YES;
+}
+
 NSArray<NSDictionary *> *sp_addons_offered(NSDictionary *catalog, NSString *flavor) {
     NSMutableArray *out = [NSMutableArray array];
-    for (NSDictionary *a in catalog[@"addons"]) {
-        if (![a isKindOfClass:NSDictionary.class] || ![a[@"id"] isKindOfClass:NSString.class]) continue;
+    NSMutableSet<NSString *> *seenIDs = [NSMutableSet set];
+    NSArray *addons = [catalog isKindOfClass:NSDictionary.class] && [catalog[@"addons"] isKindOfClass:NSArray.class] ? catalog[@"addons"] : nil;
+    for (NSDictionary *a in addons) {
+        if (![a isKindOfClass:NSDictionary.class] || !catalog_id_ok(a[@"id"]) ||
+            ![a[@"files"] isKindOfClass:NSArray.class])
+            continue;
+        if ([seenIDs containsObject:a[@"id"]]) continue;
         for (NSDictionary *f in a[@"files"])
             if ([f isKindOfClass:NSDictionary.class] && [f[@"flavors"] isKindOfClass:NSArray.class] && [f[@"flavors"] containsObject:flavor]) {
-                NSMutableDictionary *e = [a mutableCopy];
-                e[@"file"] = f;
+                // Allowlist only catalog schema fields so untrusted catalog JSON cannot inject internal
+                // preview/authorization keys (_intent, _overwrites_hand, file.staged, etc.).
+                NSMutableDictionary *cleanFile = [NSMutableDictionary dictionary];
+                for (NSString *k in @[@"name", @"url", @"size", @"sha256", @"flavors", @"interfaces", @"folders", @"requires"])
+                    if (f[k]) cleanFile[k] = f[k];
+                NSMutableDictionary *e = [NSMutableDictionary dictionary];
+                e[@"id"] = a[@"id"];
+                e[@"name"] = [a[@"name"] isKindOfClass:NSString.class] && [a[@"name"] length] ? a[@"name"] : a[@"id"];
                 e[@"source"] = @"catalog";
-                if (![e[@"name"] isKindOfClass:NSString.class]) e[@"name"] = a[@"id"];
+                e[@"file"] = cleanFile;
+                for (NSString *k in @[@"notes", @"version", @"home"])
+                    if ([a[k] isKindOfClass:NSString.class]) e[k] = a[k];
+                if ([a[@"recipe"] isKindOfClass:NSDictionary.class]) {
+                    NSMutableDictionary *cleanRecipe = [NSMutableDictionary dictionary];
+                    for (NSString *k in @[@"type", @"repo"])
+                        if ([a[@"recipe"][k] isKindOfClass:NSString.class]) cleanRecipe[k] = a[@"recipe"][k];
+                    if (cleanRecipe.count) e[@"recipe"] = cleanRecipe;
+                    NSString *repo = cleanRecipe[@"repo"];
+                    if (repo.length) e[@"repo"] = repo;
+                }
+                [seenIDs addObject:a[@"id"]];
                 [out addObject:e];
                 break;
             }
@@ -325,7 +1081,8 @@ NSArray<NSDictionary *> *sp_addons_offered(NSDictionary *catalog, NSString *flav
 
 // The catalog's addon whose GitHub repo is `repo` ("owner/name"), in any game.
 static NSDictionary *catalog_repo(NSDictionary *catalog, NSString *repo) {
-    for (NSDictionary *a in catalog[@"addons"]) {
+    NSArray *addons = [catalog isKindOfClass:NSDictionary.class] && [catalog[@"addons"] isKindOfClass:NSArray.class] ? catalog[@"addons"] : nil;
+    for (NSDictionary *a in addons) {
         NSString *r = [a isKindOfClass:NSDictionary.class] && [a[@"recipe"] isKindOfClass:NSDictionary.class] ? a[@"recipe"][@"repo"] : nil;
         if ([r isKindOfClass:NSString.class] && [r caseInsensitiveCompare:repo] == NSOrderedSame) return a;
     }
@@ -335,32 +1092,62 @@ static NSDictionary *catalog_repo(NSDictionary *catalog, NSString *repo) {
 // Whether any of `interfaces` is in the catalog's range for `flavor` ("flavors": {flavor: [low, high]}). YES
 // when the catalog doesn't say.
 static BOOL interfaces_fit(NSArray<NSNumber *> *interfaces, NSDictionary *catalog, NSString *flavor) {
-    NSArray *range = [catalog[@"flavors"] isKindOfClass:NSDictionary.class] ? catalog[@"flavors"][flavor] : nil;
+    NSArray *range = [catalog isKindOfClass:NSDictionary.class] && [catalog[@"flavors"] isKindOfClass:NSDictionary.class]
+                         ? catalog[@"flavors"][flavor] : nil;
     if (![range isKindOfClass:NSArray.class] || range.count != 2) return YES;
+    NSNumber *lo = whole_number(range[0]), *hi = whole_number(range[1]);
+    if (!lo || !hi) return YES;
     for (NSNumber *i in interfaces)
-        if (i.integerValue >= [range[0] integerValue] && i.integerValue <= [range[1] integerValue]) return YES;
+        if (i.integerValue >= lo.integerValue && i.integerValue <= hi.integerValue) return YES;
     return NO;
 }
 
 // ---- the record
 
-static NSMutableArray<NSMutableDictionary *> *record_read(NSString *path) {
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    id d = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil] : nil;
+// Reads the addon record JSON. `*okOut` (when non-NULL) is YES for valid JSON or ENOENT (no record yet), and
+// NO on read errors or malformed JSON so recovery fails closed instead of misreading corruption as empty.
+static NSMutableArray<NSMutableDictionary *> *record_read_ex(NSString *path, NSString *_Nullable *_Nullable lastTxOut,
+                                                             BOOL *_Nullable okOut) {
+    if (lastTxOut) *lastTxOut = @"";
+    if (okOut) *okOut = YES;
+    NSError *readErr = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&readErr];
+    if (!data) {
+        BOOL missing = [readErr.domain isEqualToString:NSCocoaErrorDomain] && readErr.code == NSFileReadNoSuchFileError;
+        if (!missing && [readErr.userInfo[NSUnderlyingErrorKey] isKindOfClass:NSError.class]) {
+            NSError *u = readErr.userInfo[NSUnderlyingErrorKey];
+            missing = [u.domain isEqualToString:NSPOSIXErrorDomain] && u.code == ENOENT;
+        }
+        if (!missing && okOut) *okOut = NO;
+        return [NSMutableArray array];
+    }
+    id d = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+    if (![d isKindOfClass:NSDictionary.class] || ![d[@"addons"] isKindOfClass:NSArray.class]) {
+        if (okOut) *okOut = NO;
+        return [NSMutableArray array];
+    }
     NSMutableArray *out = [NSMutableArray array];
-    if ([d isKindOfClass:NSDictionary.class] && [d[@"addons"] isKindOfClass:NSArray.class])
-        for (id a in d[@"addons"])
-            if ([a isKindOfClass:NSMutableDictionary.class] && [a[@"id"] isKindOfClass:NSString.class] &&
-                [a[@"folders"] isKindOfClass:NSArray.class])
-                [out addObject:a];
+    if (lastTxOut && [d[@"last_tx"] isKindOfClass:NSString.class]) *lastTxOut = d[@"last_tx"];
+    for (id a in d[@"addons"])
+        if ([a isKindOfClass:NSMutableDictionary.class] && [a[@"id"] isKindOfClass:NSString.class] &&
+            [a[@"folders"] isKindOfClass:NSArray.class])
+            [out addObject:a];
     return out;
 }
 
-static BOOL record_write(NSString *path, NSArray *addons) {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"addons": addons}
+static NSMutableArray<NSMutableDictionary *> *record_read(NSString *path) {
+    return record_read_ex(path, nil, nil);
+}
+
+static BOOL record_write_tx(NSString *path, NSArray *addons, NSString *_Nullable lastTx) {
+    NSMutableDictionary *doc = [@{@"addons": addons} mutableCopy];
+    if ([lastTx isKindOfClass:NSString.class] && lastTx.length) doc[@"last_tx"] = lastTx;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:doc
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
-    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES
-                                             attributes:nil error:nil];
+    if (!data) return NO;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+                                                  attributes:nil error:nil])
+        return NO;
     return [data writeToFile:path atomically:YES];
 }
 
@@ -369,6 +1156,27 @@ static NSMutableDictionary *record_find(NSArray<NSMutableDictionary *> *addons, 
         if ([a[@"id"] isEqual:ident]) return a;
     return nil;
 }
+
+// Returns the pinned lowercase SHA-256 recorded for `tag` on a GitHub addon (checking historical `pins` map
+// first, then falling back to `version`/`sha256` for records written before `pins` existed).
+static NSString *pinned_sha_for_tag(NSDictionary *rec, NSString *tag) {
+    if (![rec isKindOfClass:NSDictionary.class] || ![tag isKindOfClass:NSString.class] || !tag.length) return nil;
+    NSDictionary *pins = [rec[@"pins"] isKindOfClass:NSDictionary.class] ? rec[@"pins"] : nil;
+    if (is_sha256(pins[tag])) return [(NSString *)pins[tag] lowercaseString];
+    if ([rec[@"version"] isKindOfClass:NSString.class] && [rec[@"version"] isEqual:tag] && is_sha256(rec[@"sha256"]))
+        return [(NSString *)rec[@"sha256"] lowercaseString];
+    return nil;
+}
+
+// ---- swap lock (shared by installs, removals, staging recovery, auto-update toggle, and GitHub checks)
+
+static NSLock *swap_lock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+static BOOL held;
 
 // ---- what's in AddOns
 
@@ -424,6 +1232,20 @@ static NSString *toc_version(NSDictionary *fields) {
 NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDictionary *catalog, NSString *flavor) {
     NSString *dir = addons_dir(game);
     NSArray<NSString *> *present = folders_in(dir);
+    NSSet<NSString *> *presentSet = [NSSet setWithArray:present];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *presentByKey = [NSMutableDictionary dictionary];
+    for (NSString *p in present) {
+        NSString *k = apfs_key(p);
+        NSMutableArray<NSString *> *list = presentByKey[k];
+        if (!list) { list = [NSMutableArray array]; presentByKey[k] = list; }
+        [list addObject:p];
+    }
+    NSString *(^matchPresent)(NSString *, NSSet<NSString *> *) = ^NSString *(NSString *want, NSSet<NSString *> *pool) {
+        if ([pool containsObject:want]) return want;
+        for (NSString *cand in presentByKey[apfs_key(want)])
+            if ([pool containsObject:cand]) return cand;
+        return nil;
+    };
     NSMutableSet<NSString *> *left = [NSMutableSet setWithArray:present];
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSDictionary *> *offered = [NSMutableDictionary dictionary];
@@ -437,42 +1259,71 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
         return out;
     };
     // What Slashplayed installed: a record whose folders are all gone (deleted in Files) isn't listed.
+    // Match exact spelling first, then APFS-equivalent spelling (e.g., after a case-only swap on macOS APFS).
     for (NSDictionary *a in record_read(record)) {
         NSMutableArray *mine = [NSMutableArray array];
-        for (NSString *f in a[@"folders"])
-            if ([present containsObject:f]) [mine addObject:f];
+        for (id f in a[@"folders"]) {
+            if (![f isKindOfClass:NSString.class]) continue;
+            NSString *matched = matchPresent(f, presentSet);
+            if (matched && ![mine containsObject:matched]) [mine addObject:matched];
+        }
         if (!mine.count) continue;
         [left minusSet:[NSSet setWithArray:mine]];
         NSMutableDictionary *row = [@{@"id": a[@"id"], @"name": a[@"name"] ?: a[@"id"], @"version": a[@"version"] ?: @"",
                                       @"source": a[@"source"] ?: @"catalog", @"folders": mine,
                                       @"needs": needs(a[@"requires"])} mutableCopy];
-        for (NSString *k in @[@"repo", @"updated", @"previous"])
-            if (a[k]) row[k] = a[k];
+        for (NSString *k in @[@"repo", @"updated", @"previous", @"file", @"tag", @"digest_source"])
+            if ([a[k] isKindOfClass:NSString.class] && [a[k] length]) row[k] = a[k];
+        if (is_sha256(a[@"sha256"])) row[@"sha256"] = [a[@"sha256"] lowercaseString];
+        NSNumber *repoID = positive_id(a[@"repo_id"]);
+        if (repoID) row[@"repo_id"] = repoID;
         if ([a[@"source"] isEqual:@"github"]) {
-            if ([a[@"latest"] isKindOfClass:NSString.class]) {
+            BOOL mismatch = [a[@"digest_mismatch"] isKindOfClass:NSNumber.class] && [a[@"digest_mismatch"] boolValue];
+            if ([a[@"latest"] isKindOfClass:NSString.class] && [a[@"latest"] length]) {
                 row[@"latest"] = a[@"latest"];
-                if (![a[@"latest"] isEqual:a[@"version"]]) row[@"update"] = @YES;
+                if (!mismatch && ![a[@"latest"] isEqual:a[@"version"]]) row[@"update"] = @YES;
             }
+            if ([a[@"latest_file"] isKindOfClass:NSString.class] && [a[@"latest_file"] length])
+                row[@"latest_file"] = a[@"latest_file"];
+            if (is_sha256(a[@"latest_sha256"])) row[@"latest_sha256"] = [a[@"latest_sha256"] lowercaseString];
+            if (mismatch) row[@"digest_mismatch"] = @YES;
         } else {
             NSDictionary *e = offered[a[@"id"]];
             if (e) {
                 row[@"latest"] = e[@"version"] ?: @"";
-                if (![e[@"file"][@"sha256"] isEqual:a[@"sha256"]]) row[@"update"] = @YES;
+                if (!row[@"repo"] && [e[@"repo"] isKindOfClass:NSString.class]) row[@"repo"] = e[@"repo"];
+                NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
+                if ([ef[@"name"] isKindOfClass:NSString.class] && [ef[@"name"] length]) row[@"latest_file"] = ef[@"name"];
+                if (is_sha256(ef[@"sha256"])) {
+                    NSString *catSha = [ef[@"sha256"] lowercaseString];
+                    row[@"latest_sha256"] = catSha;
+                    NSString *haveSha = is_sha256(a[@"sha256"]) ? [a[@"sha256"] lowercaseString] : nil;
+                    if (![catSha isEqual:haveSha]) row[@"update"] = @YES;
+                }
             }
         }
         [rows addObject:row];
     }
     // Folders added by hand that a catalog addon installs: updatable from it.
     for (NSDictionary *e in offered.allValues) {
+        NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
+        NSArray *efolders = [ef[@"folders"] isKindOfClass:NSArray.class] ? ef[@"folders"] : nil;
         NSMutableArray *mine = [NSMutableArray array];
-        for (NSDictionary *f in e[@"file"][@"folders"])
-            if ([f isKindOfClass:NSDictionary.class] && [left containsObject:f[@"name"]]) [mine addObject:f[@"name"]];
+        for (NSDictionary *f in efolders) {
+            if (![f isKindOfClass:NSDictionary.class] || ![f[@"name"] isKindOfClass:NSString.class]) continue;
+            NSString *matched = matchPresent(f[@"name"], left);
+            if (matched && ![mine containsObject:matched]) [mine addObject:matched];
+        }
         if (!mine.count) continue;
         [left minusSet:[NSSet setWithArray:mine]];
         NSString *version = toc_version(folder_toc(dir, mine[0], flavor)) ?: @"";
-        [rows addObject:@{@"id": [@"hand:" stringByAppendingString:e[@"id"]], @"name": e[@"name"], @"version": version,
-                          @"source": @"hand", @"catalog": e[@"id"], @"folders": mine, @"latest": e[@"version"] ?: @"",
-                          @"update": @(![version isEqual:e[@"version"]]), @"needs": needs(e[@"file"][@"requires"])}];
+        NSMutableDictionary *row = [@{@"id": [@"hand:" stringByAppendingString:e[@"id"]], @"name": e[@"name"], @"version": version,
+                                      @"source": @"hand", @"catalog": e[@"id"], @"folders": mine, @"latest": e[@"version"] ?: @"",
+                                      @"update": @(![version isEqual:e[@"version"]]), @"needs": needs(ef[@"requires"])} mutableCopy];
+        if ([e[@"repo"] isKindOfClass:NSString.class] && [e[@"repo"] length]) row[@"repo"] = e[@"repo"];
+        if ([ef[@"name"] isKindOfClass:NSString.class] && [ef[@"name"] length]) row[@"latest_file"] = ef[@"name"];
+        if (is_sha256(ef[@"sha256"])) row[@"latest_sha256"] = [ef[@"sha256"] lowercaseString];
+        [rows addObject:row];
     }
     // The rest, updated by hand: one row per folder, with the folders named after another's prefix under it.
     NSArray<NSString *> *rest = case_sorted(left);
@@ -499,34 +1350,84 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
 
 // ---- GitHub
 
-// "owner/name" from a link, or nil.
+// "owner/name" from a link or owner/repo string, or nil. Enforces GitHub's owner charset ([A-Za-z0-9-], no
+// dots or path traversal) and rejects non-GitHub URLs when a URL scheme is present.
 static NSString *github_repo(NSString *link) {
+    if (![link isKindOfClass:NSString.class]) return nil;
     NSString *s = [link stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    for (NSString *p in @[@"https://", @"http://", @"www.", @"github.com/"])
-        if ([s.lowercaseString hasPrefix:p]) s = [s substringFromIndex:p.length];
+    if (!s.length) return nil;
+    if ([s containsString:@"://"]) {
+        NSURLComponents *c = [NSURLComponents componentsWithString:s];
+        NSString *scheme = c.scheme.lowercaseString;
+        NSString *host = c.host.lowercaseString;
+        if (!c || (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) ||
+            (![host isEqualToString:@"github.com"] && ![host isEqualToString:@"www.github.com"]))
+            return nil;
+        s = c.path ?: @"";
+        while ([s hasPrefix:@"/"]) s = [s substringFromIndex:1];
+    } else {
+        NSString *low = s.lowercaseString;
+        if ([low hasPrefix:@"www.github.com/"]) s = [s substringFromIndex:15];
+        else if ([low hasPrefix:@"github.com/"]) s = [s substringFromIndex:11];
+    }
     NSArray<NSString *> *parts = [s componentsSeparatedByString:@"/"];
     if (parts.count < 2) return nil;
     NSString *owner = parts[0], *name = parts[1];
     if ([name.lowercaseString hasSuffix:@".git"]) name = [name substringToIndex:name.length - 4];
-    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
-                            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."] invertedSet];
-    if (!owner.length || !name.length || [owner rangeOfCharacterFromSet:bad].location != NSNotFound ||
-        [name rangeOfCharacterFromSet:bad].location != NSNotFound || [name hasPrefix:@"."])
+    static NSCharacterSet *badOwner, *badName;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        badOwner = [[NSCharacterSet characterSetWithCharactersInString:
+                     @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"] invertedSet];
+        badName = [[NSCharacterSet characterSetWithCharactersInString:
+                    @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."] invertedSet];
+    });
+    if (!owner.length || owner.length > 39 || [owner hasPrefix:@"-"] || [owner hasSuffix:@"-"] ||
+        [owner rangeOfCharacterFromSet:badOwner].location != NSNotFound)
+        return nil;
+    if (!name.length || name.length > 100 || [name hasPrefix:@"."] || [name isEqualToString:@".."] ||
+        [name rangeOfCharacterFromSet:badName].location != NSNotFound)
         return nil;
     return [NSString stringWithFormat:@"%@/%@", owner, name];
 }
 
-static id fetch_json(SPFetch fetch, NSString *url, NSString **problem) {
+// Validates a GitHub Release asset download URL: public HTTPS on a trusted GitHub release/asset host.
+static NSURL *github_asset_url(id raw, NSString **problem) {
+    if (![raw isKindOfClass:NSString.class] || ![(NSString *)raw length]) {
+        *problem = @"a missing download URL";
+        return nil;
+    }
+    NSURL *url = [NSURL URLWithString:(NSString *)raw];
+    if (!sp_addons_url_ok(url, problem)) return nil;
+    NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
+    if (!host || !is_github_download_host(host)) {
+        *problem = @"a download URL outside GitHub";
+        return nil;
+    }
+    return url;
+}
+
+static id fetch_json(SPAddonsFetch fetch, NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                     NSNumber *expectedSize, NSString *expectedSha, NSString **problem) {
     NSString *why = nil;
-    NSData *d = fetch([NSURL URLWithString:url], NSMakeRange(0, 0), &why);
+    NSData *d = fetch(url, kind, maxBytes, &why);
     if (!d) { *problem = why; return nil; }
+    if (expectedSize && d.length != expectedSize.unsignedLongLongValue) {
+        *problem = @"size mismatch";
+        return nil;
+    }
+    if (expectedSha && ![expectedSha isEqualToString:sha256(d)]) {
+        *problem = @"SHA-256 mismatch";
+        return nil;
+    }
     id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
     if (!j) *problem = @"not JSON";
     return j;
 }
 
 // The BigWigs packager's flavor names, as Slashplayed's games.
-static NSString *packager_flavor(NSString *name) {
+static NSString *packager_flavor(id name) {
+    if (![name isKindOfClass:NSString.class]) return nil;
     return @{@"mainline": @"retail", @"classic": @"classic_era", @"bcc": @"anniversary", @"mists": @"classic",
              @"forever": @"forever"}[name];
 }
@@ -538,37 +1439,106 @@ static NSArray<NSString *> *name_hints(NSString *flavor) {
              @"forever": @[@"forever"]}[flavor] ?: @[];
 }
 
-NSDictionary *sp_addons_github(NSString *link, NSString *flavor, NSDictionary *catalog, SPFetch fetch, NSString **problem) {
+// Resolves a GitHub repository's latest release. When `pinnedRepoID` is given (an already-installed addon),
+// queries `/repositories/<id>/releases/latest` directly so future checks stay bound to that immutable
+// repository even if an organization or username is later renamed or reclaimed. Otherwise resolves the repo's
+// immutable ID via `/repos/<owner>/<repo>` first, then fetches `/repositories/<id>/releases/latest`. When
+// `existingID` is given (updating a recorded GitHub addon, including a legacy record without repo_id whose
+// repo was renamed), preserves `existingID` as `id` while updating `repo` to the canonical repository name.
+static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NSString *existingID,
+                                      NSString *flavor, NSDictionary *catalog, SPAddonsFetch fetch, NSString **problem) {
     NSString *repo = github_repo(link);
     if (!repo) { *problem = @"That isn’t a GitHub repository. Enter it as owner/repo, or paste its link."; return nil; }
-    NSDictionary *known = catalog_repo(catalog, repo);
-    if (known) {
-        for (NSDictionary *e in sp_addons_offered(catalog, flavor))
-            if ([e[@"id"] isEqual:known[@"id"]]) return e;
-        *problem = [NSString stringWithFormat:@"%@ is in Slashplayed’s catalog, but has no file for this game.", known[@"name"] ?: repo];
-        return nil;
+    if (!pinnedRepoID && !existingID) {
+        NSDictionary *known = catalog_repo(catalog, repo);
+        if (known) {
+            for (NSDictionary *e in sp_addons_offered(catalog, flavor))
+                if ([e[@"id"] isEqual:known[@"id"]]) return e;
+            *problem = [NSString stringWithFormat:@"%@ is in Slashplayed’s catalog, but has no file for this game.", known[@"name"] ?: repo];
+            return nil;
+        }
     }
     NSString *why = nil;
-    NSDictionary *release = fetch_json(fetch, [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", repo], &why);
+    NSNumber *repoID = positive_id(pinnedRepoID);
+    NSString *canonicalRepo = repo;
+    if (!repoID) {
+        NSURL *repoURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@", repo]];
+        NSDictionary *meta = fetch_json(fetch, repoURL, SPAddonsExpectedKindJSON, max_json_bytes, nil, nil, &why);
+        if (![meta isKindOfClass:NSDictionary.class]) {
+            *problem = [why isEqual:SPCDNNotFound] ? [NSString stringWithFormat:@"%@ wasn’t found on GitHub.", repo]
+                                                   : [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", repo, why ?: @"no repository"];
+            return nil;
+        }
+        repoID = positive_id(meta[@"id"]);
+        if (!repoID) {
+            *problem = [NSString stringWithFormat:@"GitHub returned no valid repository ID for %@.", repo];
+            return nil;
+        }
+        NSString *fullName = github_repo(meta[@"full_name"]);
+        if (fullName) canonicalRepo = fullName;
+    }
+
+    NSURL *apiURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repositories/%@/releases/latest", repoID]];
+    NSDictionary *release = fetch_json(fetch, apiURL, SPAddonsExpectedKindJSON, max_json_bytes, nil, nil, &why);
     if (![release isKindOfClass:NSDictionary.class] || ![release[@"assets"] isKindOfClass:NSArray.class]) {
-        *problem = [why isEqual:SPCDNNotFound] ? [NSString stringWithFormat:@"%@ has no release on GitHub.", repo]
-                                               : [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", repo, why ?: @"no release"];
+        *problem = [why isEqual:SPCDNNotFound] ? [NSString stringWithFormat:@"%@ has no release on GitHub.", canonicalRepo]
+                                               : [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", canonicalRepo, why ?: @"no release"];
+        return nil;
+    }
+    NSString *rawTag = [release[@"tag_name"] isKindOfClass:NSString.class]
+                           ? [release[@"tag_name"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                           : nil;
+    if (!rawTag.length || rawTag.length > 128 || has_control_chars(rawTag)) {
+        *problem = [NSString stringWithFormat:@"%@’s latest release has no valid tag.", canonicalRepo];
         return nil;
     }
     NSMutableDictionary<NSString *, NSDictionary *> *assets = [NSMutableDictionary dictionary];
     for (NSDictionary *a in release[@"assets"])
         if ([a isKindOfClass:NSDictionary.class] && [a[@"name"] isKindOfClass:NSString.class]) assets[a[@"name"]] = a;
     NSDictionary *chosen = nil;
-    NSDictionary *manifest = assets[@"release.json"] ? fetch_json(fetch, assets[@"release.json"][@"browser_download_url"], &why) : nil;
-    if ([manifest isKindOfClass:NSDictionary.class]) {
+    if (assets[@"release.json"]) {
+        NSDictionary *rj = assets[@"release.json"];
+        NSURL *rjURL = github_asset_url(rj[@"browser_download_url"], &why);
+        if (!rjURL) {
+            *problem = [NSString stringWithFormat:@"%@’s release.json has %@.", canonicalRepo, why];
+            return nil;
+        }
+        NSNumber *rjSize = nil;
+        if (rj[@"size"] && rj[@"size"] != NSNull.null) {
+            rjSize = whole_number(rj[@"size"]);
+            if (!rjSize || rjSize.unsignedLongLongValue > max_release_json_bytes) {
+                *problem = [NSString stringWithFormat:@"%@’s release.json has an invalid size.", canonicalRepo];
+                return nil;
+            }
+        }
+        BOOL rjDigestPresent = NO;
+        NSString *rjSha = parse_github_digest(rj[@"digest"], &rjDigestPresent, &why);
+        if (rjDigestPresent && !rjSha) {
+            *problem = [NSString stringWithFormat:@"%@’s release.json lists %@.", canonicalRepo, why];
+            return nil;
+        }
+        NSDictionary *manifest = fetch_json(fetch, rjURL, SPAddonsExpectedKindJSONAsset, max_release_json_bytes, rjSize, rjSha, &why);
+        if (![manifest isKindOfClass:NSDictionary.class] || ![manifest[@"releases"] isKindOfClass:NSArray.class]) {
+            *problem = [NSString stringWithFormat:@"%@’s release.json couldn’t be verified (%@).", canonicalRepo, why ?: @"unreadable"];
+            return nil;
+        }
         for (NSDictionary *r in manifest[@"releases"]) {
-            if (![r isKindOfClass:NSDictionary.class] || [r[@"nolib"] boolValue]) continue;
-            for (NSDictionary *m in r[@"metadata"])
-                if ([m isKindOfClass:NSDictionary.class] && [packager_flavor(m[@"flavor"]) isEqual:flavor] && assets[r[@"filename"]])
-                    chosen = chosen ?: assets[r[@"filename"]];
+            if (![r isKindOfClass:NSDictionary.class]) continue;
+            BOOL nolib = NO;
+            if (!parse_json_bool(r[@"nolib"], &nolib)) {
+                *problem = [NSString stringWithFormat:@"%@’s release.json has an invalid nolib field.", canonicalRepo];
+                return nil;
+            }
+            if (nolib) continue;
+            NSString *fn = [r[@"filename"] isKindOfClass:NSString.class] ? r[@"filename"] : nil;
+            if (!fn.length || ![fn.lowercaseString hasSuffix:@".zip"] || !assets[fn]) continue;
+            NSArray *meta = [r[@"metadata"] isKindOfClass:NSArray.class] ? r[@"metadata"] : nil;
+            for (NSDictionary *m in meta)
+                if ([m isKindOfClass:NSDictionary.class] && [packager_flavor(m[@"flavor"]) isEqual:flavor])
+                    chosen = chosen ?: assets[fn];
         }
         if (!chosen) {
-            *problem = [NSString stringWithFormat:@"%@’s latest release (%@) has no file for this game.", repo, release[@"tag_name"]];
+            *problem = [NSString stringWithFormat:@"%@’s latest release (%@) has no file for this game.", canonicalRepo, rawTag];
             return nil;
         }
     } else {
@@ -583,114 +1553,752 @@ NSDictionary *sp_addons_github(NSString *link, NSString *flavor, NSDictionary *c
         chosen = zips.count == 1 ? zips[0] : hinted.count == 1 ? hinted[0] : nil;
         if (!chosen) {
             *problem = zips.count ? [NSString stringWithFormat:@"%@’s latest release has %lu zips, and none says it’s for this game.",
-                                                               repo, (unsigned long)zips.count]
-                                  : [NSString stringWithFormat:@"%@’s latest release has no zip to install.", repo];
+                                                               canonicalRepo, (unsigned long)zips.count]
+                                  : [NSString stringWithFormat:@"%@’s latest release has no zip to install.", canonicalRepo];
             return nil;
         }
     }
-    NSMutableDictionary *file = [@{@"name": chosen[@"name"], @"url": chosen[@"browser_download_url"] ?: @""} mutableCopy];
-    if ([chosen[@"size"] isKindOfClass:NSNumber.class]) file[@"size"] = chosen[@"size"];
-    NSString *digest = chosen[@"digest"];
-    if ([digest isKindOfClass:NSString.class] && [digest hasPrefix:@"sha256:"]) file[@"sha256"] = [digest substringFromIndex:7].lowercaseString;
-    NSString *tag = [release[@"tag_name"] isKindOfClass:NSString.class] ? release[@"tag_name"] : @"";
-    return @{@"id": [@"github:" stringByAppendingString:repo.lowercaseString], @"name": [repo componentsSeparatedByString:@"/"][1],
-             @"version": tag, @"source": @"github", @"repo": repo, @"home": [@"https://github.com/" stringByAppendingString:repo],
-             @"file": file};
+    NSURL *assetURL = github_asset_url(chosen[@"browser_download_url"], &why);
+    if (!assetURL) {
+        *problem = [NSString stringWithFormat:@"%@’s release asset has %@.", canonicalRepo, why];
+        return nil;
+    }
+    NSMutableDictionary *file = [@{@"name": chosen[@"name"], @"url": assetURL.absoluteString} mutableCopy];
+    if (chosen[@"size"] && chosen[@"size"] != NSNull.null) {
+        NSNumber *sz = whole_number(chosen[@"size"]);
+        if (!sz || sz.unsignedLongLongValue == 0 || sz.unsignedLongLongValue > SPAddonsMaxZipBytes) {
+            *problem = [NSString stringWithFormat:@"%@’s release asset has an invalid size.", canonicalRepo];
+            return nil;
+        }
+        file[@"size"] = sz;
+    }
+    BOOL digestPresent = NO;
+    NSString *assetSha = parse_github_digest(chosen[@"digest"], &digestPresent, &why);
+    if (digestPresent && !assetSha) {
+        *problem = [NSString stringWithFormat:@"%@’s release lists %@.", canonicalRepo, why];
+        return nil;
+    }
+    if (assetSha) file[@"sha256"] = assetSha;
+    NSString *displayRepo = pinnedRepoID ? repo : canonicalRepo;
+    NSString *entryID = existingID.length ? existingID : [@"github:" stringByAppendingString:displayRepo.lowercaseString];
+    return @{@"id": entryID, @"name": [displayRepo componentsSeparatedByString:@"/"][1],
+             @"version": rawTag, @"tag": rawTag, @"source": @"github", @"repo": displayRepo, @"repo_id": repoID,
+             @"home": [@"https://github.com/" stringByAppendingString:displayRepo], @"file": file};
+}
+
+NSDictionary *sp_addons_github(NSString *link, NSString *flavor, NSDictionary *catalog, SPFetch fetch, NSString **problem) {
+    return addons_github_ex(link, nil, nil, flavor, catalog, wrap_fetch(fetch), problem);
+}
+
+static NSString *addons_check_github(NSString *record, NSString *flavor, SPAddonsFetch fetch) {
+    // Snapshot the recorded GitHub repos under swap_lock(), run network checks outside the lock, then merge
+    // results back under swap_lock() so a concurrent install or removal is never clobbered.
+    [swap_lock() lock];
+    NSArray<NSMutableDictionary *> *snapshot = record_read(record);
+    NSMutableArray<NSDictionary *> *targets = [NSMutableArray array];
+    NSMutableDictionary<NSString *, id> *snapshotRepoIDs = [NSMutableDictionary dictionary];
+    for (NSDictionary *a in snapshot) {
+        if ([a[@"source"] isEqual:@"github"] && [a[@"repo"] isKindOfClass:NSString.class]) {
+            NSMutableDictionary *t = [@{
+                @"id": a[@"id"],
+                @"repo": a[@"repo"],
+                @"version": [a[@"version"] isKindOfClass:NSString.class] ? a[@"version"] : @"",
+                @"sha256": is_sha256(a[@"sha256"]) ? [a[@"sha256"] lowercaseString] : @"",
+            } mutableCopy];
+            NSNumber *repoID = positive_id(a[@"repo_id"]);
+            if (repoID) t[@"repo_id"] = repoID;
+            snapshotRepoIDs[a[@"id"]] = repoID ?: NSNull.null;
+            if ([a[@"pins"] isKindOfClass:NSDictionary.class]) t[@"pins"] = [a[@"pins"] copy];
+            if ([a[@"latest"] isKindOfClass:NSString.class]) t[@"latest"] = a[@"latest"];
+            if ([a[@"digest_mismatch"] isKindOfClass:NSNumber.class] && [a[@"digest_mismatch"] boolValue])
+                t[@"digest_mismatch"] = @YES;
+            [targets addObject:t];
+        }
+    }
+    [swap_lock() unlock];
+
+    NSMutableArray *lines = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSDictionary *> *results = [NSMutableDictionary dictionary];
+    for (NSDictionary *t in targets) {
+        NSString *why = nil;
+        NSDictionary *e = addons_github_ex(t[@"repo"], t[@"repo_id"], t[@"id"], flavor, nil, fetch, &why);
+        if (!e) {
+            [lines addObject:[NSString stringWithFormat:@"%@: %@", t[@"repo"], why]];
+            continue;
+        }
+        NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
+        NSString *remoteSha = is_sha256(ef[@"sha256"]) ? [ef[@"sha256"] lowercaseString] : nil;
+        NSString *pinnedSha = pinned_sha_for_tag(t, e[@"version"]);
+        BOOL wasMismatch = [t[@"digest_mismatch"] boolValue] && [t[@"latest"] isEqual:e[@"version"]] && !remoteSha;
+        BOOL tampered = (pinnedSha && remoteSha && ![remoteSha isEqual:pinnedSha]) || wasMismatch;
+        [lines addObject:tampered ? [NSString stringWithFormat:@"%@ %@ (SHA-256 changed!)", t[@"repo"], e[@"version"]]
+                                  : [NSString stringWithFormat:@"%@ %@", t[@"repo"], e[@"version"]]];
+        results[t[@"id"]] = e;
+    }
+
+    if (results.count) {
+        [swap_lock() lock];
+        NSString *lastTx = nil;
+        NSMutableArray<NSMutableDictionary *> *addons = record_read_ex(record, &lastTx, nil);
+        BOOL changed = NO;
+        for (NSMutableDictionary *a in addons) {
+            NSDictionary *e = results[a[@"id"]];
+            if (!e || ![a[@"source"] isEqual:@"github"]) continue;
+            NSNumber *curRepoID = positive_id(a[@"repo_id"]);
+            id snapRepoObj = snapshotRepoIDs[a[@"id"]];
+            NSNumber *snapRepoID = [snapRepoObj isKindOfClass:NSNumber.class] ? snapRepoObj : nil;
+            if ((snapRepoID != nil) != (curRepoID != nil) || (snapRepoID && ![snapRepoID isEqualToNumber:curRepoID]))
+                continue;
+            NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
+            NSString *latestVer = e[@"version"];
+            NSString *latestFile = [ef[@"name"] isKindOfClass:NSString.class] ? ef[@"name"] : nil;
+            NSString *latestSha = is_sha256(ef[@"sha256"]) ? [ef[@"sha256"] lowercaseString] : nil;
+            NSString *pinnedSha = pinned_sha_for_tag(a, latestVer);
+            BOOL prevMismatch = [a[@"digest_mismatch"] isKindOfClass:NSNumber.class] && [a[@"digest_mismatch"] boolValue];
+            BOOL preserveMismatch = prevMismatch && [a[@"latest"] isEqual:latestVer] && !latestSha;
+            BOOL tampered = (pinnedSha && latestSha && ![latestSha isEqual:pinnedSha]) || preserveMismatch;
+            if (![a[@"latest"] isEqual:latestVer]) { a[@"latest"] = latestVer; changed = YES; }
+            if (latestFile) {
+                if (![a[@"latest_file"] isEqual:latestFile]) { a[@"latest_file"] = latestFile; changed = YES; }
+            } else if (a[@"latest_file"]) {
+                [a removeObjectForKey:@"latest_file"];
+                changed = YES;
+            }
+            if (latestSha) {
+                if (![a[@"latest_sha256"] isEqual:latestSha]) { a[@"latest_sha256"] = latestSha; changed = YES; }
+            } else if (a[@"latest_sha256"]) {
+                [a removeObjectForKey:@"latest_sha256"];
+                changed = YES;
+            }
+            if (tampered) {
+                if (!prevMismatch) { a[@"digest_mismatch"] = @YES; changed = YES; }
+            } else if (a[@"digest_mismatch"]) {
+                [a removeObjectForKey:@"digest_mismatch"];
+                changed = YES;
+            }
+        }
+        if (changed) record_write_tx(record, addons, lastTx);
+        [swap_lock() unlock];
+    }
+    return lines.count ? [lines componentsJoinedByString:@", "] : @"no GitHub links";
 }
 
 NSString *sp_addons_check_github(NSString *record, NSString *flavor, SPFetch fetch) {
-    NSMutableArray<NSMutableDictionary *> *addons = record_read(record);
-    NSMutableArray *lines = [NSMutableArray array];
-    BOOL changed = NO;
-    for (NSMutableDictionary *a in addons) {
-        if (![a[@"source"] isEqual:@"github"] || ![a[@"repo"] isKindOfClass:NSString.class]) continue;
-        NSString *why = nil;
-        NSDictionary *e = sp_addons_github(a[@"repo"], flavor, nil, fetch, &why);
-        if (!e) { [lines addObject:[NSString stringWithFormat:@"%@: %@", a[@"repo"], why]]; continue; }
-        [lines addObject:[NSString stringWithFormat:@"%@ %@", a[@"repo"], e[@"version"]]];
-        if (![a[@"latest"] isEqual:e[@"version"]]) { a[@"latest"] = e[@"version"]; changed = YES; }
+    return addons_check_github(record, flavor, wrap_fetch(fetch));
+}
+
+// ---- staged preview archives (for digestless GitHub releases)
+
+static NSString *safe_staged_path(NSString *staging, id stagedName) {
+    if (![staging isKindOfClass:NSString.class] || !staging.length) return nil;
+    if (![stagedName isKindOfClass:NSString.class]) return nil;
+    NSString *name = (NSString *)stagedName;
+    if (![name hasPrefix:@"preview-"] || ![name hasSuffix:@".zip"] || name.length > 128 ||
+        [name containsString:@"/"] || [name containsString:@"\\"] || [name containsString:@".."] ||
+        has_control_chars(name))
+        return nil;
+    return [staging stringByAppendingPathComponent:name];
+}
+
+void sp_addons_discard_preview_staged(NSArray<NSDictionary *> *entries, NSString *staging) {
+    for (id item in entries) {
+        if (![item isKindOfClass:NSDictionary.class] || ![item[@"source"] isEqual:@"github"]) continue;
+        NSDictionary *file = [item[@"file"] isKindOfClass:NSDictionary.class] ? item[@"file"] : nil;
+        NSString *p = safe_staged_path(staging, file[@"staged"]);
+        if (p) unlink(p.fileSystemRepresentation);
     }
-    if (changed) record_write(record, addons);
-    return lines.count ? [lines componentsJoinedByString:@", "] : @"no GitHub links";
 }
 
 // ---- installs and removals
 
-static NSLock *swap_lock(void) {
-    static NSLock *lock;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ lock = [NSLock new]; });
-    return lock;
-}
-static BOOL held;
-
-void sp_addons_hold(void) {
-    [swap_lock() lock];
-    held = YES;
-    [swap_lock() unlock];
-}
-
-// Moves `folder` out of AddOns into `trash` (deleted with it).
-static void retire_folder(NSString *dir, NSString *folder, NSString *trash) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    [fm createDirectoryAtPath:trash withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *from = [dir stringByAppendingPathComponent:folder];
-    if (![fm moveItemAtPath:from toPath:[trash stringByAppendingPathComponent:[@"old-" stringByAppendingString:folder]] error:nil])
-        [fm removeItemAtPath:from error:nil];
-}
-
-// Folders another recorded addon (not `ident`) has.
-static NSSet<NSString *> *others_folders(NSArray<NSDictionary *> *addons, NSString *ident) {
+// Folders another recorded addon (not `ident`) has, as APFS-equivalent keys.
+static NSSet<NSString *> *others_folder_keys(NSArray<NSDictionary *> *addons, NSString *ident) {
     NSMutableSet *out = [NSMutableSet set];
     for (NSDictionary *a in addons)
-        if (![a[@"id"] isEqual:ident]) [out addObjectsFromArray:a[@"folders"]];
+        if (![a[@"id"] isEqual:ident] && [a[@"folders"] isKindOfClass:NSArray.class])
+            for (id f in a[@"folders"])
+                if ([f isKindOfClass:NSString.class]) [out addObject:apfs_key(f)];
     return out;
 }
 
+// Non-hidden entries currently present in `dir` (directories, files, or symlinks), grouped by APFS-equivalent key.
+static NSDictionary<NSString *, NSArray<NSString *> *> *existing_disk_by_key(NSString *dir) {
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *out = [NSMutableDictionary dictionary];
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *k = apfs_key(name);
+        NSMutableArray<NSString *> *list = out[k];
+        if (!list) { list = [NSMutableArray array]; out[k] = list; }
+        [list addObject:name];
+    }
+    return out;
+}
+
+// Non-hidden entries currently present in `dir` (directories, files, or symlinks), as APFS-equivalent keys.
+static NSSet<NSString *> *existing_disk_keys(NSString *dir) {
+    return [NSSet setWithArray:existing_disk_by_key(dir).allKeys];
+}
+
+// Validates cross-source boundary, preview intent, repo_id pin, legacy auto-update policy, and tag pin
+// against `was` (caller holds swap_lock() or runs pre-flight). Returns nil when OK, else a rejection message.
+static NSString *check_record_constraints(NSDictionary *entry, NSDictionary *was, NSString *dir,
+                                          NSString *name, BOOL isGitHub, NSNumber *entryRepoID,
+                                          NSString *newVersion, NSString *digestOrExpected, BOOL isAuto) {
+    if (was) {
+        NSString *wasSource = [was[@"source"] isKindOfClass:NSString.class] ? was[@"source"] : @"catalog";
+        NSString *expectedSource = isGitHub ? @"github" : @"catalog";
+        if (![wasSource isEqualToString:expectedSource]) {
+            return [NSString stringWithFormat:@"%@ is already installed from %@, so it wasn’t replaced.",
+                                              name, [wasSource isEqualToString:@"github"] ? @"GitHub" : @"the catalog"];
+        }
+    }
+    NSString *intent = [entry[@"_intent"] isKindOfClass:NSString.class] ? entry[@"_intent"] : nil;
+    if ([intent isEqualToString:@"update"]) {
+        if (!was) return [NSString stringWithFormat:@"%@ was removed before the update finished.", name];
+        NSString *fromVer = [entry[@"_from_version"] isKindOfClass:NSString.class] ? entry[@"_from_version"] : nil;
+        NSString *wasVer = [was[@"version"] isKindOfClass:NSString.class] ? was[@"version"] : @"";
+        if (fromVer && ![wasVer isEqualToString:fromVer])
+            return [NSString stringWithFormat:@"%@ changed before the update finished.", name];
+        NSString *fromSha = is_sha256(entry[@"_from_sha256"]) ? [entry[@"_from_sha256"] lowercaseString] : nil;
+        NSString *wasSha = is_sha256(was[@"sha256"]) ? [was[@"sha256"] lowercaseString] : nil;
+        if (fromSha && ![wasSha isEqualToString:fromSha])
+            return [NSString stringWithFormat:@"%@ changed before the update finished.", name];
+    } else if ([intent isEqualToString:@"hand-update"]) {
+        if (was) return [NSString stringWithFormat:@"%@ changed before the update finished.", name];
+        NSArray *handFolders = [entry[@"_hand_folders"] isKindOfClass:NSArray.class] ? entry[@"_hand_folders"] : nil;
+        NSSet *disk = existing_disk_keys(dir);
+        BOOL anyPresent = NO;
+        for (id f in handFolders)
+            if ([f isKindOfClass:NSString.class] && [disk containsObject:apfs_key(f)]) { anyPresent = YES; break; }
+        if (!anyPresent) return [NSString stringWithFormat:@"%@ was removed before the update finished.", name];
+    }
+    if (isGitHub && was && [was[@"source"] isEqual:@"github"]) {
+        NSNumber *wasRepoID = positive_id(was[@"repo_id"]);
+        if (wasRepoID) {
+            if (!entryRepoID || ![wasRepoID isEqualToNumber:entryRepoID]) {
+                return [NSString stringWithFormat:@"%@’s GitHub repository ID doesn’t match the one originally installed, so it wasn’t replaced.", name];
+            }
+        } else if (isAuto) {
+            return [NSString stringWithFormat:@"%@ hasn’t pinned its GitHub repository ID yet; update it once in Settings.", name];
+        }
+        NSString *pinnedSha = pinned_sha_for_tag(was, newVersion);
+        if (pinnedSha && digestOrExpected && ![pinnedSha isEqualToString:digestOrExpected]) {
+            return [NSString stringWithFormat:@"%@ %@’s file doesn’t match the SHA-256 recorded when that release was installed, so it wasn’t replaced.",
+                                              name, newVersion];
+        }
+    }
+    return nil;
+}
+
+typedef struct {
+    uint64_t dev;
+    uint64_t ino;
+} SPFileID;
+
+static BOOL lstat_id(NSString *path, SPFileID *out) {
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return NO;
+    if (out) {
+        out->dev = (uint64_t)(uint32_t)st.st_dev;
+        out->ino = (uint64_t)st.st_ino;
+    }
+    return YES;
+}
+
+static NSString *file_id_key(SPFileID fid) {
+    return [NSString stringWithFormat:@"%llu:%llu", fid.dev, fid.ino];
+}
+
+static BOOL safe_staging_child(id raw) {
+    if (![raw isKindOfClass:NSString.class]) return NO;
+    NSString *s = (NSString *)raw;
+    return s.length > 0 && s.length <= 128 && ![s isEqualToString:@"."] && ![s isEqualToString:@".."] &&
+           ![s containsString:@"/"] && ![s containsString:@"\\"] && !has_control_chars(s);
+}
+
+// Derives the container root from `staging` (`<root>/Library/spaddons-staging` -> `<root>`), so journals store
+// container-relative paths that remain valid even if iOS relocates the app container UUID across updates.
+static NSString *container_root_for_staging(NSString *staging) {
+    NSString *std = staging.stringByStandardizingPath;
+    NSString *parent = std.stringByDeletingLastPathComponent;
+    NSString *grandparent = parent.stringByDeletingLastPathComponent;
+    return (grandparent.length && ![grandparent isEqualToString:parent]) ? grandparent : parent;
+}
+
+static NSString *relative_under_root(NSString *path, NSString *root) {
+    NSString *stdPath = path.stringByStandardizingPath;
+    NSString *stdRoot = root.stringByStandardizingPath;
+    NSString *prefix = [stdRoot hasSuffix:@"/"] ? stdRoot : [stdRoot stringByAppendingString:@"/"];
+    if ([stdPath hasPrefix:prefix] && stdPath.length > prefix.length)
+        return [stdPath substringFromIndex:prefix.length];
+    return stdPath;
+}
+
+static NSString *resolve_journal_path(id raw, NSString *root) {
+    if (![raw isKindOfClass:NSString.class]) return nil;
+    NSString *s = (NSString *)raw;
+    if (!s.length || has_control_chars(s)) return nil;
+    if ([s hasPrefix:@"/"]) return s.stringByStandardizingPath;
+    if (unsafe_name(s)) return nil;
+    NSString *stdRoot = root.stringByStandardizingPath;
+    NSString *joined = [stdRoot stringByAppendingPathComponent:s].stringByStandardizingPath;
+    NSString *prefix = [stdRoot hasSuffix:@"/"] ? stdRoot : [stdRoot stringByAppendingString:@"/"];
+    return [joined hasPrefix:prefix] ? joined : nil;
+}
+
+static NSString *journal_path_for(NSString *staging, NSString *txid) {
+    return [staging stringByAppendingPathComponent:[NSString stringWithFormat:@"journal-%@.json", txid]];
+}
+
+// Writes the complete write-ahead transaction plan atomically before any AddOns/ filesystem change begins,
+// storing container-relative paths so recovery survives iOS container UUID moves across app updates.
+static BOOL write_plan_journal(NSString *staging, NSString *journalPath, NSString *txid, NSString *prevRecordTx,
+                               NSString *opKind, NSString *dir, NSString *record, NSString *ident,
+                               NSArray<NSDictionary *> *ops) {
+    if (!staging.length || !journalPath.length || !txid.length || !opKind.length || !dir.length || !record.length || !ident.length)
+        return NO;
+    NSString *root = container_root_for_staging(staging);
+    NSDictionary *doc = @{
+        @"version": @2,
+        @"tx": txid,
+        @"prev_record_tx": prevRecordTx ?: @"",
+        @"op": txid,
+        @"op_kind": opKind,
+        @"dir_rel": relative_under_root(dir, root),
+        @"record_rel": relative_under_root(record, root),
+        @"id": ident,
+        @"ops": ops ?: @[],
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:doc options:NSJSONWritingSortedKeys error:nil];
+    if (!data) return NO;
+    return [data writeToFile:journalPath atomically:YES];
+}
+
+// Idempotently rolls back a write-ahead transaction plan in reverse order using persistent APFS inode numbers
+// (`st_ino`, verified on the same mounted volume as `dir` and `op` so rollback survives `dev_t` changes across
+// reboots). Safe across arbitrary crash points during forward execution OR mid-rollback:
+// - If a step never executed or was already rolled back, its inode state matches pre-tx -> no-op.
+// - If a step executed, its inode state matches post-tx -> executes the exact inverse rename/swap.
+// - If neither matches (external interference or missing backup), leaves it alone and returns NO so backups
+//   and the journal are preserved.
+static BOOL rollback_plan(NSString *dir, NSString *op, NSArray<NSDictionary *> *ops) {
+    NSString *opNew = [op stringByAppendingPathComponent:@"new"];
+    NSString *opRetired = [op stringByAppendingPathComponent:@"retired"];
+    SPFileID dirID, opID;
+    if (!lstat_id(dir, &dirID) || !lstat_id(op, &opID) || dirID.dev != opID.dev) return NO;
+    uint64_t volDev = dirID.dev;
+    BOOL allOK = YES;
+
+    for (NSInteger i = (NSInteger)ops.count - 1; i >= 0; i--) {
+        id rawStep = ops[(NSUInteger)i];
+        if (![rawStep isKindOfClass:NSDictionary.class]) { allOK = NO; continue; }
+        NSDictionary *step = (NSDictionary *)rawStep;
+        NSString *kind = [step[@"kind"] isKindOfClass:NSString.class] ? step[@"kind"] : nil;
+        NSString *name = [step[@"name"] isKindOfClass:NSString.class] ? step[@"name"] : nil;
+        if (!kind.length || !folder_name_ok(name) || ours(name)) { allOK = NO; continue; }
+
+        if ([kind isEqualToString:@"retire"]) {
+            NSNumber *oIno = whole_number(step[@"old_ino"]);
+            if (!oIno) { allOK = NO; continue; }
+            uint64_t oldIno = oIno.unsignedLongLongValue;
+            NSString *dest = [dir stringByAppendingPathComponent:name];
+            NSString *backup = [opRetired stringByAppendingPathComponent:name];
+            SPFileID curDest, curBackup;
+            BOOL hasDest = lstat_id(dest, &curDest);
+            BOOL hasBackup = lstat_id(backup, &curBackup);
+            if (hasDest && curDest.dev == volDev && curDest.ino == oldIno && !hasBackup) {
+                continue;  // never retired or already restored
+            } else if (hasBackup && curBackup.dev == volDev && curBackup.ino == oldIno && !hasDest) {
+                if (rename(backup.fileSystemRepresentation, dest.fileSystemRepresentation) != 0) allOK = NO;
+            } else {
+                allOK = NO;
+            }
+        } else if ([kind isEqualToString:@"swap"]) {
+            NSNumber *nIno = whole_number(step[@"new_ino"]), *oIno = whole_number(step[@"old_ino"]);
+            if (!nIno || !oIno) { allOK = NO; continue; }
+            uint64_t newIno = nIno.unsignedLongLongValue, oldIno = oIno.unsignedLongLongValue;
+            NSString *dest = [dir stringByAppendingPathComponent:name];
+            NSString *fresh = [opNew stringByAppendingPathComponent:name];
+            SPFileID curDest, curFresh;
+            BOOL hasDest = lstat_id(dest, &curDest);
+            BOOL hasFresh = lstat_id(fresh, &curFresh);
+            if (hasDest && hasFresh && curDest.dev == volDev && curFresh.dev == volDev &&
+                curDest.ino == oldIno && curFresh.ino == newIno) {
+                continue;  // never swapped or already restored
+            } else if (hasDest && hasFresh && curDest.dev == volDev && curFresh.dev == volDev &&
+                       curDest.ino == newIno && curFresh.ino == oldIno) {
+                if (renamex_np(fresh.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_SWAP) != 0) allOK = NO;
+            } else {
+                allOK = NO;
+            }
+        } else if ([kind isEqualToString:@"move"]) {
+            NSNumber *nIno = whole_number(step[@"new_ino"]);
+            if (!nIno) { allOK = NO; continue; }
+            uint64_t newIno = nIno.unsignedLongLongValue;
+            NSString *dest = [dir stringByAppendingPathComponent:name];
+            NSString *fresh = [opNew stringByAppendingPathComponent:name];
+            SPFileID curDest, curFresh;
+            BOOL hasDest = lstat_id(dest, &curDest);
+            BOOL hasFresh = lstat_id(fresh, &curFresh);
+            if (hasFresh && curFresh.dev == volDev && curFresh.ino == newIno && !hasDest) {
+                continue;  // never moved or already restored
+            } else if (hasDest && curDest.dev == volDev && curDest.ino == newIno && !hasFresh) {
+                [NSFileManager.defaultManager createDirectoryAtPath:opNew withIntermediateDirectories:YES attributes:nil error:nil];
+                if (rename(dest.fileSystemRepresentation, fresh.fileSystemRepresentation) != 0) allOK = NO;
+            } else {
+                allOK = NO;
+            }
+        } else {
+            allOK = NO;
+        }
+    }
+    return allOK;
+}
+
+typedef NS_ENUM(NSInteger, SPAddonsRecoverResult) {
+    SPAddonsRecoverOK = 0,
+    SPAddonsRecoverDeferred = 1,
+    SPAddonsRecoverFailed = 2,
+};
+
+// Caller holds swap_lock() and has verified `!held`. Reconciles every `journal-*.json` in `staging`.
+// When `cleanLeftovers` is YES (startup / pre-launch recovery), also removes unprotected leftover files and
+// orphan directories. When `targetBlockedOut` is non-NULL, sets it to YES if any unresolved or unreadable
+// journal still affects `targetDir` or `targetRecord`.
+static BOOL recover_staging_locked(NSString *staging, NSString *_Nullable targetDir, NSString *_Nullable targetRecord,
+                                   BOOL *_Nullable targetBlockedOut, BOOL cleanLeftovers) {
+    if (targetBlockedOut) *targetBlockedOut = NO;
+    if (![staging isKindOfClass:NSString.class] || !staging.length) return YES;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:staging error:nil];
+    if (!items.count) return YES;
+
+    NSString *root = container_root_for_staging(staging);
+    NSString *stdTargetDir = targetDir.stringByStandardizingPath;
+    NSString *stdTargetRecord = targetRecord.stringByStandardizingPath;
+    NSMutableSet<NSString *> *protectedNames = [NSMutableSet set];
+    BOOL allOK = YES;
+    BOOL unreadableJournal = NO;
+
+    for (NSString *item in items) {
+        if (![item hasPrefix:@"journal-"] || ![item hasSuffix:@".json"]) continue;
+        NSString *jPath = [staging stringByAppendingPathComponent:item];
+        NSData *data = read_regular_file_capped(jPath, max_json_bytes);
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![parsed isKindOfClass:NSDictionary.class]) {
+            allOK = NO;
+            unreadableJournal = YES;
+            [protectedNames addObject:item];
+            if (targetBlockedOut) *targetBlockedOut = YES;
+            continue;
+        }
+        NSDictionary *j = (NSDictionary *)parsed;
+        NSString *opName = j[@"op"];
+        NSString *opKind = [j[@"op_kind"] isKindOfClass:NSString.class] ? j[@"op_kind"] : nil;
+        NSString *dir = resolve_journal_path(j[@"dir_rel"] ?: j[@"dir"], root);
+        NSString *recPath = resolve_journal_path(j[@"record_rel"] ?: j[@"record"], root);
+        NSString *ident = [j[@"id"] isKindOfClass:NSString.class] ? j[@"id"] : nil;
+        NSString *txid = [j[@"tx"] isKindOfClass:NSString.class] ? j[@"tx"] : nil;
+        NSString *prevRecordTx = [j[@"prev_record_tx"] isKindOfClass:NSString.class] ? j[@"prev_record_tx"] : nil;
+        NSArray *ops = [j[@"ops"] isKindOfClass:NSArray.class] ? j[@"ops"] : nil;
+        BOOL kindOK = [opKind isEqualToString:@"install"] || [opKind isEqualToString:@"remove"];
+        if (![j[@"version"] isEqual:@2] || !kindOK || !safe_staging_child(opName) ||
+            !dir.length || !recPath.length || !ident.length || !txid.length || prevRecordTx == nil || !ops) {
+            allOK = NO;
+            unreadableJournal = YES;
+            [protectedNames addObject:item];
+            if (safe_staging_child(opName)) [protectedNames addObject:opName];
+            if (targetBlockedOut) *targetBlockedOut = YES;
+            continue;
+        }
+        BOOL affectsTarget = [dir isEqualToString:stdTargetDir] || [recPath isEqualToString:stdTargetRecord];
+        NSString *op = [staging stringByAppendingPathComponent:opName];
+        BOOL recOK = YES;
+        NSString *curRecordTx = nil;
+        NSArray<NSMutableDictionary *> *recAddons = record_read_ex(recPath, &curRecordTx, &recOK);
+        if (!recOK) {
+            // Record exists on disk but is unreadable or corrupt: fail closed and preserve backups + journal.
+            allOK = NO;
+            [protectedNames addObject:item];
+            [protectedNames addObject:opName];
+            if (targetBlockedOut && affectsTarget) *targetBlockedOut = YES;
+            continue;
+        }
+        NSDictionary *rec = record_find(recAddons, ident);
+        BOOL isInstall = [opKind isEqualToString:@"install"];
+        BOOL committed = [curRecordTx isEqualToString:txid] ||
+                         (isInstall && [rec[@"tx"] isKindOfClass:NSString.class] && [rec[@"tx"] isEqualToString:txid]);
+        if (committed) {
+            // record_write_tx already committed this transaction; roll forward by cleaning up backups and journal.
+            [fm removeItemAtPath:jPath error:nil];
+            [fm removeItemAtPath:op error:nil];
+            continue;
+        }
+        BOOL sameBase = [curRecordTx isEqualToString:prevRecordTx];
+        if (!sameBase) {
+            // Another transaction already committed after this journal was created: never replay stale backups
+            // over newer state; keep them protected and report failure so the condition is visible.
+            allOK = NO;
+            [protectedNames addObject:item];
+            [protectedNames addObject:opName];
+            if (targetBlockedOut && affectsTarget) *targetBlockedOut = YES;
+            continue;
+        }
+        if (rollback_plan(dir, op, ops)) {
+            [fm removeItemAtPath:jPath error:nil];
+            [fm removeItemAtPath:op error:nil];
+        } else {
+            allOK = NO;
+            [protectedNames addObject:item];
+            [protectedNames addObject:opName];
+            if (targetBlockedOut && affectsTarget) *targetBlockedOut = YES;
+        }
+    }
+
+    if (cleanLeftovers) {
+        for (NSString *item in [fm contentsOfDirectoryAtPath:staging error:nil]) {
+            if ([protectedNames containsObject:item]) continue;
+            if ([item hasPrefix:@"journal-"] && !allOK) continue;
+            NSString *full = [staging stringByAppendingPathComponent:item];
+            BOOL isDir = NO;
+            if (unreadableJournal && [fm fileExistsAtPath:full isDirectory:&isDir] && isDir) continue;
+            [fm removeItemAtPath:full error:nil];
+        }
+    }
+    return allOK;
+}
+
+static SPAddonsRecoverResult recover_staging_status(NSString *staging) {
+    if (![staging isKindOfClass:NSString.class] || !staging.length) return SPAddonsRecoverOK;
+    [swap_lock() lock];
+    if (held) {
+        [swap_lock() unlock];
+        return SPAddonsRecoverDeferred;
+    }
+    BOOL ok = recover_staging_locked(staging, nil, nil, nil, YES);
+    [swap_lock() unlock];
+    return ok ? SPAddonsRecoverOK : SPAddonsRecoverFailed;
+}
+
+BOOL sp_addons_recover_staging(NSString *staging) {
+    return recover_staging_status(staging) == SPAddonsRecoverOK;
+}
+
+BOOL sp_addons_staging_blocked(NSString *game, NSString *record, NSString *staging) {
+    if (![staging isKindOfClass:NSString.class] || !staging.length) return NO;
+    [swap_lock() lock];
+    if (held) {
+        [swap_lock() unlock];
+        return NO;
+    }
+    BOOL blocked = NO;
+    recover_staging_locked(staging, addons_dir(game), record, &blocked, NO);
+    [swap_lock() unlock];
+    return blocked;
+}
+
+void sp_addons_discard_stuck_staging(NSString *game, NSString *record, NSString *staging) {
+    if (![staging isKindOfClass:NSString.class] || !staging.length) return;
+    [swap_lock() lock];
+    if (held) {
+        [swap_lock() unlock];
+        return;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = container_root_for_staging(staging);
+    NSString *stdDir = addons_dir(game).stringByStandardizingPath;
+    NSString *stdRecord = record.stringByStandardizingPath;
+    BOOL hadUnreadable = NO;
+    for (NSString *item in [fm contentsOfDirectoryAtPath:staging error:nil]) {
+        if (![item hasPrefix:@"journal-"] || ![item hasSuffix:@".json"]) continue;
+        NSString *jPath = [staging stringByAppendingPathComponent:item];
+        NSData *data = read_regular_file_capped(jPath, max_json_bytes);
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![parsed isKindOfClass:NSDictionary.class]) {
+            hadUnreadable = YES;
+            [fm removeItemAtPath:jPath error:nil];
+            continue;
+        }
+        NSDictionary *j = (NSDictionary *)parsed;
+        NSString *opName = j[@"op"];
+        NSString *dir = resolve_journal_path(j[@"dir_rel"] ?: j[@"dir"], root);
+        NSString *recPath = resolve_journal_path(j[@"record_rel"] ?: j[@"record"], root);
+        BOOL unreadable = !dir.length || !recPath.length || !safe_staging_child(opName);
+        if (unreadable || [dir isEqualToString:stdDir] || [recPath isEqualToString:stdRecord]) {
+            if (unreadable) hadUnreadable = YES;
+            [fm removeItemAtPath:jPath error:nil];
+            if (safe_staging_child(opName))
+                [fm removeItemAtPath:[staging stringByAppendingPathComponent:opName] error:nil];
+        }
+    }
+    if (hadUnreadable) {
+        // Re-run leftover cleanup only if no other game's journal remains in staging.
+        BOOL anyJournalLeft = NO;
+        for (NSString *item in [fm contentsOfDirectoryAtPath:staging error:nil])
+            if ([item hasPrefix:@"journal-"] && [item hasSuffix:@".json"]) { anyJournalLeft = YES; break; }
+        if (!anyJournalLeft) recover_staging_locked(staging, nil, nil, nil, YES);
+    }
+    [swap_lock() unlock];
+}
+
 static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDictionary *catalog, NSString *game, NSString *record,
-                                NSString *staging, SPFetch fetch, BOOL (^allowCommit)(void), NSString **problem) {
-    NSString *name = entry[@"name"] ?: entry[@"id"];
-    NSDictionary *file = entry[@"file"];
+                                NSString *staging, SPAddonsFetch fetch, BOOL (^allowCommit)(void), NSString **problem) {
+    if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"id"] isKindOfClass:NSString.class] || ![entry[@"id"] length]) {
+        *problem = @"That addon entry can’t be read.";
+        return nil;
+    }
+    NSString *name = [entry[@"name"] isKindOfClass:NSString.class] && [entry[@"name"] length] ? entry[@"name"] : entry[@"id"];
+    BOOL isGitHub = [entry[@"source"] isEqual:@"github"];
+    NSDictionary *file = [entry[@"file"] isKindOfClass:NSDictionary.class] ? entry[@"file"] : nil;
+    NSString *stagedPath = (isGitHub && allowCommit == nil) ? safe_staged_path(staging, file[@"staged"]) : nil;
+    void (^cleanupStaged)(void) = ^{
+        if (stagedPath) unlink(stagedPath.fileSystemRepresentation);
+    };
+    if (!isGitHub && !catalog_id_ok(entry[@"id"])) {
+        cleanupStaged();
+        *problem = [NSString stringWithFormat:@"%@ has an invalid catalog ID, so it wasn’t installed.", name];
+        return nil;
+    }
+    if (isGitHub && ![(NSString *)entry[@"id"] hasPrefix:@"github:"]) {
+        cleanupStaged();
+        *problem = [NSString stringWithFormat:@"%@ has an invalid GitHub ID, so it wasn’t installed.", name];
+        return nil;
+    }
+    NSString *why = nil;
     NSURL *url = [file[@"url"] isKindOfClass:NSString.class] ? [NSURL URLWithString:file[@"url"]] : nil;
-    if (![entry[@"id"] isKindOfClass:NSString.class] || ![url.scheme isEqual:@"https"]) {
+    if (!url || !sp_addons_url_ok(url, &why)) {
+        cleanupStaged();
         *problem = [NSString stringWithFormat:@"%@ has no file to download.", name];
         return nil;
     }
-    NSNumber *size = [file[@"size"] isKindOfClass:NSNumber.class] ? file[@"size"] : nil;
-    if (size.unsignedLongLongValue > max_zip) { *problem = [NSString stringWithFormat:@"%@’s file is too big to be an addon.", name]; return nil; }
-    NSString *why = nil;
-    NSData *zip = fetch(url, NSMakeRange(0, 0), &why);
-    if (!zip) { *problem = [NSString stringWithFormat:@"%@ couldn’t be downloaded (%@).", name, why]; return nil; }
-    NSString *digest = sha256(zip);
-    if ((size && zip.length != size.unsignedLongLongValue) || zip.length > max_zip ||
-        ([file[@"sha256"] isKindOfClass:NSString.class] && ![[file[@"sha256"] lowercaseString] isEqual:digest])) {
-        *problem = [NSString stringWithFormat:@"%@’s download isn’t the file the %@ lists, so it wasn’t installed.", name,
-                                              [entry[@"source"] isEqual:@"github"] ? @"release" : @"catalog"];
+    if (isGitHub) {
+        NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
+        if (!host || !is_github_download_host(host)) {
+            cleanupStaged();
+            *problem = [NSString stringWithFormat:@"%@’s download URL isn’t on GitHub, so it wasn’t installed.", name];
+            return nil;
+        }
+    }
+    NSNumber *size = nil;
+    if (file[@"size"] && file[@"size"] != NSNull.null) {
+        size = whole_number(file[@"size"]);
+        if (!size || size.unsignedLongLongValue == 0) {
+            cleanupStaged();
+            *problem = [NSString stringWithFormat:@"%@’s file size can’t be read, so it wasn’t installed.", name];
+            return nil;
+        }
+        if (size.unsignedLongLongValue > SPAddonsMaxZipBytes) {
+            cleanupStaged();
+            *problem = [NSString stringWithFormat:@"%@’s file is too big to be an addon.", name];
+            return nil;
+        }
+    }
+    // Catalog entries must carry a valid 64-hex SHA-256; GitHub releases verify their API or preview-pinned
+    // digest when provided and fail closed if the digest field is malformed.
+    NSString *expectedSha = nil;
+    id rawSha = file[@"sha256"];
+    if (!isGitHub) {
+        if (!is_sha256(rawSha)) {
+            cleanupStaged();
+            *problem = [NSString stringWithFormat:@"%@’s catalog entry has no valid SHA-256 digest, so it wasn’t installed.", name];
+            return nil;
+        }
+        expectedSha = [(NSString *)rawSha lowercaseString];
+    } else if (rawSha && rawSha != NSNull.null) {
+        if (!is_sha256(rawSha)) {
+            cleanupStaged();
+            *problem = [NSString stringWithFormat:@"%@’s release lists an invalid SHA-256 digest, so it wasn’t installed.", name];
+            return nil;
+        }
+        expectedSha = [(NSString *)rawSha lowercaseString];
+    }
+
+    NSNumber *entryRepoID = positive_id(entry[@"repo_id"]);
+    NSString *newVersion = [entry[@"version"] isKindOfClass:NSString.class] ? entry[@"version"] : @"";
+    NSString *dir = addons_dir(game);
+
+    // Background automatic updates for GitHub addons require a published GitHub Release API SHA-256 digest;
+    // digestless releases must be previewed and confirmed in Settings.
+    if (isGitHub && allowCommit != nil && (!expectedSha || [entry[@"digest_source"] isEqual:@"downloaded"])) {
+        cleanupStaged();
+        *problem = [NSString stringWithFormat:@"%@ %@ has no published SHA-256 on GitHub; update it in Settings.",
+                                              name, newVersion.length ? newVersion : @"release"];
         return nil;
     }
+
+    // Pre-download check under swap_lock(): first reconcile any pending journal (and block if recovery is
+    // unresolved), then reject known-tampered tags, repo_id mismatches, cross-source takeovers, or stale updates
+    // before downloading or exposing the zip parser to untrusted bytes.
+    [swap_lock() lock];
+    if (held) {
+        [swap_lock() unlock];
+        cleanupStaged();
+        *problem = [NSString stringWithFormat:@"%@ wasn’t installed: a game started.", name];
+        return nil;
+    }
+    BOOL preBlocked = NO;
+    recover_staging_locked(staging, dir, record, &preBlocked, NO);
+    if (preBlocked) {
+        [swap_lock() unlock];
+        cleanupStaged();
+        *problem = @"A previous addon change couldn’t finish rolling back, so Slashplayed paused addon changes to protect your backups.";
+        return nil;
+    }
+    NSDictionary *preWas = record_find(record_read(record), entry[@"id"]);
+    NSString *preFail = check_record_constraints(entry, preWas, dir, name, isGitHub, entryRepoID, newVersion, expectedSha,
+                                                 allowCommit != nil);
+    NSString *prePinnedSha = isGitHub ? pinned_sha_for_tag(preWas, newVersion) : nil;
+    [swap_lock() unlock];
+    if (preFail) {
+        cleanupStaged();
+        *problem = preFail;
+        return nil;
+    }
+
+    NSData *zip = nil;
+    if (stagedPath && expectedSha) zip = read_regular_file_capped(stagedPath, SPAddonsMaxZipBytes);
+    if (!zip) zip = fetch(url, SPAddonsExpectedKindZip, SPAddonsMaxZipBytes, &why);
+    cleanupStaged();
+    if (!zip) { *problem = [NSString stringWithFormat:@"%@ couldn’t be downloaded (%@).", name, why]; return nil; }
+    NSString *digest = sha256(zip);
+    if ((size && zip.length != size.unsignedLongLongValue) || zip.length > SPAddonsMaxZipBytes ||
+        (expectedSha && ![expectedSha isEqual:digest])) {
+        *problem = [NSString stringWithFormat:@"%@’s download isn’t the file the %@ lists, so it wasn’t installed.", name,
+                                              isGitHub ? @"release" : @"catalog"];
+        return nil;
+    }
+    // Check tag pin immediately after hashing (catches digestless downloads before touching the zip parser).
+    if (isGitHub && prePinnedSha && ![prePinnedSha isEqualToString:digest]) {
+        *problem = [NSString stringWithFormat:@"%@ %@’s file doesn’t match the SHA-256 recorded when that release was installed, so it wasn’t replaced.",
+                                              name, newVersion];
+        return nil;
+    }
+
     NSArray *folders = file[@"folders"], *requires = file[@"requires"];
     if (![folders isKindOfClass:NSArray.class]) {
         NSArray<NSNumber *> *interfaces = nil;
         folders = sp_zip_addon_folders(zip, &interfaces, &requires, &why);
         if (!folders) { *problem = [NSString stringWithFormat:@"%@ can’t be installed: %@.", name, why]; return nil; }
         if (!interfaces_fit(interfaces, catalog, flavor)) {
-            *problem = [NSString stringWithFormat:@"%@ %@ isn’t for this game’s version (its TOCs name %@).", name, entry[@"version"] ?: @"",
+            *problem = [NSString stringWithFormat:@"%@ %@ isn’t for this game’s version (its TOCs name %@).", name, newVersion,
                                                   [interfaces componentsJoinedByString:@", "]];
             return nil;
         }
     }
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *op = [staging stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-    // Gives up with `text`, deleting what's left in staging.
+    NSString *txid = NSUUID.UUID.UUIDString;
+    NSString *op = [staging stringByAppendingPathComponent:txid];
+    NSString *opNew = [op stringByAppendingPathComponent:@"new"];
+    NSString *opRetired = [op stringByAppendingPathComponent:@"retired"];
     NSString *(^fail)(NSString *) = ^NSString *(NSString *text) {
         [fm removeItemAtPath:op error:nil];
         return text;
     };
-    if (!sp_zip_unpack(zip, folders, op, &why)) {
+    if (!sp_zip_unpack(zip, folders, opNew, &why)) {
         *problem = fail([NSString stringWithFormat:@"%@ can’t be installed: %@.", name, why]);
         return nil;
     }
-    NSString *dir = addons_dir(game);
+
     [swap_lock() lock];
     if (held || (allowCommit && !allowCommit())) {
         BOOL gameStarted = held;
@@ -700,30 +2308,210 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
             : [NSString stringWithFormat:@"%@ wasn’t installed: automatic updates were turned off.", name]);
         return nil;
     }
-    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSMutableArray<NSMutableDictionary *> *addons = record_read(record);
-    NSMutableDictionary *was = record_find(addons, entry[@"id"]);
-    NSMutableArray<NSString *> *names = [NSMutableArray array], *failed = [NSMutableArray array];
-    for (NSDictionary *f in folders) {
-        NSString *folder = f[@"name"], *fresh = [op stringByAppendingPathComponent:folder], *dest = [dir stringByAppendingPathComponent:folder];
-        [names addObject:folder];
-        // One rename each: the new folder and the one in place swap (the old one then goes with `op`), or the new one moves in.
-        BOOL done = renamex_np(fresh.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_SWAP) == 0 ||
-                    (errno == ENOENT && rename(fresh.fileSystemRepresentation, dest.fileSystemRepresentation) == 0);
-        if (!done) [failed addObject:[NSString stringWithFormat:@"%@ (%s)", folder, strerror(errno)]];
+    BOOL commitBlocked = NO;
+    recover_staging_locked(staging, dir, record, &commitBlocked, NO);
+    if (commitBlocked) {
+        [swap_lock() unlock];
+        *problem = fail(@"A previous addon change couldn’t finish rolling back, so Slashplayed paused addon changes to protect your backups.");
+        return nil;
     }
-    NSSet *keep = others_folders(addons, entry[@"id"]);
-    NSMutableArray *dropped = [NSMutableArray array];
-    for (NSString *old in was[@"folders"])
-        if (![names containsObject:old] && ![keep containsObject:old]) {
-            retire_folder(dir, old, op);
-            [dropped addObject:old];
+    NSString *prevRecordTx = nil;
+    NSMutableArray<NSMutableDictionary *> *addons = record_read_ex(record, &prevRecordTx, nil);
+    NSMutableDictionary *was = record_find(addons, entry[@"id"]);
+    NSString *commitFail = check_record_constraints(entry, was, dir, name, isGitHub, entryRepoID, newVersion, digest,
+                                                    allowCommit != nil);
+    if (commitFail) {
+        [swap_lock() unlock];
+        *problem = fail(commitFail);
+        return nil;
+    }
+
+    // Ownership & collision check under swap_lock() (APFS-equivalent): never overwrite another recorded addon's
+    // folders, and never overwrite an unowned hand-added folder unless that exact folder was approved during an
+    // interactive catalog preview (`_overwrites_hand`).
+    NSSet<NSString *> *otherKeys = others_folder_keys(addons, entry[@"id"]);
+    NSMutableSet<NSString *> *myOldKeys = [NSMutableSet set];
+    for (id old in [was[@"folders"] isKindOfClass:NSArray.class] ? was[@"folders"] : @[])
+        if ([old isKindOfClass:NSString.class]) [myOldKeys addObject:apfs_key(old)];
+    NSDictionary<NSString *, NSArray<NSString *> *> *diskByKey = existing_disk_by_key(dir);
+    NSSet<NSString *> *diskKeys = [NSSet setWithArray:diskByKey.allKeys];
+    NSMutableSet<NSString *> *approvedHandKeys = [NSMutableSet set];
+    if (!isGitHub && allowCommit == nil && [entry[@"_overwrites_hand"] isKindOfClass:NSArray.class]) {
+        for (id f in entry[@"_overwrites_hand"])
+            if ([f isKindOfClass:NSString.class] && [f length]) [approvedHandKeys addObject:apfs_key(f)];
+    }
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSDictionary *f in folders) {
+        NSString *folder = f[@"name"];
+        NSString *key = apfs_key(folder);
+        if ([otherKeys containsObject:key]) {
+            [swap_lock() unlock];
+            *problem = fail([NSString stringWithFormat:@"%@ can’t be installed because another addon already owns %@.", name, folder]);
+            return nil;
         }
-    NSString *previous = was[@"version"];
-    NSMutableDictionary *now = [@{@"id": entry[@"id"], @"name": name, @"version": entry[@"version"] ?: @"",
-                                  @"source": entry[@"source"] ?: @"catalog", @"file": file[@"name"] ?: url.lastPathComponent,
-                                  @"sha256": failed.count ? @"" : digest, @"folders": names, @"requires": requires ?: @[]} mutableCopy];
-    if (entry[@"repo"]) now[@"repo"] = entry[@"repo"];
+        if (![myOldKeys containsObject:key] && [diskKeys containsObject:key] && ![approvedHandKeys containsObject:key]) {
+            [swap_lock() unlock];
+            *problem = fail([NSString stringWithFormat:@"%@ can’t be installed because %@ already exists in AddOns.", name, folder]);
+            return nil;
+        }
+        [names addObject:folder];
+    }
+
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        [swap_lock() unlock];
+        *problem = fail([NSString stringWithFormat:@"%@ couldn’t be installed: AddOns folder couldn’t be created.", name]);
+        return nil;
+    }
+
+    // Plan every swap, move, and retirement with its persistent APFS inode identity BEFORE modifying AddOns/.
+    // Comparing retired entries by exact name and swapped inode identity (rather than folded name) ensures a
+    // case-only folder rename (e.g. Foo -> foo) retires the old folder cleanly on case-sensitive iOS APFS while
+    // swapping in-place on case-insensitive macOS APFS (where RENAME_SWAP keeps the existing directory entry
+    // spelling and sp_addons_list matches by APFS-equivalent key).
+    NSMutableArray<NSDictionary *> *plan = [NSMutableArray array];
+    NSMutableSet<NSString *> *swappedOldIDs = [NSMutableSet set];
+    NSSet<NSString *> *exactNames = [NSSet setWithArray:names];
+    for (NSString *folder in names) {
+        NSString *fresh = [opNew stringByAppendingPathComponent:folder];
+        NSString *dest = [dir stringByAppendingPathComponent:folder];
+        SPFileID freshID, destID;
+        if (!lstat_id(fresh, &freshID)) {
+            [swap_lock() unlock];
+            *problem = fail([NSString stringWithFormat:@"%@ couldn’t be installed: staged folder %@ disappeared.", name, folder]);
+            return nil;
+        }
+        if (lstat_id(dest, &destID)) {
+            [plan addObject:@{
+                @"kind": @"swap", @"name": folder,
+                @"new_ino": @(freshID.ino), @"old_ino": @(destID.ino),
+            }];
+            [swappedOldIDs addObject:file_id_key(destID)];
+        } else if (errno == ENOENT) {
+            [plan addObject:@{
+                @"kind": @"move", @"name": folder,
+                @"new_ino": @(freshID.ino),
+            }];
+        } else {
+            int err = errno;
+            [swap_lock() unlock];
+            *problem = fail([NSString stringWithFormat:@"%@ couldn’t be installed: %@ couldn’t be inspected (%s).",
+                                                       name, folder, strerror(err)]);
+            return nil;
+        }
+    }
+
+    NSMutableSet<NSString *> *plannedRetireIDs = [NSMutableSet set];
+    void (^maybePlanRetire)(NSString *) = ^(NSString *oldName) {
+        if (![oldName isKindOfClass:NSString.class] || !folder_name_ok(oldName) || ours(oldName)) return;
+        if ([exactNames containsObject:oldName] || [otherKeys containsObject:apfs_key(oldName)]) return;
+        SPFileID oldID;
+        if (!lstat_id([dir stringByAppendingPathComponent:oldName], &oldID)) return;
+        NSString *idKey = file_id_key(oldID);
+        if ([swappedOldIDs containsObject:idKey] || [plannedRetireIDs containsObject:idKey]) return;
+        [plannedRetireIDs addObject:idKey];
+        [plan addObject:@{
+            @"kind": @"retire", @"name": oldName,
+            @"old_ino": @(oldID.ino),
+        }];
+    };
+    for (id old in [was[@"folders"] isKindOfClass:NSArray.class] ? was[@"folders"] : @[]) maybePlanRetire(old);
+    for (NSString *folder in names) {
+        // Only retire a case-variant disk folder outside `was[@"folders"]` when that hand-added folder was
+        // explicitly approved during preview (so an unapproved hand-added case variant on iOS is never deleted).
+        NSString *fk = apfs_key(folder);
+        if ([approvedHandKeys containsObject:fk]) {
+            for (NSString *diskName in diskByKey[fk]) maybePlanRetire(diskName);
+        }
+    }
+
+    // Write the complete write-ahead plan journal atomically BEFORE touching a single folder in AddOns/.
+    NSString *journalPath = journal_path_for(staging, txid);
+    if (![fm createDirectoryAtPath:opRetired withIntermediateDirectories:YES attributes:nil error:nil] ||
+        !write_plan_journal(staging, journalPath, txid, prevRecordTx, @"install", dir, record, entry[@"id"], plan)) {
+        [fm removeItemAtPath:journalPath error:nil];
+        [swap_lock() unlock];
+        *problem = fail([NSString stringWithFormat:@"%@ couldn’t be installed: staging journal couldn’t be written.", name]);
+        return nil;
+    }
+
+    NSMutableArray<NSString *> *dropped = [NSMutableArray array];
+    for (NSDictionary *step in plan) {
+        NSString *kind = step[@"kind"], *folder = step[@"name"];
+        int rc = 0;
+        if ([kind isEqualToString:@"swap"]) {
+            NSString *fresh = [opNew stringByAppendingPathComponent:folder];
+            NSString *dest = [dir stringByAppendingPathComponent:folder];
+            rc = renamex_np(fresh.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_SWAP);
+        } else if ([kind isEqualToString:@"move"]) {
+            NSString *fresh = [opNew stringByAppendingPathComponent:folder];
+            NSString *dest = [dir stringByAppendingPathComponent:folder];
+            rc = rename(fresh.fileSystemRepresentation, dest.fileSystemRepresentation);
+        } else if ([kind isEqualToString:@"retire"]) {
+            NSString *from = [dir stringByAppendingPathComponent:folder];
+            NSString *backup = [opRetired stringByAppendingPathComponent:folder];
+            rc = rename(from.fileSystemRepresentation, backup.fileSystemRepresentation);
+            if (rc == 0) [dropped addObject:folder];
+        }
+        if (rc != 0) {
+            int err = errno;
+            BOOL rolledBack = rollback_plan(dir, op, plan);
+            if (rolledBack) [fm removeItemAtPath:journalPath error:nil];
+            [swap_lock() unlock];
+            if (rolledBack) {
+                *problem = fail([kind isEqualToString:@"retire"]
+                    ? [NSString stringWithFormat:@"%@ couldn’t retire old folder %@ (%s).", name, folder, strerror(err)]
+                    : [NSString stringWithFormat:@"%@ couldn’t be installed: %@ couldn’t be moved into place (%s).",
+                                                 name, folder, strerror(err)]);
+            } else {
+                *problem = [NSString stringWithFormat:@"%@ couldn’t be installed (%s), and earlier folders couldn’t all be restored; backups were kept in staging.",
+                                                      name, strerror(err)];
+            }
+            return nil;
+        }
+    }
+
+    NSString *previous = [was[@"version"] isKindOfClass:NSString.class] ? was[@"version"] : nil;
+    NSString *assetName = [file[@"name"] isKindOfClass:NSString.class] && [file[@"name"] length] ? file[@"name"] : url.lastPathComponent;
+    NSString *digestSource = !isGitHub ? @"catalog"
+                                       : ([entry[@"digest_source"] isEqual:@"downloaded"] || !expectedSha) ? @"downloaded"
+                                                                                                           : @"github-release";
+    NSMutableDictionary *now = [@{@"id": entry[@"id"], @"name": name, @"version": newVersion,
+                                  @"source": isGitHub ? @"github" : @"catalog", @"file": assetName ?: @"",
+                                  @"sha256": digest, @"digest_source": digestSource, @"tx": txid,
+                                  @"folders": names, @"requires": [requires isKindOfClass:NSArray.class] ? requires : @[]} mutableCopy];
+    NSString *repo = [entry[@"repo"] isKindOfClass:NSString.class] && [entry[@"repo"] length]
+                         ? entry[@"repo"]
+                         : ([entry[@"recipe"] isKindOfClass:NSDictionary.class] && [entry[@"recipe"][@"repo"] isKindOfClass:NSString.class]
+                                ? entry[@"recipe"][@"repo"] : nil);
+    if (repo.length) now[@"repo"] = repo;
+    if (isGitHub) {
+        NSNumber *finalRepoID = entryRepoID ?: positive_id(was[@"repo_id"]);
+        if (finalRepoID) now[@"repo_id"] = finalRepoID;
+        NSString *tag = [entry[@"tag"] isKindOfClass:NSString.class] && [entry[@"tag"] length]
+                            ? entry[@"tag"]
+                            : (newVersion.length ? newVersion : nil);
+        if (tag.length) now[@"tag"] = tag;
+        // Preserve historical tag -> SHA-256 pins so a rolled-back mutated tag can't bypass verification.
+        NSMutableDictionary<NSString *, NSString *> *pins = [NSMutableDictionary dictionary];
+        NSDictionary *oldPins = [was[@"pins"] isKindOfClass:NSDictionary.class] ? was[@"pins"] : nil;
+        for (id k in oldPins)
+            if ([k isKindOfClass:NSString.class] && [k length] && is_sha256(oldPins[k]))
+                pins[k] = [(NSString *)oldPins[k] lowercaseString];
+        if (previous.length && is_sha256(was[@"sha256"]) && !pins[previous])
+            pins[previous] = [(NSString *)was[@"sha256"] lowercaseString];
+        if (newVersion.length) pins[newVersion] = digest;
+        while (pins.count > max_tag_pins) {
+            NSString *dropKey = nil;
+            for (NSString *k in [pins.allKeys sortedArrayUsingSelector:@selector(compare:)])
+                if (![k isEqualToString:newVersion] && (!previous.length || ![k isEqualToString:previous])) {
+                    dropKey = k;
+                    break;
+                }
+            if (!dropKey) break;
+            [pins removeObjectForKey:dropKey];
+        }
+        if (pins.count) now[@"pins"] = pins;
+    }
     if (was && ![previous isEqual:now[@"version"]]) {
         now[@"previous"] = previous ?: @"";
         now[@"updated"] = [NSISO8601DateFormatter stringFromDate:NSDate.date timeZone:NSTimeZone.systemTimeZone
@@ -734,18 +2522,22 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
     }
     if (was) [addons replaceObjectAtIndex:[addons indexOfObject:was] withObject:now];
     else [addons addObject:now];
-    BOOL wrote = record_write(record, addons);
+    BOOL wrote = record_write_tx(record, addons, txid);
+    if (!wrote) {
+        BOOL rolledBack = rollback_plan(dir, op, plan);
+        if (rolledBack) [fm removeItemAtPath:journalPath error:nil];
+        [swap_lock() unlock];
+        if (rolledBack) {
+            *problem = fail([NSString stringWithFormat:@"%@ couldn’t be recorded, so the install was rolled back.", name]);
+        } else {
+            *problem = [NSString stringWithFormat:@"%@ couldn’t be recorded and earlier folders couldn’t all be restored; backups were kept in staging.", name];
+        }
+        return nil;
+    }
+    [fm removeItemAtPath:journalPath error:nil];
     [swap_lock() unlock];
     [fm removeItemAtPath:op error:nil];
-    if (failed.count) {
-        *problem = [NSString stringWithFormat:@"%@ was only partly installed: %@ couldn’t be moved into place.", name,
-                                              [failed componentsJoinedByString:@", "]];
-        return nil;
-    }
-    if (!wrote) {
-        *problem = [NSString stringWithFormat:@"%@ was installed, but Slashplayed couldn’t record it.", name];
-        return nil;
-    }
+
     NSString *line = was ? [NSString stringWithFormat:@"updated %@ %@ to %@", entry[@"id"], previous ?: @"?", now[@"version"]]
                          : [NSString stringWithFormat:@"installed %@ %@", entry[@"id"], now[@"version"]];
     line = [line stringByAppendingFormat:@" (%@, %lu bytes)", [names componentsJoinedByString:@" "], (unsigned long)zip.length];
@@ -755,33 +2547,396 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
 
 NSString *sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary *catalog, NSString *game, NSString *record,
                             NSString *staging, SPFetch fetch, NSString **problem) {
-    return addons_install(entry, flavor, catalog, game, record, staging, fetch, nil, problem);
+    return addons_install(entry, flavor, catalog, game, record, staging, wrap_fetch(fetch), nil, problem);
+}
+
+NSString *sp_addons_install_checked(NSDictionary *entry, NSString *flavor, NSDictionary *catalog, NSString *game,
+                                    NSString *record, NSString *staging, SPFetch fetch,
+                                    BOOL (^allowCommit)(void), NSString **problem) {
+    return addons_install(entry, flavor, catalog, game, record, staging, wrap_fetch(fetch), allowCommit, problem);
 }
 
 NSString *sp_addons_remove(NSString *ident, NSString *game, NSString *record, NSString *staging, NSString **problem) {
     [swap_lock() lock];
-    NSMutableArray<NSMutableDictionary *> *addons = record_read(record);
-    NSMutableDictionary *was = record_find(addons, ident);
-    if (held || !was) {
+    if (held) {
         [swap_lock() unlock];
-        *problem = held ? @"A game started." : @"Slashplayed didn’t install that addon.";
+        *problem = @"A game started.";
         return nil;
     }
-    NSString *trash = [staging stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-    NSSet *keep = others_folders(addons, ident);
-    NSMutableArray *gone = [NSMutableArray array];
-    for (NSString *f in was[@"folders"])
-        if (![keep containsObject:f] && !ours(f) && folder_name_ok(f) &&
-            [NSFileManager.defaultManager fileExistsAtPath:[addons_dir(game) stringByAppendingPathComponent:f]]) {
-            retire_folder(addons_dir(game), f, trash);
-            [gone addObject:f];
+    NSString *dir = addons_dir(game);
+    BOOL blocked = NO;
+    recover_staging_locked(staging, dir, record, &blocked, NO);
+    if (blocked) {
+        [swap_lock() unlock];
+        *problem = @"A previous addon change couldn’t finish rolling back, so Slashplayed paused addon changes to protect your backups.";
+        return nil;
+    }
+    NSString *prevRecordTx = nil;
+    NSMutableArray<NSMutableDictionary *> *addons = record_read_ex(record, &prevRecordTx, nil);
+    NSMutableDictionary *was = record_find(addons, ident);
+    if (!was) {
+        [swap_lock() unlock];
+        *problem = @"Slashplayed didn’t install that addon.";
+        return nil;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *txid = NSUUID.UUID.UUIDString;
+    NSString *op = [staging stringByAppendingPathComponent:txid];
+    NSString *opRetired = [op stringByAppendingPathComponent:@"retired"];
+    NSString *journalPath = journal_path_for(staging, txid);
+    NSSet *keepKeys = others_folder_keys(addons, ident);
+    NSMutableArray<NSDictionary *> *plan = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenIDs = [NSMutableSet set];
+    for (id f in [was[@"folders"] isKindOfClass:NSArray.class] ? was[@"folders"] : @[]) {
+        if (![f isKindOfClass:NSString.class] || [keepKeys containsObject:apfs_key(f)] || ours(f) || !folder_name_ok(f))
+            continue;
+        SPFileID fid;
+        if (!lstat_id([dir stringByAppendingPathComponent:f], &fid)) continue;
+        NSString *idKey = file_id_key(fid);
+        if ([seenIDs containsObject:idKey]) continue;
+        [seenIDs addObject:idKey];
+        [plan addObject:@{
+            @"kind": @"retire", @"name": f,
+            @"old_ino": @(fid.ino),
+        }];
+    }
+    NSMutableArray<NSString *> *gone = [NSMutableArray array];
+    if (plan.count) {
+        if (![fm createDirectoryAtPath:opRetired withIntermediateDirectories:YES attributes:nil error:nil] ||
+            !write_plan_journal(staging, journalPath, txid, prevRecordTx, @"remove", dir, record, ident, plan)) {
+            [fm removeItemAtPath:journalPath error:nil];
+            [swap_lock() unlock];
+            [fm removeItemAtPath:op error:nil];
+            *problem = @"Slashplayed couldn’t prepare staging to remove that addon.";
+            return nil;
         }
+        for (NSDictionary *step in plan) {
+            NSString *f = step[@"name"];
+            NSString *from = [dir stringByAppendingPathComponent:f];
+            NSString *backup = [opRetired stringByAppendingPathComponent:f];
+            if (rename(from.fileSystemRepresentation, backup.fileSystemRepresentation) == 0) {
+                [gone addObject:f];
+            } else {
+                int err = errno;
+                BOOL ok = rollback_plan(dir, op, plan);
+                if (ok) [fm removeItemAtPath:journalPath error:nil];
+                [swap_lock() unlock];
+                if (ok) [fm removeItemAtPath:op error:nil];
+                *problem = ok ? [NSString stringWithFormat:@"Slashplayed couldn’t remove %@ (%s).", f, strerror(err)]
+                              : [NSString stringWithFormat:@"Slashplayed couldn’t remove %@ (%s), and earlier folders couldn’t all be restored; backups were kept in staging.",
+                                                           f, strerror(err)];
+                return nil;
+            }
+        }
+    }
     [addons removeObject:was];
-    BOOL wrote = record_write(record, addons);
+    BOOL wrote = record_write_tx(record, addons, txid);
+    if (!wrote) {
+        BOOL ok = plan.count ? rollback_plan(dir, op, plan) : YES;
+        if (plan.count && ok) [fm removeItemAtPath:journalPath error:nil];
+        [swap_lock() unlock];
+        if (plan.count && ok) [fm removeItemAtPath:op error:nil];
+        *problem = ok ? @"Slashplayed couldn’t update its record of this game’s addons, so the removal was rolled back."
+                      : @"Slashplayed couldn’t update its record of this game’s addons, and backups were kept in staging.";
+        return nil;
+    }
+    if (plan.count) [fm removeItemAtPath:journalPath error:nil];
     [swap_lock() unlock];
-    [NSFileManager.defaultManager removeItemAtPath:trash error:nil];
-    if (!wrote) { *problem = @"Slashplayed couldn’t update its record of this game’s addons."; return nil; }
+    if (plan.count) [fm removeItemAtPath:op error:nil];
     return [NSString stringWithFormat:@"removed %@ (%@)", ident, gone.count ? [gone componentsJoinedByString:@" "] : @"no folders left"];
+}
+
+// ---- preview resolution (shared by tests and the device queue)
+
+// Stages a digestless GitHub release during preview so user approval always sees and binds to an exact SHA-256.
+static NSDictionary *prepare_preview_entry(NSDictionary *entry, NSString *flavor, NSDictionary *catalog, NSString *game,
+                                           NSString *record, NSString *staging, SPAddonsFetch fetch, NSString **problem) {
+    NSString *name = [entry[@"name"] isKindOfClass:NSString.class] && [entry[@"name"] length] ? entry[@"name"] : entry[@"id"];
+    BOOL isGitHub = [entry[@"source"] isEqual:@"github"];
+    NSDictionary *file = [entry[@"file"] isKindOfClass:NSDictionary.class] ? entry[@"file"] : nil;
+    if (!isGitHub) {
+        if (!catalog_id_ok(entry[@"id"])) {
+            *problem = [NSString stringWithFormat:@"%@ has an invalid catalog ID, so it can’t be installed.", name];
+            return nil;
+        }
+        if (!is_sha256(file[@"sha256"])) {
+            *problem = [NSString stringWithFormat:@"%@’s catalog entry has no valid SHA-256 digest, so it can’t be installed.", name];
+            return nil;
+        }
+        NSString *newVersion = [entry[@"version"] isKindOfClass:NSString.class] ? entry[@"version"] : @"";
+        NSString *expectedSha = [(NSString *)file[@"sha256"] lowercaseString];
+        // Validate update intent and detect ownership collisions or hand-added folder takeovers before confirming.
+        [swap_lock() lock];
+        NSArray<NSMutableDictionary *> *addons = record_read(record);
+        NSDictionary *was = record_find(addons, entry[@"id"]);
+        NSString *constraintErr = check_record_constraints(entry, was, addons_dir(game), name, NO, nil, newVersion,
+                                                           expectedSha, NO);
+        NSSet<NSString *> *otherKeys = others_folder_keys(addons, entry[@"id"]);
+        NSMutableSet<NSString *> *myOldKeys = [NSMutableSet set];
+        for (id old in [was[@"folders"] isKindOfClass:NSArray.class] ? was[@"folders"] : @[])
+            if ([old isKindOfClass:NSString.class]) [myOldKeys addObject:apfs_key(old)];
+        NSSet<NSString *> *diskKeys = existing_disk_keys(addons_dir(game));
+        [swap_lock() unlock];
+        if (constraintErr) {
+            *problem = constraintErr;
+            return nil;
+        }
+        NSMutableArray<NSString *> *overwritesHand = [NSMutableArray array];
+        for (id f in [file[@"folders"] isKindOfClass:NSArray.class] ? file[@"folders"] : @[]) {
+            NSString *fn = [f isKindOfClass:NSDictionary.class] && [f[@"name"] isKindOfClass:NSString.class] ? f[@"name"] : nil;
+            if (!fn.length) continue;
+            NSString *k = apfs_key(fn);
+            if ([otherKeys containsObject:k]) {
+                *problem = [NSString stringWithFormat:@"%@ can’t be installed because another addon already owns %@.", name, fn];
+                return nil;
+            }
+            if (![myOldKeys containsObject:k] && [diskKeys containsObject:k]) [overwritesHand addObject:fn];
+        }
+        NSMutableDictionary *out = [entry mutableCopy];
+        if (overwritesHand.count) out[@"_overwrites_hand"] = overwritesHand;
+        return out;
+    }
+    NSNumber *entryRepoID = positive_id(entry[@"repo_id"]);
+    NSString *newVersion = [entry[@"version"] isKindOfClass:NSString.class] ? entry[@"version"] : @"";
+    NSString *expectedSha = is_sha256(file[@"sha256"]) ? [file[@"sha256"] lowercaseString] : nil;
+
+    [swap_lock() lock];
+    NSArray<NSMutableDictionary *> *ghAddons = record_read(record);
+    NSDictionary *was = record_find(ghAddons, entry[@"id"]);
+    NSString *constraintErr = check_record_constraints(entry, was, addons_dir(game), name, YES, entryRepoID, newVersion,
+                                                       expectedSha, NO);
+    NSString *pinnedSha = pinned_sha_for_tag(was, newVersion);
+    BOOL bindingRepoID = was && [was[@"source"] isEqual:@"github"] && !positive_id(was[@"repo_id"]);
+    NSSet<NSString *> *ghOtherKeys = others_folder_keys(ghAddons, entry[@"id"]);
+    NSMutableSet<NSString *> *ghMyOldKeys = [NSMutableSet set];
+    for (id old in [was[@"folders"] isKindOfClass:NSArray.class] ? was[@"folders"] : @[])
+        if ([old isKindOfClass:NSString.class]) [ghMyOldKeys addObject:apfs_key(old)];
+    NSSet<NSString *> *ghDiskKeys = existing_disk_keys(addons_dir(game));
+    [swap_lock() unlock];
+    if (constraintErr) {
+        *problem = constraintErr;
+        return nil;
+    }
+    NSMutableDictionary *out = [entry mutableCopy];
+    if (bindingRepoID) out[@"_binding_repo_id"] = @YES;
+    if (expectedSha) return out;
+
+    // Digestless GitHub release: download, validate size/TOC/Interface/pin/ownership, hash, and stage before confirming.
+    NSString *why = nil;
+    NSURL *url = github_asset_url(file[@"url"], &why);
+    if (!url) {
+        *problem = [NSString stringWithFormat:@"%@’s release asset has %@.", name, why];
+        return nil;
+    }
+    NSNumber *size = nil;
+    if (file[@"size"] && file[@"size"] != NSNull.null) {
+        size = whole_number(file[@"size"]);
+        if (!size || size.unsignedLongLongValue == 0 || size.unsignedLongLongValue > SPAddonsMaxZipBytes) {
+            *problem = [NSString stringWithFormat:@"%@’s release asset has an invalid size.", name];
+            return nil;
+        }
+    }
+    NSData *zip = fetch(url, SPAddonsExpectedKindZip, SPAddonsMaxZipBytes, &why);
+    if (!zip) {
+        *problem = [NSString stringWithFormat:@"%@ couldn’t be downloaded (%@).", name, why];
+        return nil;
+    }
+    if ((size && zip.length != size.unsignedLongLongValue) || zip.length > SPAddonsMaxZipBytes) {
+        *problem = [NSString stringWithFormat:@"%@’s download isn’t the file the release lists, so it wasn’t installed.", name];
+        return nil;
+    }
+    NSString *digest = sha256(zip);
+    if (pinnedSha && ![pinnedSha isEqualToString:digest]) {
+        *problem = [NSString stringWithFormat:@"%@ %@’s file doesn’t match the SHA-256 recorded when that release was installed, so it wasn’t replaced.",
+                                              name, newVersion];
+        return nil;
+    }
+    NSArray<NSNumber *> *interfaces = nil;
+    NSArray<NSDictionary *> *zipFolders = sp_zip_addon_folders(zip, &interfaces, nil, &why);
+    if (!zipFolders) {
+        *problem = [NSString stringWithFormat:@"%@ can’t be installed: %@.", name, why];
+        return nil;
+    }
+    if (!interfaces_fit(interfaces, catalog, flavor)) {
+        *problem = [NSString stringWithFormat:@"%@ %@ isn’t for this game’s version (its TOCs name %@).", name, newVersion,
+                                              [interfaces componentsJoinedByString:@", "]];
+        return nil;
+    }
+    for (NSDictionary *f in zipFolders) {
+        NSString *fn = f[@"name"];
+        NSString *k = apfs_key(fn);
+        if ([ghOtherKeys containsObject:k]) {
+            *problem = [NSString stringWithFormat:@"%@ can’t be installed because another addon already owns %@.", name, fn];
+            return nil;
+        }
+        if (![ghMyOldKeys containsObject:k] && [ghDiskKeys containsObject:k]) {
+            *problem = [NSString stringWithFormat:@"%@ can’t be installed because %@ already exists in AddOns.", name, fn];
+            return nil;
+        }
+    }
+    if (![NSFileManager.defaultManager createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:nil]) {
+        *problem = [NSString stringWithFormat:@"%@ couldn’t be staged for verification.", name];
+        return nil;
+    }
+    NSString *stagedName = [NSString stringWithFormat:@"preview-%@.zip", NSUUID.UUID.UUIDString];
+    NSString *stagedPath = [staging stringByAppendingPathComponent:stagedName];
+    if (!write_file_strict(stagedPath, zip)) {
+        *problem = [NSString stringWithFormat:@"%@ couldn’t be staged for verification.", name];
+        return nil;
+    }
+    NSMutableDictionary *newFile = [file mutableCopy];
+    newFile[@"sha256"] = digest;
+    newFile[@"size"] = @(zip.length);
+    newFile[@"staged"] = stagedName;
+    out[@"file"] = newFile;
+    out[@"digest_source"] = @"downloaded";
+    return out;
+}
+
+// Each row that has an update, as what to install: the catalog's entry, or the GitHub link's latest release.
+static NSArray<NSDictionary *> *updates_for(NSString *flavor, NSDictionary *catalog, NSString *game, NSString *record,
+                                            SPAddonsFetch fetch, NSArray<NSString *> *only, BOOL recorded,
+                                            NSMutableArray<NSString *> *problems) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSArray *offered = sp_addons_offered(catalog, flavor);
+    for (NSDictionary *row in sp_addons_list(game, record, catalog, flavor)) {
+        if (![row[@"update"] boolValue] || (only && ![only containsObject:row[@"id"]])) continue;
+        if (recorded && row[@"catalog"]) continue;  // hand-added folders update only on a tap
+        if (recorded && [row[@"source"] isEqual:@"github"] && !positive_id(row[@"repo_id"])) {
+            [problems addObject:[NSString stringWithFormat:@"%@ hasn’t pinned its GitHub repository ID yet; update it once in Settings.",
+                                                           row[@"name"] ?: row[@"id"]]];
+            continue;
+        }
+        NSString *why = nil;
+        NSDictionary *e = nil;
+        if ([row[@"source"] isEqual:@"github"]) {
+            // Pass nil for catalog (matching addons_check_github), preserve existing record ID across renames,
+            // and use pinned repo_id when present.
+            e = addons_github_ex(row[@"repo"], positive_id(row[@"repo_id"]), row[@"id"], flavor, nil, fetch, &why);
+            if (recorded && e) {
+                NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
+                if (!is_sha256(ef[@"sha256"])) {
+                    [problems addObject:[NSString stringWithFormat:@"%@ %@ has no published SHA-256 on GitHub; update it in Settings.",
+                                                                   row[@"name"] ?: row[@"id"], e[@"version"] ?: @"release"]];
+                    continue;
+                }
+            }
+        } else {
+            for (NSDictionary *o in offered)
+                if ([o[@"id"] isEqual:row[@"catalog"] ?: row[@"id"]]) e = o;
+        }
+        if (e) {
+            NSMutableDictionary *m = [e mutableCopy];
+            if (row[@"catalog"]) {
+                m[@"_intent"] = @"hand-update";
+                m[@"_hand_folders"] = row[@"folders"] ?: @[];
+            } else {
+                m[@"_intent"] = @"update";
+                m[@"_from_version"] = row[@"version"] ?: @"";
+                if (is_sha256(row[@"sha256"])) m[@"_from_sha256"] = [row[@"sha256"] lowercaseString];
+            }
+            [out addObject:m];
+        } else {
+            [problems addObject:why ?: [NSString stringWithFormat:@"%@ isn’t in the catalog any more.", row[@"name"]]];
+        }
+    }
+    return out;
+}
+
+static NSArray<NSDictionary *> *resolve_preview_internal(NSString *action, NSString *argument, NSString *flavor,
+                                                         NSDictionary *catalog, NSString *game, NSString *record,
+                                                         NSString *staging, SPAddonsFetch fetch, BOOL stageDigestless,
+                                                         NSMutableArray<NSString *> *problems) {
+    NSMutableArray<NSDictionary *> *raw = [NSMutableArray array];
+    if ([action isEqual:@"link"]) {
+        NSString *why = nil;
+        NSDictionary *e = addons_github_ex(argument, nil, nil, flavor, catalog, fetch, &why);
+        if (e) {
+            NSMutableDictionary *m = [e mutableCopy];
+            m[@"_intent"] = @"install";
+            [raw addObject:m];
+        } else if (why) {
+            [problems addObject:why];
+        }
+    } else if ([action isEqual:@"install"]) {
+        for (NSDictionary *o in sp_addons_offered(catalog, flavor))
+            if ([o[@"id"] isEqual:argument]) {
+                NSMutableDictionary *m = [o mutableCopy];
+                m[@"_intent"] = @"install";
+                [raw addObject:m];
+                break;
+            }
+        if (!raw.count) [problems addObject:@"That addon isn’t in the catalog for this game."];
+    } else if ([action isEqual:@"install-batch"]) {
+        NSArray *offered = sp_addons_offered(catalog, flavor);
+        NSMutableDictionary<NSString *, NSDictionary *> *byID = [NSMutableDictionary dictionary];
+        for (NSDictionary *o in offered) byID[o[@"id"]] = o;
+        NSMutableOrderedSet<NSString *> *ids = [NSMutableOrderedSet orderedSet];
+        for (NSString *part in [argument componentsSeparatedByString:@"\n"]) {
+            NSString *trimmed = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (trimmed.length) [ids addObject:trimmed];
+        }
+        if (!ids.count) {
+            [problems addObject:@"That addon isn’t in the catalog for this game."];
+            return @[];
+        }
+        BOOL batchFailed = NO;
+        NSMutableSet<NSString *> *claimedKeys = [NSMutableSet set];
+        for (NSString *ident in ids) {
+            NSDictionary *o = byID[ident];
+            if (!o) {
+                [problems addObject:[NSString stringWithFormat:@"%@ isn’t in the catalog for this game.", ident]];
+                batchFailed = YES;
+                continue;
+            }
+            NSDictionary *ef = [o[@"file"] isKindOfClass:NSDictionary.class] ? o[@"file"] : nil;
+            BOOL collision = NO;
+            for (id f in [ef[@"folders"] isKindOfClass:NSArray.class] ? ef[@"folders"] : @[]) {
+                NSString *fn = [f isKindOfClass:NSDictionary.class] && [f[@"name"] isKindOfClass:NSString.class] ? f[@"name"] : nil;
+                if (!fn.length) continue;
+                NSString *k = apfs_key(fn);
+                if ([claimedKeys containsObject:k]) {
+                    [problems addObject:[NSString stringWithFormat:@"%@ conflicts with another selected addon on folder %@.",
+                                                                   o[@"name"] ?: ident, fn]];
+                    collision = YES;
+                    break;
+                }
+                [claimedKeys addObject:k];
+            }
+            if (collision) { batchFailed = YES; continue; }
+            NSMutableDictionary *m = [o mutableCopy];
+            m[@"_intent"] = @"install";
+            [raw addObject:m];
+        }
+        if (batchFailed) return @[];
+    } else if ([action isEqual:@"update"] || [action isEqual:@"update-all"]) {
+        [raw addObjectsFromArray:updates_for(flavor, catalog, game, record, fetch,
+                                             [action isEqual:@"update"] ? @[argument] : nil, NO, problems)];
+    }
+    if (!stageDigestless) return raw;
+    NSMutableArray<NSDictionary *> *prepared = [NSMutableArray array];
+    for (NSDictionary *e in raw) {
+        NSString *why = nil;
+        NSDictionary *p = prepare_preview_entry(e, flavor, catalog, game, record, staging, fetch, &why);
+        if (p) [prepared addObject:p];
+        else if (why) [problems addObject:why];
+    }
+    if ([action isEqual:@"install-batch"] && prepared.count != raw.count) {
+        sp_addons_discard_preview_staged(prepared, staging);
+        return @[];
+    }
+    return prepared;
+}
+
+NSArray<NSDictionary *> *sp_addons_resolve_preview(NSString *action, NSString *argument, NSString *flavor,
+                                                   NSDictionary *catalog, NSString *game, NSString *record,
+                                                   NSString *staging, SPFetch fetch, NSString **problem) {
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    NSArray<NSDictionary *> *entries = resolve_preview_internal(action, argument, flavor, catalog, game, record,
+                                                                staging, wrap_fetch(fetch), YES, problems);
+    *problem = problems.count ? [problems componentsJoinedByString:@"\n\n"] : nil;
+    if (!entries.count && !*problem) *problem = @"Every addon is up to date.";
+    return entries.count ? entries : nil;
 }
 
 // ---- the device's: paths, the queue, and the start screen's check
@@ -805,20 +2960,15 @@ static dispatch_queue_t addons_queue(void) {
     return q;
 }
 
-// A fetch for the queue: URLSession, waiting by sleeping (it runs off the main thread).
-static SPFetch session(void) {
-    return sp_cdn_session(^(double s) { usleep((useconds_t)(s * 1e6)); }, 30, nil);
-}
-
 NSDictionary *sp_addons_cached_catalog(void) {
     NSString *problem = nil;
     return sp_addons_catalog([NSData dataWithContentsOfFile:catalog_path()], &problem);
 }
 
 // The catalog, fetched and kept in Library/ for the next screen. nil and *problem when it couldn't be.
-static NSDictionary *refresh_catalog(SPFetch fetch, NSString **problem) {
+static NSDictionary *refresh_catalog(SPAddonsFetch fetch, NSString **problem) {
     NSString *why = nil;
-    NSData *data = fetch([NSURL URLWithString:catalog_url], NSMakeRange(0, 0), &why);
+    NSData *data = fetch([NSURL URLWithString:catalog_url], SPAddonsExpectedKindJSON, max_json_bytes, &why);
     if (!data) { *problem = [NSString stringWithFormat:@"The addon catalog couldn’t be downloaded (%@).", why]; return nil; }
     NSDictionary *catalog = sp_addons_catalog(data, problem);
     if (catalog) [data writeToFile:catalog_path() atomically:YES];
@@ -834,6 +2984,18 @@ NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor) {
 }
 
 NSString *sp_addons_folder(NSString *flavor) { return addons_dir(game_path(flavor)); }
+
+BOOL sp_addons_has_stuck_recovery(NSString *flavor) {
+    return sp_addons_staging_blocked(game_path(flavor), record_path(flavor), staging_path());
+}
+
+void sp_addons_clear_stuck_recovery(NSString *flavor, void (^done)(void)) {
+    dispatch_async(addons_queue(), ^{
+        sp_addons_discard_stuck_staging(game_path(flavor), record_path(flavor), staging_path());
+        say([NSString stringWithFormat:@"%@: discarded stuck staging backups", flavor]);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(); });
+    });
+}
 
 // "Update addons automatically": off by default (sp_addons_auto_default), for every game, so unsigned
 // remote Lua updates only run when the player opts in.
@@ -852,60 +3014,73 @@ void sp_addons_set_auto(BOOL on) {
 
 void sp_addons_refresh(NSString *flavor, void (^done)(NSString *problem)) {
     dispatch_async(addons_queue(), ^{
-        SPFetch fetch = session();
+        SPAddonsFetch fetch = live_fetch();
         NSString *problem = nil;
         refresh_catalog(fetch, &problem);
-        say([NSString stringWithFormat:@"%@ github: %@", flavor, sp_addons_check_github(record_path(flavor), flavor, fetch)]);
+        say([NSString stringWithFormat:@"%@ github: %@", flavor, addons_check_github(record_path(flavor), flavor, fetch)]);
         dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
     });
 }
 
-// Each row that has an update, as what to install: the catalog's entry, or the GitHub link's latest release.
-static NSArray<NSDictionary *> *updates(NSString *flavor, NSDictionary *catalog, SPFetch fetch, NSArray<NSString *> *only,
-                                        BOOL recorded, NSMutableArray<NSString *> *problems) {
-    NSMutableArray *out = [NSMutableArray array];
-    NSArray *offered = sp_addons_offered(catalog, flavor);
-    for (NSDictionary *row in sp_addons_list(game_path(flavor), record_path(flavor), catalog, flavor)) {
-        if (![row[@"update"] boolValue] || (only && ![only containsObject:row[@"id"]])) continue;
-        if (recorded && row[@"catalog"]) continue;  // hand-added folders update only on a tap
-        NSString *why = nil;
-        NSDictionary *e = nil;
-        if ([row[@"source"] isEqual:@"github"]) e = sp_addons_github(row[@"repo"], flavor, catalog, fetch, &why);
-        else
-            for (NSDictionary *o in offered)
-                if ([o[@"id"] isEqual:row[@"catalog"] ?: row[@"id"]]) e = o;
-        if (e) [out addObject:e];
-        else [problems addObject:why ?: [NSString stringWithFormat:@"%@ isn’t in the catalog any more.", row[@"name"]]];
-    }
-    return out;
+void sp_addons_preview(NSString *flavor, NSString *action, NSString *argument,
+                       void (^done)(NSArray<NSDictionary *> *entries, NSString *problem)) {
+    dispatch_async(addons_queue(), ^{
+        SPAddonsFetch fetch = live_fetch();
+        NSDictionary *catalog = sp_addons_cached_catalog();
+        NSMutableArray<NSString *> *problems = [NSMutableArray array];
+        NSArray<NSDictionary *> *entries = resolve_preview_internal(action, argument, flavor, catalog, game_path(flavor),
+                                                                    record_path(flavor), staging_path(), fetch, YES, problems);
+        NSString *problem = problems.count ? [problems componentsJoinedByString:@"\n\n"] : nil;
+        if (!entries.count && !problem) problem = @"Every addon is up to date.";
+        if (!entries.count && [action isEqual:@"link"] && problem)
+            say([NSString stringWithFormat:@"%@: link: %@", flavor, problem]);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(entries.count ? entries : nil, problem); });
+    });
+}
+
+void sp_addons_discard_preview(NSArray<NSDictionary *> *entries) {
+    NSArray<NSDictionary *> *pinned = [entries copy];
+    dispatch_async(addons_queue(), ^{
+        sp_addons_discard_preview_staged(pinned, staging_path());
+    });
+}
+
+void sp_addons_install_entries(NSString *flavor, NSArray<NSDictionary *> *entries, void (^done)(NSString *problem)) {
+    NSArray<NSDictionary *> *pinned = [entries copy];
+    dispatch_async(addons_queue(), ^{
+        SPAddonsFetch fetch = live_fetch();
+        NSDictionary *catalog = sp_addons_cached_catalog();
+        NSMutableArray<NSString *> *problems = [NSMutableArray array];
+        for (NSDictionary *e in pinned) {
+            NSString *why = nil;
+            NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, nil, &why);
+            say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+            if (!line && why) [problems addObject:why];
+        }
+        NSString *problem = problems.count ? [problems componentsJoinedByString:@"\n\n"] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
+    });
 }
 
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *problem)) {
     dispatch_async(addons_queue(), ^{
-        SPFetch fetch = session();
+        SPAddonsFetch fetch = live_fetch();
         NSString *problem = nil;
         NSDictionary *catalog = sp_addons_cached_catalog();
         NSMutableArray<NSString *> *problems = [NSMutableArray array];
-        NSMutableArray<NSDictionary *> *install = [NSMutableArray array];
+        NSArray<NSDictionary *> *install = @[];
         if ([action isEqual:@"remove"]) {
             NSString *line = sp_addons_remove(argument, game_path(flavor), record_path(flavor), staging_path(), &problem);
             say([NSString stringWithFormat:@"%@: %@", flavor, line ?: problem]);
-        } else if ([action isEqual:@"link"]) {
-            NSDictionary *e = sp_addons_github(argument, flavor, catalog, fetch, &problem);
-            if (e) [install addObject:e];
-            else say([NSString stringWithFormat:@"%@: link: %@", flavor, problem]);
-        } else if ([action isEqual:@"install"]) {
-            for (NSDictionary *o in sp_addons_offered(catalog, flavor))
-                if ([o[@"id"] isEqual:argument]) [install addObject:o];
-            if (!install.count) problem = @"That addon isn’t in the catalog for this game.";
-        } else if ([action isEqual:@"update"] || [action isEqual:@"update-all"]) {
-            [install addObjectsFromArray:updates(flavor, catalog, fetch, [action isEqual:@"update"] ? @[argument] : nil, NO, problems)];
+        } else {
+            install = resolve_preview_internal(action, argument, flavor, catalog, game_path(flavor), record_path(flavor),
+                                               staging_path(), fetch, NO, problems);
         }
         for (NSDictionary *e in install) {
             NSString *why = nil;
-            NSString *line = sp_addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, &why);
+            NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, nil, &why);
             say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
-            if (!line) [problems addObject:why];
+            if (!line && why) [problems addObject:why];
         }
         if (problems.count) problem = [problems componentsJoinedByString:@"\n\n"];
         dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
@@ -921,17 +3096,22 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
     NSMutableArray *games = [NSMutableArray array];
     for (NSString *f in flavors)
         if (record_read(record_path(f)).count) [games addObject:f];
-    dispatch_async(addons_queue(), ^{
-        [NSFileManager.defaultManager removeItemAtPath:staging_path() error:nil];  // what a killed install left
-    });
-    if (!automatic || !games.count) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSDate *last = [defaults objectForKey:@"sp_addons_checked"];
     NSTimeInterval age = [last isKindOfClass:NSDate.class] ? -last.timeIntervalSinceNow : -1;
-    if (age >= 0 && age < 3 * 3600) return;
+    BOOL shouldCheck = automatic && games.count && !(age >= 0 && age < 3 * 3600);
     dispatch_async(addons_queue(), ^{
-        if (!sp_addons_auto()) return;
-        SPFetch fetch = session();
+        SPAddonsRecoverResult rec = recover_staging_status(staging_path());
+        if (rec == SPAddonsRecoverDeferred) {
+            say(@"staging recovery deferred: a game started");
+            return;
+        }
+        if (rec == SPAddonsRecoverFailed) {
+            say(@"staging recovery left backups behind; automatic updates paused until recovery succeeds");
+            return;
+        }
+        if (!shouldCheck || !sp_addons_auto()) return;
+        SPAddonsFetch fetch = live_fetch();
         NSString *problem = nil;
         NSDictionary *catalog = refresh_catalog(fetch, &problem);
         if (!catalog) { say([@"check: " stringByAppendingString:problem]); return; }
@@ -940,9 +3120,10 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
                                        catalog[@"generated"], (unsigned long)[catalog[@"addons"] count], (unsigned long)games.count]);
         for (NSString *flavor in games) {
             if (!sp_addons_auto()) return;
-            say([NSString stringWithFormat:@"%@ github: %@", flavor, sp_addons_check_github(record_path(flavor), flavor, fetch)]);
+            say([NSString stringWithFormat:@"%@ github: %@", flavor, addons_check_github(record_path(flavor), flavor, fetch)]);
             NSMutableArray *problems = [NSMutableArray array];
-            NSArray *pending = updates(flavor, catalog, fetch, nil, YES, problems);
+            NSArray *pending = updates_for(flavor, catalog, game_path(flavor), record_path(flavor), fetch, nil, YES, problems);
+            for (NSString *p in problems) say([NSString stringWithFormat:@"%@: %@", flavor, p]);
             say([NSString stringWithFormat:@"%@: %lu with updates", flavor, (unsigned long)pending.count]);
             for (NSDictionary *e in pending) {
                 if (!sp_addons_auto()) return;
@@ -953,4 +3134,14 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
             }
         }
     });
+}
+
+void sp_addons_hold(void) {
+    [swap_lock() lock];
+    if (!held) {
+        if (!recover_staging_locked(staging_path(), nil, nil, nil, YES))
+            say(@"staging recovery left backups behind before game launch");
+        held = YES;
+    }
+    [swap_lock() unlock];
 }
