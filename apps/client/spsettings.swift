@@ -16,7 +16,8 @@
 // the build it starts with and where its client came
 // from (spsource-<flavor>: from the Mac, or updated or installed on this device), its region (a picker for every game, sp_game_set_region: Follow Mac
 // or Automatic, its region without a pick, first, then the regions), its WoW Account (splogin.m's, for a Battle.net
-// login with several), Addons (spaddonsscreen.swift's pages, for an installed game), Open in Files,
+// login with several), Gamepad Mode and Graphics Preset (spconfig.m's WTF/Config.wtf controls, for an
+// installed game), Addons (spaddonsscreen.swift's pages, for an installed game), Open in Files,
 // and Reset Game Settings (after its alert). About: the app's version and
 // Acknowledgements, the licenses of what the app ships.
 import SwiftUI
@@ -136,6 +137,9 @@ struct Snapshot {
         let flavor: String, name: String, version: String?, source: String?, installed: Bool
         let region: String, regionSource: String, fallback: String, mac: Bool
         let account: String?  // its WoW account (sp_game_account), nil for none: the game asks
+        let gamepadMode: Bool  // WTF/Config.wtf GamePadEnable (spconfig.m), read without writing
+        let graphicsPreset: SPGraphicsPreset  // WTF/Config.wtf graphics preset match (spconfig.m)
+        let configReadProblem: String?  // non-nil if WTF/Config.wtf couldn't be read (e.g. symlink)
         var picked: Bool { regionSource == "picked" }
     }
     var saved = false
@@ -160,6 +164,7 @@ final class Settings: ObservableObject {
     @Published var email: String?  // while shown; nil hides it
     @Published var path: [Page] = []
     @Published var confirmation: Confirmation?
+    @Published var configErrorByFlavor: [String: String] = [:]
     weak var host: UIViewController?
     var scrollTo: ((String) -> Void)?  // set by the list once it's up
     var drill: String?
@@ -176,6 +181,11 @@ final class Settings: ObservableObject {
         // The email hides when the app leaves the foreground (the app switcher's snapshot included).
         for name in [UIApplication.didEnterBackgroundNotification, UIScene.didEnterBackgroundNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(hideEmail), name: name, object: nil)
+        }
+        // Reload when returning from another app (such as Open in Files) so edits or fixes to WTF/Config.wtf
+        // show up immediately and stale write errors clear.
+        for name in [UIApplication.willEnterForegroundNotification, UIScene.willEnterForegroundNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(refreshOnForeground), name: name, object: nil)
         }
     }
 
@@ -201,10 +211,15 @@ final class Settings: ObservableObject {
             var source: NSString?
             let version = sp_game_build(flavor, &source)?["Version"]
             let region = sp_game_region_now(flavor)
+            let installed = sp_game_has_image(flavor)
+            var gamepad: ObjCBool = false
+            var preset: SPGraphicsPreset = .custom
+            let configProblem = installed ? sp_game_config_read(flavor, &gamepad, &preset) : nil
             return .init(flavor: flavor, name: sp_flavor_name(flavor), version: version, source: source as String?,
-                         installed: sp_game_has_image(flavor), region: region["Region"] ?? "us",
+                         installed: installed, region: region["Region"] ?? "us",
                          regionSource: region["Source"] ?? "device", fallback: region["Default"] ?? "us", mac: region["Mac"] != nil,
-                         account: sp_game_account(flavor))
+                         account: sp_game_account(flavor), gamepadMode: gamepad.boolValue,
+                         graphicsPreset: preset, configReadProblem: configProblem)
         }
         s.version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
         now = s
@@ -225,10 +240,28 @@ final class Settings: ObservableObject {
         return problem
     }
 
+    // Per-game WTF/Config.wtf Gamepad Mode toggle (SET GamePadEnable "1" / "0").
+    func setGamepadMode(_ flavor: String, _ enabled: Bool) {
+        configErrorByFlavor[flavor] = sp_game_set_gamepad(flavor, enabled)
+        reload()
+    }
+
+    // Per-game WTF/Config.wtf Graphics Preset picker; .custom leaves Config.wtf untouched.
+    func setGraphicsPreset(_ flavor: String, _ preset: SPGraphicsPreset) {
+        guard preset != .custom else { return }
+        configErrorByFlavor[flavor] = sp_game_set_graphics_preset(flavor, preset)
+        reload()
+    }
+
     // Read here, at the tap, and kept only while it shows. Never logged.
     func showEmail() { email = sp_login_email() }
 
     @objc func hideEmail() { if email != nil { email = nil } }
+
+    @objc func refreshOnForeground() {
+        configErrorByFlavor.removeAll()
+        reload()
+    }
 
     func close() { host?.presentingViewController?.dismiss(animated: true) }
 
@@ -256,6 +289,7 @@ final class Settings: ObservableObject {
         case .forgetAppleToken:
             say(sp_apple_token_forget())
         case .reset(let flavor):
+            configErrorByFlavor[flavor] = nil
             say(sp_game_reset(flavor))
         }
         reload()
@@ -303,7 +337,9 @@ final class Settings: ObservableObject {
     // `thermal-saver-<0|1>` toggles Thermal Saver (iOS/iPadOS), and `perf-hud-<0|1>` toggles Performance
     // Overlay (iOS/iPadOS), so tests can set them without taps; each is saved, as a tap's is.
     // `files-<flavor>` is that game's Open in Files tapped. `region-<flavor>-<us|eu|kr|tw|follow>` picks that game's
-    // Region, saved as a pick is (follow: Follow Mac, or Automatic, which deletes the pick). `addons-<flavor>` is that game's Addons
+    // Region, saved as a pick is (follow: Follow Mac, or Automatic, which deletes the pick). `gamepad-<flavor>-<0|1>`
+    // toggles that game's Gamepad Mode, and `graphics-<flavor>-<battery|balanced|high>` applies that Graphics Preset.
+    // `addons-<flavor>` is that game's Addons
     // page, `addons-browse-<flavor>` its catalog, and `addons-link-<flavor>` Add from GitHub's field;
     // `addon-install-<flavor>-<catalog id>`, `addon-update-` and `addon-remove-<flavor>-<id>`, and `addon-link-<flavor>-<owner/repo>`
     // are those taps: install, update, and link stop at their release preview (or dependency) confirmation alert,
@@ -387,7 +423,7 @@ final class Settings: ObservableObject {
         var open = states[state]
         let suffix = { (prefix: String) -> String? in state.hasPrefix(prefix) ? String(state.dropFirst(prefix.count)) : nil }
         if open == nil, let f = suffix("reset-"), flavors.contains(f) {
-            open = { say(sp_game_reset(f)); self.reload(); self.scrollTo?("game-" + f) }
+            open = { self.configErrorByFlavor[f] = nil; say(sp_game_reset(f)); self.reload(); self.scrollTo?("game-" + f) }
         }
         if open == nil, let f = suffix("files-"), flavors.contains(f) { open = { self.openInFiles(f) } }
         if open == nil, let f = suffix("addons-"), flavors.contains(f) { open = { self.push([.addons(f)]) } }
@@ -404,6 +440,19 @@ final class Settings: ObservableObject {
         if open == nil, let rest = suffix("region-"), let dash = rest.lastIndex(of: "-"), flavors.contains(String(rest[..<dash])) {
             let f = String(rest[..<dash]), r = String(rest[rest.index(after: dash)...])
             open = { self.setRegion(f, r == "follow" ? "" : r); self.scrollTo?("game-" + f) }
+        }
+        if open == nil, let rest = suffix("gamepad-"), let dash = rest.lastIndex(of: "-"), flavors.contains(String(rest[..<dash])) {
+            let f = String(rest[..<dash]), arg = String(rest[rest.index(after: dash)...])
+            if let on = ["0": false, "1": true][arg] {
+                open = { self.setGamepadMode(f, on); self.scrollTo?("game-" + f) }
+            }
+        }
+        if open == nil, let rest = suffix("graphics-"), let dash = rest.lastIndex(of: "-"), flavors.contains(String(rest[..<dash])) {
+            let f = String(rest[..<dash]), slug = String(rest[rest.index(after: dash)...])
+            let preset = sp_graphics_preset_from_slug(slug)
+            if preset != .custom {
+                open = { self.setGraphicsPreset(f, preset); self.scrollTo?("game-" + f) }
+            }
         }
         if open == nil, let i = ["scale-0", "scale-1", "scale-2"].firstIndex(of: state) {
             open = { setScale(i); self.reload(); self.scrollTo?("display") }
@@ -653,18 +702,48 @@ struct SettingsView: View {
                 .labelsHidden()  // LabeledContent's is the label
             }
             GameAccountField(settings: settings, flavor: g.flavor, saved: g.account ?? "")
-            if g.installed { NavigationLink("Addons", value: Page.addons(g.flavor)) }
+            if g.installed {
+                let configUnavailable = g.configReadProblem != nil
+                Toggle("Gamepad Mode", isOn: Binding(get: { g.gamepadMode }, set: { settings.setGamepadMode(g.flavor, $0) }))
+                    .disabled(configUnavailable)
+                LabeledContent("Graphics Preset") {
+                    Picker("Graphics Preset", selection: Binding(get: { g.graphicsPreset }, set: { settings.setGraphicsPreset(g.flavor, $0) })) {
+                        if configUnavailable {
+                            Text("Unavailable").tag(SPGraphicsPreset.custom)
+                        } else if g.graphicsPreset == .custom {
+                            Text(sp_graphics_preset_name(.custom)).tag(SPGraphicsPreset.custom)
+                        }
+                        Text(sp_graphics_preset_name(.battery)).tag(SPGraphicsPreset.battery)
+                        Text(sp_graphics_preset_name(.balanced)).tag(SPGraphicsPreset.balanced)
+                        Text(sp_graphics_preset_name(.high)).tag(SPGraphicsPreset.high)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()  // LabeledContent's is the label
+                    .disabled(configUnavailable)
+                }
+                if let problem = settings.configErrorByFlavor[g.flavor] ?? g.configReadProblem {
+                    Text(problem).font(.subheadline).foregroundStyle(.red)
+                }
+                NavigationLink("Addons", value: Page.addons(g.flavor))
+            }
             Button("Open in Files") { settings.openInFiles(g.flavor) }
             Button("Reset Game Settings", role: .destructive) { settings.confirmation = .reset(g.flavor) }
         } header: {
             Text(g.name)
         } footer: {
-            // About the region only: the build row above says where the client came from.
-            Text("Region is where your realms are: \(sp_region_name(g.region)), \(regionSourceText(g)). "
-                 + (g.region == g.fallback && g.mac ? "The game’s language follows your Mac’s." : "The game’s language follows this \(sp_device_noun())’s.")
-                 + " A change applies the next time the game starts."
-                 + " WoW Account is the one this game signs in to when your Battle.net account has several, by the name the game’s account list shows, such as WoW1. Leave it empty to choose in the game.")
+            Text(gameFooter(g))
         }
+    }
+
+    private func gameFooter(_ g: Snapshot.Game) -> String {
+        var text = "Region is where your realms are: \(sp_region_name(g.region)), \(regionSourceText(g)). "
+            + (g.region == g.fallback && g.mac ? "The game’s language follows your Mac’s." : "The game’s language follows this \(sp_device_noun())’s.")
+            + " A change applies the next time the game starts."
+            + " WoW Account is the one this game signs in to when your Battle.net account has several, by the name the game’s account list shows, such as WoW1. Leave it empty to choose in the game."
+        if g.installed {
+            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, shadows, water, particles, view distance, environment detail, ground clutter, and MSAA in WTF/Config.wtf while leaving your other settings untouched; changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
+        }
+        return text
     }
 
     // Where the region came from, after its name in the footer.

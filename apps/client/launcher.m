@@ -49,6 +49,7 @@
 #import <Security/Security.h>
 #import "spaddons.h"  // sp_addons_background, sp_addons_hold
 #import "spcdn.h"  // sp_table_row, sp_build_info_for_image, sp_flavor_info, sp_slice_retire
+#import "spconfig.h"  // per-game Gamepad Mode and Graphics Preset (Settings)
 
 static void say(NSString *s) {
     fprintf(stderr, "[sp:launch] %s\n", s.UTF8String);
@@ -204,31 +205,39 @@ static void write_free_space(void) {
 
 // Settings in the game's Config.wtf (`SET name "value"` lines): each of `cvars` ({name, value}) the file
 // doesn't have is added. A value the game or a person set stays. Makes the file (and WTF/) if there's none.
-// The names it set, empty for none; nil if it couldn't write the file. (The region's three are
-// sp_config_with_region's: game_region.)
+// Uses spconfig's rooted O_NOFOLLOW atomic transaction so symlinks, non-UTF-8 bytes, and BOMs are handled
+// safely and an unreadable Config.wtf is never overwritten as empty. The names it set, empty for none; nil
+// if it couldn't read or write the file. (The region's three are sp_config_with_region's: game_region.)
 static NSArray<NSString *> *config_seed(NSString *flavor, NSArray<NSArray<NSString *> *> *cvars) {
-    NSString *wtf = [NSHomeDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Documents/_%@_/WTF", flavor]];
-    NSString *config = [wtf stringByAppendingPathComponent:@"Config.wtf"];
-    NSString *text = [NSString stringWithContentsOfFile:config encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    NSMutableArray<NSString *> *added = [NSMutableArray array];
-    for (NSArray<NSString *> *cvar in cvars) {
-        NSString *line = [NSString stringWithFormat:@"SET %@ \"%@\"", cvar[0], cvar[1]];
-        if ([text rangeOfString:[NSString stringWithFormat:@"SET %@ ", cvar[0]] options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
-        if (text.length && ![text hasSuffix:@"\n"]) text = [text stringByAppendingString:@"\n"];
-        text = [text stringByAppendingFormat:@"%@\n", line];
-        [added addObject:cvar[0]];
-    }
-    if (!added.count) return added;
-    [NSFileManager.defaultManager createDirectoryAtPath:wtf withIntermediateDirectories:YES attributes:nil error:nil];
-    return [text writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil] ? added : nil;
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    __block NSArray<NSString *> *added = @[];
+    NSString *problem = nil;
+    BOOL ok = sp_config_transform_in_root(docs, flavor, ^NSString *(NSString *text, BOOL existed, BOOL *writeOut) {
+        (void)existed;
+        NSMutableArray<NSString *> *nowAdded = [NSMutableArray array];
+        NSString *out = text ?: @"";
+        for (NSArray<NSString *> *cvar in cvars) {
+            NSString *line = [NSString stringWithFormat:@"SET %@ \"%@\"", cvar[0], cvar[1]];
+            if ([out rangeOfString:[NSString stringWithFormat:@"SET %@ ", cvar[0]] options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
+            if (out.length && ![out hasSuffix:@"\n"]) out = [out stringByAppendingString:@"\n"];
+            out = [out stringByAppendingFormat:@"%@\n", line];
+            [nowAdded addObject:cvar[0]];
+        }
+        added = [nowAdded copy];
+        *writeOut = (nowAdded.count > 0);
+        return out;
+    }, &problem);
+    if (!ok && problem) say([NSString stringWithFormat:@"config seed %@: %@", flavor, problem]);
+    return ok ? added : nil;
 }
 
 // An iPhone renders at 2x by default (spwindow.m), for a readable UI; the game's own render scale at 50%
-// keeps the 3D world near 1x's GPU cost. Set once per flavor, only if Config.wtf doesn't have it, so a
-// change in the game's settings sticks (the game drops the line again when it's set back to 100%, which
-// is why it's once: Library/sprenderscale-<flavor> records it). Not when the backing scale is below 2
-// (Settings > Display, or SP_SCALE): the AppKit shim's sp_backing_scale says which, so the precedence is
-// in one place. On iOS that library is already loaded (sp_launch_uikit).
+// keeps the 3D world near 1x's GPU cost. Set once per flavor, only if Config.wtf doesn't have RenderScale
+// and doesn't already match a graphics preset (such as High with default RenderScale omitted), so a change
+// in Settings or the game sticks (the game drops the line again when it's set back to 100%, which is why
+// it's once: Library/sprenderscale-<flavor> records it). Not when the backing scale is below 2 (Settings >
+// Display, or SP_SCALE): the AppKit shim's sp_backing_scale says which, so the precedence is in one place.
+// On iOS that library is already loaded (sp_launch_uikit).
 static void default_render_scale(NSString *flavor) {
     if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
     NSString *appkit = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libspAppKit.dylib"];
@@ -242,19 +251,14 @@ static void default_render_scale(NSString *flavor) {
     NSString *home = NSHomeDirectory();
     NSString *mark = [home stringByAppendingPathComponent:[@"Library/sprenderscale-" stringByAppendingString:flavor]];
     if ([NSFileManager.defaultManager fileExistsAtPath:mark]) return;
-    NSString *wtf = [home stringByAppendingPathComponent:[NSString stringWithFormat:@"Documents/_%@_/WTF", flavor]];
-    NSString *config = [wtf stringByAppendingPathComponent:@"Config.wtf"];
-    NSString *text = [NSString stringWithContentsOfFile:config encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    if ([text rangeOfString:@"SET renderScale " options:NSCaseInsensitiveSearch].location == NSNotFound) {
-        if (text.length && ![text hasSuffix:@"\n"]) text = [text stringByAppendingString:@"\n"];
-        text = [text stringByAppendingString:@"SET renderScale \"0.5\"\n"];
-        [NSFileManager.defaultManager createDirectoryAtPath:wtf withIntermediateDirectories:YES attributes:nil error:nil];
-        if (![text writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
-            say(@"couldn't set the game's render scale to 50%");
-            return;
-        }
-        say(@"set the game's render scale to 50% (first run on this iPhone)");
+    NSString *docs = [home stringByAppendingPathComponent:@"Documents"];
+    BOOL seeded = NO;
+    NSString *problem = nil;
+    if (!sp_config_seed_default_renderscale_in_root(docs, flavor, &seeded, &problem)) {
+        say([NSString stringWithFormat:@"couldn't set the game's render scale to 50%% (%@)", problem ?: @"unknown"]);
+        return;
     }
+    if (seeded) say(@"set the game's render scale to 50% (first run on this iPhone)");
     [@"" writeToFile:mark atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -430,18 +434,23 @@ static void region_sync(NSString *flavor, NSDictionary<NSString *, NSString *> *
 // Europe signed in to the Americas, where the account may have no game (likely issue #94's "no active
 // account"). Not a Mac game whose row and stamp say no region ("default"): nothing says the portal is wrong.
 static void game_region(NSString *flavor, NSDictionary<NSString *, NSString *> *choice) {
-    NSString *wtf = home_path([NSString stringWithFormat:@"Documents/_%@_/WTF", flavor]);
-    NSString *config = [wtf stringByAppendingPathComponent:@"Config.wtf"];
-    NSArray<NSString *> *set = nil;
-    NSString *text = sp_config_with_region(read_text(config), choice, &set);
-    if (!set.count) return;
-    [NSFileManager.defaultManager createDirectoryAtPath:wtf withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![text writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil])
-        say(@"region: couldn't write Config.wtf; the game may ask for a region it can't show, and exit");
-    else
+    __block NSArray<NSString *> *set = @[];
+    NSString *problem = nil;
+    BOOL ok = sp_config_transform_in_root(home_path(@"Documents"), flavor, ^NSString *(NSString *text, BOOL existed, BOOL *writeOut) {
+        NSArray<NSString *> *changed = nil;
+        NSString *next = sp_config_with_region(existed ? text : nil, choice, &changed);
+        set = changed ?: @[];
+        *writeOut = (set.count > 0);
+        return next;
+    }, &problem);
+    if (!ok) {
+        say([NSString stringWithFormat:@"region: couldn't update Config.wtf (%@); the game may ask for a region it can't show, and exit",
+                                       problem ?: @"unknown"]);
+    } else if (set.count) {
         say([NSString stringWithFormat:@"region: set %@ in Config.wtf (%@, text %@, speech %@, from %@)",
                                        [set componentsJoinedByString:@", "], choice[@"Region"], choice[@"Text"], choice[@"Speech"],
                                        choice[@"Source"]]);
+    }
 }
 
 // The stamp beside a client image (spbuild-<flavor>), its product's row; nil without one or without its Build Key.
@@ -693,21 +702,76 @@ BOOL sp_game_has_image(NSString *flavor) { return client_build(flavor) || data_b
 // launch (default_render_scale, skip_intro). WTF/Account/ (keybindings, macros, addons' SavedVariables) is
 // kept. A line for the log.
 NSString *sp_game_reset(NSString *flavor) {
-    NSString *home = NSHomeDirectory();
-    NSArray<NSString *> *paths = @[
-        [home stringByAppendingPathComponent:[NSString stringWithFormat:@"Documents/_%@_/WTF/Config.wtf", flavor]],
-        [home stringByAppendingPathComponent:[@"Library/sprenderscale-" stringByAppendingString:flavor]],
-    ];
+    if (!flavor_entry(flavor)) return [NSString stringWithFormat:@"reset %@: unknown game", flavor];
     NSMutableArray<NSString *> *deleted = [NSMutableArray array], *failed = [NSMutableArray array];
-    for (NSString *path in paths) {
-        if (![NSFileManager.defaultManager fileExistsAtPath:path]) continue;
+    BOOL removedConfig = NO;
+    NSString *problem = nil;
+    if (sp_config_remove_in_root(home_path(@"Documents"), flavor, &removedConfig, &problem)) {
+        if (removedConfig) [deleted addObject:@"Config.wtf"];
+    } else {
+        [failed addObject:[NSString stringWithFormat:@"Config.wtf (%@)", problem ?: @"unknown"]];
+    }
+    NSString *mark = home_path([@"Library/sprenderscale-" stringByAppendingString:flavor]);
+    if ([NSFileManager.defaultManager fileExistsAtPath:mark]) {
         NSError *error = nil;
-        if ([NSFileManager.defaultManager removeItemAtPath:path error:&error]) [deleted addObject:path.lastPathComponent];
-        else [failed addObject:[NSString stringWithFormat:@"%@ (%@)", path.lastPathComponent, error.localizedDescription]];
+        if ([NSFileManager.defaultManager removeItemAtPath:mark error:&error]) [deleted addObject:mark.lastPathComponent];
+        else [failed addObject:[NSString stringWithFormat:@"%@ (%@)", mark.lastPathComponent, error.localizedDescription]];
     }
     if (failed.count) return [NSString stringWithFormat:@"reset %@: couldn't delete %@", flavor, [failed componentsJoinedByString:@", "]];
     return [NSString stringWithFormat:@"reset %@ (Settings): deleted %@; WTF/Account kept", flavor,
                                       deleted.count ? [deleted componentsJoinedByString:@" and "] : @"nothing (already the defaults)"];
+}
+
+// Per-game WTF/Config.wtf Gamepad Mode and Graphics Preset (spsettings.swift -> spconfig.m).
+// Privacy (CLAUDE.md): logs only the flavor, action, and generic error category — never any
+// Config.wtf content or non-allowlisted CVar values.
+static NSString *config_user_error(NSString *problem, BOOL writing) {
+    if ([problem rangeOfString:@"symbolic link"].location != NSNotFound) {
+        return writing ? @"Couldn’t update Config.wtf because the file or folder is a link."
+                       : @"Couldn’t read Config.wtf because the file or folder is a link.";
+    }
+    return writing ? @"Couldn’t update Config.wtf. Check the game’s WTF folder in Files."
+                   : @"Couldn’t read Config.wtf. Check the game’s WTF folder in Files.";
+}
+
+NSString *sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraphicsPreset *preset) {
+    *gamepad = NO;
+    *preset = SPGraphicsPresetCustom;
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (!sp_config_read_state_in_root(home_path(@"Documents"), flavor, gamepad, preset, &problem)) {
+        return config_user_error(problem ?: @"", NO);
+    }
+    return nil;
+}
+
+NSString *sp_game_set_gamepad(NSString *flavor, BOOL enabled) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (sp_config_set_gamepad_in_root(home_path(@"Documents"), flavor, enabled, &problem)) {
+        say([NSString stringWithFormat:@"gamepad %@ (Settings): %@", flavor, enabled ? @"on" : @"off"]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"gamepad %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
+}
+
+NSString *sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    if (preset == SPGraphicsPresetCustom) return nil;
+    NSString *problem = nil;
+    if (sp_config_apply_preset_in_root(home_path(@"Documents"), flavor, preset, &problem)) {
+        // Record the render-scale marker so first-run iPhone seeding never overrides a chosen preset
+        // (even after WoW omits a default 1.0 RenderScale on exit). Reset Game Settings clears it.
+        if (![@"" writeToFile:home_path([@"Library/sprenderscale-" stringByAppendingString:flavor])
+                   atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+            say([NSString stringWithFormat:@"graphics %@ (Settings): couldn't write Library/sprenderscale-%@", flavor, flavor]);
+        }
+        say([NSString stringWithFormat:@"graphics %@ (Settings): %@", flavor, sp_graphics_preset_slug(preset)]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"graphics %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
 }
 
 // As Battle.net launches each flavor, less the launch credentials it adds (flavors.plist).

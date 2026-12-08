@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the device app's main executable, the launcher (launcher.m, spjit.m, its side of the JIT helper,
 # sppair.m, the headset's pairing screen, spsettings.swift, the Settings sheet (in SwiftUI), spaddons.m and
-# spaddonsscreen.swift, the addon manager and its Settings pages, spvpn.m, the waits
+# spaddonsscreen.swift, the addon manager and its Settings pages, spconfig.m, the Config.wtf preset and
+# gamepad CVar manager, spvpn.m, the waits
 # for the loopback VPN (turning on the app's own) and the internet, splogin.m and spsignin.swift, the Battle.net sign-in, spstart.m and spstartscreen.swift, the
 # start screen, sppatch.m, the patch check, with spcdn.m, Blizzard's CDN, and spbind.m, the bind check on the
 # device, spguestlaunch.m with spguest.c, the loader that runs the game's unchanged client, and spapple.m,
@@ -32,7 +33,7 @@ trap 'rm -rf "$TMP"' EXIT
 # Objective-C they call, and their C entry points the Objective-C calls. -parse-as-library: main is launcher.m's. -wmo: one module, one object.
 xcrun --sdk "$SP_SDK" swiftc -target "$SP_TARGET" -O -wmo -parse-as-library -module-name SPLauncher \
   -import-objc-header spswift.h -c spstyle.swift spstartscreen.swift spsettings.swift spaddonsscreen.swift spsignin.swift spapplescreen.swift sppairscreen.swift spvpnscreen.swift spwireguard.swift spwg.swift sppatchscreen.swift -o "$TMP/spswift.o"
-for m in launcher spjit sppair spvpn splogin spstart sppatch spcdn spbind spaddons spguestlaunch spapple; do
+for m in launcher spjit sppair spvpn splogin spstart sppatch spcdn spbind spaddons spconfig spguestlaunch spapple; do
   xcrun --sdk "$SP_SDK" clang -target "$SP_TARGET" -O1 -Wall -fobjc-arc -c $m.m -o "$TMP/$m.o"
 done
 # spguest, the loader (spguestlaunch.m runs it); guesttest/ is its test.

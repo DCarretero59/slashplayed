@@ -151,10 +151,11 @@ targets:
       - Sources/UpdateGate.swift
       - Sources/USBLink.swift
       # The launcher's CDN client and bind check (Foundation only), tested against BlizzardCDN and BindCheck,
-      # and its addon manager.
+      # its addon manager, and its per-game Config.wtf CVar manager.
       - ../client/spaddons.m
       - ../client/spbind.m
       - ../client/spcdn.m
+      - ../client/spconfig.m
       # The on-screen keyboard's paste sanitization and key queue (Foundation only), tested in KeyboardPasteTests.
       - ../../shims/appkit/spkeyboardpaste.m
       # spguest's own check of a client file, which spcdn.m's sp_slice_problem runs (the loader itself, and

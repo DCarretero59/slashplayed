@@ -19,6 +19,11 @@ All notable changes to Slashplayed are documented here. The format is based on
   Saver** toggle to reduce heat and GPU throttling during long sessions. Unlimited with Thermal Saver off
   remains the default; with Thermal Saver on, Slashplayed steps the frame rate down to 30 fps when the
   device gets hot (20 fps if critical) and steps back up once it cools.
+- Each installed game in Slashplayed's Settings on the device now has a **Gamepad Mode** toggle and a
+  **Graphics Preset** picker (**Battery / Handheld**, **Balanced**, and **High**, or **Custom** when
+  customized) that safely update `WTF/Config.wtf` while leaving your other settings untouched, so you no
+  longer have to hand-edit `Config.wtf` in Files. Changes apply the next time the game starts and can
+  still be adjusted in the game.
 - On an iPad or iPhone, the on-screen keyboard's bar now has a **Paste** button beside **Done**, so
   you can paste an authenticator code, chat text, or a single-line macro straight into the focused
   box (line breaks become spaces). Pasting from another app may ask first unless **Paste from Other

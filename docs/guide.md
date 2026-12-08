@@ -110,7 +110,9 @@ it to download the game program, with no Mac. The game then fetches its data as 
 Each game's folder is in the Files app, under On My iPad, On My iPhone, or On My Apple Vision Pro >
 Slashplayed. A game's **Open in Files** in Slashplayed's Settings opens it.
 
-- **Settings:** edit `WTF/Config.wtf`.
+- **Settings:** edit `WTF/Config.wtf`, or use each installed game's **Gamepad Mode** toggle and
+  **Graphics Preset** picker (**Battery / Handheld**, **Balanced**, and **High**) in Slashplayed's
+  Settings on the device to update them safely without touching your other `Config.wtf` settings.
 - **Addons:** put an addon's folder in `Interface/AddOns/`, making the folders if they aren't there. Or let
   Slashplayed install and update them (below).
 - **Leave `Data/` and `.build.info` alone.** Deleting files there makes the game quit with
@@ -180,7 +182,9 @@ A paid **Apple Developer Program** membership signs for a year, with none of tho
   the game install, and update checks. Changing the team or bundle ID
   prefix makes a new app on each device, with no game files: they're fetched or copied again.
 - **The device** (the gear on Slashplayed's start screen): the saved sign-in, each game's build and
-  where it came from, its region, its WoW account, its addons, Open in Files, Reset Game Settings, and
+  where it came from, its region, its WoW account, its Gamepad Mode and Graphics Preset (**Battery /
+  Handheld**, **Balanced**, **High**, or **Custom** when customized; changes apply the next time the game
+  starts and can still be adjusted in the game), its addons, Open in Files, Reset Game Settings, and
   Display (backing scale, plus Frame Rate, Thermal Saver, and Performance Overlay on iPhone and iPad).
 
 ## Updates
@@ -222,8 +226,10 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
   stops the running client first. [Details](troubleshooting.md#the-window-vanished).
 - **Heat.** On iPhone and iPad, **Settings > Display** offers a **Frame Rate** cap (30 fps on iPhone and
   60 Hz iPads; 60, 40, or 30 fps on 120 Hz ProMotion iPads), an opt-in **Thermal Saver** toggle, and an
-  opt-in **Performance Overlay** pill showing live frame rate, memory use, and thermal state; capping
-  the frame rate in game also helps. [Details](troubleshooting.md#heat).
+  opt-in **Performance Overlay** pill showing live frame rate, memory use, and thermal state; picking a
+  lower **Graphics Preset** (such as **Battery / Handheld** or **Balanced**) per game in Settings (note
+  that separate in-game Raid and Battleground graphics settings still apply in instances if enabled) or
+  capping the frame rate in game also helps. [Details](troubleshooting.md#heat).
 - **No voice chat yet.** The game shows "Can't connect to a voice chat server right now", and
   Slashplayed doesn't ask for the microphone. [Details](troubleshooting.md#no-voice-chat).
 - **A game patch can break it** until Slashplayed catches up. See [Updates](#updates).

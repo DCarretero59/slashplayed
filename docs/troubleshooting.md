@@ -655,6 +655,11 @@ uncapped by default, and long sessions get hot. Retail on an M2 iPad reaches
   gear, Display). Capping presentation speed gives the GPU idle time between frames; Thermal Saver
   steps down automatically to 30 fps when the device gets hot (20 fps if critical), then steps back up
   once it cools.
+- Per game in Slashplayed's Settings, pick a lighter **Graphics Preset** (**Battery / Handheld** or
+  **Balanced**) to dial back shadows, water, particles, view distance, clutter, MSAA, and render scale
+  without editing `WTF/Config.wtf` by hand; changes apply the next time the game starts and can still be
+  adjusted in the game (if you enabled separate Raid and Battleground graphics settings in the game,
+  those still apply in raids and battlegrounds).
 - Scale **1x** in the app's Settings on the device (the start screen's gear, Display; Automatic's
   choice, except on an iPhone) cuts GPU work a
   lot, though measurements show it doesn't delay heat much on the headset. An iPhone defaults to 2x,

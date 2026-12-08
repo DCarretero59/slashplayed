@@ -5,6 +5,7 @@
 // (spcdn.m), and the credential rules (CLAUDE.md) are kept where they're already kept (splogin.m).
 // Swift only shows what these return.
 #import <UIKit/UIKit.h>
+#import "spconfig.h"  // Per-game Gamepad Mode and Graphics Preset (spsettings.swift)
 #import "splogo.h"  // the start screen's logo (spstartscreen.swift)
 #import "../../shims/appkit/spthermal.h"  // Display > Frame Rate and Thermal Saver keys and normalization
 #import "../../shims/appkit/sphud.h"      // Display > Performance Overlay key
@@ -21,6 +22,13 @@ NSDictionary<NSString *, NSString *> *_Nullable sp_game_build(NSString *flavor, 
 // the start screen offers to install.
 BOOL sp_game_has_image(NSString *flavor);
 NSString *sp_game_reset(NSString *flavor);
+// Per-game WTF/Config.wtf Gamepad Mode and Graphics Preset (spconfig.m). Reads never create or modify
+// Config.wtf; setters write atomically, refuse symlinks, log only the flavor, preset/toggle name, and
+// a generic failure category on error (never account or unrelated Config.wtf values), and return nil
+// on success or a user-facing error.
+NSString *_Nullable sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraphicsPreset *preset);
+NSString *_Nullable sp_game_set_gamepad(NSString *flavor, BOOL enabled);
+NSString *_Nullable sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset);
 // The game's region and languages (spcdn.h's sp_game_region: Region, Text, Speech, Source, Default, Mac).
 NSDictionary<NSString *, NSString *> *sp_game_region_now(NSString *flavor);
 // Settings' Region: `region` saved as the pick, or "" to delete it (Follow Mac, or Automatic), applied from the
