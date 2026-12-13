@@ -42,9 +42,11 @@ You install the games on the device itself: open Slashplayed and tap one.
     for a year.
   - **Use a secondary Apple ID for a free team.** The companion signs in the way sideloading tools do,
     which Apple doesn't officially support.
-- **[LocalDevVPN](https://apps.apple.com/app/id6755608044)** from the App Store, on when a game starts,
-  and a **Battle.net account** with an active World of Warcraft subscription, as for the Mac way (see the
-  [README's requirements](../README.md#requirements)).
+- A **loopback VPN on the device**, on when a game starts, and a **Battle.net account** with an active
+  World of Warcraft subscription, as for the Mac way (see the
+  [README's requirements](../README.md#requirements)). Only the device needs the VPN: nothing on your PC
+  or Linux computer does. If you had LocalDevVPN, which Apple took off the App Store in December 2026,
+  redownload it from your App Store purchases.
 
 ## Running it
 

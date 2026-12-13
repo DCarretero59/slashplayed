@@ -1,9 +1,12 @@
-// The LocalDevVPN wait's screen, in SwiftUI (spvpn.m keeps the wait, the connects, and the openURL). Two
-// states, which spvpn.m switches between as its connects fail (sp_vpn_refused): LocalDevVPN off, with a button
-// that asks spvpn.m to open it; or LocalDevVPN on and the device's developer services refusing through it, which
-// is what cellular data does (LocalDevVPN works only on Wi-Fi), with how to get past that and no button: opening
-// LocalDevVPN again doesn't help. spvpn.m sets the status line. And the wait for the internet that comes after
-// the helper's attach (NetView), which spvpn.m also keeps.
+// The loopback VPN wait's screen, in SwiftUI (spvpn.m keeps the wait, the connects, and the openURL). The VPN
+// is any app that sends 10.7.0.1 back to this device: LocalDevVPN, which Slashplayed can turn on by URL, or
+// another the person set up, which it can't, so the screen speaks to whichever this device has
+// (`localDevVPN`, spvpn.m's canOpenURL). Two states, which spvpn.m switches between as its connects fail
+// (sp_vpn_refused): the VPN off, with LocalDevVPN's button when it's installed (spvpn.m opens it); or the VPN on
+// and the device's developer services refusing through it, which is what cellular data does (they answer
+// through a loopback VPN only on Wi-Fi), with how to get past that and no button: turning the VPN on again
+// doesn't help. spvpn.m sets the status line. And the wait for the internet that comes after the helper's
+// attach (NetView), which spvpn.m also keeps.
 import SwiftUI
 import UIKit
 
@@ -15,17 +18,26 @@ private struct VPNView: View {
     @ObservedObject var screen: ScreenModel
     @ObservedObject var model: VPNModel
     let noun: String
+    let localDevVPN: Bool
     let turnOn: () -> Void
 
     var body: some View {
         if model.refused {
             LauncherScreen(model: screen, title: "Connect to Wi-Fi", message: refusedMessage) { EmptyView() }
-        } else {
+        } else if localDevVPN {
             LauncherScreen(model: screen, title: "Turn on LocalDevVPN",
                            message: "Slashplayed prepares the game through LocalDevVPN, and it's off. It doesn't turn itself back on when this \(noun) restarts.\n\nOnce it's on, the game starts by itself.") {
                 Button("Turn On LocalDevVPN", action: turnOn)
                     .buttonStyle(GameButtonStyle(height: 56))
                     .frame(maxWidth: 380)
+            }
+        } else {
+            // No button: only LocalDevVPN takes a URL that turns it on, so the person opens their VPN's app.
+            LauncherScreen(model: screen, title: "Turn on your loopback VPN",
+                           message: "Slashplayed prepares the game through a loopback VPN, one that sends 10.7.0.1 back to this "
+                               + "\(noun), and none is on. Open your VPN's app and turn it on, then come back here: the game "
+                               + "starts by itself.\n\nHad LocalDevVPN before? Redownload it from your App Store purchases.") {
+                EmptyView()
             }
         }
     }
@@ -34,21 +46,23 @@ private struct VPNView: View {
     // the wait's next connect going through within a second, and the game signing in once it was off again. The
     // headset has no cellular data, so it only needs a Wi-Fi network joined.
     private var refusedMessage: String {
+        let vpn = localDevVPN ? "LocalDevVPN" : "Your VPN"
         #if os(visionOS)
-        "LocalDevVPN is on, but this \(noun)'s developer services don't answer through it. LocalDevVPN works only on "
-            + "a Wi-Fi network.\n\nJoin one, and the game starts by itself."
+        return "\(vpn) is on, but this \(noun)'s developer services don't answer through it. They answer through a "
+            + "loopback VPN only on a Wi-Fi network.\n\nJoin one, and the game starts by itself."
         #else
-        "LocalDevVPN is on, but this \(noun)'s developer services don't answer through it. LocalDevVPN works only on "
-            + "Wi-Fi, not over cellular data.\n\nJoin a Wi-Fi network, or turn on Airplane Mode for now: Slashplayed "
-            + "says when to turn it off again. The game starts by itself."
+        return "\(vpn) is on, but this \(noun)'s developer services don't answer through it. They answer through a "
+            + "loopback VPN only on Wi-Fi, not over cellular data.\n\nJoin a Wi-Fi network, or turn on Airplane Mode "
+            + "for now: Slashplayed says when to turn it off again. The game starts by itself."
         #endif
     }
 }
 
 @_cdecl("sp_vpn_screen")
-public func vpnScreen(_ noun: NSString, _ turnOn: @escaping @convention(block) () -> Void) -> UIViewController {
+public func vpnScreen(_ noun: NSString, _ localDevVPN: Bool, _ turnOn: @escaping @convention(block) () -> Void) -> UIViewController {
     let screen = ScreenModel(), model = VPNModel()
-    let host = LauncherHost(model: screen, view: VPNView(screen: screen, model: model, noun: noun as String, turnOn: turnOn))
+    let host = LauncherHost(model: screen, view: VPNView(screen: screen, model: model, noun: noun as String,
+                                                        localDevVPN: localDevVPN, turnOn: turnOn))
     host.vpn = model
     return host
 }
@@ -75,7 +89,7 @@ private struct NetView: View {
             + "and the game starts by itself."
         #else
         "The game signs in to Battle.net as it starts, and this \(noun) isn't online.\n\nIf you turned on Airplane "
-            + "Mode for LocalDevVPN, turn it off now (or cellular data back on). The game starts by itself once the "
+            + "Mode for the VPN, turn it off now (or cellular data back on). The game starts by itself once the "
             + "\(noun) is online."
         #endif
     }

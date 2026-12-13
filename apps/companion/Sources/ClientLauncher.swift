@@ -14,7 +14,7 @@ final class ClientLauncher {
         case starting(attempt: Int)
         /// The headset has no pairing record and shows its pairing screen (sppair.m): it waits on the person.
         case pairing
-        /// LocalDevVPN is off on the device, which waits for it on a screen of its own (spvpn.m).
+        /// The loopback VPN is off on the device, which waits for it on a screen of its own (spvpn.m).
         case waitingForVPN
         /// The patch service has a newer build than the device's image, and the device says so (sppatch.m)
         /// until the person presses Play Anyway or Update.
@@ -25,7 +25,7 @@ final class ClientLauncher {
     static let attempts = 3
     /// How long the launch may take to the end of the prepare: the helper mounting the developer disk
     /// image (personalized by Apple's server) is the slow case; a launch with it mounted takes ~2 s. The
-    /// headset's pairing screen, the wait for LocalDevVPN, and the newer-build screen wait on a person, so
+    /// headset's pairing screen, the wait for the loopback VPN, and the newer-build screen wait on a person, so
     /// they don't count: the time starts again after them.
     static let prepareTimeout: TimeInterval = 180
 
@@ -40,8 +40,8 @@ final class ClientLauncher {
         static let detached = "[sp:launch] guest: detached"
         static let pairing = "[sp:launch] pair: showing the pairing screen"
         static let paired = "[sp:launch] pair: wrote Library/sppairing.plist"
-        static let vpnOff = "[sp:launch] vpn: waiting for LocalDevVPN"
-        static let vpnOn = "[sp:launch] vpn: LocalDevVPN is on"
+        static let vpnOff = "[sp:launch] vpn: waiting for the loopback VPN"
+        static let vpnOn = "[sp:launch] vpn: the loopback VPN is on"
         static let newerBuild = "[sp:launch] patch: showing the newer-build screen"
         static let playAnyway = "[sp:launch] patch: Play Anyway"
         /// The person chose Update: the device makes the new image itself (sppatch.m) and the launch goes on.
@@ -80,7 +80,7 @@ final class ClientLauncher {
             let consoleLog = LogFile(logs.appending(path: "console.txt"), t0: t0)
             let attached = Flag(), detached = Flag(), noSocket = Flag(), pairing = Flag(), paired = Flag()
             let newerBuild = Flag(), playAnyway = Flag()
-            // Counts, not flags: the device can wait for LocalDevVPN more than once in a launch.
+            // Counts, not flags: the device can wait for the VPN more than once in a launch.
             let vpnOff = Locked(0), vpnOn = Locked(0)
             let problem = Locked<String?>(nil), lastError = Locked<String?>(nil)
             // devicectl's own failure, from its first ERROR: line on (the client's lines come before it).

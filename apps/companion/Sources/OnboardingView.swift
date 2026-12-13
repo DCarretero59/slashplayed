@@ -121,8 +121,8 @@ private struct StepPage: View {
         case .account: return "Sign in to Xcode with your Apple Account."
         case .device: return "Pair each device you'll play on with this Mac."
         case .helper:
-            return ok ? "Nothing to do now: leave LocalDevVPN off. Slashplayed asks for it when the game starts."
-                : "Install LocalDevVPN, free on the App Store, on each device."
+            return ok ? "Each device needs a loopback VPN, but nothing to do now: Slashplayed asks for it when the game starts."
+                : "Each device needs a loopback VPN when the game starts."
         case .games: return "Choose the games for each device."
         case .install: return "Nothing to do here, unless World of Warcraft is on this Mac in another folder."
         case .firstInstall: return "Install Slashplayed on each device you'll play on."
@@ -139,7 +139,7 @@ private struct StepPage: View {
         case .device:
             "Slashplayed runs on an iPad with an M1 chip or later, the iPad (A16), or the A17 Pro iPad mini; on the iPhone 14 Pro, the iPhone 15, and later iPhones; and on Apple Vision Pro. On the 6 GB ones (the iPad (A16), the iPhone 14 Pro and 14 Pro Max, and the iPhone 15 and 15 Plus), Retail may close in busy areas."
         case .helper:
-            "Each time the game starts, Slashplayed prepares its code on the device, with no Mac needed. It reaches the device's developer services through LocalDevVPN. If a device stops accepting Slashplayed's pairing later, File > Pair Again makes a new one."
+            "Each time the game starts, Slashplayed prepares its code on the device, with no Mac needed. It reaches the device's developer services through a loopback VPN on the device; this Mac needs none. If a device stops accepting Slashplayed's pairing later, File > Pair Again makes a new one."
         case .games:
             "Each game streams its data from Blizzard as you play, so its first start takes a few minutes."
                 + (Flavor.installed.isEmpty ? "" : " A game installed on this Mac can be copied instead (Settings > Games), at about 30 MB a second.")
@@ -205,7 +205,7 @@ private struct StepPage: View {
             }
             if !setup.status(step).isOK { OpenXcodeButton(xcode: setup.xcode) }
         case .helper:
-            Link("LocalDevVPN on the App Store", destination: Device.localDevVPNStore)
+            Link("Which VPN works?", destination: Device.vpnHelp)
         case .games:
             GamesChooser(setup: setup)
         case .install:
@@ -529,7 +529,7 @@ private struct ReadyPage: View {
                 }
                 Text("• Sign in to Battle.net there. Slashplayed keeps the sign-in in the device's keychain.")
                     .fixedSize(horizontal: false, vertical: true)
-                Text("• Turn on LocalDevVPN when Slashplayed asks. It opens it for you.")
+                Text("• Turn on your loopback VPN when Slashplayed asks. It opens LocalDevVPN for you, if that's installed.")
                     .fixedSize(horizontal: false, vertical: true)
                 Text("• A game's first start takes a few minutes while it fetches its data.")
                     .fixedSize(horizontal: false, vertical: true)

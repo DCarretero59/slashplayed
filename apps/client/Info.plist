@@ -22,7 +22,10 @@
 	     local network access. -->
 	<key>NSBonjourServices</key><array><string>_remotepairing-manual-pairing._tcp</string><string>_remotepairing._tcp</string></array>
 	<key>NSLocalNetworkUsageDescription</key><string>Slashplayed finds this device's own developer services, and on a Vision Pro Remote Devices in Settings to pair with, so it can prepare the game without a Mac.</string>
-	<!-- LocalDevVPN's localdevvpn://enable?scheme=slashplayed turns it on and opens this, back to the app (spvpn.m). -->
+	<!-- LocalDevVPN's localdevvpn://enable?scheme=slashplayed turns it on and opens this, back to the app (spvpn.m).
+	     Declared for canOpenURL, which says whether LocalDevVPN is installed: the VPN wait offers to turn it on
+	     only then, and otherwise asks for whichever loopback VPN the device has. -->
+	<key>LSApplicationQueriesSchemes</key><array><string>localdevvpn</string></array>
 	<key>CFBundleURLTypes</key><array><dict>
 		<key>CFBundleURLName</key><string>slashplayed</string>
 		<key>CFBundleURLSchemes</key><array><string>slashplayed</string></array>

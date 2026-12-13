@@ -25,7 +25,7 @@ final class Onboarding {
             case .xcode: "Xcode"
             case .account: "Apple Account"
             case .device: "Your devices"
-            case .helper: "LocalDevVPN"
+            case .helper: "Loopback VPN"
             case .games: "Games"
             case .install: "Game on this Mac (optional)"
             case .firstInstall: "Install Slashplayed"
@@ -55,7 +55,8 @@ final class Onboarding {
     private(set) var devices: [DeviceInfo] = []
     /// GameFiles.size by games ("classic_era+retail") for the games step; missing while worked out.
     private(set) var sizes: [String: Int64] = [:]
-    /// Whether each connected device has LocalDevVPN (missing: not asked yet, or not connected).
+    /// Whether each connected device has LocalDevVPN (missing: not asked yet, or not connected), which the
+    /// helper step reports but doesn't require.
     private(set) var localDevVPN: [String: Bool] = [:]
     /// Each device's free space, as its Settings counts it, once known (Device.freeSpaceNow).
     private(set) var freeSpace: [String: FreeSpace] = [:]
@@ -84,7 +85,7 @@ final class Onboarding {
 
     /// Starts at the first step (or the launch argument -setup-step <n>'s, 0-based, 7 for Ready: for
     /// checking a step, or a screenshot of it), and keeps checking the one on screen (every 3 s) for
-    /// things the user fixes elsewhere: Xcode, its accounts, pairing, LocalDevVPN. Not the install step:
+    /// things the user fixes elsewhere: Xcode, its accounts, pairing, the VPN. Not the install step:
     /// the 3 s check would replace what it says about a folder the user picked that holds no game.
     func begin() {
         let args = CommandLine.arguments
@@ -323,10 +324,13 @@ final class Onboarding {
         return .ok("\(Self.list(usable.map(\.device.name))) \(usable.count == 1 ? "is" : "are") ready. To add another device, pair it as below.")
     }
 
-    /// LocalDevVPN on each usable device that's connected: without it the JIT helper can't prepare the game
-    /// (apps/client/spjit.m). The pairing itself needs nothing here: the first Play pairs an iPad or iPhone
-    /// over USB (Pipeline.setUpHelper), and the headset pairs itself on its first launch (sppair.m). A
-    /// device that isn't connected can't be asked, which doesn't hold the step up.
+    /// The loopback VPN each device needs when a game starts: without one the JIT helper can't prepare the
+    /// game (apps/client/spjit.m). Any VPN that sends 10.7.0.1 back to the device works, and nothing on the
+    /// Mac can tell another one from an unrelated VPN, so the step always passes (issue #171: Apple took
+    /// LocalDevVPN off the App Store, and requiring it stopped new users here). It says which connected
+    /// devices have LocalDevVPN, the one Slashplayed turns on itself, and for the rest what else works. The
+    /// pairing itself needs nothing here: the first Play pairs an iPad or iPhone over USB
+    /// (Pipeline.setUpHelper), and the headset pairs itself on its first launch (sppair.m).
     private func checkHelper() async -> Status {
         if devices.isEmpty { _ = await checkDevices() }
         let usable = devices.filter { $0.supported && $0.developerMode != false }
@@ -334,17 +338,10 @@ final class Onboarding {
         for d in usable where d.reachable {
             if let has = await d.device.hasApp(Device.localDevVPN) { localDevVPN[d.id] = has }
         }
-        let missing = usable.filter { localDevVPN[$0.id] == false }
-        if !missing.isEmpty {
-            return .problem("Install LocalDevVPN on \(Self.list(missing.map(\.device.name), or: true))",
-                            "It's free on the App Store. Open it once and allow its VPN configuration.")
-        }
-        let found = usable.filter { localDevVPN[$0.id] == true }.map(\.device.name)
-        let unknown = usable.filter { localDevVPN[$0.id] == nil }.map(\.device.name)
-        let away = unknown.isEmpty ? "" : " \(Self.list(unknown)) \(unknown.count == 1 ? "isn't" : "aren't") connected, so it wasn't checked: install LocalDevVPN there too."
-        // The step's lead says there's nothing to do now (OnboardingView); this says where it was found.
-        return .ok((found.isEmpty ? "" : "LocalDevVPN is installed on \(Self.list(found)).") + away)
+        return .vpn(found: usable.filter { localDevVPN[$0.id] == true }.map(\.device.name),
+                              without: usable.filter { localDevVPN[$0.id] != true }.map(\.device.name))
     }
+
 
     /// What the Mac has installed, if anything. Always passes: without an install every game still plays,
     /// streamed, and signs in on the device.

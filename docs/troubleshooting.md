@@ -128,6 +128,14 @@ copying on, every game file is copied again. Only change them on purpose.
   device to register it with your team. Unlock it, keep it on the same network as the Mac (or on
   USB), check it's listed in Xcode > Open Developer Tool > Device Hub, and try again.
 
+### Loopback VPN
+
+This step never stops setup. It says which connected devices have LocalDevVPN, which Slashplayed turns
+on itself when a game starts. A device without it needs another loopback VPN, one that sends 10.7.0.1
+back to the device, on when a game starts (see the [README's requirements](../README.md#requirements)).
+Apple took LocalDevVPN off the App Store in December 2026; if you had it, redownload it from your App
+Store purchases. Only the device needs the VPN, never the Mac or PC.
+
 ### Games per device
 
 Each device holds only the games ticked for it (onboarding, or Settings > Games, which
@@ -425,18 +433,24 @@ shows the same message:
   opens LocalDevVPN to turn it on, which comes straight back to Slashplayed, and the game starts once
   it's on. If that didn't take, press **Turn On LocalDevVPN**, or turn it on in LocalDevVPN and come
   back: there's no need to close Slashplayed. While the device waits, the companion's step says the same.
-- **"Connect to Wi-Fi"**: LocalDevVPN is on, but the device's developer services don't answer through
-  it. That's cellular data: LocalDevVPN works only on Wi-Fi (an Apple limit LocalDevVPN can't get
-  around), and turning it off and on doesn't help. Join a Wi-Fi network, or turn on **Airplane Mode**
-  for now: the game needs LocalDevVPN for only a second or two at the start, and Slashplayed then says
+- **"Turn on your loopback VPN"**: the device has no loopback VPN on, and LocalDevVPN isn't installed.
+  Any VPN that sends 10.7.0.1 back to the device works (see the
+  [README's requirements](../README.md#requirements)): turn it on in its own app and come back, and the
+  game starts by itself. Apple took LocalDevVPN off the App Store in December 2026; if you had it, it's
+  still in your App Store purchases (App Store > your account > Purchased) to redownload. The Mac or PC
+  needs no VPN.
+- **"Connect to Wi-Fi"**: the VPN is on, but the device's developer services don't answer through
+  it. That's cellular data: they answer through a loopback VPN only on Wi-Fi (an Apple limit no VPN app
+  can get around), and turning it off and on doesn't help. Join a Wi-Fi network, or turn on **Airplane
+  Mode** for now: the game needs the VPN for only a second or two at the start, and Slashplayed then says
   when to turn it off (next). Either way the game starts by itself, with no need to close Slashplayed or
   restart the device.
 - **"Waiting for the Internet"**: the game is ready to load, but the device isn't online, and the game
   signs in to Battle.net as it starts. Turn Airplane Mode off (or cellular data back on), or join a Wi-Fi
   network: the game starts by itself once the device is online. **Start Anyway** starts it without
   waiting, for a network that reaches the game but not Blizzard's patch service.
-- **"couldn't reach this … 's developer services, though LocalDevVPN is on"**: the tunnel didn't come
-  up anyway. In LocalDevVPN, turn it off and on again, then close Slashplayed and open it again (or
+- **"couldn't reach this … 's developer services, though the loopback VPN is on"**: the tunnel didn't
+  come up anyway. Check that the VPN sends 10.7.0.1 back to the device, turn it off and on again in its app, then close Slashplayed and open it again (or
   press **Retry Launch**).
 - **"isn't paired with this … yet"** or **"no longer accepts Slashplayed's pairing"**: the app has no
   pairing record, or the device stopped accepting it. On an iPad or iPhone, connect it to the Mac with
@@ -447,7 +461,7 @@ shows the same message:
   was removed under Remote Devices. Open **Settings > General > Remote Devices** and keep it open; when
   it shows a code, type it into Slashplayed. The first time, the headset asks to let Slashplayed find
   devices on the local network: allow it (if it was refused, turn it on in **Settings > Apps >
-  Slashplayed**). LocalDevVPN has to be on for this too. Once paired, Slashplayed shows under Remote
+  Slashplayed**). The loopback VPN has to be on for this too. Once paired, Slashplayed shows under Remote
   Devices. If no code shows, press **No code? Get a new one**. Don't clear the whole Remote Devices
   list: this Mac is in it too, and the companion can't reach the headset until it's paired again in
   Xcode's Device Hub. To pair Slashplayed again later, use **File > Pair Again** with the headset

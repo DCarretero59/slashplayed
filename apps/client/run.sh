@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the client on the device (SP_PLATFORM, scripts/platform.sh): launches it with its stdout on
 # devicectl's console and waits for it to exit. The launcher gets the on-device JIT helper attached for the
-# one prepare stop (spjit.m; it needs the device's pairing record and LocalDevVPN on, as the companion sets
+# one prepare stop (spjit.m; it needs the device's pairing record and a loopback VPN on, as the companion sets
 # up), so nothing on the Mac debugs it. Prints the launcher's JIT lines as they come, and its message if
 # the helper couldn't do its part (the device shows the same).
 # Output: work/clienttest$SP_SUFFIX/console.txt, each line prefixed with seconds since run.sh started.
@@ -27,6 +27,8 @@
 # sploading.m), showing "Loading…" or the data setup's progress at that percent, for screenshots.
 # SP_QUIT_DRILL=<seconds> has the client quit that long after its event loop starts, as Exit Game does (the AppKit
 # shim's spevent.m): the app should open again on the start screen (spjit.m's sp_relaunch).
+# SP_VPN_NO_LOCALDEVVPN=1 has the VPN wait (spvpn.m) act as if LocalDevVPN weren't installed: the screen for
+# another loopback VPN, which it doesn't open. Turn the VPN off first, or there's no wait to see.
 # SP_SCENE_CONNECT_LATE=1 holds the scene's connect until the client has set its layer (the AppKit shim's
 # spwindow.m), as a launch held until the headset is put on can do; the game must still come on screen.
 # SP_PROFILES_DRILL=1 has the launcher install every Documents/spprofiles/*.mobileprovision through the JIT
@@ -72,6 +74,7 @@ fi
 [ -n "$SP_PROFILES_DRILL" ] && export DEVICECTL_CHILD_SP_PROFILES_DRILL=$SP_PROFILES_DRILL
 [ -n "$SP_RENEW" ] && export DEVICECTL_CHILD_SP_RENEW=$SP_RENEW
 [ -n "$SP_SKIP_INTRO" ] && export DEVICECTL_CHILD_SP_SKIP_INTRO=$SP_SKIP_INTRO
+[ -n "$SP_VPN_NO_LOCALDEVVPN" ] && export DEVICECTL_CHILD_SP_VPN_NO_LOCALDEVVPN=$SP_VPN_NO_LOCALDEVVPN
 [ -n "$SP_SCENE_CONNECT_LATE" ] && export DEVICECTL_CHILD_SP_SCENE_CONNECT_LATE=$SP_SCENE_CONNECT_LATE
 [ -n "$SP_QUIT_DRILL" ] && export DEVICECTL_CHILD_SP_QUIT_DRILL=$SP_QUIT_DRILL
 if [ -n "$SP_START_DRILL" ]; then

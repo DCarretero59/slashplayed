@@ -197,6 +197,22 @@ final class OnboardingTests: XCTestCase {
                        .problem("Slashplayed on Vision Pro and iPhone needs an update", "Press Update for the device you'll play on."))
     }
 
+    /// The VPN step passes without LocalDevVPN (issue #171: Apple pulled it, and requiring it stopped new users
+    /// at this step), and tells those devices what else works.
+    func testVPNStepPassesWithoutLocalDevVPN() {
+        let without = SetupStatus.vpn(found: [], without: ["iPhone"])
+        XCTAssertTrue(without.isOK)
+        guard case .ok(let text) = without else { return XCTFail("\(without)") }
+        XCTAssertTrue(text.hasPrefix("iPhone needs a loopback VPN"), text)
+        XCTAssertTrue(text.contains("App Store purchases"), text)
+        let mixed = SetupStatus.vpn(found: ["iPad"], without: ["iPhone", "Vision Pro"])
+        guard case .ok(let both) = mixed else { return XCTFail("\(mixed)") }
+        XCTAssertTrue(both.hasPrefix("LocalDevVPN is installed on iPad,"), both)
+        XCTAssertTrue(both.contains("iPhone and Vision Pro need a loopback VPN"), both)
+        XCTAssertEqual(SetupStatus.vpn(found: ["iPad"], without: []),
+                       .ok("LocalDevVPN is installed on iPad, and Slashplayed turns it on when a game starts."))
+    }
+
     /// "Not installed" only for a device without the app: rc7's iPad had an older build of the shared one
     /// and read "Not installed". One this Mac didn't install may be another Mac's or not there, so it's
     /// worded to be true either way.

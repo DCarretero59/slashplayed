@@ -51,7 +51,8 @@ new helper process. On a free Personal Team the helper takes one more of the tea
 not one of the three app slots a device has for free teams.
 
 The helper reaches the device's own developer services the way a Mac does over the network: it opens
-a RemotePairing tunnel through a loopback VPN (LocalDevVPN, at `10.7.0.1:49152`, or the port the device
+a RemotePairing tunnel through a loopback VPN (any VPN that sends `10.7.0.1` back to the device, such as
+LocalDevVPN, at `10.7.0.1:49152`, or the port the device
 advertises as `_remotepairing._tcp` when that's refused) with
 [idevice](https://github.com/jkcoxson/idevice), linked statically (`scripts/build-idevice.sh`). Through
 the tunnel it starts debugserver and speaks the GDB remote protocol to it. The launcher (`spjit.m`)
@@ -84,7 +85,7 @@ Game and Quit end with its `main` returning 0 (it answers `terminate:` with Canc
 own: `SP_QUIT_DRILL`'s `terminate:`, on the iPhone), and the launcher's exit handler, registered before
 the client loads and so run after the client's own, asks for it (`spjit.m`'s `sp_relaunch`); a client
 `exit(1)` or a crash just ends the app. Without a
-pairing record or with LocalDevVPN off the request fails, and the app ends as before. `SP_QUIT_DRILL`
+pairing record or with the VPN off the request fails, and the app ends as before. `SP_QUIT_DRILL`
 (`run.sh`) has the client quit on its own, and the Settings drill `relaunch` asks from the start screen.
 
 One more request, **profiles**, installs provisioning profiles through misagent over the same tunnel
@@ -95,13 +96,18 @@ profiles.
 
 A launch with the image mounted takes about 1.5 s from start to attached. On iOS the launcher shows the
 scene first (see [iPad](shims.md#ipad)), and if the helper can't do its part, the launcher puts the
-reason on the scene and doesn't load the client: no pairing record, no image to mount. LocalDevVPN off
+reason on the scene and doesn't load the client: no pairing record, no image to mount. The VPN off
 isn't one of those: before pairing and each status request, the launcher tries a TCP connect to
-`10.7.0.1:49152`, and when that fails it shows a screen and waits (`spvpn.m`). The screen opens
-`localdevvpn://enable?scheme=slashplayed`, once by itself and again from its button: LocalDevVPN turns
-its VPN on and opens `slashplayed://` (the app's one URL type), back to the app. The connect, tried every
-second off the main thread, is what ends the wait, so turning it on by hand works too. A refused connect
-(`ECONNREFUSED`, where LocalDevVPN off times out) means the VPN is on and the device's services refuse
+`10.7.0.1:49152`, and when that fails it shows a screen and waits (`spvpn.m`). The connect, tried every
+second off the main thread, is what ends the wait, whichever app's VPN made it go through: Slashplayed
+doesn't require LocalDevVPN (issue #171: Apple took it off the App Store in December 2026). When
+LocalDevVPN is installed (`canOpenURL`, with `localdevvpn` in the app's `LSApplicationQueriesSchemes`),
+the screen opens `localdevvpn://enable?scheme=slashplayed`, once by itself and again from its button:
+LocalDevVPN turns its VPN on and opens `slashplayed://` (the app's one URL type), back to the app.
+Otherwise the screen says to turn on the loopback VPN in its own app and come back, with no button
+(`run.sh`'s `SP_VPN_NO_LOCALDEVVPN=1`, and the Settings drills `vpn-other` and `vpn-refused`, show that
+screen on a device that has LocalDevVPN). A refused connect
+(`ECONNREFUSED`, where the VPN off times out) means the VPN is on and the device's services refuse
 through it, which is cellular data: the tunnel works only on a joined Wi-Fi network (LocalDevVPN's issue
 31), or RemotePairing listening on another port. So a refused connect first browses Bonjour for
 `_remotepairing._tcp` and tries each advertised port at `10.7.0.1` (an iPhone on iOS 27.3 beta advertised
@@ -113,7 +119,7 @@ that isn't RemotePairing: a status request whose tunnel fails though the connect
 once more before it gives up. The browse needs local network access (the app's `NSBonjourServices` lists
 the type); without it, only 49152 is tried. When no port answers, the screen says to join Wi-Fi or turn on
 Airplane Mode for now, and doesn't open LocalDevVPN; the same connects end the wait. Once the helper has
-prepared the client's code and detached, the last step that needs LocalDevVPN without cellular data, and
+prepared the client's code and detached, the last step that needs the VPN without cellular data, and
 before any of the client's code runs, the launcher tries a TCP connect to the game's region's patch service
 (`<region>.version.battle.net:443`; `sp_net_wait`, which `sp_guest_main` calls): the game signs in to
 Battle.net seconds later, and a cellular connection turned back on after Airplane Mode wasn't always back

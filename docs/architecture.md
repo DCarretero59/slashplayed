@@ -55,7 +55,7 @@ TXM](internals/loading.md#executable-memory-under-txm).
 
 **A debugger with no Mac.** A process can't be its own debugger, so the app carries a second process, an
 app extension, that reaches the device's own developer services the way a Mac does over the network:
-through a loopback VPN (LocalDevVPN), with [idevice](https://github.com/jkcoxson/idevice). It mounts the
+through a loopback VPN on the device (LocalDevVPN, or any VPN that sends 10.7.0.1 back to it), with [idevice](https://github.com/jkcoxson/idevice). It mounts the
 developer disk image when it isn't mounted, starts debugserver, attaches, services the one prepare stop,
 and detaches, in about 1.5 s. It needs a RemotePairing record, which the companion makes over USB for an
 iPad or iPhone, and which the headset makes itself, with a code, on its first launch. [The on-device JIT

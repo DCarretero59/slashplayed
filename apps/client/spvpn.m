@@ -1,20 +1,23 @@
-// LocalDevVPN, on the launcher's side. The JIT helper reaches the device's own developer services
-// (RemotePairing at 10.7.0.1, port 49152 by default) through LocalDevVPN, a loopback VPN, and it has to be on at every
-// start: it doesn't turn itself back on after a restart. When it's off, the launch waits for it here
-// rather than failing with "turn it on, then open Slashplayed again": opening an app that's still running
-// only brings it back to the front, so that took a force quit.
+// The loopback VPN, on the launcher's side. The JIT helper reaches the device's own developer services
+// (RemotePairing at 10.7.0.1, port 49152 by default) through a loopback VPN, one that sends 10.7.0.1 back to this
+// device, and it has to be on at every start: LocalDevVPN doesn't turn itself back on after a restart. When
+// it's off, the launch waits for it here rather than failing with "turn it on, then open Slashplayed again":
+// opening an app that's still running only brings it back to the front, so that took a force quit.
 //
-// The screen opens localdevvpn://enable?scheme=slashplayed, once by itself and again from its button.
-// LocalDevVPN (com.jkcoxson.LocalDevVPN, its LocalDevVPNApp.swift) turns its VPN on and, a second later,
-// opens slashplayed:// (Info.plist's CFBundleURLTypes), which brings Slashplayed back. The URL itself
-// needs no handling here: a connect through the VPN, tried every second off the main thread, is what
-// ends the wait, so turning it on by hand and coming back works too. On iOS the app is suspended while
-// it's in the background, and the tries pick up again when it's back.
+// Any such VPN works: a connect through it, tried every second off the main thread, is what ends the wait,
+// whichever app made it (issue #171: Apple took LocalDevVPN off the App Store in December 2026, so new
+// devices can't get it). Only LocalDevVPN can be turned on from here: when it's installed (canOpenURL, with
+// localdevvpn in Info.plist's LSApplicationQueriesSchemes), the screen opens
+// localdevvpn://enable?scheme=slashplayed, once by itself and again from its button. LocalDevVPN
+// (com.jkcoxson.LocalDevVPN, its LocalDevVPNApp.swift) turns its VPN on and, a second later, opens
+// slashplayed:// (Info.plist's CFBundleURLTypes), which brings Slashplayed back. The URL itself needs no
+// handling here. Without LocalDevVPN the screen says to turn on the VPN in its own app and come back. On iOS
+// the app is suspended while it's in the background, and the tries pick up again when it's back.
 //
-// A refused connect means something else: LocalDevVPN is on, and the device's own services refuse through it.
-// That's cellular data: LocalDevVPN works only on Wi-Fi (LocalDevVPN's issue 31, "Apple-enforced"; on the iPhone
-// with Wi-Fi off, errno 61, where LocalDevVPN off times out, errno 60). Opening LocalDevVPN again doesn't help
-// there, so the screen says to join Wi-Fi or turn on Airplane Mode for now (sp_net_wait, below, says when to turn it off), and the same connects
+// A refused connect means something else: the VPN is on, and the device's own services refuse through it.
+// That's cellular data: they answer through a loopback VPN only on Wi-Fi (LocalDevVPN's issue 31,
+// "Apple-enforced"; on the iPhone with Wi-Fi off, errno 61, where LocalDevVPN off times out, errno 60). Turning
+// the VPN on again doesn't help there, so the screen says to join Wi-Fi or turn on Airplane Mode for now (sp_net_wait, below, says when to turn it off), and the same connects
 // end the wait (the iPhone, 2026-11-14: Airplane Mode on from this screen, through within a second).
 //
 // A refused connect on Wi-Fi can also be the port: RemotePairing's network listener isn't always on 49152. An
@@ -47,7 +50,7 @@ NSArray<NSString *> *sp_bonjour_loopbacks(const char *type, double seconds, void
 
 #define RP_DEFAULT @"10.7.0.1:49152"
 
-// Where the helper reaches the device's RemotePairing service through LocalDevVPN, in the order it tries
+// Where the helper reaches the device's RemotePairing service through the VPN, in the order it tries
 // them (helper/Device.swift's Tunnel.open): 10.7.0.1:49152 alone until a Bonjour search found more (search),
 // and the one a tunnel last came up through first (sp_vpn_worked). Set from the main thread and the wait's
 // background loop.
@@ -96,7 +99,7 @@ static int connect_errno(int port) {
 int sp_vpn_errno(void) { return connect_errno(port_of(sp_vpn_endpoints().firstObject)); }
 
 // The endpoints from a Bonjour search for _remotepairing._tcp: each advertised port that connects through
-// LocalDevVPN, this device's own service first (sp_bonjour_loopbacks), then 49152. A connect alone doesn't
+// the VPN, this device's own service first (sp_bonjour_loopbacks), then 49152. A connect alone doesn't
 // prove a port is RemotePairing: the browse also finds other devices' services, and their port can be some
 // other listener on this one, so those come after this device's own and the helper tries them in turn. YES
 // when that changed the endpoints. `wait` waits on the browse.
@@ -116,7 +119,7 @@ static BOOL search(void (^wait)(double)) {
     }
     if (![list containsObject:RP_DEFAULT]) [list addObject:RP_DEFAULT];
     if ([list isEqual:sp_vpn_endpoints()]) {
-        say([NSString stringWithFormat:@"_remotepairing._tcp: %lu advertised, no other endpoint answers through LocalDevVPN",
+        say([NSString stringWithFormat:@"_remotepairing._tcp: %lu advertised, no other endpoint answers through the VPN",
              (unsigned long)found.count]);
         return NO;
     }
@@ -153,25 +156,31 @@ UIViewController *sp_scene_root(void) {
 
 // ---- the screen (spvpnscreen.swift: only the screen; its button comes back here)
 
-UIViewController *sp_vpn_screen(NSString *noun, void (^turnOn)(void));  // spvpnscreen.swift
+UIViewController *sp_vpn_screen(NSString *noun, BOOL localDevVPN, void (^turnOn)(void));  // spvpnscreen.swift
 void sp_vpn_refused(UIViewController *screen, BOOL refused);  // spvpnscreen.swift
 void sp_screen_status(UIViewController *screen, NSString *text);  // spstyle.swift
 
-// Opens LocalDevVPN to turn it on. open's completion says whether any app took the URL, so no
-// LSApplicationQueriesSchemes is needed to tell that LocalDevVPN isn't installed.
+static NSURL *enable_url(void) { return [NSURL URLWithString:@"localdevvpn://enable?scheme=slashplayed"]; }
+
+// Whether LocalDevVPN is installed, so the screen offers to turn it on. $SP_VPN_NO_LOCALDEVVPN=1 (run.sh passes
+// it) answers no on a device that has it, to try the screen and wait as a device without it has them.
+static BOOL has_localdevvpn(void) {
+    if ([NSProcessInfo.processInfo.environment[@"SP_VPN_NO_LOCALDEVVPN"] isEqual:@"1"]) return NO;
+    return [UIApplication.sharedApplication canOpenURL:enable_url()];
+}
+
+// Opens LocalDevVPN to turn it on.
 static void turn_on(UIViewController *screen) {
     sp_screen_status(screen, @"Opening LocalDevVPN…");
-    NSURL *url = [NSURL URLWithString:@"localdevvpn://enable?scheme=slashplayed"];
-    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL ok) {
+    [UIApplication.sharedApplication openURL:enable_url() options:@{} completionHandler:^(BOOL ok) {
         say(ok ? @"opened LocalDevVPN to turn it on" : @"couldn't open LocalDevVPN");
-        sp_screen_status(screen, ok ? @"Waiting for LocalDevVPN…"
-                                    : @"LocalDevVPN isn't installed. Get it (free) from the App Store, open it, and turn it on.");
+        sp_screen_status(screen, ok ? @"Waiting for LocalDevVPN…" : @"Couldn't open LocalDevVPN. Open it and turn it on.");
     }];
 }
 
 // ---- the wait
 
-// Returns nil once a connect through LocalDevVPN works, right away when it's on. Else it shows the screen
+// Returns nil once a connect through the VPN works, right away when it's on. Else it shows the screen
 // and waits, as long as it takes (the person can always leave the app), with *pump then UIKit's. A
 // problem, for the person, only when there's no screen to wait on.
 NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
@@ -184,19 +193,20 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
     void (^ui)(double) = sp_launch_uikit();
     UIViewController *root = ui ? sp_scene_root() : nil;
     if (!root) {
-        return [NSString stringWithFormat:@"Slashplayed couldn't reach this %@'s developer services.\n\nOpen LocalDevVPN "
-                @"and turn it on, then close Slashplayed and open it again.", noun];
+        return [NSString stringWithFormat:@"Slashplayed couldn't reach this %@'s developer services.\n\nTurn on your "
+                @"loopback VPN (LocalDevVPN, if you have it), then close Slashplayed and open it again.", noun];
     }
     *pump = ui;
     __block __weak UIViewController *weakScreen = nil;
-    UIViewController *screen = sp_vpn_screen(noun, ^{ turn_on(weakScreen); });
+    BOOL localDevVPN = has_localdevvpn();
+    UIViewController *screen = sp_vpn_screen(noun, localDevVPN, ^{ turn_on(weakScreen); });
     weakScreen = screen;
     BOOL refused = err == ECONNREFUSED;
     sp_vpn_refused(screen, refused);
     [root presentViewController:screen animated:NO completion:nil];
     // One line: the companion follows it (ClientLauncher.Marker.vpnOff).
-    say(@"waiting for LocalDevVPN");
-    if (refused) say(@"refused: LocalDevVPN is on, and this needs Wi-Fi (cellular data?)");
+    say([NSString stringWithFormat:@"waiting for the loopback VPN (LocalDevVPN %@)", localDevVPN ? @"installed" : @"not installed"]);
+    if (refused) say(@"refused: the VPN is on, and this needs Wi-Fi (cellular data?)");
     // The latest connect's errno, 0 once one went through.
     static atomic_int last;
     atomic_store(&last, err);
@@ -217,28 +227,28 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
     double t = now();
     BOOL opened = NO;
     for (int e; (e = atomic_load(&last));) {
-        // The screen follows the connects: LocalDevVPN turned off or on while it waits.
+        // The screen follows the connects: the VPN turned off or on while it waits.
         if ((e == ECONNREFUSED) != refused) {
             refused = !refused;
             say([NSString stringWithFormat:@"%@: errno %d (%s)%@", sp_vpn_endpoints().firstObject, e, strerror(e),
-                 refused ? @": LocalDevVPN is on, and this needs Wi-Fi (cellular data?)" : @""]);
+                 refused ? @": the VPN is on, and this needs Wi-Fi (cellular data?)" : @""]);
             sp_vpn_refused(screen, refused);
         }
         // Once, by itself, and only when it's off: an openURL from an app that isn't active yet goes nowhere.
-        if (!opened && !refused && UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+        if (localDevVPN && !opened && !refused && UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
             opened = YES;
             turn_on(screen);
         }
         (*pump)(0.25);
     }
-    say([NSString stringWithFormat:@"LocalDevVPN is on, after %.1f s", now() - t]);
+    say([NSString stringWithFormat:@"the loopback VPN is on, after %.1f s", now() - t]);
     // Until it's gone, even unanimated: the root refuses a new presentation while this one is still on it,
     // and the headset's pairing screen comes right after (on the headset that left a black scene with the
     // pairing waiting behind it, 2026-10-22).
     __block BOOL gone = NO;
     [screen dismissViewControllerAnimated:NO completion:^{ gone = YES; }];
     for (double end = now() + 5; !gone && now() < end;) (*pump)(0.05);
-    if (!gone) say(@"the LocalDevVPN screen didn't go away");
+    if (!gone) say(@"the VPN screen didn't go away");
     // The input view (spevent.m) takes the keys back.
     [root.view becomeFirstResponder];
     return nil;
@@ -333,7 +343,7 @@ void sp_net_wait(void (^pump)(double), NSString *region) {
     end();
     net_say(anyway ? [NSString stringWithFormat:@"Start Anyway, after %.1f s offline", now() - t]
                    : [NSString stringWithFormat:@"online again, after %.1f s", now() - t]);
-    // As the LocalDevVPN screen's: gone before the next screen (the loading screen) goes up.
+    // As the VPN screen's: gone before the next screen (the loading screen) goes up.
     __block BOOL gone = NO;
     [screen dismissViewControllerAnimated:NO completion:^{ gone = YES; }];
     for (double until = now() + 5; !gone && now() < until;) pump(0.05);

@@ -240,8 +240,9 @@ static NSString *session(void (^*pump)(double), NSData **pairing_out, NSDictiona
                 searched = YES;
                 if (sp_vpn_search(*pump)) continue;
             }
-            return [NSString stringWithFormat:@"Slashplayed couldn't reach this %@'s developer services, though LocalDevVPN "
-                    @"is on.\n\nIn LocalDevVPN, turn it off and on again, then close Slashplayed and open it again.\n\n(%@)",
+            return [NSString stringWithFormat:@"Slashplayed couldn't reach this %@'s developer services, though the "
+                    @"loopback VPN is on.\n\nTurn the VPN off and on again in its app, then close Slashplayed and open it "
+                    @"again.\n\n(%@)",
                     noun, summary(status)];
         }
         if (again) {

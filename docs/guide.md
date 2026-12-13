@@ -9,7 +9,7 @@ Slashplayed comes in two parts: **Slashplayed Companion** on the Mac, which buil
 installs the app, and **Slashplayed** on the device, which runs the game.
 
 The companion's setup assistant goes one step at a time and offers a fix for each problem it finds:
-Xcode, your Apple ID and team, your devices, LocalDevVPN, and which games go on each device. An
+Xcode, your Apple ID and team, your devices, the loopback VPN, and which games go on each device. An
 optional step shows which games are installed on the Mac, if any. Then it installs Slashplayed on
 each device you pick. **Help > Setup Assistant…** runs the checks again later.
 
@@ -102,7 +102,7 @@ Each game's **Addons** in Slashplayed's Settings (the gear on the start screen) 
 
 Changes apply the next time the game starts. Addons only on CurseForge or Wago aren't in the catalog; add
 those in Files. When you quit a game (Exit Game or Quit), Slashplayed opens again on its start screen, so
-you can change addons and play again without closing the app. That needs LocalDevVPN on, as playing does.
+you can change addons and play again without closing the app. That needs the loopback VPN on, as playing does.
 
 ## Copying game files from the Mac
 
@@ -154,11 +154,14 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
   off the headset, or another app in front. The system suspends Slashplayed, and changes from that
   session can be lost. Use the game menu's **Exit** or **Log Out** first.
   [Details](troubleshooting.md#closing-the-window).
-- **LocalDevVPN has to be on at every start.** Slashplayed's helper attaches to the game for a second
-  or two to prepare its code, and reaches the device's developer services through LocalDevVPN. If
-  it's off, Slashplayed opens LocalDevVPN and starts the game once it's on. LocalDevVPN works only on
-  Wi-Fi: on cellular data, turn on Airplane Mode for now, and turn it off again when Slashplayed
-  says "Waiting for the Internet".
+- **A loopback VPN has to be on at every start.** Slashplayed's helper attaches to the game for a
+  second or two to prepare its code, and reaches the device's developer services through a VPN on the
+  device that sends 10.7.0.1 back to it (see the [README's requirements](../README.md#requirements)).
+  The Mac or PC needs no VPN. If it's off, Slashplayed waits and starts the game once it's on: it opens
+  LocalDevVPN for you when that's installed, and otherwise asks you to turn on your VPN in its own app.
+  Apple took LocalDevVPN off the App Store in December 2026; if you had it, redownload it from your App
+  Store purchases. The VPN works only on Wi-Fi: on cellular data, turn on Airplane Mode for now, and
+  turn it off again when Slashplayed says "Waiting for the Internet".
 - **The game's on-screen keyboard is on an iPad or iPhone only.** On a Vision Pro, chat and
   authenticator codes need a hardware keyboard.
   [Details](troubleshooting.md#the-on-screen-keyboard).

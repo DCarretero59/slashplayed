@@ -22,6 +22,16 @@ enum SetupStatus: Equatable {
         }
     }
 
+    /// The VPN step's outcome (Onboarding.checkHelper) from the devices LocalDevVPN was found on and the rest
+    /// (not installed, or not connected to ask): always .ok, since another loopback VPN works as well.
+    static func vpn(found: [String], without: [String]) -> SetupStatus {
+        let has = found.isEmpty ? "" : "LocalDevVPN is installed on \(list(found)), and Slashplayed turns it on when a game starts."
+        let other = without.isEmpty ? "" : "\(list(without)) \(without.count == 1 ? "needs" : "need") a loopback VPN, one that "
+            + "sends 10.7.0.1 back to the device, on when a game starts. Had LocalDevVPN before? Redownload it from your "
+            + "App Store purchases. Any other loopback VPN works too: turn it on in its app when Slashplayed asks."
+        return .ok([has, other].filter { !$0.isEmpty }.joined(separator: " "))
+    }
+
     /// The install step's outcome from each usable device's name and what it holds (ClientBuild.installNeed):
     /// it passes once one is up to date, since that one can be played on and the rest installed later.
     static func firstInstall(_ devices: [(name: String, need: ClientBuild.InstallNeed)]) -> SetupStatus {

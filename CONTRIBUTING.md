@@ -18,7 +18,8 @@ Install these first:
 - To change the addons: `cc` and Lua, for `addon/test/test.sh`.
 - For device work: an Apple Account signed in to Xcode (a paid team, or a free Personal Team);
   a Vision Pro, an M1-or-later iPad, the iPad (A16), or the A17 Pro iPad mini, or an iPhone 14 Pro, iPhone 15, or later, paired, with Developer Mode on;
-  and [LocalDevVPN](https://apps.apple.com/app/id6755608044) on the device.
+  and a loopback VPN on the device, one that sends 10.7.0.1 back to it (LocalDevVPN, redownloaded from
+  your App Store purchases, or another; see the [README's requirements](README.md#requirements)).
 
 Then, from a fresh clone (idevice, spapple, and the font are once, and again after their pins change;
 spapple also after a change to `apps/client/spapple`):

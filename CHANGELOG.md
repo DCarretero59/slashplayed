@@ -6,6 +6,15 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Slashplayed no longer requires LocalDevVPN, which Apple took off the App Store. Any loopback VPN on
+  the iPad, iPhone, or Vision Pro that sends 10.7.0.1 back to the device works: setup no longer stops
+  without LocalDevVPN, and when it isn't installed the device asks you to turn on your VPN in its own
+  app, then starts the game once it's on. If you had LocalDevVPN, redownload it from your App Store
+  purchases; Slashplayed still turns it on for you. The Mac or PC needs no VPN.
+  ([#171](https://github.com/paulstraw/slashplayed/issues/171))
+
 ## [1.12.3] - 2026-12-06
 
 ### Fixed

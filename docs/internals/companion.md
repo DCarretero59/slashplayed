@@ -81,8 +81,9 @@ A game install on the Mac is optional, and so is Battle.net. The companion's pip
 install; it's the source of two choices only: **Copy Game Files from This Mac** (step 5) and **Play with
 My Mac's Battle.net** (see [Sandbox redirects](shims.md#sandbox-redirects)), which the menu by Play
 offers only when one of the device's games is installed. The small identity file login needs from the Mac
-needs no install. Onboarding (`Onboarding.swift`) requires Xcode, the team, the device, LocalDevVPN, and
-a game per device; its last step lists what the Mac has installed and always passes.
+needs no install. Onboarding (`Onboarding.swift`) requires Xcode, the team, the device, and a game per
+device. Its VPN step only reports which devices have LocalDevVPN and always passes, since any loopback VPN
+works and nothing on the Mac can tell one apart; its last step lists what the Mac has installed and always passes.
 
 ## Game data on the device
 

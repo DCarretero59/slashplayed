@@ -230,10 +230,12 @@ struct Device: Identifiable, Hashable {
         return obj?["result"] as? [String: Any] ?? [:]
     }
 
-    /// LocalDevVPN, the loopback VPN the client's JIT helper reaches the device's own developer services
-    /// through (apps/client/spjit.m), and its App Store page.
+    /// LocalDevVPN, a loopback VPN the client's JIT helper can reach the device's own developer services
+    /// through (apps/client/spjit.m), and the one Slashplayed turns on itself (spvpn.m). Any other loopback
+    /// VPN works too, so it's only reported, never required (Onboarding.checkHelper).
     static let localDevVPN = "com.jkcoxson.LocalDevVPN"
-    static let localDevVPNStore = URL(string: "https://apps.apple.com/app/id6755608044")!
+    /// The README's requirements, which say what the VPN has to do and where to get one.
+    static let vpnHelp = URL(string: "https://github.com/paulstraw/slashplayed#requirements")!
 
     /// Whether an app is installed, any app, not only ones this Mac installed (~1 s). Nil if
     /// the device couldn't be asked.
