@@ -6,6 +6,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-20
+
 ### Added
 
 - With a paid Apple Developer Program team, Slashplayed has a VPN of its own and turns it on itself when a
