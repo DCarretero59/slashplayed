@@ -104,9 +104,10 @@ doesn't require LocalDevVPN (issue #171: Apple took it off the App Store in Dece
 LocalDevVPN is installed (`canOpenURL`, with `localdevvpn` in the app's `LSApplicationQueriesSchemes`),
 the screen opens `localdevvpn://enable?scheme=slashplayed`, once by itself and again from its button:
 LocalDevVPN turns its VPN on and opens `slashplayed://` (the app's one URL type), back to the app.
-Otherwise the screen says to turn on the loopback VPN in its own app and come back, with no button
-(`run.sh`'s `SP_VPN_NO_LOCALDEVVPN=1`, and the Settings drills `vpn-other` and `vpn-refused`, show that
-screen on a device that has LocalDevVPN). A refused connect
+Otherwise the screen offers WireGuard, which Slashplayed sets up itself ([below](#the-wireguard-loopback)),
+and says to turn on any other loopback VPN in its own app and come back (`run.sh`'s
+`SP_VPN_NO_LOCALDEVVPN=1`, and the Settings drills `vpn-other`, `vpn-refused`, `vpn-wireguard`, and
+`vpn-wireguard-refused`, show those screens on a device that has LocalDevVPN). A refused connect
 (`ECONNREFUSED`, where the VPN off times out) means the VPN is on and the device's services refuse
 through it, which is cellular data: the tunnel works only on a joined Wi-Fi network (LocalDevVPN's issue
 31), or RemotePairing listening on another port. So a refused connect first browses Bonjour for
@@ -127,6 +128,70 @@ by then (BLZ51901016, issue #129). Online, that's one connect and no screen. Oth
 loading screen says to turn Airplane Mode off and waits until a connect goes through, or until **Start
 Anyway**. `login.txt` is written only after that wait, so a person who closes the app on it leaves
 no sign-in behind.
+
+### The WireGuard loopback
+
+The official WireGuard app (issue #171) can carry the loopback too, with a reflector of Slashplayed's own as
+the tunnel's peer. A WireGuard tunnel never loops back by itself: it sends what's routed into it, encrypted,
+to its peer. So the device app is the peer: `spwg.swift`, a WireGuard endpoint on `127.0.0.1:51830` written
+for Slashplayed with CryptoKit (X25519, ChaCha20-Poly1305) and its own BLAKE2s, decrypts each packet, swaps
+its IPv4 source and destination, and sends it back. The device's RemotePairing service then sees a
+connection from `10.7.0.1` and answers it, as through LocalDevVPN, whose own packet tunnel does the same
+swap. No checksum changes: IPv4's and TCP's sums add the two addresses in either order. This is SideStore's
+em_proxy idea, which SideStore still exports a config for (`SideStore.conf`: the device at `10.7.0.10`,
+`AllowedIPs = 10.7.0.1/32`, peer `127.0.0.1:51820`); em_proxy itself is AGPL, so none of its code is used.
+The protocol is the WireGuard paper's handshake, transport data, and keepalives, both as initiator and as
+responder, without the cookie reply or a replay window (the only traffic is the device's own, to itself).
+
+The tunnel is made on the device: the VPN screen's **Add Slashplayed to WireGuard** makes two X25519 keys,
+keeps them in `Library/spwireguard.plist` (0600; never logged), and hands WireGuard `Slashplayed.conf`
+through the share sheet:
+
+```ini
+[Interface]
+PrivateKey = <the tunnel's key>
+Address = 10.7.0.10/32
+ListenPort = 51831
+
+[Peer]
+PublicKey = <the reflector's public key>
+AllowedIPs = 10.7.0.1/32
+Endpoint = 127.0.0.1:51830
+```
+
+Only `10.7.0.1` is routed into it, with no DNS, so nothing else on the device goes through WireGuard.
+WireGuard's own parser (wireguard-apple's `TunnelConfiguration(fromWgQuickConfig:)` and
+`PacketTunnelSettingsGenerator`) reads it as one IPv4 address, routes to `10.7.0.10/32` and `10.7.0.1/32`,
+no DNS settings, and `listen_port=51831`. The ports are Slashplayed's own, not SideStore's 51820, so a
+SideStore running em_proxy doesn't hold them. The fixed `ListenPort` is where each reflector run sends its
+first handshake, so a tunnel that was up before the run carries traffic within milliseconds instead of
+waiting the 15 s WireGuard takes to notice its old session is gone. No `PersistentKeepalive`, so an idle
+tunnel sends nothing.
+
+The reflector has to run whenever something goes through the tunnel, and the launcher can't be the one
+throughout: during the attach it's stopped at the prepare `brk`, threads and all, while the debugger's
+writes go through the tunnel. So each helper request carries the reflector's config (`"wireguard"`), the
+helper runs its own reflector for the request and closes it before its reply, and the launcher runs one only
+while no request is out (`spwireguard.swift`'s `sp_wg_pause`/`sp_wg_resume` around `spjit.m`'s `begin`),
+for its own connects in the wait. The two never hold the port at once. A request carries the config only
+once a handshake went through in this launch, so a device that set up WireGuard once but now uses another
+loopback VPN doesn't have each request wait a second for a tunnel that's off. On a device with the tunnel,
+the screen speaks to WireGuard, not LocalDevVPN, and doesn't open LocalDevVPN.
+
+What it can't do: WireGuard has no URL scheme, so Slashplayed can't turn it on, or even open it. The person
+turns it on in WireGuard, in Settings > VPN, from Control Center, or with a Shortcuts "Set VPN" action, or
+has WireGuard's On-Demand Activation bring it up on Wi-Fi. WireGuard pauses its tunnel with no network at
+all (wireguard-apple's `WireGuardAdapter`: "Connectivity offline, pausing backend"), so the Airplane Mode way
+past cellular data doesn't work through it, and the refused screen says to join Wi-Fi instead. Paused, the
+tunnel still shows Connected in Settings, but a connect through it times out as if it were off, so on a
+device with the WireGuard tunnel a timeout while it has no address but link-local on Wi-Fi or cellular (`spvpn.m`'s
+`offline`) shows the Wi-Fi state too, not "Turn on WireGuard". iOS runs one
+VPN at a time, so the tunnel can't be on alongside another VPN. On an iPhone 16 Pro (iOS 27, 2026-12-21)
+with the WireGuard app: the share, the wait ending by itself once the tunnel was on (status, prepare of 2,832
+pages, attach), Exit Game's relaunch, "Turn on WireGuard" with the tunnel off, "Connect to Wi-Fi" on cellular
+and the game starting once Wi-Fi was back, and On-Demand Activation. On the Mac, wireguard-go (the engine the
+WireGuard app runs) in userspace against the reflector carried TCP to `10.7.0.1` both ways, across reflector
+restarts and past a 120 s rekey.
 
 An app that a debugger already holds (StikDebug launched it) skips the helper. When the device no longer
 accepts the record (the status reply says `rejected`: the tunnel's pair-verify failed and idevice asked

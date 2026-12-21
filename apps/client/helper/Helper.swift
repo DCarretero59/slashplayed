@@ -29,6 +29,8 @@
 //   "pair"   the headset only: pair-setup with visionOS's manual pairing service at "endpoints", the code
 //            from the app over loopback ("pinPort", "pinToken"); the new record is the reply's "pairing",
 //            proved with a tunnel through "tunnelEndpoints" (Pair.swift).
+// Any op may carry "wireguard", the WireGuard loopback's reflector config (spwg.swift): the helper then runs
+// the reflector for the request.
 // The reply has "ok" and "summary", and the helper's log lines in "log", since there's no channel to
 // stream them; "rejected" when the device didn't accept the pairing record. The pairing record is parsed
 // in memory and never logged or written to disk.
@@ -57,6 +59,14 @@ final class SPHelper: NSObject, NSExtensionRequestHandling {
     private static func respond(_ request: [AnyHashable: Any], _ context: NSExtensionContext) {
         var lines: [String] = []
         var reply: [String: Any] = ["pid": Int(getpid())]
+        // With WireGuard ("wireguard": spwg.swift's config, from the launcher's spwireguard.swift), this
+        // process's own reflector carries the request's tunnel: the launcher's stopped for the request, and
+        // during the attach the launcher is stopped itself. Up before the tunnel, so its first connect doesn't
+        // wait out a SYN's resend, and closed before the reply, so the launcher's can bind its port again.
+        let wireguard = (request["wireguard"] as? [String: Any]).flatMap { SPWGReflector($0) }
+        if let wireguard, wireguard.start(bindWait: 3), !wireguard.waitReady(1) {
+            lines.append("wireguard: no handshake within 1 s (is the WireGuard tunnel off?)")
+        }
         do {
             reply["summary"] = try SPHelper.handle(request, &reply, log: { lines.append($0) })
             reply["ok"] = true
@@ -65,6 +75,7 @@ final class SPHelper: NSObject, NSExtensionRequestHandling {
             reply["summary"] = "\(error)"
             if (error as? HelperError)?.rejected == true { reply["rejected"] = true }
         }
+        lines += wireguard?.stop() ?? []
         reply["log"] = lines
         let item = NSExtensionItem()
         item.userInfo = reply

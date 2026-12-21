@@ -229,8 +229,9 @@ final class Settings: ObservableObject {
     // The drill's states: `settings` (the sheet as it opens), `signing`, `display`, `games`, and `about`
     // (scrolled to that section, or the first game's), `sign-in` (Sign In…'s screen), `sign-in-launch`
     // (the sign-in screen as a launch with no saved sign-in shows it, full screen; it saves nothing),
-    // `vpn`, `vpn-other`, `vpn-refused`, `pair`, and `pair-code` (the VPN wait's, with LocalDevVPN installed, as
-    // without it, and on cellular data, and the pairing screen's, the last asking for the code; they do nothing), `acknowledgements` (its
+    // `vpn`, `vpn-other`, `vpn-refused`, `vpn-wireguard`, `vpn-wireguard-refused`, `pair`, and `pair-code` (the VPN
+    // wait's, with LocalDevVPN installed, as without it, and on cellular data, then as a device with its WireGuard
+    // tunnel has them, and the pairing screen's, the last asking for the code; they do nothing but the share), `acknowledgements` (its
     // page), `license-<file>` (one license's text, e.g. license-rust-std), and `alert-forget-signin`,
     // `apple-sign-in` (Sign In to Apple…'s screen: a real sign-in, as a tap's is), `apple-sign-in-code`,
     // `apple-sign-in-texts`, and `apple-sign-in-done` (its 2FA step, by device and by text with made-up
@@ -250,6 +251,16 @@ final class Settings: ObservableObject {
     private func presentDrill(_ screen: UIViewController) {
         screen.modalPresentationStyle = .fullScreen
         host?.present(screen, animated: false)
+    }
+
+    // The VPN wait without LocalDevVPN, whatever this device has: before WireGuard's tunnel was handed over or
+    // after, and refused, through WireGuard or another VPN. Its share button is a real share, as a tap's is.
+    private func vpnDrill(setUp: Bool, on: Bool, refused: Bool) {
+        let screen = vpnScreen(sp_device_noun() as NSString, false, {})
+        (screen as? LauncherHost)?.vpn?.wireguardSetUp = setUp
+        vpnWireGuard(screen, on)
+        vpnRefused(screen, refused)
+        presentDrill(screen)
     }
 
     // The Apple sign-in's screen in one of its steps, with blocks that do nothing.
@@ -272,12 +283,10 @@ final class Settings: ObservableObject {
             "sign-in": { self.signIn() },
             "sign-in-launch": { self.presentDrill(signInScreen(sp_device_noun() as NSString, { _, _ in "A drill: nothing was saved." }, nil)) },
             "vpn": { self.presentDrill(vpnScreen(sp_device_noun() as NSString, true, {})) },
-            "vpn-other": { self.presentDrill(vpnScreen(sp_device_noun() as NSString, false, {})) },
-            "vpn-refused": {
-                let screen = vpnScreen(sp_device_noun() as NSString, false, {})
-                vpnRefused(screen, true)
-                self.presentDrill(screen)
-            },
+            "vpn-other": { self.vpnDrill(setUp: false, on: false, refused: false) },
+            "vpn-refused": { self.vpnDrill(setUp: false, on: false, refused: true) },
+            "vpn-wireguard": { self.vpnDrill(setUp: true, on: false, refused: false) },
+            "vpn-wireguard-refused": { self.vpnDrill(setUp: true, on: true, refused: true) },
             "pair": { self.presentDrill(pairScreen({ _ in "A drill: nothing was sent." }, {})) },
             "pair-code": {
                 let screen = pairScreen({ _ in "A drill: nothing was sent." }, {})

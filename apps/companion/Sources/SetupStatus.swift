@@ -22,14 +22,20 @@ enum SetupStatus: Equatable {
         }
     }
 
-    /// The VPN step's outcome (Onboarding.checkHelper) from the devices LocalDevVPN was found on and the rest
-    /// (not installed, or not connected to ask): always .ok, since another loopback VPN works as well.
-    static func vpn(found: [String], without: [String]) -> SetupStatus {
+    /// The VPN step's outcome (Onboarding.checkHelper) from the devices LocalDevVPN was found on, those with
+    /// WireGuard instead, and the rest (neither installed, or not connected to ask): always .ok, since another
+    /// loopback VPN works as well. WireGuard's tunnel is made and handed over on the device, at the VPN screen
+    /// (apps/client/spwireguard.swift), so there's nothing to do here but say so, and that Slashplayed can't turn
+    /// WireGuard on.
+    static func vpn(found: [String], wireGuard: [String] = [], without: [String]) -> SetupStatus {
         let has = found.isEmpty ? "" : "LocalDevVPN is installed on \(list(found)), and Slashplayed turns it on when a game starts."
+        let wg = wireGuard.isEmpty ? "" : "WireGuard is installed on \(list(wireGuard)). The first time a game starts there, "
+            + "tap Add Slashplayed to WireGuard and turn the tunnel on: Slashplayed can't turn WireGuard on itself."
         let other = without.isEmpty ? "" : "\(list(without)) \(without.count == 1 ? "needs" : "need") a loopback VPN, one that "
-            + "sends 10.7.0.1 back to the device, on when a game starts. Had LocalDevVPN before? Redownload it from your "
-            + "App Store purchases. Any other loopback VPN works too: turn it on in its app when Slashplayed asks."
-        return .ok([has, other].filter { !$0.isEmpty }.joined(separator: " "))
+            + "sends 10.7.0.1 back to the device, on when a game starts. WireGuard, free on the App Store, works: when a "
+            + "game starts, Slashplayed hands it its tunnel. Had LocalDevVPN before? Redownload it from your App Store "
+            + "purchases. Any other loopback VPN works too: turn it on in its app when Slashplayed asks."
+        return .ok([has, wg, other].filter { !$0.isEmpty }.joined(separator: " "))
     }
 
     /// The install step's outcome from each usable device's name and what it holds (ClientBuild.installNeed):

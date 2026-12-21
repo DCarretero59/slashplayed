@@ -6,7 +6,8 @@
 # bundle-resources.sh in the companion, which assembles the app itself. The appex's Info.plist is the
 # template helper/Info.plist, filled when the app is assembled (its bundle ID is the app's plus .helper).
 # Links idevice (scripts/build-idevice.sh <platform> builds it into work/idevice/), which the helper needs
-# for all its work: the RemotePairing tunnel, the disk image, and the debugger.
+# for all its work: the RemotePairing tunnel, the disk image, and the debugger. spwg.swift is the WireGuard
+# loopback's reflector, which the launcher builds in too.
 set -eu
 [ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: $0 <output>" >&2; exit 1; }
 OUT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -20,5 +21,5 @@ IDEVICE=../../work/idevice
 # shellcheck disable=SC2046 # native-libs.txt is a list of linker flags
 xcrun --sdk $SP_SDK swiftc -target $SP_TARGET -O -parse-as-library -application-extension \
   -Xlinker -e -Xlinker _NSExtensionMain -D SP_IDEVICE -I "$IDEVICE/include" -I helper/iokit \
-  helper/Helper.swift helper/Device.swift helper/Pair.swift "$IDEVICE/$SP_PLATFORM/libidevice_ffi.a" \
+  helper/Helper.swift helper/Device.swift helper/Pair.swift spwg.swift "$IDEVICE/$SP_PLATFORM/libidevice_ffi.a" \
   $(cat "$IDEVICE/$SP_PLATFORM/native-libs.txt") -o "$OUT"

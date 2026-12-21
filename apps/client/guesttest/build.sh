@@ -98,7 +98,7 @@ cp "$SP_PROFILE" $APP/embedded.mobileprovision
 # The helper, the client's own (research/jittest/README.md, "The helper extension").
 # shellcheck disable=SC2086
 $SWIFTC -application-extension -Xlinker -e -Xlinker _NSExtensionMain -D SP_IDEVICE \
-  -I $IDEVICE/include -I $HELPER_SRC/iokit $HELPER_SRC/Helper.swift $HELPER_SRC/Device.swift $HELPER_SRC/Pair.swift \
+  -I $IDEVICE/include -I $HELPER_SRC/iokit $HELPER_SRC/Helper.swift $HELPER_SRC/Device.swift $HELPER_SRC/Pair.swift $HELPER_SRC/../spwg.swift \
   "$IDEVICE/$SP_PLATFORM"/libidevice_ffi.a $NATIVE_LIBS -o $HELPER/SPJitHelper
 sp_plist $HELPER_SRC/Info.plist $HELPER/Info.plist "$HELPER_ID"
 cp "$SP_HELPER_PROFILE" $HELPER/embedded.mobileprovision

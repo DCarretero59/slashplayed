@@ -26,11 +26,12 @@ trap 'rm -rf "$TMP"' EXIT
 # The Swift screens (spstartscreen.swift, the start screen; spsettings.swift, the Settings sheet; spaddonsscreen.swift, its
 # Addons pages; spsignin.swift, the Battle.net sign-in;
 # spapplescreen.swift, the Apple sign-in; sppairscreen.swift and spvpnscreen.swift, the pairing, LocalDevVPN, and internet waits;
+# spwireguard.swift and spwg.swift, the WireGuard loopback's config and reflector (not a screen, but Swift for CryptoKit);
 # sppatchscreen.swift, the newer-build screen; spstyle.swift, their shared
 # look), with spswift.h as their bridging header: the
 # Objective-C they call, and their C entry points the Objective-C calls. -parse-as-library: main is launcher.m's. -wmo: one module, one object.
 xcrun --sdk "$SP_SDK" swiftc -target "$SP_TARGET" -O -wmo -parse-as-library -module-name SPLauncher \
-  -import-objc-header spswift.h -c spstyle.swift spstartscreen.swift spsettings.swift spaddonsscreen.swift spsignin.swift spapplescreen.swift sppairscreen.swift spvpnscreen.swift sppatchscreen.swift -o "$TMP/spswift.o"
+  -import-objc-header spswift.h -c spstyle.swift spstartscreen.swift spsettings.swift spaddonsscreen.swift spsignin.swift spapplescreen.swift sppairscreen.swift spvpnscreen.swift spwireguard.swift spwg.swift sppatchscreen.swift -o "$TMP/spswift.o"
 for m in launcher spjit sppair spvpn splogin spstart sppatch spcdn spbind spaddons spguestlaunch spapple; do
   xcrun --sdk "$SP_SDK" clang -target "$SP_TARGET" -O1 -Wall -fobjc-arc -c $m.m -o "$TMP/$m.o"
 done

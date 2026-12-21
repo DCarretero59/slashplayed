@@ -205,7 +205,10 @@ private struct StepPage: View {
             }
             if !setup.status(step).isOK { OpenXcodeButton(xcode: setup.xcode) }
         case .helper:
-            Link("Which VPN works?", destination: Device.vpnHelp)
+            HStack(spacing: 16) {
+                Link("WireGuard on the App Store", destination: Device.wireGuardStore)
+                Link("Which VPN works?", destination: Device.vpnHelp)
+            }
         case .games:
             GamesChooser(setup: setup)
         case .install:
@@ -529,7 +532,7 @@ private struct ReadyPage: View {
                 }
                 Text("• Sign in to Battle.net there. Slashplayed keeps the sign-in in the device's keychain.")
                     .fixedSize(horizontal: false, vertical: true)
-                Text("• Turn on your loopback VPN when Slashplayed asks. It opens LocalDevVPN for you, if that's installed.")
+                Text("• Turn on your loopback VPN when Slashplayed asks. It opens LocalDevVPN for you, if that's installed. WireGuard you turn on yourself, after its first-time Add Slashplayed to WireGuard.")
                     .fixedSize(horizontal: false, vertical: true)
                 Text("• A game's first start takes a few minutes while it fetches its data.")
                     .fixedSize(horizontal: false, vertical: true)

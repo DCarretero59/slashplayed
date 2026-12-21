@@ -50,11 +50,11 @@ if [ -f $IDEVICE/$SP_PLATFORM/libidevice_ffi.a ]; then
   echo "helper: with idevice ($(head -1 $IDEVICE/BUILD.txt))" >&2
   # shellcheck disable=SC2046 # native-libs.txt is a list of linker flags
   $SWIFTC -application-extension -Xlinker -e -Xlinker _NSExtensionMain -D SP_IDEVICE \
-    -I $IDEVICE/include -I $HELPER_SRC/iokit $HELPER_SRC/Helper.swift $HELPER_SRC/Device.swift $HELPER_SRC/Pair.swift \
+    -I $IDEVICE/include -I $HELPER_SRC/iokit $HELPER_SRC/Helper.swift $HELPER_SRC/Device.swift $HELPER_SRC/Pair.swift $HELPER_SRC/../spwg.swift \
     $IDEVICE/$SP_PLATFORM/libidevice_ffi.a $(cat $IDEVICE/$SP_PLATFORM/native-libs.txt) -o $HELPER/SPJitHelper
 else
   echo "helper: without idevice (no $IDEVICE/$SP_PLATFORM/libidevice_ffi.a; scripts/build-idevice.sh makes it): h1 only" >&2
-  $SWIFTC -application-extension -Xlinker -e -Xlinker _NSExtensionMain $HELPER_SRC/Helper.swift -o $HELPER/SPJitHelper
+  $SWIFTC -application-extension -Xlinker -e -Xlinker _NSExtensionMain $HELPER_SRC/Helper.swift $HELPER_SRC/../spwg.swift -o $HELPER/SPJitHelper
 fi
 sp_plist $HELPER_SRC/Info.plist $HELPER/Info.plist $HELPER_ID
 cp "$SP_HELPER_PROFILE" $HELPER/embedded.mobileprovision

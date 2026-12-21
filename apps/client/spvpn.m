@@ -31,6 +31,8 @@
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <os/lock.h>
@@ -94,9 +96,18 @@ static int connect_errno(int port) {
     return connect_addr((struct sockaddr *)&a, sizeof a);
 }
 
+void sp_wg_ensure(void);  // spwireguard.swift
+BOOL sp_wg_seen(void);  // spwireguard.swift
+BOOL sp_wg_configured(void);  // spwireguard.swift
+void sp_vpn_wireguard(UIViewController *screen, BOOL on);  // spvpnscreen.swift
+
 // 0 when a TCP connect to the device's likeliest RemotePairing endpoint goes through the VPN, else the
-// errno. Not logged: the wait tries it every second.
-int sp_vpn_errno(void) { return connect_errno(port_of(sp_vpn_endpoints().firstObject)); }
+// errno. Not logged: the wait tries it every second. With WireGuard, the connect goes through only while a
+// reflector runs (spwg.swift), so this one's started first when the device has a WireGuard config.
+int sp_vpn_errno(void) {
+    sp_wg_ensure();
+    return connect_errno(port_of(sp_vpn_endpoints().firstObject));
+}
 
 // The endpoints from a Bonjour search for _remotepairing._tcp: each advertised port that connects through
 // the VPN, this device's own service first (sp_bonjour_loopbacks), then 49152. A connect alone doesn't
@@ -163,9 +174,11 @@ void sp_screen_status(UIViewController *screen, NSString *text);  // spstyle.swi
 static NSURL *enable_url(void) { return [NSURL URLWithString:@"localdevvpn://enable?scheme=slashplayed"]; }
 
 // Whether LocalDevVPN is installed, so the screen offers to turn it on. $SP_VPN_NO_LOCALDEVVPN=1 (run.sh passes
-// it) answers no on a device that has it, to try the screen and wait as a device without it has them.
+// it) answers no on a device that has it, to try the screen and wait as a device without it has them. And no
+// once this device has its WireGuard tunnel (spwireguard.swift): the person chose WireGuard, so the screen
+// speaks to it, and LocalDevVPN isn't opened over it.
 static BOOL has_localdevvpn(void) {
-    if ([NSProcessInfo.processInfo.environment[@"SP_VPN_NO_LOCALDEVVPN"] isEqual:@"1"]) return NO;
+    if ([NSProcessInfo.processInfo.environment[@"SP_VPN_NO_LOCALDEVVPN"] isEqual:@"1"] || sp_wg_configured()) return NO;
     return [UIApplication.sharedApplication canOpenURL:enable_url()];
 }
 
@@ -176,6 +189,38 @@ static void turn_on(UIViewController *screen) {
         say(ok ? @"opened LocalDevVPN to turn it on" : @"couldn't open LocalDevVPN");
         sp_screen_status(screen, ok ? @"Waiting for LocalDevVPN…" : @"Couldn't open LocalDevVPN. Open it and turn it on.");
     }];
+}
+
+// Whether this device has no network: no address but link-local on Wi-Fi (en*) or cellular (pdp_ip*; IPv6 too,
+// for an IPv6-only carrier),
+// as in Airplane Mode. WireGuard pauses its tunnel then (wireguard-apple's "Connectivity offline, pausing
+// backend") while Settings still shows it Connected, and a connect through it times out as if it were off. So
+// on a device with its WireGuard tunnel, a timeout while offline is the Wi-Fi state, not "Turn on WireGuard"
+// (the iPhone 16 Pro, 2026-12-21: Airplane Mode turned the screen to "Turn on WireGuard").
+static BOOL offline(void) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return NO;
+    BOOL online = NO;
+    for (struct ifaddrs *i = list; i && !online; i = i->ifa_next) {
+        if (!i->ifa_addr || !(i->ifa_flags & IFF_UP)) continue;
+        if (strncmp(i->ifa_name, "en", 2) && strncmp(i->ifa_name, "pdp_ip", 6)) continue;
+        if (i->ifa_addr->sa_family == AF_INET) {
+            uint32_t a = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+            online = (a >> 16) != 0xA9FE;  // 169.254/16: link-local, no network
+        } else if (i->ifa_addr->sa_family == AF_INET6) {
+            online = !IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)i->ifa_addr)->sin6_addr);
+        }
+    }
+    freeifaddrs(list);
+    return !online;
+}
+
+// Whether a failed connect is the "Connect to Wi-Fi" state: refused (the VPN on, its services answering only on
+// Wi-Fi), or WireGuard's tunnel with no network at all (offline, above). `*wireguard`: the WireGuard wording.
+static BOOL wifi_state(int e, BOOL *wireguard) {
+    BOOL paused = e == ETIMEDOUT && sp_wg_configured() && offline();
+    *wireguard = paused || (e == ECONNREFUSED && sp_wg_seen());
+    return e == ECONNREFUSED || paused;
 }
 
 // ---- the wait
@@ -201,12 +246,15 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
     BOOL localDevVPN = has_localdevvpn();
     UIViewController *screen = sp_vpn_screen(noun, localDevVPN, ^{ turn_on(weakScreen); });
     weakScreen = screen;
-    BOOL refused = err == ECONNREFUSED;
+    BOOL wg = NO, refused = wifi_state(err, &wg);
+    sp_vpn_wireguard(screen, wg);
     sp_vpn_refused(screen, refused);
     [root presentViewController:screen animated:NO completion:nil];
     // One line: the companion follows it (ClientLauncher.Marker.vpnOff).
-    say([NSString stringWithFormat:@"waiting for the loopback VPN (LocalDevVPN %@)", localDevVPN ? @"installed" : @"not installed"]);
-    if (refused) say(@"refused: the VPN is on, and this needs Wi-Fi (cellular data?)");
+    say([NSString stringWithFormat:@"waiting for the loopback VPN (%@)", localDevVPN ? @"LocalDevVPN installed"
+         : sp_wg_configured() ? @"WireGuard's tunnel set up" : @"LocalDevVPN not installed"]);
+    if (refused) say(err == ECONNREFUSED ? @"refused: the VPN is on, and this needs Wi-Fi (cellular data?)"
+                                         : @"offline: WireGuard pauses with no network, and this needs Wi-Fi");
     // The latest connect's errno, 0 once one went through.
     static atomic_int last;
     atomic_store(&last, err);
@@ -224,15 +272,24 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
         }
         atomic_store(&last, 0);
     });
-    double t = now();
+    double t = now(), checked = t;
+    int was = err;
     BOOL opened = NO;
     for (int e; (e = atomic_load(&last));) {
         // The screen follows the connects: the VPN turned off or on while it waits.
-        if ((e == ECONNREFUSED) != refused) {
-            refused = !refused;
-            say([NSString stringWithFormat:@"%@: errno %d (%s)%@", sp_vpn_endpoints().firstObject, e, strerror(e),
-                 refused ? @": the VPN is on, and this needs Wi-Fi (cellular data?)" : @""]);
-            sp_vpn_refused(screen, refused);
+        // Offline is looked at again only when the connect's errno changed, or every 2 s while it times out.
+        if (e != was || (e == ETIMEDOUT && now() - checked > 2)) {
+            was = e;
+            checked = now();
+            BOOL now_wifi = wifi_state(e, &wg);
+            if (now_wifi != refused) {
+                refused = now_wifi;
+                say([NSString stringWithFormat:@"%@: errno %d (%s)%@", sp_vpn_endpoints().firstObject, e, strerror(e),
+                     !refused ? @"" : e == ECONNREFUSED ? @": the VPN is on, and this needs Wi-Fi (cellular data?)"
+                                                        : @": offline, so WireGuard is paused: this needs Wi-Fi"]);
+                if (refused) sp_vpn_wireguard(screen, wg);
+                sp_vpn_refused(screen, refused);
+            }
         }
         // Once, by itself, and only when it's off: an openURL from an app that isn't active yet goes nowhere.
         if (localDevVPN && !opened && !refused && UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {

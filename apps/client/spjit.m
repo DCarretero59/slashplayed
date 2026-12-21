@@ -34,6 +34,9 @@ int sp_vpn_errno(void);  // spvpn.m
 NSArray<NSString *> *sp_vpn_endpoints(void);  // spvpn.m
 BOOL sp_vpn_search(void (^pump)(double));  // spvpn.m
 void sp_vpn_worked(NSString *endpoint);  // spvpn.m
+NSDictionary *sp_wg_request(void);  // spwireguard.swift
+void sp_wg_pause(void);  // spwireguard.swift
+void sp_wg_resume(void);  // spwireguard.swift
 
 @interface NSObject (SPNSExtension)
 + (id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
@@ -88,6 +91,16 @@ static void begin(NSDictionary *req, void (^done)(NSDictionary *reply)) {
         if (!live_extensions) live_extensions = [NSMutableArray array];
         [live_extensions addObject:ext];
     }
+    // With WireGuard, the helper runs the request's reflector (spwg.swift), on the port the launcher's own holds
+    // until now: that one stops here and starts again after the reply. Not after a working attach's: the game
+    // runs then, and the relaunch, the one request left, is the helper's.
+    NSDictionary *wireguard = sp_wg_request();
+    if (wireguard) {
+        NSMutableDictionary *r = [req mutableCopy];
+        r[@"wireguard"] = wireguard;
+        req = r;
+    }
+    sp_wg_pause();
     double t = now();
     __block BOOL fired = NO;
     NSObject *lock = [NSObject new];
@@ -97,6 +110,7 @@ static void begin(NSDictionary *req, void (^done)(NSDictionary *reply)) {
             fired = YES;
         }
         for (NSString *line in reply[@"log"]) say([@"helper: " stringByAppendingString:line]);
+        if (![op isEqual:@"attach"] || ![reply[@"ok"] boolValue]) sp_wg_resume();
         done(reply);
     };
     [ext setRequestCompletionBlock:^(NSUUID *u, NSArray *items) {

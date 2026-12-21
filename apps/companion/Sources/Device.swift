@@ -234,6 +234,11 @@ struct Device: Identifiable, Hashable {
     /// through (apps/client/spjit.m), and the one Slashplayed turns on itself (spvpn.m). Any other loopback
     /// VPN works too, so it's only reported, never required (Onboarding.checkHelper).
     static let localDevVPN = "com.jkcoxson.LocalDevVPN"
+    /// The official WireGuard app, the loopback VPN the device app sets up itself: it makes the tunnel and hands
+    /// it to WireGuard (apps/client/spwireguard.swift), and runs the tunnel's other end (spwg.swift). Also only
+    /// reported: Slashplayed can't turn it on, so the step says the person does.
+    static let wireGuard = "com.wireguard.ios"
+    static let wireGuardStore = URL(string: "https://apps.apple.com/app/wireguard/id1441195209")!
     /// The README's requirements, which say what the VPN has to do and where to get one.
     static let vpnHelp = URL(string: "https://github.com/paulstraw/slashplayed#requirements")!
 

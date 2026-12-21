@@ -45,8 +45,11 @@ In-game voice chat isn't supported on the device yet
   turns on [LocalDevVPN](https://apps.apple.com/app/id6755608044) itself when it's installed, but Apple
   took LocalDevVPN off the App Store in December 2026
   ([#171](https://github.com/paulstraw/slashplayed/issues/171)): if you had it before, redownload it
-  from your App Store purchases (App Store > your account > Purchased). Any other loopback VPN works
-  too: turn it on in its own app when Slashplayed asks. It works only on Wi-Fi, not over cellular data.
+  from your App Store purchases (App Store > your account > Purchased). Without it, use
+  [WireGuard](https://apps.apple.com/app/wireguard/id1441195209), free on the App Store: Slashplayed makes
+  its tunnel on the device and hands it over, though it can't turn WireGuard on for you
+  ([Using WireGuard](docs/guide.md#using-wireguard)). Any other loopback VPN works too: turn it on in its
+  own app when Slashplayed asks. It works only on Wi-Fi, not over cellular data.
 - **Free space** on the device:
 
   | Game | Space |

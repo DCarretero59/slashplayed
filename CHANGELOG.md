@@ -6,6 +6,15 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- WireGuard, free on the App Store, works as the loopback VPN. On the device's **Turn on your loopback
+  VPN** screen, **Add Slashplayed to WireGuard** hands WireGuard a tunnel Slashplayed made for that
+  device, and Slashplayed runs its other end itself: no server, nothing to type. Slashplayed can't turn
+  WireGuard on, so turn the tunnel on in WireGuard, Settings, Control Center, or a Shortcuts **Set VPN**
+  action (or use WireGuard's On-Demand Activation). It works only on Wi-Fi, and Airplane Mode doesn't get
+  around cellular data with it. ([#171](https://github.com/paulstraw/slashplayed/issues/171))
+
 ### Changed
 
 - Slashplayed no longer requires LocalDevVPN, which Apple took off the App Store. Any loopback VPN on

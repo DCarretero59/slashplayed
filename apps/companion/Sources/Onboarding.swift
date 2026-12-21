@@ -58,6 +58,8 @@ final class Onboarding {
     /// Whether each connected device has LocalDevVPN (missing: not asked yet, or not connected), which the
     /// helper step reports but doesn't require.
     private(set) var localDevVPN: [String: Bool] = [:]
+    /// The same for WireGuard, which the device app hands its own tunnel (Device.wireGuard).
+    private(set) var wireGuard: [String: Bool] = [:]
     /// Each device's free space, as its Settings counts it, once known (Device.freeSpaceNow).
     private(set) var freeSpace: [String: FreeSpace] = [:]
     /// Each usable device's install (ClientBuild.installNeed, the device asked when reachable), as of the
@@ -337,9 +339,13 @@ final class Onboarding {
         guard !usable.isEmpty else { return .problem("No device to set up", "Go back to the device step.") }
         for d in usable where d.reachable {
             if let has = await d.device.hasApp(Device.localDevVPN) { localDevVPN[d.id] = has }
+            if localDevVPN[d.id] != true, let has = await d.device.hasApp(Device.wireGuard) { wireGuard[d.id] = has }
         }
-        return .vpn(found: usable.filter { localDevVPN[$0.id] == true }.map(\.device.name),
-                              without: usable.filter { localDevVPN[$0.id] != true }.map(\.device.name))
+        // LocalDevVPN first: Slashplayed turns it on itself.
+        let found = usable.filter { localDevVPN[$0.id] == true }
+        let wg = usable.filter { localDevVPN[$0.id] != true && wireGuard[$0.id] == true }
+        return .vpn(found: found.map(\.device.name), wireGuard: wg.map(\.device.name),
+                    without: usable.filter { localDevVPN[$0.id] != true && wireGuard[$0.id] != true }.map(\.device.name))
     }
 
 
