@@ -213,6 +213,38 @@ final class ClientAssemblyTests: XCTestCase {
         let helperEntitlements = try XCTUnwrap(NSDictionary(contentsOf: helperEnts))
         XCTAssertEqual(helperEntitlements["application-identifier"] as? String, "ABCDE12345.ABCDE12345.slashplayed.helper")
         XCTAssertNil(helperEntitlements["com.apple.developer.kernel.increased-memory-limit"])
+        XCTAssertNil(helperEntitlements[Signing.networkExtension])
+        // A free team's app, as assembled above: no tunnel, and no Network Extensions entitlement to claim it.
+        let freeEnts = try XCTUnwrap(NSDictionary(contentsOf: ents))
+        XCTAssertNotNil(freeEnts[Signing.networkExtension], "the template asks for it; only a dropped list removes it")
+        try await ClientAssembly.assemble(app: app, platform: .xros, platformResources: res, templates: templates,
+                                          addons: Self.repo.appending(path: "addon"), team: "ABCDE12345",
+                                          bundleID: "ABCDE12345.slashplayed", entitlements: ents, helperEntitlements: helperEnts,
+                                          droppedEntitlements: Signing.freeTeamDropped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: app.appending(path: "PlugIns/SPTunnel.appex").path))
+        XCTAssertNil(try XCTUnwrap(NSDictionary(contentsOf: ents))[Signing.networkExtension])
+
+        // A paid team's: the tunnel too, with its own bundle ID, its packet-tunnel extension point, and the
+        // provider entitlement, which the app claims as well so its launcher can turn the tunnel on.
+        try Data("tunnel".utf8).write(to: res.appending(path: "SPTunnel"))
+        let tunnelEnts = base.appending(path: "tunnel-entitlements.plist")
+        try await ClientAssembly.assemble(app: app, platform: .xros, platformResources: res, templates: templates,
+                                          addons: Self.repo.appending(path: "addon"), team: "ABCDE12345",
+                                          bundleID: "ABCDE12345.slashplayed", entitlements: ents, helperEntitlements: helperEnts,
+                                          tunnelEntitlements: tunnelEnts)
+        let paidFiles = Set(try FileManager.default.subpathsOfDirectory(atPath: app.path))
+        XCTAssertEqual(paidFiles.subtracting(files), ["PlugIns/SPTunnel.appex", "PlugIns/SPTunnel.appex/SPTunnel",
+                                                      "PlugIns/SPTunnel.appex/Info.plist"])
+        let tunnelInfo = try XCTUnwrap(NSDictionary(contentsOf: app.appending(path: "PlugIns/SPTunnel.appex/Info.plist")))
+        XCTAssertEqual(tunnelInfo["CFBundleIdentifier"] as? String, "ABCDE12345.slashplayed.tunnel")
+        XCTAssertEqual(tunnelInfo["CFBundleExecutable"] as? String, "SPTunnel")
+        XCTAssertEqual((tunnelInfo["NSExtension"] as? [String: Any])?["NSExtensionPointIdentifier"] as? String,
+                       "com.apple.networkextension.packet-tunnel")
+        let tunnelEntitlements = try XCTUnwrap(NSDictionary(contentsOf: tunnelEnts))
+        XCTAssertEqual(tunnelEntitlements["application-identifier"] as? String, "ABCDE12345.ABCDE12345.slashplayed.tunnel")
+        XCTAssertEqual(tunnelEntitlements[Signing.networkExtension] as? [String], ["packet-tunnel-provider"])
+        XCTAssertNil(tunnelEntitlements["com.apple.developer.kernel.increased-memory-limit"])
+        XCTAssertEqual(try XCTUnwrap(NSDictionary(contentsOf: ents))[Signing.networkExtension] as? [String], ["packet-tunnel-provider"])
     }
 
     /// The stamp ClientBuild makes from the patch service's version row is the one seed-client.sh makes from an

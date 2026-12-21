@@ -52,6 +52,9 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
 
+// spvpn.m: the tunnel interfaces of the VPNs connected now (the Settings drill `vpn-choice` logs them).
+NSArray<NSString *> *sp_vpn_others(void);
+
 // spjit.m: "iPad", "iPhone", or "Vision Pro"; and the relaunch to the start screen (Settings' `relaunch` drill
 // runs it as a game's Exit Game does), which hands it to the JIT helper and returns: the caller then exits.
 NSString *sp_device_noun(void);

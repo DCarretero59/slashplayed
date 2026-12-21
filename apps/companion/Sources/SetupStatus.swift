@@ -22,7 +22,12 @@ enum SetupStatus: Equatable {
         }
     }
 
-    /// The VPN step's outcome (Onboarding.checkHelper) from the devices LocalDevVPN was found on, those with
+    /// The VPN step's outcome on a paid team: its app carries Slashplayed's own loopback VPN and turns it on
+    /// itself (apps/client/spvpn.m), so no device needs another.
+    static let ownVPN = SetupStatus.ok("Slashplayed turns on its own VPN on each device when a game starts. The first "
+        + "time, the device asks to add Slashplayed's VPN configuration: tap Allow, and enter its passcode if it asks.")
+
+    /// The VPN step's outcome on a free team (Onboarding.checkHelper), whose app can't carry its own VPN, from the devices LocalDevVPN was found on, those with
     /// WireGuard instead, and the rest (neither installed, or not connected to ask): always .ok, since another
     /// loopback VPN works as well. WireGuard's tunnel is made and handed over on the device, at the VPN screen
     /// (apps/client/spwireguard.swift), so there's nothing to do here but say so, and that Slashplayed can't turn

@@ -1,7 +1,8 @@
 // The host tool's one call into zsign (src/sign.rs): sign an unsigned Slashplayed.app folder in place, the
-// app and its JIT helper extension (PlugIns/SPJitHelper.appex) each with its own profile and entitlements,
-// as the Mac signs them (ClientBuild.swift: the helper with helper-entitlements.plist, the app with
-// entitlements.plist). zsign picks each bundle's asset by its profile's application-identifier, which ends
+// app, its JIT helper extension (PlugIns/SPJitHelper.appex), and on a paid team its loopback tunnel
+// (PlugIns/SPTunnel.appex) each with its own profile and entitlements, as the Mac signs them (ClientBuild.swift:
+// the helper with helper-entitlements.plist, the tunnel with tunnel-entitlements.plist, the app with
+// entitlements.plist). No tunnel profile (tunnel_prov_len 0) means the app has no tunnel: the caller took it out. zsign picks each bundle's asset by its profile's application-identifier, which ends
 // in that bundle's ID. The shim dylibs in Frameworks/ go with the app's asset; zsign.patch keeps any
 // entitlements out of a non-executable's signature, as iOS requires.
 //
@@ -23,6 +24,8 @@ extern "C" int spz_sign_app(const char *app_dir,
                             const char *app_ents, size_t app_ents_len,
                             const char *helper_prov, size_t helper_prov_len,
                             const char *helper_ents, size_t helper_ents_len,
+                            const char *tunnel_prov, size_t tunnel_prov_len,
+                            const char *tunnel_ents, size_t tunnel_ents_len,
                             char *err, size_t err_len) {
 	auto fail = [&](const char *msg) {
 		if (err && err_len) {
@@ -44,6 +47,13 @@ extern "C" int spz_sign_app(const char *app_dir,
 	if (!assets.back().InitData(c, k, std::string(helper_prov, helper_prov_len),
 	                            std::string(helper_ents, helper_ents_len), "", false, false, false)) {
 		return fail("zsign couldn't use the helper's profile with this certificate and key");
+	}
+	if (tunnel_prov_len) {
+		assets.emplace_back();
+		if (!assets.back().InitData(c, k, std::string(tunnel_prov, tunnel_prov_len),
+		                            std::string(tunnel_ents, tunnel_ents_len), "", false, false, false)) {
+			return fail("zsign couldn't use the tunnel's profile with this certificate and key");
+		}
 	}
 	k.assign(k.size(), '\0');
 	ZBundle bundle;

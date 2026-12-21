@@ -45,7 +45,8 @@ You install the games on the device itself: open Slashplayed and tap one.
 - A **loopback VPN on the device**, on when a game starts, and a **Battle.net account** with an active
   World of Warcraft subscription, as for the Mac way (see the
   [README's requirements](../README.md#requirements)). Only the device needs the VPN: nothing on your PC
-  or Linux computer does. If you had LocalDevVPN, which Apple took off the App Store in December 2026,
+  or Linux computer does. With a paid team, the app has its own VPN, which it turns on itself (tap
+  **Allow** the first time the device asks), so there's nothing to install. With a free one: if you had LocalDevVPN, which Apple took off the App Store in December 2026,
   redownload it from your App Store purchases; otherwise install WireGuard
   ([Using WireGuard](guide.md#using-wireguard)), which Slashplayed sets up on the device itself.
 

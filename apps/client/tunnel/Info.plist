@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Slashplayed's own loopback VPN (PlugIns/SPTunnel.appex, SPTunnelProvider.swift), a paid team's app only.
+     Filled like the helper's (../helper/Info.plist): its bundle ID is the app's plus .tunnel. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>@BUNDLE_ID@</string>
+	<key>CFBundleExecutable</key><string>SPTunnel</string>
+	<key>CFBundleName</key><string>SPTunnel</string>
+	<key>CFBundleDisplayName</key><string>Slashplayed VPN</string>
+	<key>CFBundlePackageType</key><string>XPC!</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+	<key>CFBundleSupportedPlatforms</key><array><string>@PLATFORM@</string></array>
+	<key>DTPlatformName</key><string>@DTPLATFORM@</string>
+	<key>MinimumOSVersion</key><string>@MINOS@</string>
+	<key>UIDeviceFamily</key><array>@FAMILY@</array>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key><string>com.apple.networkextension.packet-tunnel</string>
+		<key>NSExtensionPrincipalClass</key><string>SPTunnelProvider</string>
+	</dict>
+</dict>
+</plist>

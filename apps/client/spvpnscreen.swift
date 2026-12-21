@@ -1,19 +1,27 @@
-// The loopback VPN wait's screen, in SwiftUI (spvpn.m keeps the wait, the connects, and the openURL). The VPN
-// is any app that sends 10.7.0.1 back to this device: LocalDevVPN, which Slashplayed can turn on by URL;
-// WireGuard with Slashplayed's tunnel (spwireguard.swift), which it can't, since WireGuard has no URL scheme;
-// or another the person set up. So the screen speaks to whichever this device has: LocalDevVPN when it's
-// installed and this device has no WireGuard tunnel (`localDevVPN`, spvpn.m's canOpenURL), else WireGuard once
-// its tunnel was handed over (`model.wireguardSetUp`), else the way to set WireGuard up, which any other
-// loopback VPN can ignore. Each off state then switches to the refused one as spvpn.m's connects fail
-// (sp_vpn_refused): the VPN on and the device's developer services refusing through it, which is what cellular
-// data does (they answer through a loopback VPN only on Wi-Fi), with how to get past that and no button:
-// turning the VPN on again doesn't help. spvpn.m sets the status line. And the wait for the internet that comes
-// after the helper's attach (NetView), which spvpn.m also keeps.
+// The loopback VPN wait's screen, in SwiftUI (spvpn.m keeps the wait, the connects, the openURL, and which mode
+// shows). Its modes (`model.mode`, spvpn.m's sp_vpn_mode):
+// - any (0): any app that sends 10.7.0.1 back to this device, as a free team's app always has it: LocalDevVPN,
+//   which Slashplayed can turn on by URL; WireGuard with Slashplayed's tunnel (spwireguard.swift), which it can't,
+//   since WireGuard has no URL scheme; or another the person set up. The screen speaks to whichever this device
+//   has: LocalDevVPN when it's installed and this device has no WireGuard tunnel (`localDevVPN`, spvpn.m's
+//   canOpenURL), else WireGuard once its tunnel was handed over (`model.wireguardSetUp`), else the way to set
+//   WireGuard up. In a paid team's app (`hasTunnel`), also a way back to Slashplayed's own.
+// - own (1): Slashplayed's own (PlugIns/SPTunnel.appex, a paid team's app), which spvpn.m turns on by itself when
+//   no other VPN is on, so this shows only when the person has to allow it, didn't, or it didn't come up. With a
+//   way to use another VPN instead.
+// - choice (2): another VPN is on (Mullvad, Tailscale, WireGuard, ...), so Slashplayed asks before its own takes
+//   over, since iOS runs one VPN at a time: Use Slashplayed's VPN, or Keep Mine, which is mode any from then on.
+// Each then switches to the refused one as spvpn.m's connects fail (sp_vpn_refused): the VPN on and the device's
+// developer services refusing through it, which is what cellular data does (they answer through a loopback VPN
+// only on Wi-Fi), with how to get past that and no button: turning the VPN on again doesn't help. spvpn.m sets
+// the status line. And the wait for the internet that comes after the helper's attach (NetView), which spvpn.m
+// also keeps.
 import SwiftUI
 import UIKit
 
 final class VPNModel: ObservableObject {
     @Published var refused = false
+    @Published var mode = 0  // any, own, or choice (above)
     @Published var wireguardOn = false  // WireGuard answered this launch (sp_vpn_wireguard): the refused state's words
     @Published var wireguardSetUp = false  // this device's WireGuard tunnel was made, so handed over (wgConfigured)
     weak var host: UIViewController?  // the share sheet's presenter
@@ -24,36 +32,86 @@ private struct VPNView: View {
     @ObservedObject var model: VPNModel
     let noun: String
     let localDevVPN: Bool
-    let turnOn: () -> Void
+    let hasTunnel: Bool
+    let turnOn: () -> Void  // mode any: LocalDevVPN's; mode own: Slashplayed's (Allow again after Don't Allow)
+    let useOwn: () -> Void
+    let keepMine: () -> Void
+
+    // What Slashplayed's VPN carries: only 10.7.0.1, which it sends back to this device, so any of the device's own
+    // listeners is reachable there, as through LocalDevVPN; nothing else is routed into it.
+    private var ownWords: String {
+        "Slashplayed prepares the game through a VPN of its own. Only connections to 10.7.0.1, an address that "
+            + "leads back to this \(noun), go through it; the rest of your traffic doesn't."
+    }
 
     var body: some View {
         if model.refused {
             LauncherScreen(model: screen, title: "Connect to Wi-Fi", message: refusedMessage) { EmptyView() }
+        } else if model.mode == 2 {
+            LauncherScreen(model: screen, title: "Use Slashplayed's VPN?",
+                           message: "Another VPN is on, and Slashplayed can't reach this \(noun)'s developer services "
+                               + "through it. " + ownWords + "\n\nThis \(noun) runs one VPN at a time, so Slashplayed's "
+                               + "turns yours off until you turn it on again. Or keep yours, if it's a loopback VPN, and "
+                               + "Slashplayed waits for it.") {
+                VStack(spacing: 20) {
+                    Button("Use Slashplayed's VPN", action: useOwn)
+                        .buttonStyle(GameButtonStyle(height: 56))
+                        .frame(maxWidth: 380)
+                    Button("Keep Mine", action: keepMine).foregroundStyle(gold)
+                }
+            }
+        } else if model.mode == 1 {
+            // The button tries again: after Don't Allow, or a start that didn't come up.
+            LauncherScreen(model: screen, title: "Turn on Slashplayed's VPN",
+                           message: ownWords + "\n\nThe first time, your \(noun) asks to add Slashplayed's VPN "
+                               + "configuration: tap Allow, and enter your passcode if it asks. Once it's on, the game "
+                               + "starts by itself.") {
+                VStack(spacing: 20) {
+                    Button("Turn On Slashplayed's VPN", action: turnOn)
+                        .buttonStyle(GameButtonStyle(height: 56))
+                        .frame(maxWidth: 380)
+                    Button("Use Another VPN", action: keepMine).foregroundStyle(gold)
+                }
+            }
         } else if localDevVPN {
             LauncherScreen(model: screen, title: "Turn on LocalDevVPN",
                            message: "Slashplayed prepares the game through LocalDevVPN, and it's off. It doesn't turn itself back on when this \(noun) restarts.\n\nOnce it's on, the game starts by itself.") {
-                Button("Turn On LocalDevVPN", action: turnOn)
-                    .buttonStyle(GameButtonStyle(height: 56))
-                    .frame(maxWidth: 380)
+                VStack(spacing: 20) {
+                    Button("Turn On LocalDevVPN", action: turnOn)
+                        .buttonStyle(GameButtonStyle(height: 56))
+                        .frame(maxWidth: 380)
+                    backToOwn
+                }
             }
         } else if model.wireguardSetUp {
             // No button that turns it on: WireGuard takes no URL. The share again is for a tunnel deleted in WireGuard,
             // the screen's one button, so styled as one (on the iPhone, plain gold text didn't read as a button).
             LauncherScreen(model: screen, title: "Turn on WireGuard", message: wireguardMessage) {
-                Button("Add to WireGuard Again", action: share)
-                    .buttonStyle(GameButtonStyle(height: 56))
-                    .frame(maxWidth: 380)
+                VStack(spacing: 20) {
+                    Button("Add to WireGuard Again", action: share)
+                        .buttonStyle(GameButtonStyle(height: 56))
+                        .frame(maxWidth: 380)
+                    backToOwn
+                }
             }
         } else {
             LauncherScreen(model: screen, title: "Turn on your loopback VPN",
                            message: "Slashplayed prepares the game through a loopback VPN, and none is on.\n\nGet WireGuard, "
                                + "free on the App Store, add Slashplayed to it, and turn it on. Or turn on your own loopback "
                                + "VPN. The game then starts by itself.") {
-                Button("Add Slashplayed to WireGuard", action: share)
-                    .buttonStyle(GameButtonStyle(height: 56))
-                    .frame(maxWidth: 380)
+                VStack(spacing: 20) {
+                    Button("Add Slashplayed to WireGuard", action: share)
+                        .buttonStyle(GameButtonStyle(height: 56))
+                        .frame(maxWidth: 380)
+                    backToOwn
+                }
             }
         }
+    }
+
+    // In a paid team's app whose person chose another VPN: the way back.
+    @ViewBuilder private var backToOwn: some View {
+        if hasTunnel { Button("Use Slashplayed's VPN Instead", action: useOwn).foregroundStyle(gold) }
     }
 
     private func share() {
@@ -85,7 +143,7 @@ private struct VPNView: View {
             return "This \(noun)'s developer services answer through WireGuard only on Wi-Fi, and WireGuard pauses with "
                 + "no network, so Airplane Mode won't help.\n\nJoin a Wi-Fi network, and the game starts by itself."
         }
-        let vpn = localDevVPN ? "LocalDevVPN" : "Your VPN"
+        let vpn = model.mode == 1 ? "Slashplayed's VPN" : localDevVPN ? "LocalDevVPN" : "Your VPN"
         #if os(visionOS)
         return "\(vpn) is on, but this \(noun)'s developer services don't answer through it. They answer through a "
             + "loopback VPN only on a Wi-Fi network.\n\nJoin one, and the game starts by itself."
@@ -98,14 +156,25 @@ private struct VPNView: View {
 }
 
 @_cdecl("sp_vpn_screen")
-public func vpnScreen(_ noun: NSString, _ localDevVPN: Bool, _ turnOn: @escaping @convention(block) () -> Void) -> UIViewController {
+public func vpnScreen(_ noun: NSString, _ localDevVPN: Bool, _ hasTunnel: Bool,
+                      _ turnOn: @escaping @convention(block) () -> Void, _ useOwn: @escaping @convention(block) () -> Void,
+                      _ keepMine: @escaping @convention(block) () -> Void) -> UIViewController {
     let screen = ScreenModel(), model = VPNModel()
     let host = LauncherHost(model: screen, view: VPNView(screen: screen, model: model, noun: noun as String,
-                                                        localDevVPN: localDevVPN, turnOn: turnOn))
+                                                        localDevVPN: localDevVPN, hasTunnel: hasTunnel, turnOn: turnOn,
+                                                        useOwn: useOwn, keepMine: keepMine))
     host.vpn = model
     model.host = host
     model.wireguardSetUp = wgConfigured()
     return host
+}
+
+// Which mode shows (above): spvpn.m changes it as the person chooses. A change clears the status line.
+@_cdecl("sp_vpn_mode")
+public func vpnMode(_ host: UIViewController, _ mode: Int) {
+    guard let host = host as? LauncherHost, let model = host.vpn, model.mode != mode else { return }
+    model.mode = mode
+    host.model.status = ""
 }
 
 // Whether WireGuard is the loopback (spvpn.m, from spwireguard.swift's sp_wg_seen): the refused state's words.

@@ -39,7 +39,7 @@ each zone needs while the game is on screen.
 
 ## Using WireGuard
 
-Without LocalDevVPN, the free [WireGuard](https://apps.apple.com/app/wireguard/id1441195209) app from the
+With a free Apple Account and without LocalDevVPN, the free [WireGuard](https://apps.apple.com/app/wireguard/id1441195209) app from the
 App Store can be the loopback VPN. Slashplayed makes the tunnel on the device and runs its other end
 itself, so there's no server and nothing to type:
 
@@ -185,7 +185,10 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
 - **A loopback VPN has to be on at every start.** Slashplayed's helper attaches to the game for a
   second or two to prepare its code, and reaches the device's developer services through a VPN on the
   device that sends 10.7.0.1 back to it (see the [README's requirements](../README.md#requirements)).
-  The Mac or PC needs no VPN. If it's off, Slashplayed waits and starts the game once it's on: it opens
+  The Mac or PC needs no VPN. With a paid team, Slashplayed turns on its own VPN by itself (the first
+  time, tap **Allow** when the device asks to add its VPN configuration). When another VPN is already on,
+  it asks first: **Use Slashplayed's VPN** turns yours off, and **Keep Mine** keeps using it. With a free one, if it's off,
+  Slashplayed waits and starts the game once it's on: it opens
   LocalDevVPN for you when that's installed, and otherwise asks you to turn on your VPN in its own app.
   Apple took LocalDevVPN off the App Store in December 2026; if you had it, redownload it from your App
   Store purchases. Without it, use WireGuard ([Using WireGuard](#using-wireguard)). The VPN works only

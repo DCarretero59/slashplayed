@@ -1,6 +1,7 @@
 // What Xcode does for Slashplayed on the Mac (Signing.swift's stub build), done through isideload's
 // developer-services calls, as research/isideload proved on a free and a paid team: the device, the App IDs
-// for the app and its .helper extension, their capabilities, the development certificate, and both profiles.
+// for the app and its .helper extension (and on a paid team its .tunnel extension, Slashplayed's own loopback
+// VPN), their capabilities, the development certificate, and the profiles.
 // isideload's high-level Sideloader isn't used: it turns on app groups, can revoke any certificate, and
 // installs its own way.
 //
@@ -54,6 +55,7 @@ pub const MACHINE_NAME: &str = "Slashplayed companion";
 pub const OUR_NAMES: &[&str] = &[MACHINE_NAME, "Slashplayed setup", "Slashplayed spike"];
 pub const IML: &str = "com.apple.developer.kernel.increased-memory-limit";
 pub const EVA: &str = "com.apple.developer.kernel.extended-virtual-addressing";
+pub const NE: &str = crate::kit::NETWORK_EXTENSION;
 /// submitDevelopmentCSR's result code when the team has all the development certificates it may.
 const MAX_CERTS: i64 = 7460;
 
@@ -147,6 +149,64 @@ fn classify(status: u16) -> PatchAnswer {
         403 => PatchAnswer::Refused,
         _ => PatchAnswer::Failed,
     }
+}
+
+/// A paid team's loopback tunnel (apps/client/tunnel): its App ID, found or (only when missing) made, with
+/// Network Extensions turned on for it and for the app, whose launcher manages the tunnel. Xcode does the same
+/// on the Mac with no request to Apple (research/tunneltest). The app's PATCH sends its memory capabilities
+/// again with it, as `capabilities` does, so it asks for the whole set. None, said, when Apple refuses the App
+/// ID or the capability (403, classify): the app is then signed without the tunnel, as a free team's is, and
+/// uses another loopback VPN. Any other PATCH answer says nothing about the team, so the run stops with it, as
+/// `capabilities` does, rather than quietly ship the app without its VPN.
+pub async fn tunnel(
+    session: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app_id: &AppId,
+    bundle_id: &str,
+    ui: &dyn Frontend,
+) -> Result<Option<AppId>, Report> {
+    let id = crate::kit::tunnel_id(bundle_id);
+    let mut list = session.list_app_ids(team, None).await?;
+    if list.app_ids.iter().any(|a| a.identifier == id) {
+        ui.say(&format!("reusing the App ID {id}"));
+    } else {
+        if let Err(e) = session.add_app_id(team, "Slashplayed tunnel", &id, None).await {
+            ui.say(&format!(
+                "Apple wouldn't make the App ID {id} ({e}): Slashplayed goes on without its own VPN, and the device needs another loopback VPN"
+            ));
+            return Ok(None);
+        }
+        ui.say(&format!("made the App ID {id}"));
+        list = session.list_app_ids(team, None).await?;
+    }
+    let tunnel = list
+        .app_ids
+        .iter()
+        .find(|a| a.identifier == id)
+        .cloned()
+        .ok_or_else(|| report!("Apple doesn't list the App ID {id} after making it"))?;
+    for (a, caps) in [
+        (app_id, &["INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING", "NETWORK_EXTENSIONS"][..]),
+        (&tunnel, &["NETWORK_EXTENSIONS"][..]),
+    ] {
+        let status = patch_capabilities(session, team, a, caps).await?;
+        match classify(status) {
+            PatchAnswer::Granted => {}
+            PatchAnswer::Refused => {
+                ui.say(&format!(
+                    "Apple refused Network Extensions on {} (HTTP {status}): Slashplayed goes on without its own VPN, and the device needs another loopback VPN",
+                    a.identifier
+                ));
+                return Ok(None);
+            }
+            PatchAnswer::Failed => bail!(
+                "Apple's capability service answered HTTP {status} for Network Extensions, which isn't a refusal: try again in a few minutes"
+            ),
+        }
+    }
+    // Said either way, so Details tells whether the app gets its own VPN.
+    ui.say("Apple granted Network Extensions: Slashplayed gets its own VPN on this device");
+    Ok(Some(tunnel))
 }
 
 /// Capabilities, in one v1 bundleIds PATCH as Xcode sends them (isideload's own call can send only
@@ -341,8 +401,8 @@ pub async fn identity(
     Ok(Identity { key, cert_der })
 }
 
-/// Both profiles, checked: the app's with increased-memory-limit (and extended-virtual-addressing on a paid
-/// team). The helper's may grant them too (a team whose helper App ID has the capabilities, as Xcode's
+/// The profiles, checked: the app's with increased-memory-limit (and extended-virtual-addressing on a paid
+/// team, and Network Extensions with the tunnel), and the tunnel's with Network Extensions. The helper's may grant them too (a team whose helper App ID has the capabilities, as Xcode's
 /// profile on the Mac does then): it's signed with its own template's entitlements, which leave them out
 /// (Signing.helperDropped), and a signature may claim less than its profile grants. Returns them and whether
 /// the team is free.
@@ -351,11 +411,12 @@ pub async fn profiles(
     team: &DeveloperTeam,
     app_id: &AppId,
     helper_id: &AppId,
+    tunnel_id: Option<&AppId>,
     udid: &str,
     id: &Identity,
     eva: Eva,
     ui: &dyn Frontend,
-) -> Result<(Vec<u8>, Vec<u8>, bool), Report> {
+) -> Result<(Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool), Report> {
     let app = session.download_team_provisioning_profile(team, app_id, None).await?;
     let app_bytes: Vec<u8> = app.encoded_profile.as_ref().to_vec();
     let parsed = profile::Profile::parse(&app_bytes)?;
@@ -366,11 +427,24 @@ pub async fn profiles(
             team.team_id
         );
     }
-    let want: &[&str] = if free { &[IML] } else { &[IML, EVA] };
+    let want: &[&str] = match (free, tunnel_id.is_some()) {
+        (true, _) => &[IML],
+        (false, false) => &[IML, EVA],
+        (false, true) => &[IML, EVA, NE],
+    };
     profile::check(&parsed, &team.team_id, &app_id.identifier, udid, &id.cert_der, want, &[])?;
     let helper = session.download_team_provisioning_profile(team, helper_id, None).await?;
     let helper_bytes: Vec<u8> = helper.encoded_profile.as_ref().to_vec();
     profile::check(&profile::Profile::parse(&helper_bytes)?, &team.team_id, &helper_id.identifier, udid, &id.cert_der, &[], &[])?;
+    let tunnel_bytes = match tunnel_id {
+        Some(t) => {
+            let p = session.download_team_provisioning_profile(team, t, None).await?;
+            let bytes: Vec<u8> = p.encoded_profile.as_ref().to_vec();
+            profile::check(&profile::Profile::parse(&bytes)?, &team.team_id, &t.identifier, udid, &id.cert_der, &[NE], &[])?;
+            Some(bytes)
+        }
+        None => None,
+    };
     if let Some(exp) = parsed.expires() {
         let days = exp.duration_since(std::time::SystemTime::now()).map(|d| d.as_secs() / 86400).unwrap_or(0);
         ui.say(&format!(
@@ -379,7 +453,7 @@ pub async fn profiles(
             if free { " (run this again within a week to keep Slashplayed opening)" } else { "" }
         ));
     }
-    Ok((app_bytes, helper_bytes, free))
+    Ok((app_bytes, helper_bytes, tunnel_bytes, free))
 }
 
 #[cfg(test)]

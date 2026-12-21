@@ -41,8 +41,11 @@ In-game voice chat isn't supported on the device yet
   Gestures off.
 - A **loopback VPN on the device**, turned on when the game starts: a VPN that sends 10.7.0.1 back to
   the device itself, so Slashplayed's helper reaches the device's own developer services through it.
-  Only the iPad, iPhone, or Vision Pro needs it; the Mac, PC, or Linux computer doesn't. Slashplayed
-  turns on [LocalDevVPN](https://apps.apple.com/app/id6755608044) itself when it's installed, but Apple
+  Only the iPad, iPhone, or Vision Pro needs it; the Mac, PC, or Linux computer doesn't. **With a paid
+  Apple Developer Program team, Slashplayed has its own** and turns it on itself: the first time, tap
+  **Allow** when the device asks to add Slashplayed's VPN configuration, and there's nothing else to
+  install. A free Apple Account can't have it (Apple refuses Personal Teams the Network Extensions
+  capability), so it needs a VPN app. Slashplayed turns on [LocalDevVPN](https://apps.apple.com/app/id6755608044) itself when it's installed, but Apple
   took LocalDevVPN off the App Store in December 2026
   ([#171](https://github.com/paulstraw/slashplayed/issues/171)): if you had it before, redownload it
   from your App Store purchases (App Store > your account > Purchased). Without it, use

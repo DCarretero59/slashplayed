@@ -278,7 +278,21 @@ final class SigningTests: XCTestCase {
         XCTAssertThrowsError(try Signing.pick([Self.paid, Self.paid2, Self.free], stored: nil, xcodeLast: Self.free.id)) {
             XCTAssertEqual(($0 as? Signing.Problem)?.title, "Pick a team")
         }
-        XCTAssertEqual(Signing.dropped(for: Self.free), ["com.apple.developer.kernel.extended-virtual-addressing"])
+        // A free team's app has no loopback VPN of its own: Apple refuses it Network Extensions.
+        XCTAssertEqual(Signing.dropped(for: Self.free), ["com.apple.developer.kernel.extended-virtual-addressing",
+                                                         "com.apple.developer.networking.networkextension"])
+        XCTAssertFalse(Signing.hasTunnel(dropped: Signing.dropped(for: Self.free)))
+        XCTAssertEqual(Signing.dropped(for: Self.paid), [])
+        XCTAssertTrue(Signing.hasTunnel(dropped: Signing.dropped(for: Self.paid)))
+        // A paid team Apple refused it: its build went without the tunnel, which is what that build's record
+        // (isComplete) compares against, for that team only, while a new build still asks for it (wanted).
+        let saved = UserDefaults.standard.object(forKey: Signing.noTunnelKey)
+        defer { UserDefaults.standard.set(saved, forKey: Signing.noTunnelKey) }
+        Signing.setWithoutTunnel(Self.paid.id, true)
+        XCTAssertEqual(Signing.dropped(for: Self.paid), ["com.apple.developer.networking.networkextension"])
+        XCTAssertEqual(Signing.dropped(for: Self.paid2), [])
+        XCTAssertEqual(Signing.wanted(for: Self.paid), [])
+        Signing.setWithoutTunnel(Self.paid.id, false)
         XCTAssertEqual(Signing.dropped(for: Self.paid), [])
     }
 

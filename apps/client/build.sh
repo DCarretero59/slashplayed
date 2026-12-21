@@ -1,7 +1,7 @@
 #!/bin/sh
 # The device app, as the companion assembles it (apps/companion/Sources/ClientAssembly.swift) but with no
 # game in it: the launcher (launcher.m, the main executable, slashplayed), the on-device JIT helper
-# (PlugIns/SPJitHelper.appex, build-helper.sh), the shims, and what the launcher reads (flavors.plist, the
+# (PlugIns/SPJitHelper.appex, build-helper.sh), the loopback VPN (PlugIns/SPTunnel.appex, build-tunnel.sh), the shims, and what the launcher reads (flavors.plist, the
 # shims' exports.json and rewrite-map.txt, the addons, the licenses), signed and installed. The app carries no
 # game client and ships no Blizzard bytes: each game's client is its unchanged arm64 slice in the app's data
 # container, Library/spgames/wow-<flavor>, which the launcher loads with spguest. seed-client.sh copies the
@@ -10,6 +10,8 @@
 # the launcher's first start retires any image an older Slashplayed made there (launcher.m). The bundle goes
 # in work/clienttest$SP_SUFFIX/. Other env as research/jittest/build.sh.
 # SP_NO_INSTALL=1 builds without installing (the Mac companion installs once the headset is awake).
+# SP_NO_TUNNEL=1 builds the app as a free team's: without Slashplayed's own loopback VPN (PlugIns/SPTunnel.appex,
+# build-tunnel.sh) or the app's Network Extensions entitlement, so the launcher waits for another loopback VPN.
 # SP_OUT puts the build elsewhere. <out>/build-complete marks a finished build; needs-install, one not yet
 # installed. (The companion keeps its own record of what each device holds instead: ClientBuild.installNeed.)
 set -e
@@ -28,6 +30,8 @@ HELPER_ID=$BUNDLE_ID.helper
 : "${SP_PROFILE:=$(sp_profile $BUNDLE_ID)}"
 # The JIT helper extension's own profile (an extension's App ID is its own bundle ID): regen.sh makes it too.
 : "${SP_HELPER_PROFILE:=$(sp_profile $HELPER_ID)}"
+TUNNEL_ID=$BUNDLE_ID.tunnel
+[ "$SP_NO_TUNNEL" = 1 ] || : "${SP_TUNNEL_PROFILE:=$(sp_profile $TUNNEL_ID)}"
 
 rm -f "$OUT"/build-complete
 rm -rf "$APP" && mkdir -p "$APP"/Frameworks
@@ -39,6 +43,15 @@ mkdir -p "$HELPER"
 ./build-helper.sh "$HELPER"/SPJitHelper
 sp_plist helper/Info.plist "$HELPER"/Info.plist $HELPER_ID
 cp "$SP_HELPER_PROFILE" "$HELPER"/embedded.mobileprovision
+# Slashplayed's own loopback VPN (tunnel/, spvpn.m turns it on): a packet-tunnel extension, which needs the
+# Network Extensions capability only a paid team's profiles have.
+TUNNEL="$APP"/PlugIns/SPTunnel.appex
+if [ "$SP_NO_TUNNEL" != 1 ]; then
+  mkdir -p "$TUNNEL"
+  ./build-tunnel.sh "$TUNNEL"/SPTunnel
+  sp_plist tunnel/Info.plist "$TUNNEL"/Info.plist $TUNNEL_ID
+  cp "$SP_TUNNEL_PROFILE" "$TUNNEL"/embedded.mobileprovision
+fi
 ./build-icons.sh "$APP"
 ../../shims/build.sh $SP_PLATFORM
 cp ../../build/$SP_PLATFORM/*.dylib "$APP"/Frameworks/
@@ -81,9 +94,14 @@ plistlib.dump(ders, open(sys.argv[1], "wb"), fmt=plistlib.FMT_BINARY)' "$APP"/sp
 cp "$SP_PROFILE" "$APP"/embedded.mobileprovision
 sed -e "s/@TEAM@/$SP_TEAM/g" -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" entitlements.plist > "$OUT/entitlements.plist"
 sed -e "s/@TEAM@/$SP_TEAM/g" -e "s/@BUNDLE_ID@/$HELPER_ID/g" helper/entitlements.plist > "$OUT/helper-entitlements.plist"
-# Inside out: the helper is sealed into the app's signature, so it's signed before the app.
+sed -e "s/@TEAM@/$SP_TEAM/g" -e "s/@BUNDLE_ID@/$TUNNEL_ID/g" tunnel/entitlements.plist > "$OUT/tunnel-entitlements.plist"
+# PlistBuddy, since its key paths don't split on the key's dots.
+[ "$SP_NO_TUNNEL" != 1 ] ||
+  /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.networking.networkextension" "$OUT/entitlements.plist" >/dev/null
+# Inside out: the extensions are sealed into the app's signature, so they're signed before the app.
 codesign -f -s "$SP_SIGN_ID" "$APP"/Frameworks/*.dylib
 codesign -f -s "$SP_SIGN_ID" --entitlements "$OUT"/helper-entitlements.plist "$HELPER"
+[ "$SP_NO_TUNNEL" = 1 ] || codesign -f -s "$SP_SIGN_ID" --entitlements "$OUT"/tunnel-entitlements.plist "$TUNNEL"
 codesign -f -s "$SP_SIGN_ID" --entitlements "$OUT"/entitlements.plist "$APP"
 touch "$OUT"/build-complete
 touch "$OUT"/needs-install

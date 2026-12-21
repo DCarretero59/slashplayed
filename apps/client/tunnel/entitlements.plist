@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The loopback tunnel's entitlements template (PlugIns/SPTunnel.appex): @TEAM@ and @BUNDLE_ID@ (the app's
+     bundle ID plus .tunnel) are filled in at build time, as for the helper's (../helper/entitlements.plist).
+     A packet tunnel provider, which only a paid team's profile grants (Network Extensions); get-task-allow
+     because its development profile carries it. -->
+<plist version="1.0"><dict>
+  <key>application-identifier</key><string>@TEAM@.@BUNDLE_ID@</string>
+  <key>com.apple.developer.team-identifier</key><string>@TEAM@</string>
+  <key>get-task-allow</key><true/>
+  <key>com.apple.developer.networking.networkextension</key><array><string>packet-tunnel-provider</string></array>
+</dict></plist>

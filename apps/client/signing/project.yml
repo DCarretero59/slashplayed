@@ -19,6 +19,10 @@ targets:
         # The client's profile carries these: Retail needs more than the default memory limit to enter the world.
         com.apple.developer.kernel.increased-memory-limit: true
         com.apple.developer.kernel.extended-virtual-addressing: true
+        # Slashplayed's own loopback VPN (apps/client/tunnel), for the app and its .tunnel extension: a paid
+        # team's only (Signing.freeTeamDropped). The helper's profile leaves all three out (helperDropped),
+        # the tunnel's the memory two (tunnelDropped).
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
     settings:
       base:
         # regen.sh passes DEVELOPMENT_TEAM (SP_TEAM) and PRODUCT_BUNDLE_IDENTIFIER on the command line.

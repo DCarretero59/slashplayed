@@ -2,7 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- The device app's entitlements template: @TEAM@ and @BUNDLE_ID@ are filled in at build time (build.sh
      here, the companion from its bundled copy). get-task-allow lets a debugger (the JIT helper's
-     debugserver, helper/) attach for the prepare at every launch. -->
+     debugserver, helper/) attach for the prepare at every launch. A free team's build leaves out
+     extended-virtual-addressing and the Network Extensions entitlement, which its profile can't have
+     (Signing.freeTeamDropped). -->
 <plist version="1.0"><dict>
   <key>application-identifier</key><string>@TEAM@.@BUNDLE_ID@</string>
   <key>com.apple.developer.team-identifier</key><string>@TEAM@</string>
@@ -10,4 +12,7 @@
   <!-- Retail needs more than the default ~5.1 GB footprint limit to enter the world. -->
   <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
   <key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+  <!-- The launcher turns on its own loopback VPN (PlugIns/SPTunnel.appex) with NETunnelProviderManager, which
+       manages only a provider the app is entitled to (spvpn.m). -->
+  <key>com.apple.developer.networking.networkextension</key><array><string>packet-tunnel-provider</string></array>
 </dict></plist>

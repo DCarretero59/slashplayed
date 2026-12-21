@@ -130,7 +130,9 @@ copying on, every game file is copied again. Only change them on purpose.
 
 ### Loopback VPN
 
-This step never stops setup. It says which connected devices have LocalDevVPN, which Slashplayed turns
+This step never stops setup. With a paid team, Slashplayed's app has its own VPN and turns it on itself
+when a game starts, so the step only says to tap **Allow** the first time the device asks to add its
+VPN configuration. With a free team, it says which connected devices have LocalDevVPN, which Slashplayed turns
 on itself when a game starts. A device without it needs another loopback VPN, one that sends 10.7.0.1
 back to the device, on when a game starts (see the [README's requirements](../README.md#requirements)),
 such as WireGuard, which the step names on the devices that have it
@@ -431,6 +433,16 @@ startup, to prepare its code (see [The on-device JIT helper](internals/loading.m
 When it can't, Slashplayed shows why on the device instead of starting the game, and the companion
 shows the same message:
 
+- **"Turn on Slashplayed's VPN"**: a paid team's app, whose own VPN didn't come on by itself. The first
+  time, the device asks to add Slashplayed's VPN configuration: tap **Allow**, and enter the passcode if it
+  asks. If you tapped **Don't Allow**, Slashplayed doesn't ask again by itself: tap **Turn On
+  Slashplayed's VPN** when you want it, or **Use Another VPN** to use WireGuard or your own. If it didn't
+  connect, tap **Turn On Slashplayed's VPN** to try again. It shows up in **Settings > VPN** as
+  **Slashplayed**; deleting it there just means the device asks again next time.
+- **"Use Slashplayed's VPN?"**: a paid team's app found another VPN on. iOS runs one VPN at a time, so
+  **Use Slashplayed's VPN** turns that one off. **Keep Mine** keeps yours, and Slashplayed waits for it to
+  reach the device as a free team's app does (LocalDevVPN, WireGuard, or another loopback VPN); it
+  remembers that, and those screens offer **Use Slashplayed's VPN Instead** to switch back.
 - **"Turn on LocalDevVPN"**: it's off (it doesn't turn itself back on after a restart). Slashplayed
   opens LocalDevVPN to turn it on, which comes straight back to Slashplayed, and the game starts once
   it's on. If that didn't take, press **Turn On LocalDevVPN**, or turn it on in LocalDevVPN and come

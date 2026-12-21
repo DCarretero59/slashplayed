@@ -1,5 +1,5 @@
 // The device kit: the device app, unsigned, as the release built it (scripts/release/device-kit.sh, from what
-// apps/companion/bundle-resources.sh stages: the launcher, the JIT helper, the shims, the icon, the licenses,
+// apps/companion/bundle-resources.sh stages: the launcher, the JIT helper, the loopback tunnel, the shims, the icon, the licenses,
 // the font, the addons, flavors.plist, the root CAs), one per platform. Nothing in it is Blizzard's: there are
 // no game images, and the device installs games itself (sppatch.m). Its Info.plists are filled in for the
 // platform and version already; only the bundle ID is left, as @BUNDLE_ID@, and the entitlements are the
@@ -32,8 +32,13 @@ const REPO: &str = "paulstraw/slashplayed";
 pub const PLATFORM: &str = "ios";
 /// The JIT helper's bundle, inside the app (ClientAssembly.helperName).
 pub const HELPER: &str = "PlugIns/SPJitHelper.appex";
-/// The memory entitlement a free team's profile can't have (Signing.freeTeamDropped).
-pub const FREE_TEAM_DROPPED: &[&str] = &["com.apple.developer.kernel.extended-virtual-addressing"];
+/// Slashplayed's own loopback VPN's bundle, inside the app (ClientAssembly.tunnelName): a paid team's only.
+pub const TUNNEL: &str = "PlugIns/SPTunnel.appex";
+/// The tunnel's entitlement, the app's too, so its launcher can turn the tunnel on (Signing.networkExtension).
+pub const NETWORK_EXTENSION: &str = "com.apple.developer.networking.networkextension";
+/// What a free team's profile can't have (Signing.freeTeamDropped): extended-virtual-addressing, and Network
+/// Extensions, so its app has no tunnel of its own (remove_tunnel).
+pub const FREE_TEAM_DROPPED: &[&str] = &["com.apple.developer.kernel.extended-virtual-addressing", NETWORK_EXTENSION];
 
 /// How long a connection may take to open, and how long a download may go without a byte before it's
 /// given up on (the read timeout resets on every read, so a slow but moving download of the tens-of-MB kit
@@ -100,11 +105,13 @@ pub async fn fetch(path: Option<&Path>) -> Result<(Vec<u8>, String), Report> {
     Ok((bytes, format!("{tag}'s {ASSET}")))
 }
 
-/// What extract leaves: the unsigned app and the two entitlements templates.
+/// What extract leaves: the unsigned app and its entitlements templates.
 pub struct Kit {
     pub app: PathBuf,
     pub entitlements: String,
     pub helper_entitlements: String,
+    /// The loopback tunnel's, when the kit's app has the tunnel (a kit from before it has neither).
+    pub tunnel_entitlements: Option<String>,
     pub version: String,
 }
 
@@ -152,9 +159,11 @@ pub fn extract(bytes: &[u8], dir: &Path) -> Result<Kit, Report> {
     let read = |name: &str| {
         std::fs::read_to_string(root.join(name)).map_err(|_| report!("the device kit has no {PLATFORM}/{name}"))
     };
+    let tunnel_entitlements = if app.join(TUNNEL).is_dir() { Some(read("tunnel-entitlements.plist")?) } else { None };
     Ok(Kit {
         entitlements: read("entitlements.plist")?,
         helper_entitlements: read("helper-entitlements.plist")?,
+        tunnel_entitlements,
         app,
         version: version.ok_or_else(|| report!("the device kit has no version in kit.json"))?,
     })
@@ -163,6 +172,21 @@ pub fn extract(bytes: &[u8], dir: &Path) -> Result<Kit, Report> {
 /// The helper's bundle ID (ClientAssembly.helperBundleID).
 pub fn helper_id(bundle_id: &str) -> String {
     format!("{bundle_id}.helper")
+}
+
+/// The loopback tunnel's bundle ID (ClientAssembly.tunnelBundleID).
+pub fn tunnel_id(bundle_id: &str) -> String {
+    format!("{bundle_id}.tunnel")
+}
+
+/// Takes the loopback tunnel out of the kit's app, for a free team, whose profiles can't have it: zsign would
+/// otherwise sign it with the app's profile, and the device refuse it.
+pub fn remove_tunnel(app: &Path) -> Result<(), Report> {
+    let t = app.join(TUNNEL);
+    if t.exists() {
+        std::fs::remove_dir_all(&t)?;
+    }
+    Ok(())
 }
 
 /// A bundle ID this tool accepts: dot-separated letters, digits, and hyphens (the Mac's isValidBundlePrefix
@@ -200,12 +224,16 @@ pub fn entitlements(template: &str, team: &str, bundle_id: &str, dropped: &[&str
     Ok(String::from_utf8(out).map_err(|_| report!("plist wrote invalid UTF-8"))?)
 }
 
-/// Fills both Info.plists of the kit's app for `bundle_id`.
+/// Fills the Info.plists of the kit's app for `bundle_id`: the app's, the helper's, and the tunnel's when it's there.
 pub fn set_bundle_id(app: &Path, bundle_id: &str) -> Result<(), Report> {
-    for (plist, id) in [
+    let mut plists = vec![
         (app.join("Info.plist"), bundle_id.to_string()),
         (app.join(HELPER).join("Info.plist"), helper_id(bundle_id)),
-    ] {
+    ];
+    if app.join(TUNNEL).is_dir() {
+        plists.push((app.join(TUNNEL).join("Info.plist"), tunnel_id(bundle_id)));
+    }
+    for (plist, id) in plists {
         let text = std::fs::read_to_string(&plist)?;
         std::fs::write(&plist, fill_info_plist(&text, &id)?)?;
     }
@@ -213,8 +241,8 @@ pub fn set_bundle_id(app: &Path, bundle_id: &str) -> Result<(), Report> {
 }
 
 /// The signed app as an IPA (Payload/Slashplayed.app/…) for installation_proxy, with Unix modes set here
-/// rather than taken from the disk, so it's the same from Windows: 0755 for folders and the two executables
-/// and the dylibs, 0644 for the rest. Stored, not compressed: the device unpacks it, and most of it is
+/// rather than taken from the disk, so it's the same from Windows: 0755 for folders, the executables (the
+/// launcher's and each extension's), and the dylibs, 0644 for the rest. Stored, not compressed: the device unpacks it, and most of it is
 /// already-compressed Mach-O and asset data.
 pub fn ipa(app: &Path, out: &Path) -> Result<(), Report> {
     use zip::write::SimpleFileOptions;
@@ -246,6 +274,7 @@ pub fn ipa(app: &Path, out: &Path) -> Result<(), Report> {
         }
         let exec = matches!(rel.to_str(), Some("slashplayed"))
             || rel.ends_with("SPJitHelper")
+            || rel.ends_with("SPTunnel")
             || p.extension().is_some_and(|x| x == "dylib");
         zip.start_file(name, base.unix_permissions(if exec { 0o755 } else { 0o644 }))?;
         std::io::copy(&mut std::fs::File::open(&p)?, &mut zip)?;
@@ -293,9 +322,23 @@ mod tests {
         let ents = entitlements(t, "ABCDE12345", "ABCDE12345.slashplayed.helper", &[]).unwrap();
         let d: plist::Dictionary = plist::from_bytes(ents.as_bytes()).unwrap();
         assert!(d.contains_key("get-task-allow"));
-        for k in ["com.apple.developer.kernel.increased-memory-limit", "com.apple.developer.kernel.extended-virtual-addressing"] {
+        for k in ["com.apple.developer.kernel.increased-memory-limit", "com.apple.developer.kernel.extended-virtual-addressing", NETWORK_EXTENSION] {
             assert!(!d.contains_key(k), "{k}");
         }
+    }
+
+    // The app's real template claims the packet tunnel for a paid team; a free team's signature mustn't, since
+    // its profile can't grant it and the device would refuse the app.
+    #[test]
+    fn only_a_paid_team_claims_the_tunnel() {
+        let t = include_str!("../../client/entitlements.plist");
+        let has = |dropped: &[&str]| {
+            let d: plist::Dictionary =
+                plist::from_bytes(entitlements(t, "ABCDE12345", "ABCDE12345.slashplayed", dropped).unwrap().as_bytes()).unwrap();
+            d.contains_key(NETWORK_EXTENSION)
+        };
+        assert!(has(&[]));
+        assert!(!has(FREE_TEAM_DROPPED));
     }
 
     #[test]
@@ -337,8 +380,11 @@ mod tests {
         add("ios/Slashplayed.app/Frameworks/libspAppKit.dylib", b"d");
         add("ios/Slashplayed.app/PlugIns/SPJitHelper.appex/SPJitHelper", b"h");
         add("ios/Slashplayed.app/PlugIns/SPJitHelper.appex/Info.plist", b"<string>@BUNDLE_ID@</string>");
+        add("ios/Slashplayed.app/PlugIns/SPTunnel.appex/SPTunnel", b"t");
+        add("ios/Slashplayed.app/PlugIns/SPTunnel.appex/Info.plist", b"<string>@BUNDLE_ID@</string>");
         add("ios/entitlements.plist", ENTS.as_bytes());
         add("ios/helper-entitlements.plist", b"<string>@TEAM@.@BUNDLE_ID@</string>");
+        add("ios/tunnel-entitlements.plist", b"<string>@TEAM@.@BUNDLE_ID@</string>");
         add("xros/Slashplayed.app/slashplayed", b"not taken");
         z.finish().unwrap();
         out.into_inner()
@@ -356,12 +402,24 @@ mod tests {
             std::fs::read_to_string(kit.app.join(HELPER).join("Info.plist")).unwrap(),
             "<string>T.slashplayed.helper</string>"
         );
+        assert_eq!(
+            std::fs::read_to_string(kit.app.join(TUNNEL).join("Info.plist")).unwrap(),
+            "<string>T.slashplayed.tunnel</string>"
+        );
+        assert!(kit.tunnel_entitlements.is_some());
         let ipa_path = dir.path().join("a.ipa");
         ipa(&kit.app, &ipa_path).unwrap();
         let mut z = zip::ZipArchive::new(std::fs::File::open(&ipa_path).unwrap()).unwrap();
         let mode = |z: &mut zip::ZipArchive<std::fs::File>, n: &str| z.by_name(n).unwrap().unix_mode().unwrap() & 0o777;
         assert_eq!(mode(&mut z, "Payload/Slashplayed.app/slashplayed"), 0o755);
         assert_eq!(mode(&mut z, "Payload/Slashplayed.app/PlugIns/SPJitHelper.appex/SPJitHelper"), 0o755);
+        assert_eq!(mode(&mut z, "Payload/Slashplayed.app/PlugIns/SPTunnel.appex/SPTunnel"), 0o755);
+        drop(z);
+        // A free team's app goes without it.
+        remove_tunnel(&kit.app).unwrap();
+        ipa(&kit.app, &ipa_path).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&ipa_path).unwrap()).unwrap();
+        assert!(z.by_name("Payload/Slashplayed.app/PlugIns/SPTunnel.appex/SPTunnel").is_err());
         assert_eq!(mode(&mut z, "Payload/Slashplayed.app/Frameworks/libspAppKit.dylib"), 0o755);
         assert_eq!(mode(&mut z, "Payload/Slashplayed.app/flavors.plist"), 0o644);
     }

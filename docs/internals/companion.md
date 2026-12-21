@@ -9,13 +9,14 @@ game data it copies.
 The Mac companion app (`apps/companion`) does all of this on the user's Mac, for whichever games
 they've chosen for the device, whether or not the game is installed on the Mac:
 
-1. **Build the app.** The launcher, the on-device JIT helper (`PlugIns/SPJitHelper.appex`), the shims,
+1. **Build the app.** The launcher, the on-device JIT helper (`PlugIns/SPJitHelper.appex`), on a paid team
+   Slashplayed's own loopback VPN (`PlugIns/SPTunnel.appex`), the shims,
    the shims' `exports.json` and `rewrite-map.txt`, the system root certificates (`sproots.plist`), the
    addons, the third-party licenses (`licenses/`), and the filled-in Info.plist and entitlements go into
    `Slashplayed.app` (`ClientAssembly.assemble`). The app holds no game. The companion makes or refreshes
-   explicit-App-ID development profiles with the user's own team, one for the app and one for the helper
-   (by building a tiny stub project with `xcodebuild -allowProvisioningUpdates`), signs everything, the
-   helper before the app, and installs it with `devicectl`, unless the device still holds the install
+   explicit-App-ID development profiles with the user's own team, one for the app, one for the helper, and
+   one for the tunnel (by building a tiny stub project with `xcodebuild -allowProvisioningUpdates`), signs
+   everything, the extensions before the app, and installs it with `devicectl`, unless the device still holds the install
    this Mac made of this build (`ClientBuild.installNeed`). There's one build per platform (`client-ios`,
    shared by the iPad and the iPhone, and `client-xros`), the same whatever games a device has: it's
    rebuilt only when the companion's resources, the bundle ID, or the entitlements change, or its profile
@@ -53,9 +54,19 @@ they've chosen for the device, whether or not the game is installed on the Mac:
 
 The entitlements are `get-task-allow` (a debugger may attach; development signing gives it),
 `com.apple.developer.kernel.increased-memory-limit` and `extended-virtual-addressing` (Retail needs
-more than the default ~5 GB limit; with them it's ~8 GB). A free Personal Team can't have
-`extended-virtual-addressing` (Apple refuses the profile), so the companion leaves it out for one;
-`increased-memory-limit` alone runs every flavor, Retail included. A free team's profile lasts 7 days,
+more than the default ~5 GB limit; with them it's ~8 GB), and `com.apple.developer.networking.networkextension`
+(`packet-tunnel-provider`), so the launcher can turn on the app's own loopback VPN, which claims it too
+([Slashplayed's own loopback VPN](loading.md#slashplayeds-own-loopback-vpn)). Xcode grants a paid team
+Network Extensions with no request to Apple. A free Personal Team can't have `extended-virtual-addressing`
+(Apple refuses the profile) or Network Extensions ("Personal development teams … do not support the Network
+Extensions capability"), so the companion leaves both out for one (`Signing.freeTeamDropped`) and builds
+its app without the tunnel, which then waits for another loopback VPN;
+`increased-memory-limit` alone runs every flavor, Retail included. A paid team whose profile request with
+Network Extensions fails anyway, for the app or the tunnel's App ID, in the way that only says it couldn't
+make a profile (`Signing.mayGoWithoutTunnel`), gets its app built again without the tunnel, as a free team's;
+the team is remembered (`teamsWithoutTunnel`), so the build's record of what it left out matches, and the next
+new build asks again. Onboarding's team checks do the same. The stub's profile request names all
+three, and each extension's leaves out what it doesn't use (`helperDropped`, `tunnelDropped`). A free team's profile lasts 7 days,
 and the companion re-signs within two days of that. A device set up by `slashplayed-companion`, or one
 signed in to Apple in the launcher, renews its own profiles instead ([Renewing the app's
 profiles](loading.md#the-on-device-jit-helper)), so it doesn't need the computer again for them.

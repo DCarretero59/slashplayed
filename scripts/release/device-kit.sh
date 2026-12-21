@@ -14,6 +14,7 @@
 #                                             the bundle ID left as @BUNDLE_ID@ (the host fills it in)
 #   <platform>/entitlements.plist             the app's template (@TEAM@, @BUNDLE_ID@)
 #   <platform>/helper-entitlements.plist      the JIT helper's
+#   <platform>/tunnel-entitlements.plist      the loopback tunnel's (PlugIns/SPTunnel.appex, a paid team's only)
 # Nothing in it is Blizzard's: no client is read (release.sh's no-Blizzard-bytes check runs over it too).
 # Needs macOS: the root CAs (sproots.plist) come from its system roots keychain, as build.sh's do.
 set -euo pipefail
@@ -47,16 +48,19 @@ for p in xros ios; do
     # shellcheck source=../platform.sh
     . "$ROOT/scripts/platform.sh" 2>/dev/null
     APP=$KIT/$p/Slashplayed.app
-    mkdir -p "$APP/Frameworks" "$APP/PlugIns/SPJitHelper.appex"
+    mkdir -p "$APP/Frameworks" "$APP/PlugIns/SPJitHelper.appex" "$APP/PlugIns/SPTunnel.appex"
     set -- "$SRC"/*.dylib
     [ -f "$1" ] || die "no shims in $SRC"
     cp "$@" "$APP/Frameworks/"
-    for f in slashplayed SPJitHelper exports.json rewrite-map.txt Goodmountain-Regular.otf; do
+    for f in slashplayed SPJitHelper SPTunnel exports.json rewrite-map.txt Goodmountain-Regular.otf; do
       [ -f "$SRC/$f" ] || die "no $p/$f in $RES"
     done
     cp "$SRC/slashplayed" "$APP/"
     cp "$SRC/SPJitHelper" "$APP/PlugIns/SPJitHelper.appex/"
     sp_plist "$ROOT/apps/client/helper/Info.plist" "$APP/PlugIns/SPJitHelper.appex/Info.plist" @BUNDLE_ID@
+    # Slashplayed's own loopback VPN: the host signs it for a paid team and takes it out for a free one (kit.rs).
+    cp "$SRC/SPTunnel" "$APP/PlugIns/SPTunnel.appex/"
+    sp_plist "$ROOT/apps/client/tunnel/Info.plist" "$APP/PlugIns/SPTunnel.appex/Info.plist" @BUNDLE_ID@
     cp "$SRC/exports.json" "$SRC/rewrite-map.txt" "$SRC/Goodmountain-Regular.otf" "$APP/"
     [ -d "$SRC/licenses" ] || die "no $p/licenses in $RES"
     cp -R "$SRC/licenses" "$APP/licenses"
@@ -72,7 +76,8 @@ for p in xros ios; do
     cp "$WORK/sproots.plist" "$APP/"
     cp "$ROOT/apps/client/entitlements.plist" "$KIT/$p/entitlements.plist"
     cp "$ROOT/apps/client/helper/entitlements.plist" "$KIT/$p/helper-entitlements.plist"
-    for f in "$APP/Info.plist" "$APP/PlugIns/SPJitHelper.appex/Info.plist"; do
+    cp "$ROOT/apps/client/tunnel/entitlements.plist" "$KIT/$p/tunnel-entitlements.plist"
+    for f in "$APP/Info.plist" "$APP/PlugIns/SPJitHelper.appex/Info.plist" "$APP/PlugIns/SPTunnel.appex/Info.plist"; do
       [ "$(grep -o @BUNDLE_ID@ "$f" | wc -l | tr -d ' ')" = 1 ] || die "$f doesn't keep exactly one @BUNDLE_ID@"
       sed 's/@BUNDLE_ID@//' "$f" | grep -q '@[A-Z_]*@' && die "$f has a placeholder left besides @BUNDLE_ID@"
     done

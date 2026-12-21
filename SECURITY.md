@@ -31,7 +31,7 @@ In scope:
   developer services. They must never be read into a log, left on the Mac after the copy, readable by
   other users, or included in Export Diagnostics.
 - **The JIT helper** (`SPJitHelper.appex`, inside the device app): its RemotePairing tunnel through
-  the device's loopback VPN (LocalDevVPN or another) to the device's own developer services, the developer disk image it mounts, its
+  the device's loopback VPN (Slashplayed's own `SPTunnel.appex` on a paid team, LocalDevVPN, WireGuard, or another) to the device's own developer services, the developer disk image it mounts, its
   debugger attach to Slashplayed, its requests from the launcher, and the pairing listener the
   launcher opens on 127.0.0.1. Anything that lets another app or a host on the network use the helper,
   the tunnel, or the record is in scope.

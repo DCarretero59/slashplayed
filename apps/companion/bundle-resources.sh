@@ -12,13 +12,14 @@
 # licenses/ (the device app's: idevice's with its crates' and the Rust standard library's, which the helper links, from
 # scripts/build-idevice.sh <platform>, and the start screen's face's, goodmountain.txt), the start screen's
 # face, Goodmountain-Regular.otf, unmodified (scripts/fetch-font.sh: its license forbids changing it), the unsigned JIT helper's executable (SPJitHelper,
-# apps/client/build-helper.sh: needs idevice for the platform), and icon/ (the device app's compiled icon,
+# apps/client/build-helper.sh: needs idevice for the platform), the unsigned loopback tunnel's executable (SPTunnel,
+# apps/client/build-tunnel.sh: a paid team's app carries it), and icon/ (the device app's compiled icon,
 # apps/client/build-icons.sh; actool needs Xcode, so not at run time).
 # Acknowledgements/ (the About panel links it): every third-party license the companion ships. Sparkle's
 # the build put there (project.yml); this adds idevice's as the companion links it, and the device app's.
 # Once, for both platforms: client/Info.plist and client/entitlements.plist (the device app's templates),
-# client/flavors.plist (copied into the app as it is), and client/helper/'s
-# two (the helper's), the addons (addons/SPHover, addons/SPMovie, addons/SPKeyboard: their .toc and .lua), the signing stub project (signing/SPProfiles.xcodeproj, generated
+# client/flavors.plist (copied into the app as it is), client/helper/'s
+# two (the helper's), and client/tunnel/'s two (the loopback tunnel's), the addons (addons/SPHover, addons/SPMovie, addons/SPKeyboard: their .toc and .lua), the signing stub project (signing/SPProfiles.xcodeproj, generated
 # here, since the user's Mac has no xcodegen). (The identity
 # file mac-identity.c writes comes from its Swift port, MacIdentity.) Needs xcodegen; nothing here is Blizzard's (no client is read).
 set -euo pipefail
@@ -56,7 +57,7 @@ for p in xros ios; do
   cp "$FONT/Goodmountain-Regular.otf" "$STAGE/$p/"
 done
 
-# The builds, per platform: the shims, the launcher, the JIT helper, and the icon. None reads another's
+# The builds, per platform: the shims, the launcher, the JIT helper, the loopback tunnel, and the icon. None reads another's
 # output (each writes its own file or folder: build/<platform>/, mktemp scratch), and each is a chain of
 # single-threaded compiler runs, so one after another they left most cores idle: about 55s of a CI run
 # on the 3-core runner. They run as background jobs instead, each into its own log, and the logs print
@@ -80,6 +81,7 @@ for p in xros ios; do
   job "shims-$p" shims $p
   job "launcher-$p" env SP_PLATFORM=$p sh "$ROOT/apps/client/build-launcher.sh" "$STAGE/$p/slashplayed"
   job "helper-$p" env SP_PLATFORM=$p sh "$ROOT/apps/client/build-helper.sh" "$STAGE/$p/SPJitHelper"
+  job "tunnel-$p" env SP_PLATFORM=$p sh "$ROOT/apps/client/build-tunnel.sh" "$STAGE/$p/SPTunnel"
   job "icon-$p" env SP_PLATFORM=$p sh "$ROOT/apps/client/build-icons.sh" "$STAGE/$p/icon"
 done
 wait
@@ -100,9 +102,10 @@ for p in xros ios; do
   rm -rf "${RES:?}/$p" && cp -R "$STAGE/$p" "$RES/$p"
 done
 
-rm -rf "$RES/client" && mkdir -p "$RES/client/helper"
+rm -rf "$RES/client" && mkdir -p "$RES/client/helper" "$RES/client/tunnel"
 cp "$ROOT/apps/client/Info.plist" "$ROOT/apps/client/entitlements.plist" "$ROOT/apps/client/flavors.plist" "$RES/client/"
 cp "$ROOT/apps/client/helper/Info.plist" "$ROOT/apps/client/helper/entitlements.plist" "$RES/client/helper/"
+cp "$ROOT/apps/client/tunnel/Info.plist" "$ROOT/apps/client/tunnel/entitlements.plist" "$RES/client/tunnel/"
 rm -f "$RES/jit.py"  # bundled while the Mac's lldb did the prepare
 # The addons, into the device app as it's assembled (ClientAssembly.addonFiles): the launcher puts them in
 # each game's folder. The loose copies are from before, when the companion copied them to the device itself.

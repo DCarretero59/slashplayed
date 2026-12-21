@@ -115,14 +115,15 @@ The dev-only drill that opens each of these screens in a given state is in
 
 **Renewing the app's profiles** (`spapple.m`'s `sp_profiles_renew`) uses the JIT helper's [profiles
 request](loading.md#the-on-device-jit-helper) at every launch of a game, after the sign-in and before the
-attach. When the app's or its helper's profiles have less than 3 days left (the earlier of the two: the
+attach. When the app's, its helper's, or its tunnel's profiles have less than 3 days left (the earliest:
+a paid team's app has the tunnel, [its own loopback VPN](loading.md#slashplayeds-own-loopback-vpn); the
 embedded ones and the copies of earlier renewals in `Library/spprofiles/`), the launcher asks Apple for
 new ones with the Apple token the device keeps ([the host tool](host-tool.md) pushes it, or the
 launcher's own sign-in makes it, below), through `spapple`, a Rust static library on the vendored
 isideload (`scripts/build-spapple.sh`). A free team's App IDs lapse 7 days after they're made, so one
 that's gone is made again first, under the same identifier, with increased-memory-limit for the app's;
-the profiles already on the device stay valid until their own day either way. The helper installs the new
-pair and the launcher keeps copies. Nothing stops the launch: on a failure the profiles still have days
+the profiles already on the device stay valid until their own day either way (the tunnel's App ID, a paid
+team's, doesn't lapse). The helper installs the new ones and the launcher keeps copies. Nothing stops the launch: on a failure the profiles still have days
 left. The app's signing ends at the earlier of those profiles and the certificate it's signed with,
 and only profiles that list that certificate count: at every start the launcher finds which of the
 embedded profile's certificates is inside its own code signature (the executable's `LC_CODE_SIGNATURE`

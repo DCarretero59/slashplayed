@@ -60,6 +60,13 @@ enum ClientAssembly {
     /// The JIT helper's bundle ID: the app's plus .helper (an extension's has to start with its app's).
     static func helperBundleID(_ bundleID: String) -> String { bundleID + ".helper" }
 
+    /// Slashplayed's own loopback VPN (apps/client/tunnel), a paid team's app only: PlugIns/<tunnelName>.appex,
+    /// executable <tunnelName>, which the launcher turns on (apps/client/spvpn.m).
+    static let tunnelName = "SPTunnel"
+
+    /// The loopback tunnel's bundle ID: the app's plus .tunnel.
+    static func tunnelBundleID(_ bundleID: String) -> String { bundleID + ".tunnel" }
+
     /// The build a game's client is, in a file beside it: Library/spgames/spbuild-<flavor> next to
     /// wow-<flavor>, written last by whatever put the client there (the Mac's copyClient, the device's own
     /// update or install, apps/client/seed-client.sh), so the launcher always knows which build the client
@@ -170,14 +177,15 @@ enum ClientAssembly {
                              "SPKeyboard/SPKeyboard.toc", "SPKeyboard/SPKeyboard.lua"]
 
     /// Assembles an unsigned Slashplayed.app at `app` from the companion's resources: `platformResources`
-    /// (<platform>/: the shims, the launcher, the JIT helper's executable, rewrite-map.txt, exports.json,
-    /// licenses/, the start screen's font), `templates` (client/: Info.plist, entitlements.plist,
-    /// flavors.plist, and helper/'s two, as apps/client has them), and `addons` (addonFiles:
-    /// Resources/addons/, or the repo's addon/). Writes the filled entitlements to `entitlements` and the
-    /// helper's to `helperEntitlements`, for signing.
+    /// (<platform>/: the shims, the launcher, the JIT helper's and the loopback tunnel's executables,
+    /// rewrite-map.txt, exports.json, licenses/, the start screen's font), `templates` (client/: Info.plist,
+    /// entitlements.plist, flavors.plist, and helper/'s and tunnel/'s two, as apps/client has them), and
+    /// `addons` (addonFiles: Resources/addons/, or the repo's addon/). Writes the filled entitlements to
+    /// `entitlements`, the helper's to `helperEntitlements`, and the tunnel's to `tunnelEntitlements`, for
+    /// signing. `tunnelEntitlements` nil leaves the tunnel out, as for a free team (Signing.hasTunnel).
     static func assemble(app: URL, platform: Platform, platformResources: URL, templates: URL, addons: URL,
                          team: String, bundleID: String, entitlements entitlementsFile: URL, helperEntitlements: URL,
-                         droppedEntitlements: [String] = []) async throws {
+                         tunnelEntitlements: URL? = nil, droppedEntitlements: [String] = []) async throws {
         let fm = FileManager.default
         try? fm.removeItem(at: app)
         let frameworks = app.appending(path: "Frameworks")
@@ -194,6 +202,18 @@ enum ClientAssembly {
         let helperEnts = try String(contentsOf: templates.appending(path: "helper/entitlements.plist"), encoding: .utf8)
         try entitlements(template: helperEnts, team: team, bundleID: helperBundleID(bundleID))
             .write(to: helperEntitlements, atomically: true, encoding: .utf8)
+        // The loopback tunnel, the same way, when the team's profiles can have it.
+        if let tunnelEntitlements {
+            let tunnel = app.appending(path: "PlugIns/\(tunnelName).appex")
+            try fm.createDirectory(at: tunnel, withIntermediateDirectories: true)
+            try fm.copyItem(at: platformResources.appending(path: tunnelName), to: tunnel.appending(path: tunnelName))
+            let tunnelInfo = try String(contentsOf: templates.appending(path: "tunnel/Info.plist"), encoding: .utf8)
+            try infoPlist(template: tunnelInfo, bundleID: tunnelBundleID(bundleID), platform: platform)
+                .write(to: tunnel.appending(path: "Info.plist"), atomically: true, encoding: .utf8)
+            let tunnelEnts = try String(contentsOf: templates.appending(path: "tunnel/entitlements.plist"), encoding: .utf8)
+            try entitlements(template: tunnelEnts, team: team, bundleID: tunnelBundleID(bundleID))
+                .write(to: tunnelEntitlements, atomically: true, encoding: .utf8)
+        }
         let dylibs = try fm.contentsOfDirectory(atPath: platformResources.path).filter { $0.hasSuffix(".dylib") }.sorted()
         guard !dylibs.isEmpty else { throw Failure("The companion has no bundled shims for \(platform.name).") }
         for d in dylibs { try fm.copyItem(at: platformResources.appending(path: d), to: frameworks.appending(path: d)) }

@@ -30,11 +30,29 @@ enum Signing {
     static let teamKey = "team"
     static let bundlePrefixKey = "bundleIDPrefix"
 
-    /// The memory entitlement a free Personal Team's profile can't have: Apple refuses a profile with
+    /// Slashplayed's own loopback VPN's entitlement (apps/client/tunnel, PlugIns/SPTunnel.appex): the app's, so
+    /// its launcher can turn the tunnel on (NETunnelProviderManager manages only a provider the app is entitled
+    /// to), and the tunnel's.
+    static let networkExtension = "com.apple.developer.networking.networkextension"
+
+    /// What a free Personal Team's profile can't have. Apple refuses a profile with
     /// extended-virtual-addressing outright, but grants increased-memory-limit, and with that alone every
-    /// flavor, Retail included, reaches the world and plays (tested on the headset). Left out of the stub's
-    /// profile request and the app's signature for a free team; paid teams get both.
-    static let freeTeamDropped = ["com.apple.developer.kernel.extended-virtual-addressing"]
+    /// flavor, Retail included, reaches the world and plays (tested on the headset). And it refuses Network
+    /// Extensions ("Personal development teams … do not support the Network Extensions capability", Xcode 27.2),
+    /// so a free team's app has no tunnel of its own and uses WireGuard or another loopback VPN. Left out of
+    /// the stub's profile request and the app's signature for a free team; paid teams get them all.
+    static let freeTeamDropped = ["com.apple.developer.kernel.extended-virtual-addressing", networkExtension]
+
+    /// Whether the team's app carries its own loopback VPN: a paid team's only (freeTeamDropped).
+    static func hasTunnel(dropped: [String]) -> Bool { !dropped.contains(networkExtension) }
+
+    /// Whether a paid team's build may go on without its own loopback VPN after `p`: a failure the stub build
+    /// couldn't say more about (provisioningProblem's last case), which is how a refused capability or an App ID
+    /// the team can't make comes back. Not the problems that stop every build (the account, Xcode's license, the
+    /// device), which a build without the tunnel would hit just the same.
+    static func mayGoWithoutTunnel(_ p: Problem) -> Bool { p.title == couldntProvision }
+
+    static let couldntProvision = "Couldn't make a provisioning profile"
 
     /// What the chosen team's build leaves out (freeTeamDropped for a free team). Empty while no team is
     /// chosen or its account isn't signed in (the build then stops on that anyway).
@@ -44,11 +62,34 @@ enum Signing {
         return dropped(for: team)
     }
 
-    static func dropped(for team: Team) -> [String] { team.isFree ? freeTeamDropped : [] }
+    static func dropped(for team: Team) -> [String] {
+        team.isFree ? freeTeamDropped : withoutTunnel(team.id) ? [networkExtension] : []
+    }
+
+    /// The paid teams whose last build went without their own VPN (Apple refused it: mayGoWithoutTunnel), so
+    /// droppedEntitlements says what that build left out. Play asks for it again on each new build (wanted).
+    static let noTunnelKey = "teamsWithoutTunnel"
+
+    static func withoutTunnel(_ team: String) -> Bool {
+        UserDefaults.standard.stringArray(forKey: noTunnelKey)?.contains(team) ?? false
+    }
+
+    static func setWithoutTunnel(_ team: String, _ without: Bool) {
+        let others = (UserDefaults.standard.stringArray(forKey: noTunnelKey) ?? []).filter { $0 != team }
+        UserDefaults.standard.set(without ? others + [team] : others, forKey: noTunnelKey)
+    }
+
+    /// What a new build of the team's app asks Apple for: everything but a free team's freeTeamDropped.
+    static func wanted(for team: Team) -> [String] { team.isFree ? freeTeamDropped : [] }
 
     /// What the JIT helper's profile leaves out of the stub's capabilities: all of them. The helper
-    /// (PlugIns/SPJitHelper.appex) needs none of the app's memory entitlements.
+    /// (PlugIns/SPJitHelper.appex) needs none of the app's memory entitlements, nor Network Extensions.
     static let helperDropped = ["com.apple.developer.kernel.increased-memory-limit",
+                                "com.apple.developer.kernel.extended-virtual-addressing", networkExtension]
+
+    /// What the loopback tunnel's profile leaves out (PlugIns/SPTunnel.appex): the memory entitlements. It keeps
+    /// Network Extensions, its one capability.
+    static let tunnelDropped = ["com.apple.developer.kernel.increased-memory-limit",
                                 "com.apple.developer.kernel.extended-virtual-addressing"]
 
     /// The device app's bundle ID: <prefix>.slashplayed, the prefix being the chosen team's ID unless the
@@ -269,6 +310,11 @@ enum Signing {
         let identity: Identity
         do {
             identity = try await provision(team: team, bundleID: bundleID, udid: nil, stub: stub, work: work, onLine: log)
+        } catch let p as Problem where mayGoWithoutTunnel(p) {
+            // A paid team that can't have Network Extensions: Play builds its app without the tunnel too.
+            log("checking again without Slashplayed's own VPN")
+            identity = try await provision(team: team, bundleID: bundleID, udid: nil, stub: stub, work: work,
+                                           dropped: [networkExtension], onLine: log)
         } catch let p as Problem where p.title.hasSuffix("is a free team and Apple refused this") {
             team = Team(id: id, name: id, isFree: true)
             identity = try await provision(team: team, bundleID: bundleID, udid: nil, stub: stub, work: work,
@@ -285,8 +331,15 @@ enum Signing {
     /// has no working account for the team or no Apple Development identity with its private key, which
     /// Xcode's preferences can't tell (xcodeListsAccount). About 5 s when nothing changes.
     static func checkTeam(_ team: Team, stub: URL, work: URL, onLine log: @escaping (String) -> Void) async throws {
-        _ = try await provision(team: team, bundleID: bundleID(forTeam: team.id), udid: nil, stub: stub, work: work,
-                                dropped: dropped(for: team), onLine: log)
+        do {
+            _ = try await provision(team: team, bundleID: bundleID(forTeam: team.id), udid: nil, stub: stub, work: work,
+                                    dropped: dropped(for: team), onLine: log)
+        } catch let p as Problem where hasTunnel(dropped: dropped(for: team)) && !team.isFree && mayGoWithoutTunnel(p) {
+            // As Play does (ClientBuild): the app then goes without its own VPN.
+            log("checking again without Slashplayed's own VPN")
+            _ = try await provision(team: team, bundleID: bundleID(forTeam: team.id), udid: nil, stub: stub, work: work,
+                                    dropped: [networkExtension], onLine: log)
+        }
     }
 
     /// The bundle ID a team's app gets: the prefix the user set, else the team ID (as bundleID).
@@ -562,7 +615,7 @@ enum Signing {
     /// xcodebuild's errors, said as what to do.
     static func provisioningProblem(_ output: String, errors: [String], team: Team) -> Problem {
         let has = { (s: String) in output.localizedCaseInsensitiveContains(s) }
-        let title = "Couldn't make a provisioning profile"
+        let title = couldntProvision
         // Apple's developer Program License Agreement, not Xcode's: when Apple publishes a new one, the team's
         // portal requests fail until it's accepted on the website ("PLA Update available: … agree to the
         // latest Program License Agreement in your developer account", #119). Its wording also says "license"

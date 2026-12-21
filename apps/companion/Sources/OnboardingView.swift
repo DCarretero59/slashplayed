@@ -532,7 +532,9 @@ private struct ReadyPage: View {
                 }
                 Text("• Sign in to Battle.net there. Slashplayed keeps the sign-in in the device's keychain.")
                     .fixedSize(horizontal: false, vertical: true)
-                Text("• Turn on your loopback VPN when Slashplayed asks. It opens LocalDevVPN for you, if that's installed. WireGuard you turn on yourself, after its first-time Add Slashplayed to WireGuard.")
+                Text(setup.teamIsFree
+                     ? "• Turn on your loopback VPN when Slashplayed asks. It opens LocalDevVPN for you, if that's installed. WireGuard you turn on yourself, after its first-time Add Slashplayed to WireGuard."
+                     : "• The first time, the device asks to add Slashplayed's VPN configuration: tap Allow, and enter its passcode if it asks. Slashplayed turns its VPN on itself after that.")
                     .fixedSize(horizontal: false, vertical: true)
                 Text("• A game's first start takes a few minutes while it fetches its data.")
                     .fixedSize(horizontal: false, vertical: true)

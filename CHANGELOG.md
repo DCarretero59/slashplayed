@@ -8,6 +8,14 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- With a paid Apple Developer Program team, Slashplayed has a VPN of its own and turns it on itself when a
+  game starts, so you no longer need LocalDevVPN, WireGuard, or any other VPN app. The first time, the
+  device asks to add Slashplayed's VPN configuration: tap **Allow**, and enter your passcode if it asks.
+  It only carries connections to the device's own developer services; the rest of your traffic doesn't
+  go through it. It never turns off a VPN you already have on by itself: Slashplayed asks first, and
+  **Keep Mine** keeps using yours from then on. Free Apple Accounts
+  can't have it (Apple doesn't allow it for Personal Teams), so they keep using WireGuard or another
+  loopback VPN. ([#171](https://github.com/paulstraw/slashplayed/issues/171))
 - WireGuard, free on the App Store, works as the loopback VPN. On the device's **Turn on your loopback
   VPN** screen, **Add Slashplayed to WireGuard** hands WireGuard a tunnel Slashplayed made for that
   device, and Slashplayed runs its other end itself: no server, nothing to type. Slashplayed can't turn

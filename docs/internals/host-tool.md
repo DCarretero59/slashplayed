@@ -42,9 +42,16 @@ device can't renew its own profiles:
    - Capabilities are set in one v1 PATCH: increased-memory-limit, plus extended-virtual-addressing,
      which Apple refuses a free team: a free team gets 403, a paid one a 2xx. Any other status stops the
      run, rather than signing a paid team's app as a free one's.
+   - On a paid team, whose kit has Slashplayed's own loopback VPN (`PlugIns/SPTunnel.appex`), the App ID
+     `<bundle id>.tunnel` is found or made, and Network Extensions (`NETWORK_EXTENSIONS`) is turned on for
+     it and for the app, in a PATCH each (the app's sends its memory capabilities with it). Apple refusing
+     the App ID or the capability (403) isn't the run's end: the app is then signed without the tunnel and
+     doesn't claim it, as a free team's is, and needs another loopback VPN. Any other answer to the PATCH
+     (a 5xx, 401, 429) stops the run, as the memory capabilities' does, rather than ship the app without its
+     VPN. Untested against Apple so far; Xcode does the same on the Mac.
    - The certificate is one whose public key is this computer's.
-   - Both profiles are downloaded and checked: application-identifier, the device, our certificate, and
-     the entitlements.
+   - The profiles (the app's, the helper's, and with the tunnel the tunnel's) are downloaded and checked:
+     application-identifier, the device, our certificate, and the entitlements.
    - Free or paid is the profile's call (`IsFreeProvisioningProfile`, or a 7-day life): listTeams has no
      flag for it.
 5. **Signing** (`src/sign.rs`, `zsign/`): zsign, compiled in by the spzsign crate (`zsign/build.rs`) from
@@ -52,7 +59,8 @@ device can't renew its own profiles:
    its own, at a fixed version, so a release's version bump doesn't rebuild OpenSSL.
    - Each bundle is signed with its own profile and the entitlements the Mac signs it with: the kit's
      templates, less `Signing.freeTeamDropped` on a free team. A profile's own entitlements carry more
-     (keychain-access-groups).
+     (keychain-access-groups). Without the tunnel's profile, the tunnel comes out of the app before
+     signing (`kit::remove_tunnel`): zsign would sign it with the app's profile, and the device refuse it.
    - The key, certificate, and profiles go to zsign in memory (`zsign.patch`'s `InitData`).
 6. **Install** over USB: an IPA built from the signed folder, with the Unix modes set by the tool so a
    Windows build is the same, through installation_proxy. That updates in place and keeps the container.

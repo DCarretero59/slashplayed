@@ -161,6 +161,12 @@ BOOL sp_apple_token_present(void) {
 
 static void signed_out(void);
 
+// Whether the app carries its own loopback VPN (PlugIns/SPTunnel.appex, a paid team's: spvpn.m), whose profile
+// is renewed with the others.
+static BOOL has_tunnel_appex(void) {
+    return [NSFileManager.defaultManager fileExistsAtPath:[NSBundle.mainBundle.builtInPlugInsURL URLByAppendingPathComponent:@"SPTunnel.appex"].path];
+}
+
 NSString *sp_apple_token_forget(void) {
     OSStatus st = SecItemDelete((__bridge CFDictionaryRef) @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
                                                               (__bridge id)kSecAttrService: service});
@@ -171,8 +177,9 @@ NSString *sp_apple_token_forget(void) {
             file ? @"; a pushed one not yet imported is deleted too" : @""];
 }
 
-// The app's and its helper's renewed profiles from Apple, with the keychain's token, for team `team` and
-// the App IDs `app` and `app`.helper: @{@"app": NSData, @"helper": NSData, @"remade": the App IDs made again
+// The app's and its extensions' renewed profiles from Apple, with the keychain's token, for team `team` and
+// the App IDs `app`, `app`.helper, and `app`.tunnel when the app has its own loopback VPN (tunnel_appex, a paid
+// team's): @{@"app": NSData, @"helper": NSData, @"tunnel": NSData (with the tunnel), @"remade": the App IDs made again
 // because they'd lapsed, and @"unsaved" when the keychain refused a re-provisioned anisette identity, saying
 // so}. Blocks on the network (up to a minute or so for this op): never on the main thread. Nil when it can't: *problem
 // says why (no secret in it), *code is Apple's error number when Apple sent one, and *http the HTTP status
@@ -186,10 +193,10 @@ NSDictionary *sp_apple_profiles(NSString *team, NSString *app, NSString **proble
         *problem = blob ? @"the keychain's Apple token is unreadable" : @"there's no Apple token on this device";
         return nil;
     }
-    NSMutableData *request = [[NSJSONSerialization dataWithJSONObject:@{
-        @"op": @"profiles", @"token": token, @"team": team, @"app": app,
-        @"helper": [app stringByAppendingString:@".helper"],
-    } options:0 error:nil] mutableCopy];
+    NSMutableDictionary *op = [@{@"op": @"profiles", @"token": token, @"team": team, @"app": app,
+                                 @"helper": [app stringByAppendingString:@".helper"]} mutableCopy];
+    if (has_tunnel_appex()) op[@"tunnel"] = [app stringByAppendingString:@".tunnel"];
+    NSMutableData *request = [[NSJSONSerialization dataWithJSONObject:op options:0 error:nil] mutableCopy];
     [request appendBytes:"" length:1];
     char *raw = spapple_call(request.bytes);
     zero(request);
@@ -220,12 +227,17 @@ NSDictionary *sp_apple_profiles(NSString *team, NSString *app, NSString **proble
     }
     NSData *a = [[NSData alloc] initWithBase64EncodedString:reply[@"app"] ?: @"" options:0];
     NSData *h = [[NSData alloc] initWithBase64EncodedString:reply[@"helper"] ?: @"" options:0];
+    NSData *tu = has_tunnel_appex() ? [[NSData alloc] initWithBase64EncodedString:reply[@"tunnel"] ?: @"" options:0] : nil;
     if (!a.length || !h.length) {
         *problem = @"Apple's reply had no profile";
         return nil;
     }
     NSArray *remade = [reply[@"remade"] isKindOfClass:NSArray.class] ? reply[@"remade"] : @[];
     NSMutableDictionary *got = [@{@"app": a, @"helper": h, @"remade": remade} mutableCopy];
+    // Without the tunnel's, the others are renewed all the same (spapple's "tunnel_problem" says why).
+    if (tu.length) got[@"tunnel"] = tu;
+    else if (has_tunnel_appex())
+        got[@"tunnel_problem"] = [reply[@"tunnel_problem"] isKindOfClass:NSString.class] ? reply[@"tunnel_problem"] : @"no reason given";
     if (unsaved) got[@"unsaved"] = unsaved;
     return got;
 }
@@ -340,9 +352,10 @@ static NSDate *latest_for(NSString *appid, NSData *signer, NSArray<NSString *> *
     return latest;
 }
 
-// When the app stops opening: the earlier of its own profiles' last day and its helper's, since without the
-// helper's (PlugIns/SPJitHelper.appex, App ID <app>.helper) no game loads either. Both come from one renewal,
-// so they match in practice. And no later than its signing certificate's notAfter, which no renewal extends
+// When the app stops opening: the earliest of its own profiles' last day, its helper's, and its tunnel's (when
+// it has one), since without the helper's (PlugIns/SPJitHelper.appex, App ID <app>.helper) no game loads, nor
+// without the tunnel's (PlugIns/SPTunnel.appex, <app>.tunnel) on a device that has no other loopback VPN. All
+// come from one renewal, so they match in practice. And no later than its signing certificate's notAfter, which no renewal extends
 // (only a re-sign from a computer does). Nil when the app's can't be told; the app's alone when the helper's can't.
 NSDate *sp_profile_expiry(void) {
     NSString *appid = sp_app_id();
@@ -350,8 +363,15 @@ NSDate *sp_profile_expiry(void) {
     NSMutableArray *paths = [NSMutableArray arrayWithObjects:[app_dir() stringByAppendingPathComponent:@"embedded.mobileprovision"],
                              [app_dir() stringByAppendingPathComponent:@"PlugIns/SPJitHelper.appex/embedded.mobileprovision"], nil];
     [paths addObjectsFromArray:sp_profile_copies()];
-    NSDate *app = latest_for(appid, signer, paths), *helper = latest_for([appid stringByAppendingString:@".helper"], signer, paths);
-    NSDate *until = app && helper && [helper compare:app] == NSOrderedAscending ? helper : app;
+    if (has_tunnel_appex())
+        [paths addObject:[app_dir() stringByAppendingPathComponent:@"PlugIns/SPTunnel.appex/embedded.mobileprovision"]];
+    NSDate *app = latest_for(appid, signer, paths), *until = app;
+    NSMutableArray *extensions = [NSMutableArray arrayWithObject:@".helper"];
+    if (has_tunnel_appex()) [extensions addObject:@".tunnel"];
+    for (NSString *suffix in extensions) {
+        NSDate *e = latest_for([appid stringByAppendingString:suffix], signer, paths);
+        if (until && e && [e compare:until] == NSOrderedAscending) until = e;
+    }
     NSDate *cert = certificate_expiry(signer);
     return until && cert && [cert compare:until] == NSOrderedAscending ? cert : until;
 }
@@ -516,8 +536,12 @@ void sp_profiles_renew(void (^pump)(double)) {
     say([NSString stringWithFormat:@"Apple's profiles in %.2f s%@", CFAbsoluteTimeGetCurrent() - t,
          [got[@"remade"] count] ? [NSString stringWithFormat:@", after making %lu lapsed App ID(s) again", (unsigned long)[got[@"remade"] count]] : @""]);
     if (got[@"unsaved"]) say([got[@"unsaved"] stringByAppendingString:@"; installing the profiles anyway"]);
+    if (got[@"tunnel_problem"]) say([NSString stringWithFormat:@"no renewed profile for the app's VPN (%@); renewing the others", got[@"tunnel_problem"]]);
     NSString *problem = nil;
-    NSArray *mine = sp_jit_profiles(@[got[@"app"], got[@"helper"]], pump, &problem);
+    NSArray *which = got[@"tunnel"] ? @[@"app", @"helper", @"tunnel"] : @[@"app", @"helper"];
+    NSMutableArray *install = [NSMutableArray array];
+    for (NSString *w in which) [install addObject:got[w]];
+    NSArray *mine = sp_jit_profiles(install, pump, &problem);
     if (!mine) {
         // Not the launch's problem: the attach right after says what's wrong with the helper, if anything is.
         say([@"the helper didn't install them: " stringByAppendingString:problem ?: @"no reason"]);
@@ -525,8 +549,8 @@ void sp_profiles_renew(void (^pump)(double)) {
         return;
     }
     [NSFileManager.defaultManager createDirectoryAtPath:copies_dir() withIntermediateDirectories:YES attributes:nil error:nil];
-    for (NSString *which in @[@"app", @"helper"]) {
-        NSData *d = got[which];
+    for (NSString *w in which) {
+        NSData *d = got[w];
         NSString *uuid = sp_profile_plist(d)[@"UUID"];
         if ([uuid isKindOfClass:NSString.class]) [d writeToFile:[copies_dir() stringByAppendingPathComponent:[uuid stringByAppendingPathExtension:@"mobileprovision"]] atomically:YES];
     }

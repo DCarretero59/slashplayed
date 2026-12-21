@@ -1,0 +1,58 @@
+# SPTunnelTest: an app and its packet-tunnel extension, signed with Xcode's automatic signing as the companion's
+# stub project is (apps/client/signing), so a build also says what the team's profiles can carry. build.sh
+# passes DEVELOPMENT_TEAM and the bundle ID prefix.
+name: SPTunnelTest
+options:
+  deploymentTarget:
+    iOS: "26.0"
+    visionOS: "26.0"
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SPTunnelTest:
+    type: application
+    supportedDestinations: [iOS, visionOS]
+    sources: [App]
+    dependencies:
+      - target: SPTunnel
+      - sdk: NetworkExtension.framework
+    info:
+      path: Generated/App-Info.plist
+      properties:
+        UILaunchScreen: {}
+        CFBundleDisplayName: SPTunnelTest
+    entitlements:
+      path: Generated/App.entitlements
+      properties:
+        # The app needs it too: NETunnelProviderManager only manages a provider the app is entitled to.
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SP_ID_PREFIX).sptunneltest
+        GENERATE_INFOPLIST_FILE: YES
+  SPTunnel:
+    type: app-extension
+    supportedDestinations: [iOS, visionOS]
+    sources: [Tunnel]
+    dependencies:
+      - sdk: NetworkExtension.framework
+    info:
+      path: Generated/Tunnel-Info.plist
+      properties:
+        CFBundleDisplayName: SPTunnel
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SPTunnelProvider
+    entitlements:
+      path: Generated/Tunnel.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SP_ID_PREFIX).sptunneltest.tunnel
+        GENERATE_INFOPLIST_FILE: YES

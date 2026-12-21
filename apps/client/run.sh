@@ -29,6 +29,8 @@
 # shim's spevent.m): the app should open again on the start screen (spjit.m's sp_relaunch).
 # SP_VPN_NO_LOCALDEVVPN=1 has the VPN wait (spvpn.m) act as if LocalDevVPN weren't installed: the screen for
 # another loopback VPN, which it doesn't open. Turn the VPN off first, or there's no wait to see.
+# SP_VPN_NO_TUNNEL=1 has it act as if the app had no loopback VPN of its own (a free team's app): it neither
+# turns on PlugIns/SPTunnel.appex nor shows its screen.
 # SP_SCENE_CONNECT_LATE=1 holds the scene's connect until the client has set its layer (the AppKit shim's
 # spwindow.m), as a launch held until the headset is put on can do; the game must still come on screen.
 # SP_PROFILES_DRILL=1 has the launcher install every Documents/spprofiles/*.mobileprovision through the JIT
@@ -75,6 +77,7 @@ fi
 [ -n "$SP_RENEW" ] && export DEVICECTL_CHILD_SP_RENEW=$SP_RENEW
 [ -n "$SP_SKIP_INTRO" ] && export DEVICECTL_CHILD_SP_SKIP_INTRO=$SP_SKIP_INTRO
 [ -n "$SP_VPN_NO_LOCALDEVVPN" ] && export DEVICECTL_CHILD_SP_VPN_NO_LOCALDEVVPN=$SP_VPN_NO_LOCALDEVVPN
+[ -n "$SP_VPN_NO_TUNNEL" ] && export DEVICECTL_CHILD_SP_VPN_NO_TUNNEL=$SP_VPN_NO_TUNNEL
 [ -n "$SP_SCENE_CONNECT_LATE" ] && export DEVICECTL_CHILD_SP_SCENE_CONNECT_LATE=$SP_SCENE_CONNECT_LATE
 [ -n "$SP_QUIT_DRILL" ] && export DEVICECTL_CHILD_SP_QUIT_DRILL=$SP_QUIT_DRILL
 if [ -n "$SP_START_DRILL" ]; then

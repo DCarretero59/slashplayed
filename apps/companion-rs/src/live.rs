@@ -24,7 +24,8 @@ pub struct Live {
     session: Option<DeveloperSession>,
     /// What the device keeps of the sign-in (account::device_token). A credential.
     device_token: Option<Zeroizing<Vec<u8>>>,
-    signing: Option<(provision::Identity, Vec<u8>, Vec<u8>)>,
+    /// The identity and the app's, the helper's, and (with the tunnel) the tunnel's profiles.
+    signing: Option<(provision::Identity, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>,
     afc: Option<AfcClient>,
 }
 
@@ -103,20 +104,39 @@ impl Backend for Live {
         provision::register_device(&mut session, team, &usb, &d.name, ui).await?;
         let (app_id, helper_id) = provision::app_ids(&mut session, team, bundle_id, ui).await?;
         let eva = provision::capabilities(&mut session, team, &app_id, ui).await?;
+        // Slashplayed's own loopback VPN, on a paid team (Apple granted extended-virtual-addressing) whose kit has it.
+        let has_tunnel = self.kit.as_ref().is_some_and(|k| k.tunnel_entitlements.is_some());
+        let tunnel_id = if eva == provision::Eva::Granted && has_tunnel {
+            provision::tunnel(&mut session, team, &app_id, bundle_id, ui).await?
+        } else {
+            None
+        };
         let id = provision::identity(&mut session, team, apple_id, ui).await?;
-        let (app_profile, helper_profile, free) =
-            provision::profiles(&mut session, team, &app_id, &helper_id, &usb.udid, &id, eva, ui).await?;
+        let (app_profile, helper_profile, tunnel_profile, free) =
+            provision::profiles(&mut session, team, &app_id, &helper_id, tunnel_id.as_ref(), &usb.udid, &id, eva, ui).await?;
         drop(session);
-        self.signing = Some((id, app_profile, helper_profile));
+        self.signing = Some((id, app_profile, helper_profile, tunnel_profile));
         Ok(free)
     }
 
     async fn sign_and_install(&mut self, d: &DeviceInfo, team: &DeveloperTeam, bundle_id: &str, free: bool, ui: &dyn Frontend) -> Result<(), Report> {
-        let (id, app_profile, helper_profile) = self.signing.take().ok_or_else(|| report!("no signing identity"))?;
+        let (id, app_profile, helper_profile, tunnel_profile) = self.signing.take().ok_or_else(|| report!("no signing identity"))?;
         let kit = self.kit.as_ref().ok_or_else(|| report!("no device kit"))?;
+        // Without the tunnel's profile (a free team, or Apple refused it Network Extensions), the app goes
+        // without the tunnel and doesn't claim it.
+        let tunnel_ents = match (&tunnel_profile, &kit.tunnel_entitlements) {
+            (Some(_), Some(t)) => Some(kit::entitlements(t, &team.team_id, &kit::tunnel_id(bundle_id), &[])?),
+            _ => {
+                kit::remove_tunnel(&kit.app)?;
+                None
+            }
+        };
         kit::set_bundle_id(&kit.app, bundle_id)?;
-        let dropped: &[&str] = if free { kit::FREE_TEAM_DROPPED } else { &[] };
-        let app_ents = kit::entitlements(&kit.entitlements, &team.team_id, bundle_id, dropped)?;
+        let mut dropped: Vec<&str> = if free { kit::FREE_TEAM_DROPPED.to_vec() } else { Vec::new() };
+        if tunnel_ents.is_none() && !dropped.contains(&kit::NETWORK_EXTENSION) {
+            dropped.push(kit::NETWORK_EXTENSION);
+        }
+        let app_ents = kit::entitlements(&kit.entitlements, &team.team_id, bundle_id, &dropped)?;
         let helper_ents = kit::entitlements(&kit.helper_entitlements, &team.team_id, &kit::helper_id(bundle_id), &[])?;
         let key_pem = Zeroizing::new(
             rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(&id.key, rsa::pkcs8::LineEnding::LF)
@@ -132,6 +152,7 @@ impl Backend for Live {
                 app_entitlements: &app_ents,
                 helper_profile: &helper_profile,
                 helper_entitlements: &helper_ents,
+                tunnel: tunnel_profile.as_deref().zip(tunnel_ents.as_deref()),
             },
         )?;
         drop(key_pem);

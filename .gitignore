@@ -11,3 +11,5 @@ config/local.env
 build/
 .claude
 apps/companion-rs/target/
+research/tunneltest/SPTunnelTest.xcodeproj/
+research/tunneltest/Generated/

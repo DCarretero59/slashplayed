@@ -2,7 +2,7 @@
 # Builds the device app's main executable, the launcher (launcher.m, spjit.m, its side of the JIT helper,
 # sppair.m, the headset's pairing screen, spsettings.swift, the Settings sheet (in SwiftUI), spaddons.m and
 # spaddonsscreen.swift, the addon manager and its Settings pages, spvpn.m, the waits
-# for LocalDevVPN and the internet, splogin.m and spsignin.swift, the Battle.net sign-in, spstart.m and spstartscreen.swift, the
+# for the loopback VPN (turning on the app's own) and the internet, splogin.m and spsignin.swift, the Battle.net sign-in, spstart.m and spstartscreen.swift, the
 # start screen, sppatch.m, the patch check, with spcdn.m, Blizzard's CDN, and spbind.m, the bind check on the
 # device, spguestlaunch.m with spguest.c, the loader that runs the game's unchanged client, and spapple.m,
 # the Apple token, the app's profile renewal, and the Apple sign-in (spapplescreen.swift its screen), with the
@@ -39,13 +39,14 @@ done
 xcrun --sdk "$SP_SDK" clang -target "$SP_TARGET" -O1 -Wall -c spguest.c -o "$TMP/spguest.o"
 xcrun --sdk "$SP_SDK" clang -target "$SP_TARGET" -c spguest_tlv.S -o "$TMP/spguest_tlv.o"
 # swiftc links, so the Swift runtime (the OS's, in /usr/lib/swift) and its rpath come with it. Security is
-# splogin.m's and spapple.m's keychain (and the older identity's cleanup, launcher.m); zlib is spcdn.m's and spaddons.m's.
+# splogin.m's and spapple.m's keychain (and the older identity's cleanup, launcher.m); zlib is spcdn.m's and spaddons.m's;
+# NetworkExtension is spvpn.m's, which turns on the app's own loopback VPN, and CFNetwork its look at other VPNs.
 # -S: no debug map, whose entries name each object's path on this Mac (spapple's archive holds C and
 # assembly objects with debug info, which bundle-resources.sh's no-absolute-paths check refuses).
 # -dead_strip: most of spapple's crates are code the one request never reaches.
 # shellcheck disable=SC2046 # native-libs.txt is a list of linker flags
 xcrun --sdk "$SP_SDK" swiftc -target "$SP_TARGET" \
   -framework Foundation -framework UIKit -framework SwiftUI -framework CoreGraphics -framework QuartzCore \
-  -framework CoreText -framework Network -framework Security -lz \
+  -framework CoreText -framework CFNetwork -framework Network -framework NetworkExtension -framework Security -lz \
   "$TMP"/*.o "$SPAPPLE/libspapple.a" $(cat "$SPAPPLE/native-libs.txt") -o "$OUT" \
   -Xlinker -rpath -Xlinker @executable_path/Frameworks -Xlinker -S -Xlinker -dead_strip
