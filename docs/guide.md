@@ -76,6 +76,14 @@ From then on the screen says **Turn on WireGuard** when it's off. What to know:
   Wi-Fi** though Settings shows WireGuard as Connected.
 - **Deleted the tunnel in WireGuard?** Tap **Add to WireGuard Again** on the **Turn on WireGuard** screen.
 
+On an iPad or iPhone, hold two fingers still on the game for a moment and lift them to open the
+in-game quick menu: **Copy**, **Paste** (pastes straight into a focused text box without asking and
+keeps that copy ready for the on-screen keyboard bar's **Paste** button without a second prompt),
+**Keyboard**, **Center Cursor** (recenters the virtual cursor inside the game view, useful when
+switching between touch and gamepad or resetting a drifted cursor until a mouse pointer next moves),
+and **Display** (live **Frame Rate** cap and **Thermal Saver** controls that apply immediately
+without quitting and save to Settings).
+
 ## Signing in
 
 The first time, Slashplayed asks for your **Battle.net email and password**. It keeps them in the
@@ -235,7 +243,8 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
   [Details](troubleshooting.md#a-cinematic-stays-black).
 - **The window can vanish** after the headset has been off for a few minutes. Press Play again: it
   stops the running client first. [Details](troubleshooting.md#the-window-vanished).
-- **Heat.** On iPhone and iPad, **Settings > Display** offers a **Frame Rate** cap (30 fps on iPhone and
+- **Heat.** On iPhone and iPad, **Settings > Display** (and the in-game two-finger touch menu's
+  **Display** submenu, live without restarting) offers a **Frame Rate** cap (30 fps on iPhone and
   60 Hz iPads; 60, 40, or 30 fps on 120 Hz ProMotion iPads), an opt-in **Thermal Saver** toggle, and an
   opt-in **Performance Overlay** pill showing live frame rate, memory use, and thermal state; picking a
   lower **Graphics Preset** (such as **Battery / Handheld** or **Balanced**) per game in Settings (note

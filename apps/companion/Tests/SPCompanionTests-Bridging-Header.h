@@ -13,3 +13,7 @@
 #import "../../../shims/appkit/sphud.h"
 // The on-screen keyboard's paste sanitization, key mapping, and key queue (shims/appkit/spkeyboardpaste.h/.m, Foundation only).
 #import "../../../shims/appkit/spkeyboardpaste.h"
+// In-game touch menu Quick Controls math, paste routing, menu titles, and persistence helpers (shims/appkit/spquickcontrols.h).
+#import "../../../shims/appkit/spquickcontrols.h"
+// Direct macOS test harness compiling production shims/appkit/spthermal.m for live uncap/drain verification.
+#import "ThermalRuntimeHarness.h"

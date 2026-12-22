@@ -728,6 +728,8 @@ static void sp_pointer_lock_update(void) {
 @end
 
 #if !TARGET_OS_VISION
+#include "spquickcontrols.h"
+
 // spkeyboard.m: the on-screen keyboard, for the focused box or the edit menu's Keyboard.
 static void sp_keyboard_menu(CGPoint at);
 static void sp_keyboard_focus(BOOL known, CGRect box, int focusCalls);  // sphover.m: from the SPKeyboard addon's strip
@@ -736,6 +738,58 @@ static BOOL sp_keyboard_up(void);
 static void sp_keyboard_forget(void);
 static void sp_keyboard_touched(CGPoint at);  // UIKit, in this view
 static void sp_kb_button_update(void);        // the Keyboard button: shown or not
+static BOOL sp_keyboard_focus_known(void);
+static BOOL sp_keyboard_strip_missing(void);
+static BOOL sp_keyboard_return_pending(void);
+
+// spthermal.m: live mid-session Display quick controls (Frame Rate cap and Thermal Saver).
+static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *effective_fps_out,
+                                    int *thermal_cap_out,
+                                    int *inactive_out, int *cap_env_out, int *saver_env_out,
+                                    int *options_out, int options_capacity, int *option_count_out);
+static void sp_thermal_apply_user_fps_cap(int cap);
+static void sp_thermal_apply_saver_enabled(BOOL enabled);
+
+static sp_qc_cursor_state sp_cursor_qc_state(void) {
+    sp_qc_cursor_state st = {
+        .mouse = { sp_mouse.x, sp_mouse.y },
+        .pointer = { sp_pointer.x, sp_pointer.y },
+        .pointer_offset = { sp_pointer_offset.x, sp_pointer_offset.y },
+        .pointer_by_mouse = sp_pointer_by_mouse ? 1 : 0,
+        .pointer_inside = sp_pointer_inside ? 1 : 0,
+        .mouse_frozen = sp_mouse_frozen ? 1 : 0,
+        .mouse_buttons = sp_mouse_buttons != 0 ? 1 : 0,
+        .assistive_mouse = sp_assistive_mouse() ? 1 : 0,
+    };
+    return st;
+}
+
+static BOOL sp_can_center_cursor(void) {
+    CGSize size = sp_game_rect().size;
+    sp_qc_cursor_state st = sp_cursor_qc_state();
+    return sp_qc_can_center_cursor(&st, (sp_qc_size){ size.width, size.height }) != 0;
+}
+
+// Centers the virtual cursor inside the game view (sp_game_rect) while respecting mouselook, active
+// mouse buttons, Dynamic Island strip exclusion, and iPhone AssistiveTouch pointer offsets.
+static void sp_center_cursor(void) {
+    CGSize size = sp_game_rect().size;
+    sp_qc_cursor_state st = sp_cursor_qc_state();
+    if (!sp_qc_center_cursor(&st, (sp_qc_size){ size.width, size.height })) return;
+    sp_mouse = CGPointMake(st.mouse.x, st.mouse.y);
+    sp_pointer = CGPointMake(st.pointer.x, st.pointer.y);
+    sp_pointer_offset = CGPointMake(st.pointer_offset.x, st.pointer_offset.y);
+    sp_pointer_by_mouse = st.pointer_by_mouse != 0;
+    if (st.post_mouse_moved) {
+        sp_post_motion(SPMouseMoved, 0, 0);
+        sp_cursor_from_rects();
+    }
+    sp_cursor_update();
+    static int logged;
+    if (logged++ < 20)
+        sp_stub_log([NSString stringWithFormat:@"input: cursor centered at %.0f,%.0f%s",
+                     sp_mouse.x, sp_mouse.y, sp_mouse_frozen ? " (frozen)" : ""].UTF8String);
+}
 #endif
 
 // An iPhone's mouse goes through AssistiveTouch, and there neither UIKit nor GCMouse has every button
@@ -809,17 +863,22 @@ static double sp_chord_window(void) {
     return w;
 }
 
-// ---- the touch edit menu (iPhone and iPad)
+// ---- the touch edit menu and quick controls (iPhone and iPad)
 //
-// With no hardware keyboard there's no Cmd+V or Cmd+C, so a gesture opens iOS's edit menu with Paste and
-// Copy. The game's view can't say when an edit box has focus (its selectedRange and
-// firstRectForCharacterRange: answer the same however its boxes are used, and it never asks for an input
-// context), so the gesture is the signal (and in game, for the keyboard, the SPKeyboard addon's strip:
-// spkeyboard.m). The menu's Paste is the system's, so its paste: reads the clipboard with no "Allow
-// Paste" prompt (spclipboard.m keeps the text), then presses Cmd+V for the game's own paste; Copy presses
-// Cmd+C, and the game writes the clipboard itself. Keyboard brings up the system keyboard, which types
-// into the game (spkeyboard.m); with a hardware keyboard connected, or the keyboard already up, it's left
-// out.
+// With no hardware keyboard there's no Cmd+V or Cmd+C, so a gesture opens iOS's edit menu with Copy,
+// Paste, Keyboard, Center Cursor, and Display (live Frame Rate cap and Thermal Saver controls). The
+// game's view can't say when an edit box has focus (its selectedRange and firstRectForCharacterRange:
+// answer the same however its boxes are used, and it never asks for an input context), so the gesture
+// is the signal (and in game, for the keyboard, the SPKeyboard addon's strip: spkeyboard.m). The menu's
+// Paste is the system's, so its paste: reads the clipboard with no "Allow Paste" prompt (spclipboard.m
+// keeps the text while changeCount is unchanged for both the game's Cmd+V and the on-screen keyboard
+// bar's Paste button), then presses Cmd+V for the game's own paste (skipping Cmd+V only while Command
+// is held or, in game, while the strip is missing during debounce or a Return is pending/settling). Copy
+// presses Cmd+C, and the game writes the clipboard itself. Keyboard brings up the system keyboard, which
+// types into the game (spkeyboard.m); with a hardware keyboard connected, or the keyboard already up,
+// Keyboard is left out while Center Cursor and Display remain available. Center Cursor centers the
+// virtual cursor inside sp_game_rect without delta jumps, and Display updates Frame Rate and Thermal
+// Saver live mid-session while persisting to NSUserDefaults.
 //
 // The gesture is two fingers held still for half a second, the menu opening as they lift. It rides on the
 // chord rather than taking a finger count of its own, since each count already presses a button players
@@ -942,8 +1001,8 @@ static double sp_chord_window(void) {
 }
 
 // Off the view once the menu has gone, after its animation, unless the gesture showed it again meanwhile.
-// Paste and Copy go to this view as first responder and Keyboard's handler is the menu's own, so none of
-// them needs the interaction once it's gone.
+// Paste and Copy go to this view as first responder and the quick-control handlers belong to the menu, so
+// none of them needs the interaction once it's gone.
 - (void)editMenuInteraction:(UIEditMenuInteraction *)interaction
     willDismissMenuForConfiguration:(UIEditMenuConfiguration *)configuration
                            animator:(id<UIEditMenuInteractionAnimating>)animator {
@@ -958,16 +1017,61 @@ static double sp_chord_window(void) {
 }
 
 // The system's own commands this view answers for (canPerformAction:): Copy, and Paste when the clipboard
-// holds text. Copy is always offered, since nothing says whether the game has a selection. Then Keyboard,
-// with the menu's point, where the iPhone's zoom centers when no box's focus is known.
+// holds text. Copy is always offered, since nothing says whether the game has a selection. Then Keyboard
+// (when no hardware keyboard is connected and the on-screen keyboard is down), Center Cursor, and Display
+// (live Frame Rate cap presets filtered to this screen's effective refresh rate and Thermal Saver toggle).
 - (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction
            menuForConfiguration:(UIEditMenuConfiguration *)configuration
                suggestedActions:(NSArray<UIMenuElement *> *)suggested {
-    if (sp_keyboard_up() || GCKeyboard.coalescedKeyboard) return [UIMenu menuWithChildren:suggested];
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithArray:suggested];
     CGPoint at = configuration.sourcePoint;
-    UIAction *keyboard = [UIAction actionWithTitle:@"Keyboard" image:[UIImage systemImageNamed:@"keyboard"]
-                                        identifier:nil handler:^(UIAction *a) { sp_keyboard_menu(at); }];
-    return [UIMenu menuWithChildren:[suggested arrayByAddingObject:keyboard]];
+
+    if (!sp_keyboard_up() && !GCKeyboard.coalescedKeyboard) {
+        UIAction *keyboard = [UIAction actionWithTitle:@"Keyboard" image:[UIImage systemImageNamed:@"keyboard"]
+                                            identifier:nil handler:^(UIAction *a) { sp_keyboard_menu(at); }];
+        [items addObject:keyboard];
+    }
+
+    UIAction *centerCursor = [UIAction actionWithTitle:@"Center Cursor" image:[UIImage systemImageNamed:@"scope"]
+                                            identifier:nil handler:^(UIAction *a) { sp_center_cursor(); }];
+    if (!sp_can_center_cursor()) centerCursor.attributes |= UIMenuElementAttributesDisabled;
+    [items addObject:centerCursor];
+
+    int user_cap = 0, saver_on = 0, eff_fps = 0, thermal_cap = 0;
+    int inactive = 0, cap_env = 0, saver_env = 0;
+    int cap_options[SP_QC_MAX_CAP_OPTIONS] = {0};
+    int cap_count = 0;
+    sp_thermal_quick_status(&user_cap, &saver_on, &eff_fps, &thermal_cap,
+                            &inactive, &cap_env, &saver_env,
+                            cap_options, SP_QC_MAX_CAP_OPTIONS, &cap_count);
+
+    NSMutableArray<UIMenuElement *> *fpsActions = [NSMutableArray arrayWithCapacity:(NSUInteger)cap_count];
+    for (int i = 0; i < cap_count; i++) {
+        int opt = cap_options[i];
+        UIAction *act = [UIAction actionWithTitle:sp_qc_fps_option_title(opt) image:nil identifier:nil
+                                          handler:^(UIAction *a) { sp_thermal_apply_user_fps_cap(opt); }];
+        act.state = (!inactive && opt == user_cap) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        if (inactive) act.attributes |= UIMenuElementAttributesDisabled;
+        [fpsActions addObject:act];
+    }
+    UIMenu *fpsMenu = [UIMenu menuWithTitle:sp_qc_frame_rate_menu_title(user_cap, eff_fps, thermal_cap,
+                                                                        inactive != 0, cap_env != 0)
+                                      image:[UIImage systemImageNamed:@"speedometer"]
+                                 identifier:nil options:0 children:fpsActions];
+
+    BOOL nextSaver = !saver_on;
+    UIAction *saverAction = [UIAction actionWithTitle:sp_qc_thermal_saver_title(saver_on != 0, inactive != 0, saver_env != 0)
+                                                image:[UIImage systemImageNamed:@"flame"]
+                                           identifier:nil handler:^(UIAction *a) {
+        sp_thermal_apply_saver_enabled(nextSaver);
+    }];
+    if (inactive) saverAction.attributes |= UIMenuElementAttributesDisabled;
+
+    UIMenu *displayMenu = [UIMenu menuWithTitle:@"Display"
+                                          image:[UIImage systemImageNamed:@"display"]
+                                     identifier:nil options:0 children:@[ fpsMenu, saverAction ]];
+    [items addObject:displayMenu];
+    return [UIMenu menuWithChildren:items];
 }
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
@@ -980,13 +1084,28 @@ static double sp_chord_window(void) {
 }
 
 // A Command held is a hardware keyboard's Cmd+V or Cmd+C, should the system ever route one here: the game
-// has that press already, so Paste only keeps the text and Copy does nothing.
+// has that press already, so Paste only keeps the text and Copy does nothing. Keeping the prompt-free
+// clipboard read via sp_clipboard_keep_paste() also lets the on-screen keyboard bar's Paste button reuse
+// the same copy without a second prompt. While the in-game focus strip is missing (during sphover.m's
+// 30-frame debounce) or a Return is still pending/settling, Paste skips Cmd+V rather than pasting into
+// stale focus; it never synthesizes Return. Never logs clipboard text, lengths, counts, or status.
 - (void)paste:(id)sender {
     sp_clipboard_keep_paste();
-    sp_keyboard_forget();  // the box gains text the keyboard's buffer doesn't hold
+    sp_qc_paste_action route = sp_qc_paste_route(
+        (sp_mod_flags & SPCommand) != 0 ? 1 : 0,
+        sp_keyboard_focus_known() ? 1 : 0,
+        sp_keyboard_strip_missing() ? 1 : 0,
+        sp_keyboard_return_pending() ? 1 : 0);
     static int logged;
-    if (logged++ < 5) sp_stub_log(sp_mod_flags & SPCommand ? "input: paste: with Command held" : "input: paste: (Cmd+V)");
-    if (!(sp_mod_flags & SPCommand)) sp_post_command_key(0x09, @"v");
+    if (route == SP_QC_PASTE_CMD_V) {
+        sp_keyboard_forget();  // the box gains text the keyboard's buffer doesn't hold
+        if (logged++ < 5) sp_stub_log("input: paste: (Cmd+V)");
+        sp_post_command_key(0x09, @"v");
+    } else {
+        if (logged++ < 5)
+            sp_stub_log(sp_mod_flags & SPCommand ? "input: paste: with Command held"
+                                                 : "input: paste: ignored (focus unavailable)");
+    }
 }
 
 - (void)copy:(id)sender {

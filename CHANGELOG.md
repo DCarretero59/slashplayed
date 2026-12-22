@@ -33,6 +33,14 @@ All notable changes to Slashplayed are documented here. The format is based on
   you can paste an authenticator code, chat text, or a single-line macro straight into the focused
   box (line breaks become spaces). Pasting from another app may ask first unless **Paste from Other
   Apps** is set to **Allow** in Settings > Slashplayed.
+- On an iPad or iPhone, the two-finger touch menu (hold two fingers still for a moment, then lift)
+  now includes **Center Cursor** to recenter the virtual cursor inside the game view (useful when
+  switching between touch and gamepad, or resetting a drifted cursor until a mouse pointer next
+  moves) and a **Display** submenu to switch **Frame Rate** or toggle **Thermal Saver** live
+  mid-session without quitting the game (changes save to Settings too).
+- On an iPad or iPhone, **Paste** in the two-finger touch menu now shares its prompt-free clipboard
+  read with the on-screen keyboard bar's **Paste** button (avoiding a second Allow Paste prompt for
+  the same copy) and avoids pasting into a text box that just closed.
 - The Battle.net sign-in screen now notes how to paste an authenticator code, manage a saved
   sign-in in Settings, or use **Play with My Mac's Battle.net** instead.
 - Over Wi-Fi, the Mac companion now shows in-place retry progress when the connection drops during a file

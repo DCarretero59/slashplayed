@@ -652,7 +652,8 @@ uncapped by default, and long sessions get hot. Retail on an M2 iPad reaches
 
 - On an iPhone or iPad, set **Frame Rate** (30 fps on iPhone and 60 Hz iPads; 60, 40, or 30 fps on
   120 Hz ProMotion iPads) or turn on **Thermal Saver** in Slashplayed's Settings (the start screen's
-  gear, Display). Capping presentation speed gives the GPU idle time between frames; Thermal Saver
+  gear, Display) or live mid-session from the two-finger touch menu's **Display** submenu. Capping
+  presentation speed gives the GPU idle time between frames; Thermal Saver
   steps down automatically to 30 fps when the device gets hot (20 fps if critical), then steps back up
   once it cools.
 - Per game in Slashplayed's Settings, pick a lighter **Graphics Preset** (**Battery / Handheld** or
@@ -723,8 +724,11 @@ retyped there, and languages that compose their characters (Japanese, Chinese, K
 only once each word is chosen.
 
 The same menu has **Paste**: copy the text in another app, open the game's text box, hold two fingers
-still on it for a moment, lift them, and tap **Paste** (pasting through this menu doesn't ask first).
-**Copy** copies what's selected in the box.
+still on it for a moment, lift them, and tap **Paste** (pasting through this menu doesn't ask first,
+and keeps that copy ready if you tap **Paste** above the on-screen keyboard without asking a second
+time). **Copy** copies what's selected in the box, **Center Cursor** recenters the virtual cursor
+inside the game view until a mouse pointer next moves, and **Display** changes **Frame Rate** and
+**Thermal Saver** live mid-session.
 
 A Vision Pro has no on-screen keyboard in the game: chat, and an authenticator's code at sign-in, need a
 hardware keyboard there. (Slashplayed's own screens, such as the sign-in screen, do get the on-screen

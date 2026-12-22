@@ -348,6 +348,8 @@ static SPKeyboardView *sp_kb_view;
                sp_kb_focus_allows_paste();
     } readClipboard:^NSString *{
         UIPasteboard *pb = UIPasteboard.generalPasteboard;
+        NSString *kept = sp_clipboard_kept_if_unchanged(pb.changeCount);
+        if (kept) return kept;
         return pb.hasStrings ? pb.string : nil;
     } beforeDispatch:^{
         [self unmarkText];
@@ -862,6 +864,19 @@ static void sp_keyboard_strip_frame(BOOL valid) {
 static BOOL sp_kb_focus_allows_paste(void) {
     if (!sp_kb_focus_known) return YES;
     return !CGRectIsNull(sp_kb_focus) && !sp_kb_strip_missing && sp_kb_return_settle_frames == 0;
+}
+
+// Read-only focus and Return-settle state for spevent.m's edit-menu Paste handoff.
+static BOOL sp_keyboard_focus_known(void) {
+    return sp_kb_focus_known;
+}
+
+static BOOL sp_keyboard_strip_missing(void) {
+    return sp_kb_strip_missing;
+}
+
+static BOOL sp_keyboard_return_pending(void) {
+    return [sp_kb_queue() hasPendingReturn] || sp_kb_return_settle_frames > 0;
 }
 
 // The edit menu's Keyboard: the focused box's keyboard; with none focused in game, Return, which opens

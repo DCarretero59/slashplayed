@@ -50,6 +50,19 @@ SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw) {
     return (raw == 30 || raw == 40 || raw == 60) ? (int)raw : 0;
 }
 
+SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int64_t current_cap,
+                                                int *out_caps, int out_capacity) {
+    if (!out_caps || out_capacity <= 0) return 0;
+    int norm_current = sp_thermal_normalize_fps_cap(current_cap);
+    int high_refresh = display_max_hz >= 120;
+    int n = 0;
+    if (n < out_capacity) out_caps[n++] = 0;
+    if ((high_refresh || norm_current == 60) && n < out_capacity) out_caps[n++] = 60;
+    if ((high_refresh || norm_current == 40) && n < out_capacity) out_caps[n++] = 40;
+    if (n < out_capacity) out_caps[n++] = 30;
+    return n;
+}
+
 SP_THERMAL_API int sp_thermal_effective_display_hz(int screen_max_hz, int is_phone, int phone_high_refresh_enabled) {
     int hz = screen_max_hz > 0 ? screen_max_hz : 60;
     if (is_phone && !phone_high_refresh_enabled && hz > 60) return 60;
@@ -143,6 +156,27 @@ SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_m
     return sp_thermal_effective_fps(st) != prev_effective;
 }
 
+SP_THERMAL_QUICK_API int sp_thermal_set_user_fps_cap(sp_thermal_state *st, int64_t raw_fps_cap) {
+    if (!st) return 0;
+    int prev_effective = sp_thermal_effective_fps(st);
+    st->user_fps_cap = sp_thermal_normalize_fps_cap(raw_fps_cap);
+    return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
+}
+
+SP_THERMAL_QUICK_API int sp_thermal_set_saver_enabled(sp_thermal_state *st, int saver_enabled,
+                                                      sp_thermal_level current_level, uint64_t now_ns) {
+    if (!st) return 0;
+    int enabled = saver_enabled ? 1 : 0;
+    int prev_effective = sp_thermal_effective_fps(st);
+    if (enabled == st->saver_enabled) return sp_thermal_update(st, current_level, now_ns);
+    st->saver_enabled = enabled;
+    st->level = sp_thermal_clamp_level(current_level);
+    st->cooldown_active = 0;
+    st->cooldown_since_ns = 0;
+    st->thermal_cap = enabled ? sp_thermal_target_for_level(st->level, 0, st->display_max_hz) : 0;
+    return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
+}
+
 SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
     if (!st) return 0;
     int u = st->user_fps_cap;
@@ -155,6 +189,10 @@ SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
 SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st) {
     if (!st || !st->saver_enabled || st->thermal_cap <= 0) return 0;
     return st->user_fps_cap <= 0 || st->thermal_cap < st->user_fps_cap;
+}
+
+SP_THERMAL_API int sp_thermal_should_intercept(int has_active_cap, int has_deferred) {
+    return (has_active_cap != 0 || has_deferred != 0) ? 1 : 0;
 }
 
 SP_THERMAL_API int sp_thermal_update(sp_thermal_state *st, sp_thermal_level new_level, uint64_t now_ns) {

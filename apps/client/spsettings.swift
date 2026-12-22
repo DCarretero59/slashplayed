@@ -82,6 +82,13 @@ private func setPerfHud(_ on: Bool) {
     else { UserDefaults.standard.removeObject(forKey: perfHudKey) }
     say("display performance overlay: " + (on ? "on" : "off"))
 }
+
+// Refresh-rate-filtered Frame Rate presets shared with the in-game quick controls (spthermal.h).
+private func frameRateCapOptions(displayMaxHz: Int, currentCap: Int) -> [Int] {
+    var raw = [Int32](repeating: 0, count: Int(SP_THERMAL_MAX_CAP_OPTIONS))
+    let count = Int(sp_thermal_cap_options(Int32(clamping: displayMaxHz), Int64(currentCap), &raw, Int32(raw.count)))
+    return raw.prefix(count).map(Int.init)
+}
 #endif
 
 // Touch > Click With's key, read by the AppKit shim (spevent.m's sp_chord_resolve, which has the same
@@ -731,9 +738,9 @@ struct SettingsView: View {
         let noun = sp_device_noun()
         let overlay = " Performance Overlay shows live frame rate, memory use, and thermal state in a small pill at the top of the screen while playing."
         if settings.now.displayMaxHz >= 120 {
-            return base + " Frame Rate caps presentation speed to cut heat and GPU load; 60, 40, and 30 fps divide a 120 Hz screen evenly. Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), steps up to 40 fps while warm, and restores your setting once cool." + overlay + " Changes apply the next time a game starts."
+            return base + " Frame Rate caps presentation speed to cut heat and GPU load; 60, 40, and 30 fps divide a 120 Hz screen evenly. Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), steps up to 40 fps while warm, and restores your setting once cool." + overlay + " Changes apply the next time a game starts; Frame Rate and Thermal Saver can also be adjusted live in game from the two-finger touch menu."
         }
-        return base + " Frame Rate caps presentation speed to cut heat and GPU load (this \(noun) runs at up to 60 fps). Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), and restores your setting once it cools." + overlay + " Changes apply the next time a game starts."
+        return base + " Frame Rate caps presentation speed to cut heat and GPU load (this \(noun) runs at up to 60 fps). Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), and restores your setting once it cools." + overlay + " Changes apply the next time a game starts; Frame Rate and Thermal Saver can also be adjusted live in game from the two-finger touch menu."
         #endif
     }
 
@@ -752,10 +759,9 @@ struct SettingsView: View {
             #if !os(visionOS)
             LabeledContent("Frame Rate") {
                 Picker("Frame Rate", selection: Binding(get: { settings.now.fpsCap }, set: { setFrameRateCap($0); settings.reload() })) {
-                    Text("Unlimited").tag(0)
-                    if settings.now.displayMaxHz >= 120 || settings.now.fpsCap == 60 { Text("60 fps").tag(60) }
-                    if settings.now.displayMaxHz >= 120 || settings.now.fpsCap == 40 { Text("40 fps").tag(40) }
-                    Text("30 fps").tag(30)
+                    ForEach(frameRateCapOptions(displayMaxHz: settings.now.displayMaxHz, currentCap: settings.now.fpsCap), id: \.self) { cap in
+                        Text(cap > 0 ? "\(cap) fps" : "Unlimited").tag(cap)
+                    }
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
@@ -772,7 +778,7 @@ struct SettingsView: View {
 
     #if !os(visionOS)
     // Finger chords (spevent.m): two fingers right-click, three middle-click, at one finger's spot; two held
-    // still open the edit menu (Copy, Paste, and Keyboard) as they lift.
+    // still open the edit menu (Copy, Paste, Keyboard, Center Cursor, and Display) as they lift.
     private var touch: some View {
         Section {
             LabeledContent("Click With") {
@@ -788,7 +794,7 @@ struct SettingsView: View {
         } header: {
             Text("Touch")
         } footer: {
-            Text("Press with two fingers together to right-click, or three to middle-click. The click is where the left or right finger is. Hold two fingers still for a moment, then lift them, for Copy, Paste, and Keyboard. With Accessibility Zoom on, three-finger presses lag.")
+            Text("Press with two fingers together to right-click, or three to middle-click. The click is where the left or right finger is. Hold two fingers still for a moment, then lift them, for Copy, Paste, Keyboard, Center Cursor, and live Display controls. With Accessibility Zoom on, three-finger presses lag.")
         }
     }
     #endif

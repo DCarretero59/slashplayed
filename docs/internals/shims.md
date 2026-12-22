@@ -21,7 +21,7 @@ The hand-written families:
 | Directory | Library | What it does |
 |---|---|---|
 | `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
-| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
+| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
@@ -200,13 +200,28 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   mouselook. No button goes down until the window closes (a press can't be taken back), so a left click
   waits out the window. The press is at the leftmost finger, or the rightmost with Settings > Touch.
   With Accessibility Zoom on, iOS holds three-finger touches about half a second before the app gets them.
-- **Touch edit menu (iPhone and iPad).** Two fingers held still for half a second open iOS's edit menu
-  (`UIEditMenuInteraction`) as they lift, with Copy, Paste, and Keyboard; the chord's right press is
-  unchanged. Copy presses Cmd+C. Paste is the system's own, so it reads the clipboard with no "Allow
-  Paste" prompt; the shim keeps that text for the game's read while the clipboard is unchanged, then
-  presses Cmd+V, so the game's own paste runs. The interaction is on the game's view only while that
-  menu is up: attached, it opens the menu by itself on a mouse's or trackpad's secondary click, and the
-  right button never reached the game.
+- **Touch edit menu and quick controls (iPhone and iPad).** Two fingers held still for half a second
+  open iOS's edit menu (`UIEditMenuInteraction`) as they lift, with Copy, Paste, Keyboard (omitted
+  when a hardware keyboard is connected or the on-screen keyboard is already up), Center Cursor, and
+  Display; the chord's right press is unchanged. Copy presses Cmd+C. Paste is the system's own, so it
+  reads the clipboard without an "Allow Paste" prompt (`spclipboard.m` keeps the copy while
+  `changeCount` is unchanged for both the game's Cmd+V and `spkeyboard.m`'s keyboard-bar Paste
+  button, logging only once that a read happened, never text, lengths, or cache status). Paste
+  presses Cmd+V (never synthesizing Return, which could submit a forbidden or unmeasurable focused
+  box or confirm a popup dialog), except when Command is already held, or in game while a Return is
+  pending or settling or during `sphover.m`'s 30-frame debounce when the strip goes missing while
+  `SPKeyboard` is still active (once past that debounce, hidden UI and loading screens clear
+  `focus_known` and fall back to direct Cmd+V, like login and character screens). **Center Cursor**
+  centers `sp_mouse` inside `sp_game_rect`, disables itself and leaves cursor state alone while any
+  mouse button is held (unlocked or frozen) or an unlocked iPad hardware pointer is hovering (so
+  neither clicks nor button releases are relocated), posts a zero-delta `SPMouseMoved` only when
+  unlocked, and clears `sp_pointer_offset` when no AssistiveTouch pointer is hovering so Dynamic
+  Island strip exclusion stays intact. **Display**
+  offers live **Frame Rate** presets (filtered to the display's effective refresh rate) and **Thermal
+  Saver** controls (`spquickcontrols.h`, `spthermal.m`) that save to `NSUserDefaults` and update
+  pacing immediately without restarting, marking themselves inactive under `SP_HOVER_OFF`. The
+  interaction is on the game's view only while that menu is up: attached, it opens the menu by itself
+  on a mouse's or trackpad's secondary click, and the right button never reached the game.
 - **On-screen keyboard (iPhone and iPad).** The game's view can't say when an edit box has focus (its
   text-input answers are the same however its boxes are used), so the `SPKeyboard` addon says: each
   frame it asks the game for the box with keyboard focus and sends that box's rect over the same pixel
@@ -457,7 +472,12 @@ Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `
 `SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
 defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
 client attaches its `CAMetalLayer` (after the start screen and Settings close, so changes take effect on
-the game started next). Active caps are enforced in `sphover.m`'s Metal present hooks by intercepting
+the game started next), and can also be updated live mid-session from the iPhone/iPad touch edit menu's
+**Display** submenu (`sp_thermal_apply_user_fps_cap` and `sp_thermal_apply_saver_enabled`, persisting to
+`NSUserDefaults` outside `sp_thermal_lock`, updating `sp_thermal_state` via `sp_thermal_set_user_fps_cap`
+or `sp_thermal_set_saver_enabled`, republishing the single atomic `sp_thermal_intercept_active`
+flag via `sp_thermal_sync_intercept_locked()`, and keeping new presents serialized behind any
+still-draining deferred `atTime:` queue until every deferred drawable has been handed to Metal). Active caps are enforced in `sphover.m`'s Metal present hooks by intercepting
 all three `presentDrawable*` selectors on the client's `CAMetalLayer` only (failing closed for other
 drawables and resetting on layer detach/replace) and scheduling each committed command buffer through
 `addScheduledHandler:` onto a serial present queue: relative presents (`presentDrawable:` and
@@ -472,8 +492,8 @@ leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtra
 (at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
 exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. Because pacing acts only on
 presentation cadence, backing scale, touch coordinate mapping, cursor alignment, and Metal drawable
-dimensions stay untouched; with both settings at their defaults, Thermal Saver's present check and
-`sp_window_track_scene`'s display-rate check perform only relaxed atomic loads with zero locks or syscalls.
+dimensions stay untouched; with both settings at their defaults, both the present hot path and
+`sp_window_track_scene`'s display-rate check perform only lock-free atomic loads with zero locks or syscalls.
 
 `sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
 `NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With

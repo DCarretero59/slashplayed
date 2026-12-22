@@ -1,7 +1,8 @@
-// Frame-rate cap and Thermal Saver policy shared by the AppKit shim (spthermal.m), the launcher's
-// Settings sheet (apps/client/spsettings.swift, through spswift.h), and the companion's unit tests
-// (apps/companion/Tests/ThermalReliefTests.swift). Pure C with no UIKit or Metal dependencies so
-// macOS unit tests compile and exercise the exact code that runs on device.
+// Frame-rate cap and Thermal Saver policy shared by the AppKit shim (spthermal.m, spevent.m's
+// live quick controls), the launcher's Settings sheet (apps/client/spsettings.swift, through
+// spswift.h), and the companion's unit tests (ThermalReliefTests.swift, QuickControlsTests.swift).
+// Pure C with no UIKit or Metal dependencies so macOS unit tests compile and exercise the exact
+// code that runs on device.
 #ifndef SP_THERMAL_H
 #define SP_THERMAL_H
 
@@ -9,6 +10,13 @@
 
 #ifndef SP_THERMAL_API
 #define SP_THERMAL_API extern
+#endif
+
+// Separate linkage macro for iOS/iPadOS-only quick-control policy helpers so visionOS unity builds
+// can silence unused-function warnings on just these three functions without hiding dead code in the
+// rest of spthermal_policy.c.
+#ifndef SP_THERMAL_QUICK_API
+#define SP_THERMAL_QUICK_API SP_THERMAL_API
 #endif
 
 // NSUserDefaults keys (device-wide Display settings, like sp_scale).
@@ -58,9 +66,20 @@ typedef struct {
     int pending_overflow;      // outstanding drawables beyond SP_THERMAL_PENDING_SLOTS
 } sp_thermal_state;
 
+// Maximum number of Frame Rate cap options offered in Settings and the in-game quick menu
+// (Unlimited, 60 fps, 40 fps, and 30 fps).
+#define SP_THERMAL_MAX_CAP_OPTIONS 4
+
 // Settings presets accepted in NSUserDefaults: 30, 40, 60, or 0 (Unlimited). Takes full-width 64-bit
 // NSInteger/Int so out-of-range plist values neither trap in Swift nor truncate in C.
 SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw);
+
+// Writes the selectable Frame Rate cap presets (in order: 0 = Unlimited, 60, 40, 30) appropriate
+// for `display_max_hz` into `out_caps` (up to `out_capacity`), returning the number written.
+// Displays >= 120 Hz offer 0, 60, 40, and 30; lower-refresh displays offer 0 and 30, plus
+// `current_cap` if it is a valid preset (60 or 40) already active from a higher-refresh screen.
+SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int64_t current_cap,
+                                                int *out_caps, int out_capacity);
 
 // Effective Core Animation cadence ceiling in Hz. On iPhone without CADisableMinimumFrameDurationOnPhone,
 // iOS caps apps at 60 Hz even when UIScreen.maximumFramesPerSecond reports 120.
@@ -83,6 +102,18 @@ SP_THERMAL_API void sp_thermal_init(sp_thermal_state *st, int user_fps_cap, int 
 // Updates effective display Hz (e.g. when a window moves across displays). Returns 1 if effective FPS changed.
 SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_max_hz);
 
+// Updates user_fps_cap live mid-session (normalized to 0, 30, 40, or 60) without disturbing Thermal
+// Saver state. Returns 1 if the effective FPS cap changed, else 0.
+SP_THERMAL_QUICK_API int sp_thermal_set_user_fps_cap(sp_thermal_state *st, int64_t raw_fps_cap);
+
+// Toggles Thermal Saver live mid-session at `current_level` and monotonic timestamp `now_ns`.
+// Disabling clears thermal_cap and any active cooldown immediately; enabling evaluates `current_level`
+// as at launch (Nominal/Fair stay uncapped, Serious caps at 30 fps, Critical at 20 fps); calling with
+// the current enabled state advances thermal state via sp_thermal_update without resetting hysteresis.
+// Returns 1 if the effective FPS cap changed, else 0.
+SP_THERMAL_QUICK_API int sp_thermal_set_saver_enabled(sp_thermal_state *st, int saver_enabled,
+                                                      sp_thermal_level current_level, uint64_t now_ns);
+
 // Advances the state machine for thermal level `new_level` at monotonic timestamp `now_ns`.
 // Steps down immediately when thermal pressure rises; requires SP_THERMAL_COOLDOWN_NS before stepping
 // back up so borderline sessions do not oscillate. On displays >= 120 Hz, cooling from Serious to Fair
@@ -96,6 +127,10 @@ SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st);
 // Returns 1 when Thermal Saver is actively capping presentation below the user's Frame Rate setting
 // (including when the user's setting is Unlimited), else 0.
 SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st);
+
+// Whether presentDrawable* must stay on the serialized pacing path: either an active cap is set, or
+// earlier deferred atTime: drawables have not finished draining to Metal yet after a live uncap.
+SP_THERMAL_API int sp_thermal_should_intercept(int has_active_cap, int has_deferred);
 
 // Quantized display cadence interval in seconds (ceil(hz / fps) / hz when fps <= hz, else 1 / fps),
 // or 0 when uncapped.

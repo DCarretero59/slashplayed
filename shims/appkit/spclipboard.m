@@ -44,18 +44,21 @@ static void sp_clipboard_keep_paste(void) {
     SP_CLIPBOARD_ONCE("the edit menu's Paste read the clipboard");
 }
 
-// Which way each read goes is logged (reads come once per paste, not per frame): the edit menu's text, or
-// the clipboard itself because nothing was kept or the copy changed since.
+// Reuses text already read prompt-free by the edit menu's Paste when the clipboard hasn't changed,
+// so handing off from the edit menu to the game's Cmd+V or the on-screen keyboard's Paste button
+// avoids a second prompt. Never logs clipboard contents, lengths, or status.
+static NSString *sp_clipboard_kept_if_unchanged(NSInteger changeCount) {
+    if (sp_pb_kept && changeCount == sp_pb_kept_count) return sp_pb_kept;
+    if (sp_pb_kept) sp_pb_kept = nil;
+    return nil;
+}
+
+// Logs only once that the game read the clipboard, never its text, length, or cache/change status.
 static NSString *sp_pb_read(void) {
-    static int logged;
-    BOOL kept = sp_pb_kept && UIPasteboard.generalPasteboard.changeCount == sp_pb_kept_count;
-    if (logged++ < 20)
-        sp_clipboard_say(kept ? "the game read the edit menu's paste"
-                         : sp_pb_kept ? "the game read the clipboard (a new copy since the edit menu's paste)"
-                                      : "the game read the clipboard");
-    if (kept) return sp_pb_kept;
-    sp_pb_kept = nil;
-    return UIPasteboard.generalPasteboard.string;
+    SP_CLIPBOARD_ONCE("the game read the clipboard");
+    UIPasteboard *pb = UIPasteboard.generalPasteboard;
+    NSString *kept = sp_clipboard_kept_if_unchanged(pb.changeCount);
+    return kept ? kept : pb.string;
 }
 
 static BOOL sp_pb_is_text(id type) {
