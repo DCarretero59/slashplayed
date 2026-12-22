@@ -248,10 +248,11 @@ window's **Forget this computer's signing key…** does, and `slashplayed-cli --
   server was refused. Try again later, or another server: in the window's **Anisette server**, or with
   slashplayed-cli's `--anisette`.
 - **The sign-in fails with "503 Service Temporarily Unavailable" from grandslam, or says Apple's sign-in
-  server answered 503:** that's Apple's sign-in server, not the anisette server or your password, so
-  changing servers doesn't help. It's often busy for a while: Slashplayed tries again for up to a minute
-  by itself, so wait a few minutes and try again. Since November 20, 2026, Apple also refuses the sign-in
-  versions 1.6.1 and earlier make: update Slashplayed.
+  server answered 502, 503, or 504:** that's Apple's sign-in server, not the anisette server or your
+  password, so changing servers doesn't help. It's often busy for a while. Slashplayed tries again by
+  itself a few times, which takes a minute at most and can be only a few seconds, so wait a few minutes
+  and try again. Since November 20, 2026, Apple also refuses the sign-in versions 1.6.1 and earlier make:
+  update Slashplayed.
 - **The Developer Mode switch isn't in Settings > Privacy & Security:** it shows once a development app
   is on the device. Let the companion install Slashplayed, open Slashplayed once (iOS refuses, saying
   Developer Mode is required), and restart the device: the switch is there after the restart. Details (or

@@ -6,13 +6,16 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-21
+
 ### Fixed
 
 - Signing in to Apple, in the Windows and Linux companion or with **Sign In to Apple…** on the device, no
-  longer fails the first time Apple's sign-in server says it's unavailable (503), which it has done often
-  since mid-December. Slashplayed tries again by itself for up to a minute and says "Apple's server is
-  busy, retrying…" while it waits. If it still can't get through, it says the problem is Apple's server,
-  not your password, so wait a few minutes and try again.
+  longer fails the first time Apple's sign-in server says it's unavailable (a 502, 503, or 504), which it
+  has done often since mid-December. Slashplayed tries again by itself a few times and says "Apple's
+  server is busy, retrying…" while it waits. That takes a minute at most, and it can give up after a few
+  seconds, since sending your password again and again could lock your Apple ID. If it still can't get
+  through, it says the problem is Apple's server, not your password, so wait a few minutes and try again.
   ([#188](https://github.com/paulstraw/slashplayed/issues/188))
 
 ## [1.13.0] - 2026-12-20
