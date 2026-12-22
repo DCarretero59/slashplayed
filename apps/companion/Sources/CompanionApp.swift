@@ -13,12 +13,17 @@ struct CompanionApp: App {
     /// launch, on a step whose check already passed (the rc6 run). `onboarded` is the first run's alone.
     /// -setup-step <n> (Onboarding.begin) opens it too.
     @State private var rerunningSetup = CommandLine.arguments.contains("-setup-step")
+    /// Device > Sync Addons & Profiles… sheet.
+    @State private var showAddonSync = false
 
     var body: some Scene {
         Window("Slashplayed Companion", id: "main") {
             // Onboarding until the user gets through it once; Help > Setup Assistant brings it back.
             if onboarded && !rerunningSetup {
                 ContentView(pipeline: pipeline)
+                    .sheet(isPresented: $showAddonSync) {
+                        AddonSyncSheet(pipeline: pipeline)
+                    }
             } else {
                 OnboardingView(setup: onboarding) {
                     onboarded = true
@@ -69,6 +74,7 @@ struct CompanionApp: App {
                 // tick (the rc9 run).
                 GamesMenuItem()
             }
+            DeviceCommands(pipeline: pipeline, onboarded: onboarded, rerunningSetup: rerunningSetup, showAddonSync: $showAddonSync)
         }
         // The team (which signs the device app and names it), bundle ID prefix, device, games, copying,
         // updating on the device, game install, and update checks. The render scale is the device's
@@ -89,6 +95,27 @@ private struct GamesMenuItem: View {
         Button("Games…") {
             pane = .games
             openSettings()
+        }
+    }
+}
+
+/// Device > Sync Addons & Profiles…: brings the main window forward (opening it if closed) before
+/// presenting the sync sheet.
+private struct DeviceCommands: Commands {
+    let pipeline: Pipeline
+    let onboarded: Bool
+    let rerunningSetup: Bool
+    @Binding var showAddonSync: Bool
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandMenu("Device") {
+            Button("Sync Addons & Profiles…") {
+                openWindow(id: "main")
+                showAddonSync = true
+            }
+            .keyboardShortcut("a", modifiers: [.command, .shift])
+            .disabled(pipeline.isBusy || !onboarded || rerunningSetup)
         }
     }
 }
@@ -177,7 +204,7 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .help("The \(pipeline.device.noun) is connected at USB 2 speed (480 Mbit/s), and the cable in its box is USB 2. If this cable is USB 3, try another port: some Macs have a USB 2 port.")
             } else if pipeline.wirelessDropHint {
-                Label(USBLink.wirelessDropHintLine(noun: pipeline.device.noun), systemImage: "cable.connector")
+                Label(USBLink.wirelessDropHintLine(noun: pipeline.wirelessDropHintDevice.noun), systemImage: "cable.connector")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -217,6 +244,10 @@ struct ContentView: View {
                     if let logs = pipeline.pulledLogs {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([logs]) }
                             .help("The logs pulled from the \(pipeline.device.noun), and summary.txt")
+                    }
+                    if let backup = pipeline.savedVariablesBackup {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
+                            .help("The SavedVariables snapshot folder pulled from the \(pipeline.device.noun)")
                     }
                     if pipeline.canRetryLaunch {
                         Button("Retry Launch") { pipeline.retryLaunch() }

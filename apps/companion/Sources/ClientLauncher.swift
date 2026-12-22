@@ -86,6 +86,7 @@ final class ClientLauncher {
             }
         }
         for attempt in 1...Self.attempts {
+            self.device = device
             lastAttempt = attempt
             try Task.checkCancellation()
             onPhase(.starting(attempt: attempt))
@@ -280,18 +281,29 @@ final class ClientLauncher {
 
     /// Waits for the running client to exit (its console closes).
     func waitForExit() async -> Int32 {
-        guard let console else { return 0 }
+        guard let console else {
+            pid = nil
+            device = nil
+            return 0
+        }
         let status = await console.wait()
         self.console = nil
         pid = nil
+        device = nil
         return status
     }
 
     /// Kills the client and its console.
     func stop() async {
-        if pid == nil, let device { pid = try? await device.clientPID() }
-        if let pid, let device { await device.kill(pid: pid) }
-        console?.terminate()
+        let target = device
+        var targetPID = pid
+        let activeConsole = console
+        self.pid = nil
+        self.device = nil
+        self.console = nil
+        if targetPID == nil, let target { targetPID = try? await target.clientPID() }
+        if let targetPID, let target { await target.kill(pid: targetPID) }
+        activeConsole?.terminate()
     }
 
     private func log(_ line: String) { onLog("[companion] \(line)") }

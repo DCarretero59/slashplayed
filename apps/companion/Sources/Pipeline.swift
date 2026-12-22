@@ -108,25 +108,38 @@ final class Pipeline {
     /// Tracks devicectl drops per device so repeated Wi-Fi drops on an iPad or iPhone surface a USB cable
     /// hint until USB connects or a fresh action runs.
     private var dropTracker = WirelessDropTracker()
-    /// Whether to show the non-intrusive USB cable hint after repeated wireless drops on this device.
+    /// The device currently surfacing a wireless drop USB cable hint (the active device, or the source
+    /// device of a cross-device mirror when the source hit repeated Wi-Fi drops).
+    var wirelessDropHintDevice: Device {
+        if dropTracker.shouldSuggestUSB(for: device, usbLink: usbLinks[device.udid]) {
+            return device
+        }
+        if let src = syncSourceDevice, dropTracker.shouldSuggestUSB(for: src, usbLink: usbLinks[src.udid]) {
+            return src
+        }
+        return device
+    }
+    /// Whether to show the non-intrusive USB cable hint after repeated wireless drops on an active device.
     /// Suppressed when the active failed step already came from a connection-drop problem (which carries
     /// its own USB cable guidance).
     var wirelessDropHint: Bool {
-        guard dropTracker.shouldSuggestUSB(for: device, usbLink: usbLinks[device.udid]) else { return false }
+        let candidate = wirelessDropHintDevice
+        guard dropTracker.shouldSuggestUSB(for: candidate, usbLink: usbLinks[candidate.udid]) else { return false }
         if current?.state == .failed && current?.isConnectionDrop == true { return false }
         return true
     }
-    /// How many wireless drops the current device hit in the current or last action.
+    /// How many wireless drops the hinted device hit in the current or last action.
     var wirelessDropCount: Int {
-        dropTracker.state(for: device.udid).wirelessDrops
+        dropTracker.state(for: wirelessDropHintDevice.udid).wirelessDrops
     }
     /// Tooltip for the wireless drop USB cable hint in ContentView and OnboardingView.
     var wirelessDropHelp: String {
-        let count = wirelessDropCount
+        let candidate = wirelessDropHintDevice
+        let count = dropTracker.state(for: candidate.udid).wirelessDrops
         let times = count > 0 ? " and dropped \(SetupStatus.count(count, "time"))" : ""
-        let usb3 = USBLink.supportsUSB3(kind: device.kind, model: models[device.udid])
+        let usb3 = USBLink.supportsUSB3(kind: candidate.kind, model: models[candidate.udid])
             ? " A USB 3 cable is fastest for large game copies." : ""
-        return "The \(device.noun) is connected over Wi-Fi\(times). Connecting it with a USB cable gives a faster, uninterrupted connection.\(usb3)"
+        return "The \(candidate.noun) is connected over Wi-Fi\(times). Connecting it with a USB cable gives a faster, uninterrupted connection.\(usb3)"
     }
     /// Space the last sync listed for deletion (unticked games' archives, old indexes), freed when the
     /// client next starts.
@@ -148,6 +161,17 @@ final class Pipeline {
     private(set) var unsupportedIssue: URL?
     /// The folder the last Pull Device Logs saved to (DeviceLogs), to show in Finder.
     private(set) var pulledLogs: URL?
+    /// The folder the last SavedVariables snapshot saved to (AddonSync), to show in Finder.
+    private(set) var savedVariablesBackup: URL?
+    /// Extra device UDIDs participating in a multi-device action (cross-device SavedVariables mirror),
+    /// so `handleDrop` surfaces retries and clears active retry state across both devices.
+    private var activeSyncDeviceUDIDs: Set<String> = []
+    /// Source device of the current or most recent cross-device mirror so repeated Wi-Fi drops on a source
+    /// iPad or iPhone surface the persistent USB cable hint too.
+    private var syncSourceDevice: Device?
+    /// True only while `launchSteps` actively owns `ClientLauncher`, so cancelling non-Play actions (such as
+    /// addon sync or log pull) never calls `launcher.stop()`.
+    private var activeLaunch = false
     /// Export Diagnostics is running (isBusy too), and the zip it last wrote, to show in Finder.
     private(set) var isExporting = false
     /// What the export is doing, for the window while it runs: pulling the device's logs can take minutes.
@@ -531,6 +555,476 @@ final class Pipeline {
         }
     }
 
+    /// Syncs AddOns and/or SavedVariables from this Mac to a device, pulls a SavedVariables snapshot from
+    /// a device to a local backup folder, or mirrors SavedVariables between two paired devices (`AddonSync`).
+    func syncAddonsAndProfiles(_ request: AddonSync.Request) {
+        start([.device, .files], on: request.primaryDevice, anyModel: request.allowsAnyPrimaryModel) {
+            guard self.device.udid == request.primaryDevice.udid else {
+                throw StepFailure(.device, "\(request.primaryDevice.name) is no longer paired with this Mac.",
+                                  title: "\(request.primaryDevice.name) not found")
+            }
+            // Leave `self.flavor` nil (like Copy Game Files and Pull Device Logs) so the window header
+            // never falsely claims "Playing <Flavor>" while syncing addons or pulling a backup.
+            if let source = request.sourceDevice {
+                guard self.devices.contains(where: { $0.udid == source.udid }) else {
+                    throw StepFailure(.device, "\(source.name) is no longer paired with this Mac.",
+                                      title: "\(source.name) not found")
+                }
+                self.activeSyncDeviceUDIDs = [self.device.udid, source.udid]
+                self.syncSourceDevice = source
+                self.dropTracker.reset(for: source.udid)
+            }
+            switch request.mode {
+            case .macToDevice:
+                self.set(.files, .pending, title: "Sync addons and profiles to the \(self.device.noun)")
+                try await self.runMacToDeviceAddonSync(request)
+            case .deviceToMac:
+                self.set(.files, .pending, title: "Pull SavedVariables from the \(self.device.noun)")
+                try await self.runDeviceToMacSnapshot(request)
+            case .deviceToDevice:
+                guard let source = request.sourceDevice else {
+                    throw StepFailure(.device, AddonSync.SyncError.sameSourceAndDestination.localizedDescription,
+                                      title: "Couldn't mirror SavedVariables")
+                }
+                guard source.udid != self.device.udid else {
+                    throw StepFailure(.device, AddonSync.SyncError.sameSourceAndDestination.localizedDescription,
+                                      title: "Couldn't mirror SavedVariables")
+                }
+                self.set(.files, .pending, title: "Mirror SavedVariables from \(source.name) to \(self.device.name)")
+                try await self.runCrossDeviceMirror(request, source: source)
+            }
+        }
+    }
+
+    /// Updates the UI while waiting for Slashplayed to close on `targetDevice`, guarding against late
+    /// callbacks after cancellation or completion.
+    private func noteWaitingForClientToClose(pid: Int, on targetDevice: Device, actionVerb: String) {
+        guard !Task.isCancelled, isBusy else { return }
+        appendLog("[companion] waiting for Slashplayed on the \(targetDevice.noun) (pid \(pid)) to close before \(actionVerb)")
+        let resumeVerb = actionVerb.hasPrefix("mirroring") ? "Mirroring" : "Syncing"
+        set(.files, .waitingOnUser,
+            title: "Close Slashplayed on the \(targetDevice.noun)",
+            detail: "Exit World of Warcraft first so unsaved settings are saved, then close the Slashplayed app (swipe it away from the app switcher) on \(targetDevice.name). \(resumeVerb) continues automatically once Slashplayed is closed.")
+    }
+
+    /// Runs a blocking local filesystem scan off the main actor while forwarding structured task cancellation.
+    private static func runCancellableDetached<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        let worker = Task.detached(priority: .userInitiated) { try work() }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
+    private func runMacToDeviceAddonSync(_ request: AddonSync.Request) async throws {
+        let targetDevice = device
+        let retryAction = "try syncing again"
+        try await waitForDevice(targetDevice)
+        refreshUSBLink()
+
+        let sourceFolder = request.localFolder ?? Flavor.installRoot.appending(path: request.flavor.folder, directoryHint: .isDirectory)
+        var redactedAccounts: [String] = []
+        let outcome: AddonSync.PushWorkflowOutcome
+        do {
+            let slowLine = { () -> String? in
+                guard !self.slowCable else { return nil }
+                let slow = USBLink.slowCable(self.usbLinks[targetDevice.udid], kind: targetDevice.kind,
+                                             model: self.models[targetDevice.udid], copying: true,
+                                             copyRate: self.copyRates[targetDevice.udid])
+                return slow ? USBLink.slowCableLine : nil
+            }
+            transferGeneration += 1
+            let gen = transferGeneration
+            lastProgressSequence = 0
+            defer {
+                isCopyingFiles = false
+                transferGeneration += 1
+            }
+
+            outcome = try await AddonSync.runPushWorkflow(
+                targetDeviceName: targetDevice.name,
+                listTargetFiles: {
+                    self.set(.files, .active, title: "Checking addons and profiles…",
+                             detail: "Comparing this Mac's \(request.flavor.name) files with the \(targetDevice.noun)'s.")
+                    do {
+                        return try await targetDevice.files(in: "Documents", recursive: true, retryAction: retryAction)
+                    } catch let e as CancellationError {
+                        throw e
+                    } catch {
+                        throw self.fail(.files, error, title: "Couldn't sync addons and profiles",
+                                        detail: AddonSync.sanitizeDeviceError(error, redacting: redactedAccounts, redactCommandStderr: true))
+                    }
+                },
+                makePlan: { deviceFiles in
+                    try await Self.runCancellableDetached {
+                        try AddonSync.planMacToDevice(
+                            flavor: request.flavor,
+                            sourceRoot: sourceFolder,
+                            includeAddons: request.includeAddons,
+                            includeSavedVariables: request.includeSavedVariables,
+                            keepDestinationUIScale: request.keepDestinationUIScale,
+                            deviceFiles: deviceFiles)
+                    }
+                },
+                onPlanned: { plan, replanned in
+                    redactedAccounts = Array(Set(redactedAccounts + plan.redactedAccounts))
+                    self.appendLog("[companion] addon sync plan\(replanned ? " (refreshed after Slashplayed closed)" : "") — \(plan.summaryLogLine)")
+                },
+                checkFreeSpace: { plan in
+                    guard plan.copyGrowth > 0 else { return }
+                    self.set(.files, .active, title: "Checking space on the \(targetDevice.noun)…")
+                    if let free = await targetDevice.freeSpaceNow() {
+                        self.freeSpaces[targetDevice.udid] = free
+                        let margin: Int64 = 500_000_000
+                        if plan.copyGrowth > free.bytes - margin {
+                            throw StepFailure(.files,
+                                              "Syncing \(request.flavor.name) needs \(Self.bytes(plan.copyGrowth)) more on \(targetDevice.name), but it has \(free.text). Free space on the \(targetDevice.noun) and try again.",
+                                              title: "Not enough free space on the \(targetDevice.noun)")
+                        }
+                    }
+                },
+                clientPID: { try await targetDevice.clientPID() },
+                onWaitingForClient: { [weak self] pid in
+                    await self?.noteWaitingForClientToClose(pid: pid, on: targetDevice, actionVerb: "writing addons and profiles")
+                },
+                onTransferStart: {
+                    self.isCopyingFiles = true
+                    self.lastProgressSequence = 0
+                    self.lastCopyUSBRefresh = Date()
+                },
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.isCopyingFiles, gen == self.transferGeneration,
+                              progress.sequence > self.lastProgressSequence else { return }
+                        self.lastProgressSequence = progress.sequence
+                        if Date().timeIntervalSince(self.lastCopyUSBRefresh) >= 5 {
+                            self.lastCopyUSBRefresh = Date()
+                            self.refreshUSBLink()
+                        }
+                        self.set(.files, .active,
+                                 title: "Syncing addons and profiles to the \(targetDevice.noun)…",
+                                 detail: progress.detailLine(slowCableLine: slowLine()),
+                                 progress: progress.fractionCompleted)
+                    }
+                },
+                fetchFile: { devicePath, localDest, onDrop in
+                    try await Device.retrying {
+                        try await targetDevice.fetch(devicePath, to: localDest, onDrop: { event in
+                            Device.notifyDrop(event)
+                            onDrop(event)
+                        }, retryAction: retryAction)
+                    }
+                },
+                copyFile: { localSource, deviceDest, onDrop in
+                    try await targetDevice.copy(localSource, to: deviceDest, onDrop: onDrop, retryAction: retryAction)
+                })
+        } catch let e as CancellationError {
+            throw e
+        } catch let stepFailure as StepFailure {
+            throw stepFailure
+        } catch let failure as AddonSync.PartialFailure {
+            if failure.underlying is Device.AppMissing { setAppMissing(true, on: targetDevice) }
+            if failure.hasRealProgress {
+                let clampedBytes = min(failure.completedBytes, failure.totalBytes)
+                appendLog("[companion] addon sync stopped on \(AddonSync.sanitizePathForLog(failure.failedLabel, redacting: redactedAccounts)) after \(failure.completedFiles) of \(SetupStatus.count(failure.totalFiles, "file")) (\(Self.bytes(clampedBytes)) of \(Self.bytes(failure.totalBytes))): \(AddonSync.sanitizePathForLog(failure.failureMessage, redacting: redactedAccounts))")
+            }
+            throw StepFailure(.files, failure.failureMessage,
+                              title: failure.failureTitle ?? "Couldn't sync addons and profiles",
+                              progress: failure.confirmedFraction,
+                              isConnectionDrop: (failure.underlying as? Signing.Problem)?.isConnectionDrop == true)
+        } catch {
+            throw fail(.files, error, title: "Couldn't sync addons and profiles",
+                       detail: AddonSync.sanitizeDeviceError(error, redacting: redactedAccounts))
+        }
+
+        switch outcome {
+        case .upToDate(let plan):
+            var notes: [String] = []
+            let skipped = plan.skippedUnchangedAddons + plan.skippedUnchangedSavedVariables
+            if skipped > 0 {
+                notes.append("\(SetupStatus.count(skipped, "file")) already matched on the \(targetDevice.noun).")
+            }
+            if !plan.skippedProtectedAddons.isEmpty {
+                notes.append("Preserved built-in \(plan.skippedProtectedAddons.joined(separator: ", ")).")
+            }
+            set(.files, .done, title: "Addons and profiles are up to date",
+                detail: notes.isEmpty ? "Nothing needed to be copied for \(request.flavor.name)." : notes.joined(separator: " "))
+        case .synced(_, let result):
+            var detailParts: [String] = []
+            if result.copiedFiles > 0 {
+                detailParts.append("\(SetupStatus.count(result.copiedFiles, "file")) (\(Self.bytes(result.copiedBytes))) in \(Self.duration(result.duration))")
+            }
+            let unchanged = result.skippedUnchangedAddons + result.skippedUnchangedSavedVariables + (result.skippedMatchingEllesmereUI ? 1 : 0)
+            if unchanged > 0 {
+                detailParts.append("\(unchanged) unchanged skipped")
+            }
+            if !result.preservedEllesmereScaleKeys.isEmpty {
+                detailParts.append("kept destination UI scale (\(result.preservedEllesmereScaleKeys.joined(separator: ", ")))")
+            }
+            if !result.skippedProtectedAddons.isEmpty {
+                detailParts.append("preserved \(result.skippedProtectedAddons.joined(separator: ", "))")
+            }
+            let summaryDetail = detailParts.joined(separator: " · ")
+            appendLog("[companion] addon sync finished for \(request.flavor.name): \(summaryDetail)")
+            set(.files, .done,
+                title: result.copiedFiles > 0
+                    ? "Synced \(SetupStatus.count(result.copiedFiles, "file")) to \(targetDevice.name)"
+                    : "Addons and profiles are up to date",
+                detail: summaryDetail.isEmpty ? nil : summaryDetail)
+            if result.copiedFiles > 0 { await refreshFreeSpace() }
+        }
+    }
+
+    private func runDeviceToMacSnapshot(_ request: AddonSync.Request) async throws {
+        let sourceDevice = device
+        let retryAction = "try pulling the snapshot again"
+        try await waitForDevice(sourceDevice)
+        refreshUSBLink()
+
+        set(.files, .active, title: "Listing SavedVariables on \(sourceDevice.name)…",
+            detail: "Checking \(request.flavor.name) SavedVariables on the \(sourceDevice.noun).")
+        let deviceFiles: [String: (size: Int64, date: Date)]
+        do {
+            deviceFiles = try await sourceDevice.files(in: "Documents", recursive: true, retryAction: retryAction)
+        } catch let e as CancellationError {
+            throw e
+        } catch {
+            throw fail(.files, error, title: "Couldn't pull SavedVariables snapshot",
+                       detail: AddonSync.sanitizeDeviceError(error, redactCommandStderr: true))
+        }
+
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Documents", directoryHint: .isDirectory)
+        let backupParent = request.localFolder ?? docs.appending(path: "Slashplayed Backups", directoryHint: .isDirectory)
+
+        let result: AddonSync.SnapshotResult
+        do {
+            isCopyingFiles = true
+            transferGeneration += 1
+            lastProgressSequence = 0
+            let gen = transferGeneration
+            lastCopyUSBRefresh = Date()
+            defer { isCopyingFiles = false }
+            result = try await AddonSync.executePullSnapshot(
+                flavor: request.flavor,
+                sourceDeviceName: sourceDevice.name,
+                backupParent: backupParent,
+                deviceFiles: deviceFiles,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.isCopyingFiles, gen == self.transferGeneration,
+                              progress.sequence > self.lastProgressSequence else { return }
+                        self.lastProgressSequence = progress.sequence
+                        if Date().timeIntervalSince(self.lastCopyUSBRefresh) >= 5 {
+                            self.lastCopyUSBRefresh = Date()
+                            self.refreshUSBLink()
+                        }
+                        self.set(.files, .active,
+                                 title: "Pulling SavedVariables from \(sourceDevice.name)…",
+                                 detail: progress.detailLine(),
+                                 progress: progress.fractionCompleted)
+                    }
+                },
+                fetchFile: { devicePath, localDest, onDrop in
+                    try await Device.retrying {
+                        try await sourceDevice.fetch(devicePath, to: localDest, onDrop: { event in
+                            Device.notifyDrop(event)
+                            onDrop(event)
+                        }, retryAction: retryAction)
+                    }
+                })
+        } catch let e as CancellationError {
+            throw e
+        } catch let failure as AddonSync.PartialFailure {
+            if failure.underlying is Device.AppMissing { setAppMissing(true, on: sourceDevice) }
+            throw StepFailure(.files, failure.failureMessage,
+                              title: failure.failureTitle ?? "Couldn't pull SavedVariables snapshot",
+                              progress: failure.confirmedFraction,
+                              isConnectionDrop: (failure.underlying as? Signing.Problem)?.isConnectionDrop == true)
+        } catch {
+            throw fail(.files, error, title: "Couldn't pull SavedVariables snapshot",
+                       detail: AddonSync.sanitizeDeviceError(error))
+        }
+
+        savedVariablesBackup = result.snapshotDirectory
+        let detail = "\(SetupStatus.count(result.pulledFiles, "file")) (\(Self.bytes(result.pulledBytes))) saved in \(Self.duration(result.duration)) to \(result.snapshotDirectory.lastPathComponent)."
+        appendLog("[companion] pulled \(request.flavor.name) SavedVariables snapshot: \(SetupStatus.count(result.pulledFiles, "file")), \(Self.bytes(result.pulledBytes))")
+        set(.files, .done, title: "Pulled \(SetupStatus.count(result.pulledFiles, "profile file")) from \(sourceDevice.name)", detail: detail)
+    }
+
+    private func runCrossDeviceMirror(_ request: AddonSync.Request, source: Device) async throws {
+        let targetDevice = device
+        let retryAction = "try mirroring again"
+        try await waitForDevice(source, setDone: false, useDeviceName: true)
+        try await waitForDevice(targetDevice, setDone: false, useDeviceName: true)
+        set(.device, .done, title: "\(source.name) and \(targetDevice.name) connected")
+        refreshUSBLink()
+        if source.kind != .headset {
+            let srcLink = USBLink.now(udid: source.udid)
+            usbLinks[source.udid] = srcLink
+            dropTracker.usbLinkChanged(srcLink, for: source.udid)
+        }
+
+        var redactedAccounts: [String] = []
+        let outcome: AddonSync.MirrorWorkflowOutcome
+        do {
+            let slowLine = { () -> String? in
+                guard !self.slowCable else { return nil }
+                let slow = USBLink.slowCable(self.usbLinks[targetDevice.udid], kind: targetDevice.kind,
+                                             model: self.models[targetDevice.udid], copying: true,
+                                             copyRate: self.copyRates[targetDevice.udid])
+                return slow ? USBLink.slowCableLine : nil
+            }
+            transferGeneration += 1
+            let gen = transferGeneration
+            lastProgressSequence = 0
+            defer {
+                isCopyingFiles = false
+                transferGeneration += 1
+            }
+
+            outcome = try await AddonSync.runMirrorWorkflow(
+                flavor: request.flavor,
+                sourceDeviceName: source.name,
+                targetDeviceName: targetDevice.name,
+                keepDestinationUIScale: request.keepDestinationUIScale,
+                listSourceFiles: {
+                    self.set(.files, .active, title: "Comparing SavedVariables…",
+                             detail: "Listing \(request.flavor.name) SavedVariables on \(source.name) and \(targetDevice.name).")
+                    do {
+                        return try await source.files(in: "Documents", recursive: true, retryAction: retryAction)
+                    } catch let e as CancellationError {
+                        throw e
+                    } catch let m as Device.AppMissing {
+                        self.setAppMissing(true, on: source)
+                        throw StepFailure(.files, m.localizedDescription, title: "Slashplayed isn't installed on the \(m.noun)")
+                    } catch {
+                        throw self.fail(.files, error, title: "Couldn't mirror SavedVariables",
+                                        detail: AddonSync.sanitizeDeviceError(error, redacting: redactedAccounts, redactCommandStderr: true))
+                    }
+                },
+                listTargetFiles: {
+                    self.set(.files, .active, title: "Comparing SavedVariables…",
+                             detail: "Listing \(request.flavor.name) SavedVariables on \(targetDevice.name).")
+                    do {
+                        return try await targetDevice.files(in: "Documents", recursive: true, retryAction: retryAction)
+                    } catch let e as CancellationError {
+                        throw e
+                    } catch {
+                        throw self.fail(.files, error, title: "Couldn't mirror SavedVariables",
+                                        detail: AddonSync.sanitizeDeviceError(error, redacting: redactedAccounts, redactCommandStderr: true))
+                    }
+                },
+                onPlanned: { plan, replanned in
+                    redactedAccounts = Array(Set(redactedAccounts + plan.redactedAccounts))
+                    self.appendLog("[companion] SavedVariables mirror plan\(replanned ? " (refreshed after Slashplayed closed)" : "") — \(plan.summaryLogLine)")
+                },
+                checkFreeSpace: { plan in
+                    guard plan.copyGrowth > 0 else { return }
+                    self.set(.files, .active, title: "Checking space on the \(targetDevice.noun)…")
+                    if let free = await targetDevice.freeSpaceNow() {
+                        self.freeSpaces[targetDevice.udid] = free
+                        let margin: Int64 = 500_000_000
+                        if plan.copyGrowth > free.bytes - margin {
+                            throw StepFailure(.files,
+                                              "Mirroring \(request.flavor.name) SavedVariables needs \(Self.bytes(plan.copyGrowth)) more on \(targetDevice.name), but it has \(free.text). Free space on the \(targetDevice.noun) and try again.",
+                                              title: "Not enough free space on the \(targetDevice.noun)")
+                        }
+                    }
+                },
+                clientPID: { try await targetDevice.clientPID() },
+                onWaitingForClient: { [weak self] pid in
+                    await self?.noteWaitingForClientToClose(pid: pid, on: targetDevice, actionVerb: "mirroring SavedVariables")
+                },
+                onTransferStart: {
+                    self.isCopyingFiles = true
+                    self.lastProgressSequence = 0
+                    self.lastCopyUSBRefresh = Date()
+                },
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.isCopyingFiles, gen == self.transferGeneration,
+                              progress.sequence > self.lastProgressSequence else { return }
+                        self.lastProgressSequence = progress.sequence
+                        if Date().timeIntervalSince(self.lastCopyUSBRefresh) >= 5 {
+                            self.lastCopyUSBRefresh = Date()
+                            self.refreshUSBLink()
+                        }
+                        self.set(.files, .active,
+                                 title: "Mirroring SavedVariables to \(targetDevice.name)…",
+                                 detail: progress.detailLine(slowCableLine: slowLine()),
+                                 progress: progress.fractionCompleted)
+                    }
+                },
+                fetchFromSource: { devicePath, localDest, onDrop in
+                    try await Device.retrying {
+                        try await source.fetch(devicePath, to: localDest, onDrop: { event in
+                            Device.notifyDrop(event)
+                            onDrop(event)
+                        }, retryAction: retryAction)
+                    }
+                },
+                fetchFromTarget: { devicePath, localDest, onDrop in
+                    try await Device.retrying {
+                        try await targetDevice.fetch(devicePath, to: localDest, onDrop: { event in
+                            Device.notifyDrop(event)
+                            onDrop(event)
+                        }, retryAction: retryAction)
+                    }
+                },
+                copyToTarget: { localSource, deviceDest, onDrop in
+                    try await targetDevice.copy(localSource, to: deviceDest, onDrop: onDrop, retryAction: retryAction)
+                })
+        } catch let e as CancellationError {
+            throw e
+        } catch let stepFailure as StepFailure {
+            throw stepFailure
+        } catch let failure as AddonSync.PartialFailure {
+            if failure.underlying is Device.AppMissing {
+                let missingDevice = failure.failedSide == .source ? source : targetDevice
+                setAppMissing(true, on: missingDevice)
+            }
+            throw StepFailure(.files, failure.failureMessage,
+                              title: failure.failureTitle ?? "Couldn't mirror SavedVariables",
+                              progress: failure.confirmedFraction,
+                              isConnectionDrop: (failure.underlying as? Signing.Problem)?.isConnectionDrop == true)
+        } catch {
+            throw fail(.files, error, title: "Couldn't mirror SavedVariables",
+                       detail: AddonSync.sanitizeDeviceError(error, redacting: redactedAccounts))
+        }
+
+        switch outcome {
+        case .upToDate(let plan):
+            let detail = "\(SetupStatus.count(plan.skippedUnchangedFiles, "file")) already matched on \(targetDevice.name)."
+            appendLog("[companion] mirrored \(request.flavor.name) SavedVariables from \(source.name) to \(targetDevice.name): \(detail)")
+            set(.files, .done, title: "SavedVariables are already up to date on \(targetDevice.name)", detail: detail)
+        case .mirrored(_, let result):
+            var parts: [String] = []
+            if result.copiedFiles > 0 {
+                parts.append("\(SetupStatus.count(result.copiedFiles, "file")) (\(Self.bytes(result.copiedBytes))) in \(Self.duration(result.duration))")
+            }
+            let unchanged = result.skippedUnchangedFiles + (result.skippedMatchingEllesmereUI ? 1 : 0)
+            if unchanged > 0 {
+                parts.append("\(unchanged) unchanged skipped")
+            }
+            if !result.preservedEllesmereScaleKeys.isEmpty {
+                parts.append("kept \(targetDevice.name)'s UI scale (\(result.preservedEllesmereScaleKeys.joined(separator: ", ")))")
+            }
+            if result.replacedNewerFiles > 0 {
+                parts.append("replaced \(SetupStatus.count(result.replacedNewerFiles, "newer file"))")
+            }
+            let detail = parts.joined(separator: " · ")
+            appendLog("[companion] mirrored \(request.flavor.name) SavedVariables from \(source.name) to \(targetDevice.name): \(detail)")
+            set(.files, .done,
+                title: result.copiedFiles > 0
+                    ? "Mirrored \(SetupStatus.count(result.copiedFiles, "profile file")) to \(targetDevice.name)"
+                    : "SavedVariables are already up to date on \(targetDevice.name)",
+                detail: detail.isEmpty ? nil : detail)
+            if result.copiedFiles > 0 { await refreshFreeSpace() }
+        }
+    }
+
     /// Zips the companion's logs, the device's (when it's reachable), the versions of everything and the
     /// window's steps, with Battle.net's values blanked out (Diagnostics), into
     /// ~/Library/Logs/Slashplayed/diagnostics/. Leaves the steps as they are, so a failure stays on screen,
@@ -620,6 +1114,9 @@ final class Pipeline {
         canRetryLaunch = false
         unsupportedIssue = nil
         pulledLogs = nil
+        savedVariablesBackup = nil
+        activeSyncDeviceUDIDs = []
+        syncSourceDevice = nil
         diagnosticsZip = nil
         diagnosticsNote = nil
         log.removeAll()
@@ -678,7 +1175,9 @@ final class Pipeline {
     func cancel() {
         if isRunning { stopping = true }
         task?.cancel()
-        Task { await launcher.stop() }
+        if AddonSync.shouldStopLauncherOnCancel(isRunning: isRunning, activeLaunch: activeLaunch) {
+            Task { await launcher.stop() }
+        }
     }
 
     // MARK: Steps
@@ -824,6 +1323,8 @@ final class Pipeline {
 
     private func launchSteps(_ launch: TokenRelay.Launch) async throws {
         try await waitForUnlock(.start, to: "start the client")
+        activeLaunch = true
+        defer { activeLaunch = false }
         do {
             try await launcher.launch(launch.flavor, on: device, arguments: launch.arguments)
         } catch let e as CancellationError {
@@ -1418,22 +1919,31 @@ final class Pipeline {
     }
 
     private func waitForDevice() async throws {
-        set(.device, .active, title: "Looking for the \(device.noun)…")
-        while !(await device.isAvailable()) {
-            deviceAvailable = false
-            switch device.kind {
+        try await waitForDevice(device, setDone: true, useDeviceName: false)
+    }
+
+    private func waitForDevice(_ targetDevice: Device, setDone: Bool = true, useDeviceName: Bool = false) async throws {
+        let label = useDeviceName ? targetDevice.name : "the \(targetDevice.noun)"
+        set(.device, .active, title: "Looking for \(label)…")
+        while !(await targetDevice.isAvailable()) {
+            if targetDevice.udid == device.udid { deviceAvailable = false }
+            switch targetDevice.kind {
             case .headset:
-                set(.device, .waitingOnUser, title: "Waiting for headset…",
+                set(.device, .waitingOnUser, title: useDeviceName ? "Waiting for \(targetDevice.name)…" : "Waiting for headset…",
                     detail: "Wake the headset (put it on) and make sure it's on the same network as this Mac.")
             case .iPad, .iPhone:
-                set(.device, .waitingOnUser, title: "Waiting for the \(device.noun)…",
-                    detail: "Connect the \(device.noun) to this Mac with its USB cable.")
+                set(.device, .waitingOnUser, title: "Waiting for \(label)…",
+                    detail: "Connect \(label) to this Mac with its USB cable.")
             }
             try await Task.sleep(for: .seconds(3))
         }
-        deviceAvailable = true
-        UserDefaults.standard.set(device.udid, forKey: Self.lastDeviceKey)
-        set(.device, .done, title: "\(device.name) connected")
+        if targetDevice.udid == device.udid {
+            deviceAvailable = true
+            UserDefaults.standard.set(targetDevice.udid, forKey: Self.lastDeviceKey)
+        }
+        if setDone {
+            set(.device, .done, title: "\(targetDevice.name) connected")
+        }
     }
 
     /// Picks the device for the next action (Device.choose): the one it was started for (start(on:)), else
@@ -1474,30 +1984,50 @@ final class Pipeline {
     }
 
     /// Reads the device's USB link again (USBLink.now: an IOKit read, no devicectl), logging it when it
-    /// changes: plugged in, unplugged, or another cable.
+    /// changes: plugged in, unplugged, or another cable. Also refreshes a cross-device mirror's source
+    /// device so plugging it into USB clears any persistent wireless drop hint immediately.
     private func refreshUSBLink() {
-        guard device.kind != .headset else { return }
-        let link = USBLink.now(udid: device.udid)
-        guard link != usbLinks[device.udid] else { return }
-        usbLinks[device.udid] = link
-        copyRates[device.udid] = nil  // measured over the old link
-        usbLinkEpoch.withLock { $0 += 1 }
-        dropTracker.usbLinkChanged(link, for: device.udid)
-        let usb3 = USBLink.supportsUSB3(kind: device.kind, model: models[device.udid])
-        appendLog("[companion] the \(device.noun)'s USB link: " + (link.map { $0.text + (usb3 ? " (the \(device.noun) can do USB 3)" : "") } ?? "none"))
+        if device.kind != .headset {
+            let link = USBLink.now(udid: device.udid)
+            if link != usbLinks[device.udid] {
+                usbLinks[device.udid] = link
+                copyRates[device.udid] = nil  // measured over the old link
+                usbLinkEpoch.withLock { $0 += 1 }
+                dropTracker.usbLinkChanged(link, for: device.udid)
+                let usb3 = USBLink.supportsUSB3(kind: device.kind, model: models[device.udid])
+                appendLog("[companion] the \(device.noun)'s USB link: " + (link.map { $0.text + (usb3 ? " (the \(device.noun) can do USB 3)" : "") } ?? "none"))
+            }
+        }
+        if let src = syncSourceDevice, src.udid != device.udid, src.kind != .headset {
+            let srcLink = USBLink.now(udid: src.udid)
+            if srcLink != usbLinks[src.udid] {
+                usbLinks[src.udid] = srcLink
+                dropTracker.usbLinkChanged(srcLink, for: src.udid)
+            }
+        }
     }
 
     /// Tracks devicectl drops per device and updates the active step's detail while retrying a dropped
     /// file listing, app install, launch, or small copy (multi-file copies render retry status via showCopy).
     private func handleDrop(_ event: Device.DropEvent) {
-        if event.udid == device.udid { refreshUSBLink() }
-        let link = event.kind == .headset ? nil : (event.udid == device.udid ? usbLinks[event.udid] : USBLink.now(udid: event.udid))
+        if event.udid == device.udid || event.udid == syncSourceDevice?.udid {
+            refreshUSBLink()
+        }
+        let link: USBLink?
+        if event.kind == .headset {
+            link = nil
+        } else if event.udid == device.udid || event.udid == syncSourceDevice?.udid {
+            link = usbLinks[event.udid]
+        } else {
+            link = USBLink.now(udid: event.udid)
+        }
         let previousHint = wirelessDropHint
         let state = dropTracker.record(event, usbLink: link)
-        if !previousHint && wirelessDropHint && event.udid == device.udid {
-            appendLog("[companion] repeated Wi-Fi drops on the \(device.noun) (\(wirelessDropCount)); suggesting a USB cable")
+        if !previousHint && wirelessDropHint {
+            let hintDevice = wirelessDropHintDevice
+            appendLog("[companion] repeated Wi-Fi drops on the \(hintDevice.noun) (\(dropTracker.state(for: hintDevice.udid).wirelessDrops)); suggesting a USB cable")
         }
-        guard isBusy, event.udid == device.udid else { return }
+        guard isBusy, event.udid == device.udid || activeSyncDeviceUDIDs.contains(event.udid) else { return }
         guard let i = steps.firstIndex(where: { $0.state == .active }) else {
             retryOverlay.clear()
             return
@@ -1587,6 +2117,9 @@ final class Pipeline {
             }
             retryOverlay.clear()
             dropTracker.clearActiveRetries(for: device.udid)
+            for udid in activeSyncDeviceUDIDs { dropTracker.clearActiveRetries(for: udid) }
+            activeSyncDeviceUDIDs = []
+            activeLaunch = false
             isBusy = false
             isRunning = false
             task = nil

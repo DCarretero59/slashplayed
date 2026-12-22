@@ -352,13 +352,14 @@ struct Device: Identifiable, Hashable, Sendable {
     /// What a devicectl call (`what`: "the install", "a copy", "the launch") says when the connection
     /// dropped every time it was tried, instead of devicectl's dump. When `onUSB` is true for an iPad or
     /// iPhone, tells the user to check the cable rather than connect one.
-    func connectionDroppedProblem(during what: String, onUSB: Bool = false) -> Signing.Problem {
+    func connectionDroppedProblem(during what: String, onUSB: Bool = false,
+                                  retryAction: String = "press Play again") -> Signing.Problem {
         let keep: String = switch kind {
         case .headset: "Keep it nearby and awake"
         case .iPad, .iPhone: onUSB ? "Keep it nearby and unlocked, and check the USB cable" : "Keep it nearby and unlocked, or connect it with a USB cable"
         }
         return Signing.Problem(title: "Lost the connection to the \(noun)",
-                               message: "The connection to the \(noun) dropped during \(what). \(keep), then press Play again.",
+                               message: "The connection to the \(noun) dropped during \(what). \(keep), then \(retryAction).",
                                isConnectionDrop: true)
     }
 
@@ -445,6 +446,7 @@ struct Device: Identifiable, Hashable, Sendable {
                           onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) },
                           onAttempt: (@Sendable (Int) -> Void)? = nil,
                           isOnUSB: (() -> Bool)? = nil,
+                          retryAction: String = "press Play again",
                           _ body: () async throws -> T) async throws -> T {
         let total = max(1, attempts)
         let operationID = UUID()
@@ -488,7 +490,7 @@ struct Device: Identifiable, Hashable, Sendable {
             }
         }
         let onUSB = isOnUSB?() ?? (kind != .headset && USBLink.now(udid: udid) != nil)
-        throw connectionDroppedProblem(during: what, onUSB: onUSB)
+        throw connectionDroppedProblem(during: what, onUSB: onUSB, retryAction: retryAction)
     }
 
     /// Runs a devicectl call on the app's data container, with a missing app's error made AppMissing. A copy
@@ -703,11 +705,12 @@ struct Device: Identifiable, Hashable, Sendable {
     func copy(_ source: URL, to destination: String,
               onDrop: (@Sendable (DropEvent) -> Void)? = nil,
               onCommandStart: (@Sendable () -> Void)? = nil,
-              beforeAttempt: (@Sendable () async throws -> Void)? = nil) async throws {
+              beforeAttempt: (@Sendable () async throws -> Void)? = nil,
+              retryAction: String = "press Play again") async throws {
         try await retryingDrops(during: "a copy to the \(noun)", onDrop: { event in
             Self.notifyDrop(event)
             onDrop?(event)
-        }) {
+        }, retryAction: retryAction) {
             try await Self.retrying {
                 try await beforeAttempt?()
                 onCommandStart?()
@@ -721,8 +724,9 @@ struct Device: Identifiable, Hashable, Sendable {
 
     /// Copies a device file (a path in `domain`, e.g. Documents/spconsole.log) to `destination` on the Mac.
     func fetch(_ source: String, to destination: URL, from domain: Domain = .app,
-               onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) }) async throws {
-        try await retryingDrops(during: "a copy from the \(noun)", onDrop: onDrop) {
+               onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) },
+               retryAction: String = "press Play again") async throws {
+        try await retryingDrops(during: "a copy from the \(noun)", onDrop: onDrop, retryAction: retryAction) {
             try await inContainer(domain) {
                 try await Shell.run(Self.xcrun, ["devicectl", "device", "copy", "from", "--device", udid] + domain.args +
                                     ["--source", source, "--destination", destination.path])
@@ -733,8 +737,9 @@ struct Device: Identifiable, Hashable, Sendable {
     /// The files under `subdirectory` of the app's data container (Documents, Library), or of `domain`
     /// (nil: all of it), by path relative to it.
     func files(in subdirectory: String?, recursive: Bool, domain: Domain = .app,
-               onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) }) async throws -> [String: (size: Int64, date: Date)] {
-        let result = try await retryingDrops(during: "a file listing", onDrop: onDrop) {
+               onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) },
+               retryAction: String = "press Play again") async throws -> [String: (size: Int64, date: Date)] {
+        let result = try await retryingDrops(during: "a file listing", onDrop: onDrop, retryAction: retryAction) {
             try await Self.retrying {
                 try await inContainer(domain) {
                     try await Self.json(["device", "info", "files", "--device", udid] + domain.args +
@@ -757,10 +762,26 @@ struct Device: Identifiable, Hashable, Sendable {
         return files
     }
 
+    /// Thrown when `devicectl device info processes` succeeds without returning a `runningProcesses` list,
+    /// so callers never mistake a malformed or incomplete response for "nothing is running".
+    struct ProcessListingUnavailable: LocalizedError {
+        var errorDescription: String? { "devicectl didn't return a runningProcesses list" }
+    }
+
+    /// Extracts `runningProcesses` from `devicectl device info processes --json-output`, failing loudly if
+    /// the key is missing or malformed instead of treating it as an empty process list.
+    static func parseRunningProcesses(from result: [String: Any]) throws -> [[String: Any]] {
+        guard let processes = result["runningProcesses"] as? [[String: Any]] else {
+            throw ProcessListingUnavailable()
+        }
+        return processes
+    }
+
     /// The running client's pid (the launcher, this team's Slashplayed.app/slashplayed), if any.
     func clientPID() async throws -> Int? {
         let result = try await Self.json(["device", "info", "processes", "--device", udid])
-        return Self.clientPID(in: result["runningProcesses"] as? [[String: Any]] ?? [], app: await app(Self.bundleID))
+        let processes = try Self.parseRunningProcesses(from: result)
+        return Self.clientPID(in: processes, app: await app(Self.bundleID))
     }
 
     /// The client's pid in devicectl's process listing: the one running from this team's app (`app`, its

@@ -131,6 +131,7 @@ targets:
     sources:
       - Tests
       - Sources/AboutLinks.swift
+      - Sources/AddonSync.swift
       - Sources/BindCheck.swift
       - Sources/BlizzardCDN.swift
       - Sources/ClientAssembly.swift

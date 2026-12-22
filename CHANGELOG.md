@@ -47,6 +47,12 @@ All notable changes to Slashplayed are documented here. The format is based on
   listing, app install, launch, or game-file copy. On an iPad or iPhone, repeated drops suggest plugging
   in a USB cable (clearing the hint once USB is detected). If a multi-file copy stops partway, it reports
   how many files and bytes finished; they aren't copied again when you press Play.
+- In the Mac companion, **Device > Sync Addons & Profiles…** delta-syncs `Interface/AddOns/` and
+  `SavedVariables/*.lua` from your Mac (or a chosen folder) to a paired iPad, iPhone, or Vision Pro,
+  leaving Slashplayed's built-in `SPKeyboard`, `SPMovie`, and `SPHover` addons, `Config.wtf`, `.bak`
+  backups, and credentials untouched. You can also pull a timestamped `SavedVariables` snapshot to your
+  Mac or mirror `SavedVariables` between two paired devices, with an optional **Keep destination UI
+  scale** toggle that preserves `EllesmereUIDB.ppUIScale` and `ppUIScaleAuto` on the target device.
 
 ### Changed
 

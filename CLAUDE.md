@@ -21,7 +21,8 @@ the owner asks for it.
   `ClientAssembly.swift` (the device app, which holds no game), `ClientBuild.swift` (its build and install,
   and each game's unchanged slice copied into the device's `Library/spgames` when the device's is missing or
   older), `BindCheck.swift` (each slice's imports against the shims, before it's copied), `Signing.swift`,
-  `GameStore.swift`/`GameFiles.swift` (archive selection, sync), `BlizzardCDN.swift` (the
+  `GameStore.swift`/`GameFiles.swift` (archive selection, sync), `AddonSync.swift`/`AddonSyncView.swift`
+  (AddOns delta sync, SavedVariables snapshots, and cross-device mirror), `BlizzardCDN.swift` (the
   patch service and CDN: version rows, configs, and the client's arm64 slice), `ClientLauncher.swift`
   (launch, following the on-device prepare), `TokenRelay.swift`, `Pairing.swift` (the device's
   RemotePairing record over USB, through idevice, and lockdown's free space), `DeveloperDiskImage.swift` (Xcode's DDI into the

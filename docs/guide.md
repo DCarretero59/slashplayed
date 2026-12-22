@@ -162,8 +162,41 @@ Each game's **Addons** in Slashplayed's Settings (the gear on the start screen) 
 - **Open AddOns Folder** opens the folder in Files.
 
 Changes apply the next time the game starts. Addons only on CurseForge or Wago aren't in the catalog; add
-those in Files. When you quit a game (Exit Game or Quit), Slashplayed opens again on its start screen, so
-you can change addons and play again without closing the app. That needs the loopback VPN on, as playing does.
+those in Files, or sync them from your Mac with the companion (below). When you quit a game (Exit Game or
+Quit), Slashplayed opens again on its start screen, so you can change addons and play again without closing
+the app. That needs the loopback VPN on, as playing does.
+
+### Syncing addons and profiles from the Mac
+
+In Slashplayed Companion on the Mac, **Device > Sync Addons & Profiles…** (⌘⇧A) moves addons and addon
+settings without dragging folders through the Files app:
+
+- **Mac to Device:** choose a game and source folder (defaulting to your Mac's install for that game, or
+  any WoW, `AddOns`, or backup folder) and toggle **AddOns** and **SavedVariables / Profiles**. AddOns
+  delta-copy only new or changed files (so large unchanged packs such as voiceover audio aren't re-copied),
+  and Slashplayed's built-in `SPKeyboard`, `SPMovie`, and `SPHover` folders are always left untouched.
+  SavedVariables copy account-wide `WTF/Account/…/SavedVariables/*.lua` files into the device's active WoW
+  account folder (falling back to the source account folder name if the device hasn't created one yet),
+  skip `.bak` backups, and never touch `Config.wtf` or sign-in credentials. Per-character `SavedVariables`
+  folders aren't synced.
+- **Device to Mac:** pull account-wide `SavedVariables/*.lua` from a paired iPad, iPhone, or Vision Pro
+  into a timestamped snapshot folder on your Mac (using the most recently updated account when a device has
+  more than one WoW account). You can restore a snapshot to any device later with **Mac to Device**.
+- **Device to Device:** mirror new or changed account-wide `SavedVariables/*.lua` between two paired
+  devices (for example, from an iPhone to an iPad).
+- **Keep destination UI scale:** optional toggle when pushing SavedVariables to a device; if
+  `EllesmereUI.lua` already exists on the target device, its `EllesmereUIDB.ppUIScale` and
+  `ppUIScaleAuto` settings are preserved while the rest of your profile updates.
+
+Syncing overwrites matching `SavedVariables/*.lua` files on the target device (even if the device's copy is
+newer), so pull a snapshot first if you want a backup. If World of Warcraft is open on the source device
+during a snapshot pull or cross-device mirror, log out or `/reload` first so its latest settings are saved
+to disk. If Slashplayed is open on the target device, exit World of Warcraft first so unsaved settings are
+saved, then close the Slashplayed app (since Exit Game returns Slashplayed to its start screen); the
+companion waits until Slashplayed is closed, refreshes the device's latest files, and continues
+automatically. On a device with multiple WoW accounts, the companion targets the matching or most recently
+updated account. If you overwrite an addon that Slashplayed installed from its on-device catalog, updating
+or removing that addon in Slashplayed's Settings later will still act on those folders.
 
 ## Copying game files from the Mac
 

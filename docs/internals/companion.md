@@ -188,3 +188,56 @@ the store was copied, and only ones older than the device's `.build.info` (which
 than the last copy): an index the device's client wrote is never deleted. `devicectl device copy` skips a
 file whose size and modification time both match the destination's, so a `.build.info` the companion
 writes is dated a second after the device's (or the Mac's, when the store goes), never the same.
+
+## Addons and profiles sync
+
+**Device > Sync Addons & Profiles…** (`AddonSync.swift`, `AddonSyncView.swift`, and
+`Pipeline.syncAddonsAndProfiles`) provides three workflows over the same safe `Device.files`,
+`Device.copy`, and `Device.fetch` helpers (reusing `Device.retryingDrops`, `WirelessDropTracker`, and
+USB cable hints, and never passing `--remove-existing-content` to `devicectl`, which would wipe the
+app's data container):
+
+- **Mac to Device delta sync:** compares local files under `Interface/AddOns/` and
+  `WTF/Account/<acct>/SavedVariables/*.lua` against the device's `Documents/` listing by relative path,
+  size, and modification time (within 1 s, via `GameFiles.whyCopy`) so unchanged packs aren't re-copied,
+  while rejecting source folders whose path explicitly belongs to another flavor. Slashplayed's built-in
+  `SPKeyboard`, `SPMovie`, and `SPHover` folders are skipped case-insensitively, hidden entries and Finder
+  metadata (`.DS_Store`, `._*`, and `__MACOSX`) and `.bak` files are excluded, and `Config.wtf` and
+  credentials are never touched. Before writing any files (and only when planning finds work to write),
+  `AddonSync.waitUntilClientStopped` verifies `clientPID()` succeeds (failing loudly if `runningProcesses`
+  is missing) and waits for the player to exit WoW and close the Slashplayed app cleanly rather than sending
+  `SIGKILL` (since Exit Game relaunches Slashplayed to its start screen). If Slashplayed was running and
+  just closed, `AddonSync.runPushWorkflow` and `AddonSync.runMirrorWorkflow` refresh the destination listing
+  and replan against whatever SavedVariables or account folders WoW wrote on exit. Cancelling a sync only
+  cancels the sync task and never stops `ClientLauncher`.
+- **Account-folder resolution:** discovers WoW account folders under `Documents/<flavor>/WTF/Account/`
+  on the target device (preferring an exact or case-insensitive match to the source account, else the
+  most recently updated account with SavedVariables, and falling back to the source account folder name
+  when the device has none yet).
+- **Atomic snapshots and cross-device mirror:** Device → Mac snapshots fetch into a `0700` payload directory
+  inside a companion-owned `0700` staging container in the verified backup parent, publish atomically via
+  `renameatx_np(containerFd, "payload", parentFd, candidate, RENAME_EXCL)` with `(st_dev, st_ino)` identity
+  verification under a unique timestamped folder name (no account ID in the path) only after every file
+  succeeds, and clean up via open descriptors on failure or cancellation. Cross-device mirrors plan first,
+  check target free space, wait for a running client to close, replan if needed, and transfer through a
+  `0700` staging directory with exact source/target device error attribution and wireless drop hints for
+  both devices.
+- **EllesmereUI scale preservation:** when **Keep destination UI scale** is on and `EllesmereUI.lua`
+  already exists on the target device, `EllesmereUI.lua` is always verified even on same-length/same-second
+  metadata matches, and is fetched and merged **before** uploading any file so a merge failure never leaves
+  AddOns or SavedVariables half-synced. A byte-oriented Lua 5.1 lexer and strict SavedVariables table parser
+  (`AddonSync.preserveEllesmereUIScale`) carries the destination's top-level scalar `EllesmereUIDB.ppUIScale`
+  and `ppUIScaleAuto` entries into the incoming file without altering comments, strings, or nested tables,
+  treats an explicit `EllesmereUIDB = nil` or empty reset file as having no destination scale, refuses to
+  silently overwrite `EllesmereUI.lua` if either file is non-UTF-8, malformed, uses computed keys or missing
+  field separators, skips uploading if the merged bytes already match the destination, and stamps the staged
+  file at least 1 s newer than the destination's modification time (failing loudly if timestamping fails) so
+  `devicectl` always writes same-length edits.
+- **Safety and privacy:** local directory walks, upload staging, and backup writes traverse from verified
+  directory descriptors via `openat(..., O_NOFOLLOW)`, refusing symbolic links (including in ancestors)
+  and special files; each uploaded file is streamed from its verified descriptor into a private `0600`
+  staging file inside a `0700` directory before `devicectl` runs so retries never reopen mutable source
+  paths; device paths and account names are validated against traversal segments; and
+  `AddonSync.sanitizeFilesystemPath`, `AddonSync.sanitizePathForLog`, plus status-only `CommandFailed`
+  summaries on listings and SavedVariables transfers keep WoW account folder names and SavedVariables
+  contents out of the UI sheet, `companion.txt`, step details, and exported diagnostics.
