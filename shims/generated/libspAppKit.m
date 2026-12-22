@@ -272,6 +272,8 @@ SP_STUB_CLASS_BODY
 
 #include "../appkit/spthermal.m"
 
+#include "../appkit/spgpu.m"
+
 #include "../appkit/spstats.m"
 
 #include "../appkit/sploading.m"

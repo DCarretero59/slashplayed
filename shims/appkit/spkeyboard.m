@@ -368,6 +368,7 @@ static SPKeyboardView *sp_kb_view;
 
 - (BOOL)resignFirstResponder {
     if (![super resignFirstResponder]) return NO;
+    sp_hover_set_keyboard_open(NO);
     sp_keyboard_say(@"closed");
     // Only an explicit Done tap lets an already-queued short paste finish draining into the still-focused
     // box (such as an authenticator code on the login screen); involuntary resignation discards unflushed
@@ -759,6 +760,7 @@ static void sp_keyboard_open(CGRect target) {
     }
     [sp_kb_queue() targetChanged];
     sp_keyboard_say(target.size.width ? @"shown for the focused box" : @"shown at the edit menu's point");
+    sp_hover_set_keyboard_open(YES);
     [sp_kb_view becomeFirstResponder];
     sp_kb_button_update();
 }
@@ -825,6 +827,7 @@ static void sp_kb_button_update(void) {
 
 // A touch on the game: where the button's keyboard goes, and the box typed in may have lost focus.
 static void sp_keyboard_touched(CGPoint at) {
+    sp_hover_note_activity();
     sp_kb_touched = at;
     sp_keyboard_forget();
 }
@@ -841,6 +844,7 @@ static CGRect sp_kb_focus = {{INFINITY, INFINITY}, {0, 0}};  // the focused box,
 // the 1-2 frame gap before SPKeyboard reports chat closing cannot land on gameplay bindings (while a
 // multi-line box that keeps focus after Return re-enables Paste as soon as those frames pass).
 static void sp_kb_note_return(void) {
+    sp_hover_note_activity();
     if (sp_kb_focus_known) sp_kb_return_settle_frames = 3;
 }
 
@@ -883,6 +887,7 @@ static BOOL sp_keyboard_return_pending(void) {
 // the chat box, and the keyboard follows its focus; outside the game (the login and character screens,
 // where addons don't run), the keyboard at the menu's point. at: UIKit, in the game's view.
 static void sp_keyboard_menu(CGPoint at) {
+    sp_hover_note_activity();
     if (!CGRectIsNull(sp_kb_focus)) {
         sp_keyboard_open(sp_kb_focus);
     } else if (sp_kb_focus_known) {

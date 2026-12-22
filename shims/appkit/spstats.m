@@ -41,24 +41,21 @@ static void sp_stats_frame(void) {
 }
 
 static _Atomic uint64_t sp_stats_gpu_ns, sp_stats_cbs;
-static void (*sp_stats_commit_orig)(id, SEL);
 
-static void sp_stats_commit(id<MTLCommandBuffer> cb, SEL _cmd) {
+// Sample GPU timing on 1 in 16 command buffers (~62 callbacks/s instead of ~1,000/s) to cut
+// per-buffer completion-handler allocations and IOGPU callback wakeups by ~94% while keeping
+// the 30-second GPU load metric accurate. Called from spgpu.m's commit hook.
+#define SP_STATS_GPU_SAMPLE_STRIDE 16
+static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
+    uint64_t n = atomic_fetch_add_explicit(&sp_stats_cbs, 1, memory_order_relaxed);
+    if ((n & (SP_STATS_GPU_SAMPLE_STRIDE - 1)) != 0) return;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         CFTimeInterval t = done.GPUEndTime - done.GPUStartTime;
-        if (t > 0 && t < 10) sp_stats_gpu_ns += (uint64_t)(t * 1e9);
-        sp_stats_cbs++;
+        if (t > 0 && t < 10)
+            atomic_fetch_add_explicit(&sp_stats_gpu_ns,
+                                      (uint64_t)(t * 1e9) * SP_STATS_GPU_SAMPLE_STRIDE,
+                                      memory_order_relaxed);
     }];
-    sp_stats_commit_orig(cb, _cmd);
-}
-
-// Called from sp_hover_attach with the device's command buffer class, the same one the client's are.
-static void sp_stats_hook_gpu(Class c) {
-    static BOOL done;
-    Method m = done ? NULL : class_getInstanceMethod(c, @selector(commit));
-    if (!m) return;
-    done = YES;
-    sp_stats_commit_orig = (void *)method_setImplementation(m, (IMP)sp_stats_commit);
 }
 
 // CPU use of the process (100 = one core), and its busiest three threads, from the scheduler's

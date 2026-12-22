@@ -17,3 +17,5 @@
 #import "../../../shims/appkit/spquickcontrols.h"
 // Direct macOS test harness compiling production shims/appkit/spthermal.m for live uncap/drain verification.
 #import "ThermalRuntimeHarness.h"
+// Direct macOS test harness compiling production shims/appkit/spgpu.m for background GPU pause/drain tests.
+#import "GpuBackgroundHarness.h"

@@ -19,10 +19,34 @@ __asm__(".linker_option \"-framework\", \"Metal\"");
 #define SPH_ROWS 3       // the strip is about this many pixels tall; any row of it will do
 #define SPH_BUFFERS 3    // frames in flight
 
+typedef struct {
+    uint8_t b[SPH_ROWS * SPH_BLOCKS];
+} sp_hover_rows_t;
+
 static CALayer *sp_hover_metal_layer;
 static sph_assembler sp_hover_asm, sp_hover_focus_asm;
 static int sp_hover_misses = 1000;  // frames since a valid strip
 static BOOL sp_hover_cropped, sp_hover_testing;
+#if !TARGET_OS_VISION
+// On iOS/iPadOS, throttle idle strip blit readbacks (4x in-game when keyboard is closed and no
+// recent touch/key activity, 8x on glue/loading screens with no strip), dropping immediately to
+// full frame rate on any touch, keyboard open/close, paste/Return, or strip miss.
+static _Atomic uint64_t sp_hover_boost_until_ns;
+static _Atomic int sp_hover_kb_open;
+static _Atomic int sp_hover_strip_steady;
+static _Atomic int sp_hover_strip_absent = 1;
+static _Atomic uint64_t sp_hover_capture_seq;
+
+static void sp_hover_note_activity(void) {
+    uint64_t until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ULL;
+    atomic_store_explicit(&sp_hover_boost_until_ns, until, memory_order_release);
+}
+
+static void sp_hover_set_keyboard_open(BOOL open) {
+    atomic_store_explicit(&sp_hover_kb_open, open ? 1 : 0, memory_order_release);
+    sp_hover_note_activity();
+}
+#endif
 
 // 0..7 (r << 2 | g << 1 | b) for one pixel, by thresholding each channel at half.
 static uint8_t sp_hover_pixel_bits(const uint8_t *p, MTLPixelFormat format) {
@@ -95,6 +119,8 @@ static void sp_hover_frame(const uint8_t *rows, CGFloat height) {
         // the 30-frame debounce before the strip is declared gone.
         int misses = ++sp_hover_misses;
 #if !TARGET_OS_VISION
+        atomic_store_explicit(&sp_hover_strip_steady, 0, memory_order_relaxed);
+        if (misses >= 30) atomic_store_explicit(&sp_hover_strip_absent, 1, memory_order_relaxed);
         if (misses == 1) sp_keyboard_strip_frame(NO);
 #endif
         if (misses == 30) {
@@ -111,6 +137,10 @@ static void sp_hover_frame(const uint8_t *rows, CGFloat height) {
     }
     if (sp_hover_misses >= 30) sp_stub_log("hover: strip found");
     sp_hover_misses = 0;
+#if !TARGET_OS_VISION
+    atomic_store_explicit(&sp_hover_strip_absent, 0, memory_order_relaxed);
+    atomic_store_explicit(&sp_hover_strip_steady, 1, memory_order_relaxed);
+#endif
     sp_hover_crop(YES, height);
     static sph_rect rects[SPH_MAX_RECTS];
     int n;
@@ -139,6 +169,7 @@ static void sp_hover_frame(const uint8_t *rows, CGFloat height) {
 // In the client's command buffer, before its present: copy the bottom rows of the drawable out, and
 // when the GPU is done, sample the block centers and pass them to the main thread.
 static void sp_hover_capture(id<MTLCommandBuffer> cb, id drawable) {
+    if (sp_gpu_is_paused()) return;
     if (![drawable respondsToSelector:@selector(texture)]) return;
     id<MTLTexture> tex = [drawable texture];
     if (tex.framebufferOnly) {
@@ -146,6 +177,19 @@ static void sp_hover_capture(id<MTLCommandBuffer> cb, id drawable) {
         [sp_hover_metal_layer setValue:@NO forKey:@"framebufferOnly"];
         return;
     }
+#if !TARGET_OS_VISION
+    if (!sp_hover_testing && !atomic_load_explicit(&sp_hover_kb_open, memory_order_acquire)) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= atomic_load_explicit(&sp_hover_boost_until_ns, memory_order_acquire)) {
+            uint64_t seq = atomic_fetch_add_explicit(&sp_hover_capture_seq, 1, memory_order_relaxed);
+            if (atomic_load_explicit(&sp_hover_strip_absent, memory_order_relaxed)) {
+                if ((seq & 7) != 0) return;  // 1 in 8 frames while no strip is present (glue/loading screens)
+            } else if (atomic_load_explicit(&sp_hover_strip_steady, memory_order_relaxed)) {
+                if ((seq & 3) != 0) return;  // 1 in 4 frames during idle gameplay with keyboard closed
+            }
+        }
+    }
+#endif
     MTLPixelFormat format = tex.pixelFormat;
     size_t bpp = sp_hover_pixel_size(format), width = tex.width, height = tex.height;
     static BOOL said;
@@ -172,15 +216,14 @@ static void sp_hover_capture(id<MTLCommandBuffer> cb, id drawable) {
     [blit endEncoding];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status != MTLCommandBufferStatusCompleted) return;
-        uint8_t *rows = malloc(SPH_ROWS * SPH_BLOCKS);
+        sp_hover_rows_t rows;
         const uint8_t *px = buf.contents;
         for (int r = 0; r < SPH_ROWS; r++)  // the buffer's last row is the drawable's bottom one
             for (int i = 0; i < SPH_BLOCKS; i++)
-                rows[r * SPH_BLOCKS + i] = sp_hover_pixel_bits(
+                rows.b[r * SPH_BLOCKS + i] = sp_hover_pixel_bits(
                     px + (SPH_ROWS - 1 - r) * row + (size_t)((i + 0.5) * width / SPH_BLOCKS) * bpp, format);
         dispatch_async(dispatch_get_main_queue(), ^{
-            sp_hover_frame(rows, height);
-            free(rows);
+            sp_hover_frame(rows.b, height);
         });
     }];
 }
@@ -228,6 +271,8 @@ static void sp_present_after(id self, SEL _cmd, id drawable, CFTimeInterval t) {
 // frame-rate pacing: sploading.m, spstats.m, spthermal.m).
 static void sp_hover_attach(CALayer *layer) {
     if (![layer respondsToSelector:@selector(nextDrawable)]) return;
+    // Always attach the background Metal GPU gate, even when SP_HOVER_OFF=1 disables present hooks.
+    sp_gpu_hook_layer(layer);
     if (getenv("SP_HOVER_OFF")) {
         sp_thermal_note_hover_off();
         sp_hud_attach();
@@ -240,6 +285,9 @@ static void sp_hover_attach(CALayer *layer) {
         sp_hover_cropped = NO;  // the new layer shows the whole drawable until a strip is seen
         sph_reset(&sp_hover_asm);
         sph_reset(&sp_hover_focus_asm);
+#if !TARGET_OS_VISION
+        sp_hover_note_activity();
+#endif
         [layer setValue:@NO forKey:@"framebufferOnly"];
         sp_stub_log("hover: reading the strip from the client's new layer");
         return;
@@ -253,7 +301,6 @@ static void sp_hover_attach(CALayer *layer) {
     id<MTLDevice> dev = [layer valueForKey:@"device"] ?: MTLCreateSystemDefaultDevice();
     id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
     Class c = object_getClass(cb);
-    sp_stats_hook_gpu(c);
     Method m_after = class_getInstanceMethod(c, @selector(presentDrawable:afterMinimumDuration:));
     Method m_plain = class_getInstanceMethod(c, @selector(presentDrawable:));
     Method m_at = class_getInstanceMethod(c, @selector(presentDrawable:atTime:));

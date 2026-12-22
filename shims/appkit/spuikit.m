@@ -79,6 +79,9 @@ static UIViewController *sp_make_root_view_controller(void);  // spevent.m: its 
 static void sp_loading_attach(void);  // sploading.m
 static void sp_window_scene_connected(void);  // spwindow.m
 static void sp_scene_connect_late(void);
+static void sp_gpu_enter_background(void);  // spgpu.m
+static void sp_gpu_enter_foreground(void);  // spgpu.m
+static BOOL sp_gpu_is_paused(void);  // spgpu.m
 
 @interface SPSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @end
@@ -111,6 +114,10 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 }
 // The scene delegate gets these: a scene-based app's delegate isn't sent applicationDidEnterBackground:.
 - (void)sceneDidEnterBackground:(UIScene *)scene {
+    // Pause Metal submissions and drain in-flight GPU work before returning so the ~26 s
+    // background task can hold the network connection without triggering iOS background GPU
+    // rejection (kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted) and DeviceLost.
+    sp_gpu_enter_background();
     UIApplication *app = UIApplication.sharedApplication;
     if (sp_bg_task_running) return;
     sp_bg_task = [app beginBackgroundTaskWithName:@"sp keep connection" expirationHandler:^{
@@ -122,8 +129,10 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 }
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     sp_scene_active = YES;
+    sp_gpu_enter_foreground();
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene {
+    sp_gpu_enter_foreground();
     sp_bg_task_end(UIApplication.sharedApplication, "back in the foreground");
 }
 @end
@@ -145,8 +154,11 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 @end
 
 // Back to the client whenever the main run loop is about to sleep: it has handled what was pending.
+// While the GPU is paused for backgrounding, keep the main thread in UIKit's run loop so the
+// client cannot deadlock waiting on a parked render worker and sceneWillEnterForeground: arrives
+// immediately on resume.
 static void sp_before_waiting(CFRunLoopObserverRef obs, CFRunLoopActivity activity, void *info) {
-    if (sp_in_uikit) sp_switch_to(NO);
+    if (sp_in_uikit && !sp_gpu_is_paused()) sp_switch_to(NO);
 }
 
 // The Battle.net launcher's account timestamp in net.battle (a timestamp, never a credential), or "(none)".
@@ -373,8 +385,12 @@ static void *sp_stall_watch(void *arg) {
     for (;;) {
         sleep(3);
         // Before the client has an NSApp (UIKit started early, sp_uikit_early) it isn't pumping yet,
-        // and may be stopped in the debugger's prepare: leave it alone.
-        if (!sp_NSApp) continue;
+        // and may be stopped in the debugger's prepare: leave it alone. Likewise while the GPU is
+        // intentionally paused in the background.
+        if (!sp_NSApp || sp_gpu_is_paused()) {
+            last = sp_pumps;
+            continue;
+        }
         uint64_t now = sp_pumps;
         if (now != last) {
             last = now;
@@ -515,6 +531,7 @@ __attribute__((visibility("default"), noreturn)) void sp_uikit_fail(const char *
 // Looked up in the main executable, which a dev harness without it doesn't have.
 static int sp_terminate_reply = -1;  // -1 while no Later reply is pending
 static void sp_terminate_now(NSApplication *app, id delegate) {
+    sp_gpu_enter_foreground();
     NSNotification *n = [NSNotification notificationWithName:@"NSApplicationWillTerminateNotification" object:app];
     SEL will = sel_registerName("applicationWillTerminate:");
     if ([delegate respondsToSelector:will]) {

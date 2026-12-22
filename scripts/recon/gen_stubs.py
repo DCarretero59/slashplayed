@@ -328,9 +328,10 @@ EXTRA_INCLUDES = {
     # opt-in performance and thermal HUD overlay; look highlights; the clipboard; touchpad swipes as
     # F16-F19; the on-screen keyboard.
     "AppKit": ["shims/appkit/spuikit.m", "shims/appkit/spwindow.m", "shims/appkit/spimage.m",
-               "shims/appkit/spevent.m", "shims/appkit/spthermal.m", "shims/appkit/spstats.m",
-               "shims/appkit/sploading.m", "shims/appkit/sphud.m", "shims/appkit/sphover.m",
-               "shims/appkit/spclipboard.m", "shims/appkit/sptouchpad.m", "shims/appkit/spkeyboard.m"],
+               "shims/appkit/spevent.m", "shims/appkit/spthermal.m", "shims/appkit/spgpu.m",
+               "shims/appkit/spstats.m", "shims/appkit/sploading.m", "shims/appkit/sphud.m",
+               "shims/appkit/sphover.m", "shims/appkit/spclipboard.m", "shims/appkit/sptouchpad.m",
+               "shims/appkit/spkeyboard.m"],
     # Audio: the client's HAL and AudioUnit calls, logged on their way to the real libraries.
     "CoreAudio": ["shims/audio/spcoreaudio.m"],
     "AudioToolbox": ["shims/audio/spaudiotoolbox.m"],

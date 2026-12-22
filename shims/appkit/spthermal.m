@@ -761,6 +761,32 @@ static void sp_thermal_apply_saver_enabled(BOOL enabled) {
 }
 #endif
 
+// Drains any deferred frame-paced drawables synchronously before backgrounding so none call
+// -[MTLDrawable present*] after sceneDidEnterBackground: returns, and resets pacing state so
+// the first frame after foreground resume isn't skewed by the background pause.
+static void sp_thermal_flush_for_background(void) {
+    if (!atomic_load_explicit(&sp_thermal_feature_active, memory_order_acquire) &&
+        !atomic_load_explicit(&sp_thermal_intercept_active, memory_order_acquire))
+        return;
+    BOOL should_drain = NO;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (sp_thermal_started) {
+        sp_thermal_timing_gen++;
+        sp_thermal_reset_timing(&sp_thermal_st);
+        should_drain = sp_thermal_deferred_count > 0;
+        sp_thermal_sync_intercept_locked();
+    }
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    if (should_drain) {
+        dispatch_sync(sp_thermal_present_queue(), ^{
+            @autoreleasepool {
+                int drained = sp_thermal_drain_deferred_items_on_q();
+                sp_thermal_commit_drain(drained);
+            }
+        });
+    }
+}
+
 // Intercepts a presentDrawable* call when a cap is active on the client's layer or earlier deferred
 // atTime: drawables are still draining to Metal after an uncap (`client_layer` is pre-matched by
 // sphover.m via sp_thermal_match_client_layer so the drawable's layer is queried at most once per
