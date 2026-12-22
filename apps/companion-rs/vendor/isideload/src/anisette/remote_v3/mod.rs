@@ -22,12 +22,14 @@ use crate::anisette::{
     AnisetteDataResponse,
     remote_v3::{state::AnisetteState, websocket::WsMessage},
 };
-use crate::auth::grandslam::GrandSlam;
+use crate::auth::grandslam::{GrandSlam, unavailable_status};
 use crate::util::plist::PlistDataExtract;
 use crate::util::storage::{SideloadingStorage, new_storage};
 
 pub const DEFAULT_ANISETTE_V3_URL: &str = "https://ani.iloader.app";
 pub const ANISETTE_STATE_KEY: &str = "anisette_state";
+// Slashplayed: provisioning runs one get_state may start when GrandSlam is unavailable (get_state).
+const PROVISION_RUNS: u32 = 3;
 
 pub struct RemoteV3AnisetteProvider {
     pub state: Option<AnisetteState>,
@@ -237,9 +239,24 @@ impl RemoteV3AnisetteProvider {
         let state = self.state.as_mut().ok_or_report()?;
         if !state.is_provisioned() {
             info!("Provisioning required...");
-            Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref())
-                .await
-                .context("Failed to provision")?;
+            // Slashplayed: GrandSlam unavailable for a step starts the whole provisioning over (a new socket
+            // and a new start), as finishMachineProvisioning is never resent. At most PROVISION_RUNS, since each
+            // finished run registers a machine with Apple, and each wait comes out of the sign-in's budget.
+            let mut runs = 0;
+            loop {
+                runs += 1;
+                match Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref()).await {
+                    Ok(()) => break,
+                    Err(e)
+                        if runs < PROVISION_RUNS
+                            && unavailable_status(&e).is_some()
+                            && gs.wait_busy(runs, None).await =>
+                    {
+                        warn!("GrandSlam was unavailable during provisioning, starting it over");
+                    }
+                    Err(e) => return Err(e.context("Failed to provision").into_dynamic()),
+                }
+            }
         }
         let buf = Vec::new();
         let mut writer = std::io::BufWriter::new(buf);
@@ -342,6 +359,7 @@ impl RemoteV3AnisetteProvider {
                             &body,
                             Some(Self::provisioning_headers(state).await?),
                             None,
+                            true,
                         )
                         .await
                         .context("Failed to send start provisioning request")?;
@@ -374,6 +392,7 @@ impl RemoteV3AnisetteProvider {
                             &body,
                             Some(Self::provisioning_headers(state).await?),
                             None,
+                            false,
                         )
                         .await
                         .context("Failed to send end provisioning request")?;

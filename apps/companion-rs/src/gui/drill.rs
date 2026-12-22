@@ -9,7 +9,7 @@ use crate::flow::{DeviceInfo, Done, PairOnly, Step, Wait};
 
 pub const STATES: &[&str] = &[
     "device", "unlock", "developer-mode", "sign-in", "sign-in-installed", "sign-in-twice", "code", "team", "installing", "done", "paired", "error",
-    "cert-limit",
+    "cert-limit", "busy", "error-unavailable",
 ];
 
 fn phone(udid: &str, name: &str, class: &str, os: &str) -> DeviceInfo {
@@ -95,6 +95,20 @@ pub fn fill(app: &mut App, state: &str) {
             s.step = Some(Step::SignIn);
             s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
             s.outcome = Some(Err("Apple didn't accept the sign-in: the Apple ID or password is wrong".into()));
+        }
+        // The sign-in waiting out a busy GrandSlam, and failing on one once its retries ran out (issue #188).
+        "busy" => {
+            s.step = Some(Step::SignIn);
+            s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
+            s.wait = Some(Wait::AppleBusy);
+        }
+        "error-unavailable" => {
+            s.step = Some(Step::SignIn);
+            s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
+            s.outcome = Some(Err(format!(
+                "{}: Failed to log in to Apple ID: Failed to send proof login request: Received error response from grandslam: HTTP status server error (503 Service Temporarily Unavailable) for url (https://gsa.apple.com/grandslam/GsService2)",
+                crate::account::unavailable(503)
+            )));
         }
         "cert-limit" => {
             s.step = Some(Step::Provision);

@@ -147,7 +147,10 @@ from 1.6.1 or earlier has none and keeps claiming the identity it was made with,
 `<Mac15,7> <macOS;…>`: developer services still take that, but since about 2026-11-20 GrandSlam's login
 answers 503 to a `<macOS;…>` identity, so sign-ins now claim iloader 2.4.2's `<MacBookPro13,3> <Mac OS X;…>`. The login runs as a task in `spapple`; its 2FA callback parks until the next call
 (`login_answer`) brings the code, a text to one of Apple's trusted numbers, or the Apple devices, so the
-screen (`spapplescreen.swift`) can ask between calls. At the end `spapple` mints the `xcode.auth` token,
+screen (`spapplescreen.swift`) can ask between calls. While isideload waits out a busy GrandSlam (its
+502/503/504 retries, [the host tool](host-tool.md)'s), a call's reply is the `busy` step: the screen says
+"Apple's server is busy, retrying…", and `spapple.m` waits again with `login_wait`; a sign-in that still
+fails on one says it was Apple's server, not the password. At the end `spapple` mints the `xcode.auth` token,
 checks with `listTeams` that the Apple ID is on the team that signed the app (a token for another team
 renews nothing), and hands the token to `spapple.m`, which keeps it as a pushed one. The password is
 typed on the device and used once: it's held in `spapple` only for the sign-in (isideload signs in again

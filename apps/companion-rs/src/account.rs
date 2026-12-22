@@ -19,14 +19,18 @@ use isideload::{
         AnisetteClientInfo,
         remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
     },
-    auth::apple_account::{AppToken, AppleAccount},
+    auth::{
+        apple_account::{AppToken, AppleAccount},
+        grandslam::unavailable_status,
+    },
     dev::developer_session::DeveloperSession,
     util::storage::SideloadingStorage,
 };
 use rootcause::prelude::*;
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::flow::Frontend;
+use crate::flow::{Event, Frontend, Wait};
 
 /// iloader 2.4.1's default: a server backed by Apple's Mac ADI. The Android-ADI servers (ani.sidestore.io,
 /// ani.stikstore.app, ani.jkcoxson.com) have been refused with GSA -80045 since about 2026-10-12
@@ -42,6 +46,40 @@ fn client_info_override() -> AnisetteClientInfo {
         client_info: "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into(),
         user_agent: "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0".into(),
     }
+}
+
+/// Shown (Wait::AppleBusy) from the first time in a sign-in that isideload waits out a busy GrandSlam (issue
+/// #188: it answers 502/503/504 now and then; isideload resends what's safe to and starts the rest over, for up
+/// to a minute) until the run's next line, as nothing else is said while the sign-in runs.
+pub const BUSY: &str = "Apple's server is busy, retrying…";
+
+/// Runs one step of the sign-in, showing BUSY when it first waits for GrandSlam, if it hasn't been shown yet.
+async fn saying_busy<T>(
+    ui: &dyn Frontend,
+    busy: &mut mpsc::UnboundedReceiver<()>,
+    said: &mut bool,
+    step: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(step);
+    loop {
+        tokio::select! {
+            out = &mut step => return out,
+            Some(()) = busy.recv() => {
+                if !std::mem::replace(said, true) {
+                    ui.report(Event::Wait(Wait::AppleBusy));
+                }
+            }
+        }
+    }
+}
+
+/// What a sign-in that ran out of retries on GrandSlam's 502/503/504 says first, with no final period, since
+/// the failure's causes follow it after a colon. Not "busy" for certain: the November identity block came as
+/// a 503 too. But never a refused password, which GrandSlam sends as a 200.
+pub fn unavailable(status: u16) -> String {
+    format!(
+        "Apple's sign-in server answered {status} (unavailable). This is usually on Apple's side; try again in a few minutes. Your password wasn't refused"
+    )
 }
 
 /// isideload's storage, in memory only: the anisette provisioning state lives as long as the run.
@@ -89,14 +127,27 @@ pub async fn sign_in(
     let provider = RemoteV3AnisetteProvider::new(anisette_url, Box::new(storage.clone()), "0".into())?
         .set_client_info_override((!server_client_info).then(client_info_override));
     let mut account = AppleAccount::builder(apple_id).anisette_provider(provider).build().await?;
+    let (busy_tx, mut busy) = mpsc::unbounded_channel();
+    account.grandslam_client.set_on_busy(Some(Arc::new(move |_| {
+        let _ = busy_tx.send(());
+    })));
+    let mut said = false;
     let password = ui.password(apple_id).await?;
     if password.is_empty() {
         bail!("no password typed");
     }
-    let result = account.login(&password, |params| ui.two_factor(params)).await;
+    let result = saying_busy(ui, &mut busy, &mut said, account.login(&password, |params| ui.two_factor(params))).await;
     drop(password);
-    result.context("Apple didn't accept the sign-in")?;
-    let token = account.get_app_token("xcode.auth").await?;
+    result.map_err(|e| {
+        let why = unavailable_status(&e).map_or_else(|| "Apple didn't accept the sign-in".to_string(), unavailable);
+        e.context(why)
+    })?;
+    let token = saying_busy(ui, &mut busy, &mut said, account.get_app_token("xcode.auth"))
+        .await
+        .map_err(|e| match unavailable_status(&e) {
+            Some(status) => e.context(unavailable(status)).into_dynamic(),
+            None => e,
+        })?;
     let adsid = account
         .spd
         .as_ref()

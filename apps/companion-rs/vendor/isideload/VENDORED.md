@@ -26,7 +26,19 @@ repository, the folder that holds `isideload/`, applies it and gives this copy):
   `cert_identity` re-exports them.
 - **src/util/callbacks.rs:** the callback types that name `sideload`'s types build only with the feature.
 
-Nothing in the sign-in, anisette, or developer-services code changed. `scripts/check-tree.sh` fails if
+- **src/auth/grandslam.rs, src/auth/apple_account.rs, src/anisette/remote_v3/mod.rs, Cargo.toml:** GrandSlam's
+  502/503/504 (Slashplayed issue #188) are retried. `plist_request` resends a request on one only when its
+  caller says it's safe to (SRP init, apptokens, startMachineProvisioning); a busy SRP "complete" makes
+  `login_inner` start the exchange over from init with fresh SRP values (at most 2 exchanges for the first
+  login, whose password may be wrong and could count toward a lock, and 3 for the one after a 2FA code), and
+  a busy provisioning starts `provision()` over (at most 3 runs). The 429
+  resends wait too. Every wait is 0.4 s doubling to 4 s, half of it random, or Retry-After when longer
+  (a login's restart starts at the 4 s, so it waits 2 to 4 s, for a short burst of 503s to pass), out
+  of a budget of 60 s per GrandSlam client (`wait_busy`), and a `BusyCallback` (`set_on_busy`) hears of
+  each; `unavailable_status` finds the status in an error. The 2FA and developer-services requests are
+  never resent. `tokio-mt` turns on `tokio/time` for the waits.
+
+Nothing else in the sign-in, anisette, or developer-services code changed. `scripts/check-tree.sh` fails if
 `Cargo.toml` stops making the signer optional, and `scripts/crate-notices.py --deny-copyleft` (run by
 `apps/companion-rs/package.sh` for every release build) fails if any GPL-family crate is linked.
 

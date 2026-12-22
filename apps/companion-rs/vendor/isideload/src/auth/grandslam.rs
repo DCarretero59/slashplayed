@@ -1,4 +1,9 @@
 use super::middleware::WasmProxyMiddleware;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use plist::Dictionary;
 use plist_macro::plist_to_xml_string;
 use plist_macro::pretty_print_dictionary;
@@ -19,10 +24,51 @@ use crate::{SideloadError, anisette::AnisetteClientInfo, util::plist::PlistDataE
 
 const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 
+// Slashplayed: GrandSlam answers 502/503/504 now and then (Slashplayed issue #188: about half of a burst of
+// requests, in December 2026), and a sign-in used to fail on the first. Requests that are safe to send again
+// (SRP init, apptokens, startMachineProvisioning) are resent here, up to BUSY_RESENDS times; the rest (SRP
+// complete, finishMachineProvisioning) are never resent, and their callers start their exchange over. The
+// resends live here, not in reqwest middleware, so the 2FA requests and developer services never replay.
+// Every wait (these, 429's, and the callers' restarts) comes out of one budget per GrandSlam client, which is
+// one sign-in, so a real outage fails in about a minute instead of hanging.
+const BUSY_RESENDS: u32 = 5;
+const BUSY_BUDGET: Duration = Duration::from_secs(60);
+const BACKOFF_FIRST: Duration = Duration::from_millis(400);
+const BACKOFF_CAP: Duration = Duration::from_secs(4);
+
+/// Called before each wait for a busy GrandSlam (or a 429) with the wait's length, so a UI can say so.
+pub type BusyCallback = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// The status of a 502, 503, or 504 from an apple.com host in an error, if it holds one: GrandSlam (or
+/// another Apple server) unavailable, as opposed to a refusal, which GrandSlam sends as a 200 with an error code.
+pub fn unavailable_status(e: &Report) -> Option<u16> {
+    e.iter_reports().find_map(|n| {
+        let r = n.downcast_current_context::<reqwest::Error>()?;
+        let host = r.url()?.host_str()?;
+        if host != "apple.com" && !host.ends_with(".apple.com") {
+            return None;
+        }
+        r.status().map(|s| s.as_u16()).filter(|s| is_unavailable(*s))
+    })
+}
+
+fn is_unavailable(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
+/// A response's Retry-After, in its seconds form (Apple hasn't been seen sending the date form).
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    value.trim().parse().ok().map(Duration::from_secs)
+}
+
 pub struct GrandSlam {
     pub client: reqwest_middleware::ClientWithMiddleware,
     pub client_info: AnisetteClientInfo,
     url_bag: Dictionary,
+    // Slashplayed: the sign-in's waits so far (BUSY_BUDGET), and who hears of each.
+    waited: Mutex<Duration>,
+    on_busy: Mutex<Option<BusyCallback>>,
 }
 
 impl GrandSlam {
@@ -43,7 +89,44 @@ impl GrandSlam {
             client,
             client_info,
             url_bag,
+            waited: Mutex::new(Duration::ZERO),
+            on_busy: Mutex::new(None),
         })
+    }
+
+    /// Slashplayed: who hears of each wait for a busy GrandSlam (BusyCallback).
+    pub fn set_on_busy(&self, callback: Option<BusyCallback>) {
+        *self.on_busy.lock().unwrap_or_else(|p| p.into_inner()) = callback;
+    }
+
+    /// Slashplayed: waits before the `attempt`th resend (from 1) of a request GrandSlam was too busy for:
+    /// 0.4 s doubling to 4 s, half of it random so clients don't resend in step, or Retry-After when that's
+    /// longer. False, without waiting, once the wait would take the sign-in's waits past BUSY_BUDGET (or where
+    /// there's no timer to wait with): the caller gives up then.
+    pub async fn wait_busy(&self, attempt: u32, retry_after: Option<Duration>) -> bool {
+        if cfg!(not(feature = "tokio-mt")) {
+            return false;
+        }
+        let base = BACKOFF_FIRST
+            .saturating_mul(1 << attempt.saturating_sub(1).min(16))
+            .min(BACKOFF_CAP);
+        let half = base.as_millis() as u64 / 2;
+        let jittered = Duration::from_millis(half + rand::random::<u64>() % (half + 1));
+        let wait = jittered.max(retry_after.unwrap_or_default());
+        {
+            let mut waited = self.waited.lock().unwrap_or_else(|p| p.into_inner());
+            if *waited + wait > BUSY_BUDGET {
+                return false;
+            }
+            *waited += wait;
+        }
+        let callback = self.on_busy.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(callback) = callback {
+            callback(wait);
+        }
+        #[cfg(feature = "tokio-mt")]
+        tokio::time::sleep(wait).await;
+        true
     }
 
     /// Fetch the URL bag from GrandSlam and cache it
@@ -141,38 +224,46 @@ impl GrandSlam {
         body: &Dictionary,
         additional_headers: Option<HeaderMap>,
         retry_limit: Option<u32>,
+        // Slashplayed: whether a 502/503/504 may be answered by sending the same request again. Only for a
+        // request Apple can take twice: one it acted on before answering would otherwise be spent.
+        resend_unavailable: bool,
     ) -> Result<Dictionary, Report> {
-        let result = self
-            .post(url)?
-            .headers(
-                additional_headers
-                    .clone()
-                    .unwrap_or_else(reqwest::header::HeaderMap::new),
-            )
-            .body(plist_to_xml_string(body))
-            .send()
-            .await
-            .context("Failed to send grandslam request")?;
+        let (mut resends_429, mut resends_busy) = (0, 0);
+        let result = loop {
+            let result = self
+                .post(url)?
+                .headers(
+                    additional_headers
+                        .clone()
+                        .unwrap_or_else(reqwest::header::HeaderMap::new),
+                )
+                .body(plist_to_xml_string(body))
+                .send()
+                .await
+                .context("Failed to send grandslam request")?;
 
-        if let Some(retries) = retry_limit
-            && result.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-        {
-            if retries > 0 {
-                warn!(
-                    "Received 429 Too Many Requests, retrying request ({} retries left)",
-                    retries
-                );
-                return Box::pin(self.plist_request(
-                    url,
-                    body,
-                    additional_headers,
-                    Some(retries - 1),
-                ))
-                .await;
+            let status = result.status();
+            let resend = if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && let Some(retries) = retry_limit
+            {
+                if resends_429 >= retries {
+                    bail!("Received 429 Too Many Requests, no retries left");
+                }
+                resends_429 += 1;
+                warn!("Received 429 Too Many Requests, retrying request ({} retries left)", retries - resends_429);
+                true
+            } else if resend_unavailable && is_unavailable(status.as_u16()) && resends_busy < BUSY_RESENDS {
+                resends_busy += 1;
+                warn!("Received {} from grandslam, retrying request", status);
+                true
             } else {
-                bail!("Received 429 Too Many Requests, no retries left");
+                false
+            };
+            // Out of budget, the response goes on to be the error.
+            if !(resend && self.wait_busy(resends_429 + resends_busy, retry_after(&result)).await) {
+                break result;
             }
-        }
+        };
 
         let resp = result
             .error_for_status()

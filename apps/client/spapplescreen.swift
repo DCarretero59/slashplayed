@@ -71,7 +71,7 @@ final class AppleSignIn: ObservableObject {
         answer(kind, number, typed)
     }
 
-    // spapple.m's step: "form" (with what went wrong), "code" (sms, unknown, retry, numbers), or "done".
+    // spapple.m's step: "form" (with what went wrong), "code" (sms, unknown, retry, numbers), "busy", or "done".
     func show(_ s: [String: Any]) {
         switch s["step"] as? String {
         case "code":
@@ -88,6 +88,10 @@ final class AppleSignIn: ObservableObject {
             else if unknown { status = "Apple couldn’t send a code that way. Choose another way." }
             else { status = "Apple didn’t send a new code. Type the last one, or choose another way." }
             step = .code
+        case "busy":
+            // isideload waiting out a busy GrandSlam (issue #188): the spinner stays, spapple.m waits again.
+            status = "Apple’s server is busy, retrying…"
+            step = .working
         case "done":
             status = ""
             step = .done

@@ -1,7 +1,7 @@
 diff -ruN a/isideload/Cargo.toml b/isideload/Cargo.toml
 --- a/isideload/Cargo.toml
 +++ b/isideload/Cargo.toml
-@@ -8,10 +8,12 @@
+@@ -8,12 +8,15 @@
  repository = "https://github.com/nab138/isideload"
  documentation = "https://docs.rs/isideload"
  keywords = ["ios", "sideload"]
@@ -14,9 +14,13 @@ diff -ruN a/isideload/Cargo.toml b/isideload/Cargo.toml
 +default = ["install", "keyring-storage", "tokio-mt", "sideload"]
 +sideload = ["dep:apple-codesign-quick"]
  # default = ["wasm"]
- tokio-mt = ["tokio/rt-multi-thread", "dep:tokio-tungstenite"]
+-tokio-mt = ["tokio/rt-multi-thread", "dep:tokio-tungstenite"]
++# Slashplayed: tokio/time for the waits between GrandSlam resends (auth/grandslam.rs, wait_busy).
++tokio-mt = ["tokio/rt-multi-thread", "tokio/time", "dep:tokio-tungstenite"]
  install = ["dep:idevice"]
-@@ -62,7 +64,7 @@
+ keyring-storage = ["dep:keyring"]
+ wasm = ["idevice/wasm", "dep:getrandom_02", "dep:getrandom_04", "uuid/js", "dep:ws_stream_wasm"]
+@@ -62,7 +65,7 @@
  ws_stream_wasm = { version = "0.7.5", optional = true}
  web-time = "1"
  x509-cert = "0.2.5"
@@ -25,10 +29,246 @@ diff -ruN a/isideload/Cargo.toml b/isideload/Cargo.toml
  
  
  # There is a bug in rustls-platform-verifier that causes an invalid certificate error with apple's root cert.
+diff -ruN a/isideload/src/anisette/remote_v3/mod.rs b/isideload/src/anisette/remote_v3/mod.rs
+--- a/isideload/src/anisette/remote_v3/mod.rs
++++ b/isideload/src/anisette/remote_v3/mod.rs
+@@ -22,12 +22,14 @@
+     AnisetteDataResponse,
+     remote_v3::{state::AnisetteState, websocket::WsMessage},
+ };
+-use crate::auth::grandslam::GrandSlam;
++use crate::auth::grandslam::{GrandSlam, unavailable_status};
+ use crate::util::plist::PlistDataExtract;
+ use crate::util::storage::{SideloadingStorage, new_storage};
+ 
+ pub const DEFAULT_ANISETTE_V3_URL: &str = "https://ani.iloader.app";
+ pub const ANISETTE_STATE_KEY: &str = "anisette_state";
++// Slashplayed: provisioning runs one get_state may start when GrandSlam is unavailable (get_state).
++const PROVISION_RUNS: u32 = 3;
+ 
+ pub struct RemoteV3AnisetteProvider {
+     pub state: Option<AnisetteState>,
+@@ -237,9 +239,24 @@
+         let state = self.state.as_mut().ok_or_report()?;
+         if !state.is_provisioned() {
+             info!("Provisioning required...");
+-            Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref())
+-                .await
+-                .context("Failed to provision")?;
++            // Slashplayed: GrandSlam unavailable for a step starts the whole provisioning over (a new socket
++            // and a new start), as finishMachineProvisioning is never resent. At most PROVISION_RUNS, since each
++            // finished run registers a machine with Apple, and each wait comes out of the sign-in's budget.
++            let mut runs = 0;
++            loop {
++                runs += 1;
++                match Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref()).await {
++                    Ok(()) => break,
++                    Err(e)
++                        if runs < PROVISION_RUNS
++                            && unavailable_status(&e).is_some()
++                            && gs.wait_busy(runs, None).await =>
++                    {
++                        warn!("GrandSlam was unavailable during provisioning, starting it over");
++                    }
++                    Err(e) => return Err(e.context("Failed to provision").into_dynamic()),
++                }
++            }
+         }
+         let buf = Vec::new();
+         let mut writer = std::io::BufWriter::new(buf);
+@@ -342,6 +359,7 @@
+                             &body,
+                             Some(Self::provisioning_headers(state).await?),
+                             None,
++                            true,
+                         )
+                         .await
+                         .context("Failed to send start provisioning request")?;
+@@ -374,6 +392,7 @@
+                             &body,
+                             Some(Self::provisioning_headers(state).await?),
+                             None,
++                            false,
+                         )
+                         .await
+                         .context("Failed to send end provisioning request")?;
+diff -ruN a/isideload/src/auth/apple_account.rs b/isideload/src/auth/apple_account.rs
+--- a/isideload/src/auth/apple_account.rs
++++ b/isideload/src/auth/apple_account.rs
+@@ -6,7 +6,7 @@
+     anisette::{AnisetteData, AnisetteDataGenerator},
+     auth::{
+         builder::AppleAccountBuilder,
+-        grandslam::{GrandSlam, GrandSlamErrorChecker},
++        grandslam::{GrandSlam, GrandSlamErrorChecker, unavailable_status},
+     },
+     util::plist::{PlistDataExtract, SensitivePlistAttachment},
+ };
+@@ -39,6 +39,21 @@
+     err_429_retries: Option<u32>,
+ }
+ 
++// Slashplayed: how many SRP exchanges one login_inner may start (each also waits out of the sign-in's budget).
++// Fewer for the first login: its password may be wrong, and Apple may count a proof it answered with a 503
++// toward locking the account. After a 2FA code, Apple has already accepted the password.
++const FIRST_LOGIN_RUNS: u32 = 2;
++const LOGIN_AGAIN_RUNS: u32 = 3;
++// Slashplayed: the wait before each of those restarts, as wait_busy's attempt number: its cap, 2 to 4 s. With so
++// few runs, the first resend's 0.2 to 0.4 s could spend them all inside one short burst of 503s.
++const LOGIN_RESTART_WAIT: u32 = 5;
++
++/// Slashplayed: one SRP exchange's end: Apple's answer, or GrandSlam unavailable for its "complete".
++enum LoginPair {
++    Done(LoginState),
++    CompleteUnavailable(Report),
++}
++
+ #[derive(Debug, Clone)]
+ pub enum LoginState {
+     LoggedIn,
+@@ -201,7 +216,7 @@
+         }
+ 
+         self.login_state = self
+-            .login_inner(password)
++            .login_inner(password, FIRST_LOGIN_RUNS)
+             .await
+             .context("Failed to log in to Apple ID")?;
+ 
+@@ -307,7 +322,7 @@
+                 LoginState::NeedsLogin => {
+                     debug!("Logging in again...");
+                     self.login_state = self
+-                        .login_inner(password)
++                        .login_inner(password, LOGIN_AGAIN_RUNS)
+                         .await
+                         .context("Failed to login again")?;
+                 }
+@@ -748,7 +763,27 @@
+         Ok(headers)
+     }
+ 
+-    async fn login_inner(&mut self, password: &str) -> Result<LoginState, Report> {
++    // Slashplayed: one SRP exchange (login_pair), started over from init with fresh SRP values when GrandSlam
++    // was too busy for its "complete", which is never resent (Apple may have acted on it before answering).
++    // Both the first login and the one after a 2FA code (NeedsLogin) come through here. A wrong password Apple
++    // answers is a 200 with an error code, so it's never retried; one behind a 503 is, up to max_runs.
++    async fn login_inner(&mut self, password: &str, max_runs: u32) -> Result<LoginState, Report> {
++        let mut runs = 0;
++        loop {
++            runs += 1;
++            match self.login_pair(password).await? {
++                LoginPair::Done(state) => return Ok(state),
++                LoginPair::CompleteUnavailable(e) => {
++                    if runs >= max_runs || !self.grandslam_client.wait_busy(LOGIN_RESTART_WAIT, None).await {
++                        return Err(e);
++                    }
++                    warn!("GrandSlam was unavailable for the proof, starting the login over");
++                }
++            }
++        }
++    }
++
++    async fn login_pair(&mut self, password: &str) -> Result<LoginPair, Report> {
+         let anisette_data = self
+             .anisette_generator
+             .get_anisette_data(self.grandslam_client.clone())
+@@ -846,17 +881,25 @@
+         let mut close_headers = HeaderMap::new();
+         close_headers.insert("Connection", HeaderValue::from_static("close"));
+ 
+-        let response2 = self
++        let sent = self
+             .grandslam_client
+             .plist_request(
+                 &gs_service_url,
+                 &req2,
+                 Some(close_headers),
+                 self.err_429_retries,
++                false,
+             )
+             .await
+-            .context("Failed to send proof login request")?
+-            .check_grandslam_error()
++            .context("Failed to send proof login request")
++            .map_err(Report::into_dynamic);
++        let response2 = match sent {
++            Err(e) if unavailable_status(&e).is_some() => {
++                return Ok(LoginPair::CompleteUnavailable(e));
++            }
++            sent => sent?,
++        }
++        .check_grandslam_error()
+             .context("GrandSlam error during proof login request")?;
+ 
+         debug!("Login step 2 response received, verifying server proof");
+@@ -888,14 +931,14 @@
+         debug!("Login step 2 completed");
+ 
+         if let Some(plist::Value::String(s)) = status.get("au") {
+-            return Ok(match s.as_str() {
++            return Ok(LoginPair::Done(match s.as_str() {
+                 "trustedDeviceSecondaryAuth" => LoginState::NeedsDevice2FA,
+                 "secondaryAuth" => LoginState::NeedsSMS2FA(
+                     1, /* Just start by trying 1, user can correct after */
+                 ),
+                 "repair" => LoginState::LoggedIn, // Just means that you don't have 2FA set up
+                 unknown => LoginState::NeedsExtraStep(unknown.to_string()),
+-            });
++            }));
+         }
+ 
+         if let Some(plist::Value::Integer(hsc)) = status.get("hsc") {
+@@ -904,7 +947,7 @@
+                 Some(409) => {
+                     info!("2FA code already sent");
+                     self.update_trusted_numbers().await;
+-                    return Ok(LoginState::NeedsDevice2FAVerification);
++                    return Ok(LoginPair::Done(LoginState::NeedsDevice2FAVerification));
+                 }
+                 Some(code) => {
+                     warn!("Unknown status code {}: {:?}", code, status);
+@@ -915,7 +958,7 @@
+             }
+         }
+ 
+-        Ok(LoginState::LoggedIn)
++        Ok(LoginPair::Done(LoginState::LoggedIn))
+     }
+ 
+     pub async fn get_app_token(&mut self, app: &str) -> Result<AppToken, Report> {
+@@ -973,7 +1016,7 @@
+ 
+         let resp = self
+             .grandslam_client
+-            .plist_request(&gs_service_url, &request, None, self.err_429_retries)
++            .plist_request(&gs_service_url, &request, None, self.err_429_retries, true)
+             .await
+             .context("Failed to send app token request")?
+             .check_grandslam_error()
+@@ -1047,7 +1090,7 @@
+ 
+         Ok(self
+             .grandslam_client
+-            .plist_request(gs_service_url, &req1, None, self.err_429_retries)
++            .plist_request(gs_service_url, &req1, None, self.err_429_retries, true)
+             .await
+             .context("Failed to send initial login request")?)
+     }
 diff -ruN a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
 --- a/isideload/src/auth/grandslam.rs
 +++ b/isideload/src/auth/grandslam.rs
-@@ -14,7 +14,7 @@
+@@ -1,4 +1,9 @@
+ use super::middleware::WasmProxyMiddleware;
++use std::{
++    sync::{Arc, Mutex},
++    time::Duration,
++};
++
+ use plist::Dictionary;
+ use plist_macro::plist_to_xml_string;
+ use plist_macro::pretty_print_dictionary;
+@@ -14,15 +19,56 @@
  use tracing::warn;
  
  #[cfg(not(feature = "wasm"))]
@@ -37,6 +277,177 @@ diff -ruN a/isideload/src/auth/grandslam.rs b/isideload/src/auth/grandslam.rs
  use crate::{SideloadError, anisette::AnisetteClientInfo, util::plist::PlistDataExtract};
  
  const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
+ 
++// Slashplayed: GrandSlam answers 502/503/504 now and then (Slashplayed issue #188: about half of a burst of
++// requests, in December 2026), and a sign-in used to fail on the first. Requests that are safe to send again
++// (SRP init, apptokens, startMachineProvisioning) are resent here, up to BUSY_RESENDS times; the rest (SRP
++// complete, finishMachineProvisioning) are never resent, and their callers start their exchange over. The
++// resends live here, not in reqwest middleware, so the 2FA requests and developer services never replay.
++// Every wait (these, 429's, and the callers' restarts) comes out of one budget per GrandSlam client, which is
++// one sign-in, so a real outage fails in about a minute instead of hanging.
++const BUSY_RESENDS: u32 = 5;
++const BUSY_BUDGET: Duration = Duration::from_secs(60);
++const BACKOFF_FIRST: Duration = Duration::from_millis(400);
++const BACKOFF_CAP: Duration = Duration::from_secs(4);
++
++/// Called before each wait for a busy GrandSlam (or a 429) with the wait's length, so a UI can say so.
++pub type BusyCallback = Arc<dyn Fn(Duration) + Send + Sync>;
++
++/// The status of a 502, 503, or 504 from an apple.com host in an error, if it holds one: GrandSlam (or
++/// another Apple server) unavailable, as opposed to a refusal, which GrandSlam sends as a 200 with an error code.
++pub fn unavailable_status(e: &Report) -> Option<u16> {
++    e.iter_reports().find_map(|n| {
++        let r = n.downcast_current_context::<reqwest::Error>()?;
++        let host = r.url()?.host_str()?;
++        if host != "apple.com" && !host.ends_with(".apple.com") {
++            return None;
++        }
++        r.status().map(|s| s.as_u16()).filter(|s| is_unavailable(*s))
++    })
++}
++
++fn is_unavailable(status: u16) -> bool {
++    matches!(status, 502..=504)
++}
++
++/// A response's Retry-After, in its seconds form (Apple hasn't been seen sending the date form).
++fn retry_after(response: &reqwest::Response) -> Option<Duration> {
++    let value = response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
++    value.trim().parse().ok().map(Duration::from_secs)
++}
++
+ pub struct GrandSlam {
+     pub client: reqwest_middleware::ClientWithMiddleware,
+     pub client_info: AnisetteClientInfo,
+     url_bag: Dictionary,
++    // Slashplayed: the sign-in's waits so far (BUSY_BUDGET), and who hears of each.
++    waited: Mutex<Duration>,
++    on_busy: Mutex<Option<BusyCallback>>,
+ }
+ 
+ impl GrandSlam {
+@@ -43,9 +89,46 @@
+             client,
+             client_info,
+             url_bag,
++            waited: Mutex::new(Duration::ZERO),
++            on_busy: Mutex::new(None),
+         })
+     }
+ 
++    /// Slashplayed: who hears of each wait for a busy GrandSlam (BusyCallback).
++    pub fn set_on_busy(&self, callback: Option<BusyCallback>) {
++        *self.on_busy.lock().unwrap_or_else(|p| p.into_inner()) = callback;
++    }
++
++    /// Slashplayed: waits before the `attempt`th resend (from 1) of a request GrandSlam was too busy for:
++    /// 0.4 s doubling to 4 s, half of it random so clients don't resend in step, or Retry-After when that's
++    /// longer. False, without waiting, once the wait would take the sign-in's waits past BUSY_BUDGET (or where
++    /// there's no timer to wait with): the caller gives up then.
++    pub async fn wait_busy(&self, attempt: u32, retry_after: Option<Duration>) -> bool {
++        if cfg!(not(feature = "tokio-mt")) {
++            return false;
++        }
++        let base = BACKOFF_FIRST
++            .saturating_mul(1 << attempt.saturating_sub(1).min(16))
++            .min(BACKOFF_CAP);
++        let half = base.as_millis() as u64 / 2;
++        let jittered = Duration::from_millis(half + rand::random::<u64>() % (half + 1));
++        let wait = jittered.max(retry_after.unwrap_or_default());
++        {
++            let mut waited = self.waited.lock().unwrap_or_else(|p| p.into_inner());
++            if *waited + wait > BUSY_BUDGET {
++                return false;
++            }
++            *waited += wait;
++        }
++        let callback = self.on_busy.lock().unwrap_or_else(|p| p.into_inner()).clone();
++        if let Some(callback) = callback {
++            callback(wait);
++        }
++        #[cfg(feature = "tokio-mt")]
++        tokio::time::sleep(wait).await;
++        true
++    }
++
+     /// Fetch the URL bag from GrandSlam and cache it
+     pub async fn fetch_url_bag(
+         client: &reqwest_middleware::ClientWithMiddleware,
+@@ -141,38 +224,46 @@
+         body: &Dictionary,
+         additional_headers: Option<HeaderMap>,
+         retry_limit: Option<u32>,
++        // Slashplayed: whether a 502/503/504 may be answered by sending the same request again. Only for a
++        // request Apple can take twice: one it acted on before answering would otherwise be spent.
++        resend_unavailable: bool,
+     ) -> Result<Dictionary, Report> {
+-        let result = self
+-            .post(url)?
+-            .headers(
+-                additional_headers
+-                    .clone()
+-                    .unwrap_or_else(reqwest::header::HeaderMap::new),
+-            )
+-            .body(plist_to_xml_string(body))
+-            .send()
+-            .await
+-            .context("Failed to send grandslam request")?;
++        let (mut resends_429, mut resends_busy) = (0, 0);
++        let result = loop {
++            let result = self
++                .post(url)?
++                .headers(
++                    additional_headers
++                        .clone()
++                        .unwrap_or_else(reqwest::header::HeaderMap::new),
++                )
++                .body(plist_to_xml_string(body))
++                .send()
++                .await
++                .context("Failed to send grandslam request")?;
+ 
+-        if let Some(retries) = retry_limit
+-            && result.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+-        {
+-            if retries > 0 {
+-                warn!(
+-                    "Received 429 Too Many Requests, retrying request ({} retries left)",
+-                    retries
+-                );
+-                return Box::pin(self.plist_request(
+-                    url,
+-                    body,
+-                    additional_headers,
+-                    Some(retries - 1),
+-                ))
+-                .await;
++            let status = result.status();
++            let resend = if status == reqwest::StatusCode::TOO_MANY_REQUESTS
++                && let Some(retries) = retry_limit
++            {
++                if resends_429 >= retries {
++                    bail!("Received 429 Too Many Requests, no retries left");
++                }
++                resends_429 += 1;
++                warn!("Received 429 Too Many Requests, retrying request ({} retries left)", retries - resends_429);
++                true
++            } else if resend_unavailable && is_unavailable(status.as_u16()) && resends_busy < BUSY_RESENDS {
++                resends_busy += 1;
++                warn!("Received {} from grandslam, retrying request", status);
++                true
+             } else {
+-                bail!("Received 429 Too Many Requests, no retries left");
++                false
++            };
++            // Out of budget, the response goes on to be the error.
++            if !(resend && self.wait_busy(resends_429 + resends_busy, retry_after(&result)).await) {
++                break result;
+             }
+-        }
++        };
+ 
+         let resp = result
+             .error_for_status()
 diff -ruN a/isideload/src/certs.rs b/isideload/src/certs.rs
 --- a/isideload/src/certs.rs
 +++ b/isideload/src/certs.rs

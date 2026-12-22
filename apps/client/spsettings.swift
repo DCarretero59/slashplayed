@@ -234,8 +234,8 @@ final class Settings: ObservableObject {
     // device with its WireGuard tunnel has them, then a paid team's app with its own VPN, off, refused, and asking with another VPN on, and the pairing screen's, the last asking for the code; they do nothing but the share), `acknowledgements` (its
     // page), `license-<file>` (one license's text, e.g. license-rust-std), and `alert-forget-signin`,
     // `apple-sign-in` (Sign In to Apple…'s screen: a real sign-in, as a tap's is), `apple-sign-in-code`,
-    // `apple-sign-in-texts`, and `apple-sign-in-done` (its 2FA step, by device and by text with made-up
-    // numbers, and its end; they sign nothing in), `alert-forget-apple-token`, and `alert-reset` (the
+    // `apple-sign-in-texts`, `apple-sign-in-busy`, and `apple-sign-in-done` (its 2FA step, by device and by
+    // text with made-up numbers, its wait for a busy Apple, and its end; they sign nothing in), `alert-forget-apple-token`, and `alert-reset` (the
     // confirmations, the last for the first game, shown
     // whatever's saved, so they can be screenshotted without a credential; Cancel is what a drill expects to
     // be tapped, if anything). `reset-<flavor>` is Reset's Reset tapped: it resets that game's settings with
@@ -315,6 +315,7 @@ final class Settings: ObservableObject {
                 self.appleDrill(["step": "code", "sms": true, "selected": 1, "retry": true,
                                  "numbers": [["id": 1, "number": "(•••) •••-••12"], ["id": 2, "number": "+44 ••••• ••••34"]]])
             },
+            "apple-sign-in-busy": { self.appleDrill(["step": "busy"]) },
             "apple-sign-in-done": { self.appleDrill(["step": "done"]) },
             "acknowledgements": { self.push([.acknowledgements]) },
             "alert-forget-signin": { self.confirmation = .forgetSignIn },

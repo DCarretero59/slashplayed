@@ -30,7 +30,15 @@ device can't renew its own profiles:
 3. **The Apple ID** (`src/account.rs`), through the vendored isideload: GSA over SRP, 2FA, anisette from
    `mac-ani.jkcoxson.com` by default (`--anisette`, or the window's **Anisette server**, for another),
    claiming iloader 2.4.2's fixed client identity (`<MacBookPro13,3> <Mac OS X;…>`; GrandSlam's login has
-   answered 503 to a `<macOS;…>` one since about 2026-11-20) unless `--server-client-info`. The password
+   answered 503 to a `<macOS;…>` one since about 2026-11-20) unless `--server-client-info`. GrandSlam
+   also answers 502, 503, or 504 now and then (issue #188), so the vendored isideload resends what's safe
+   to (SRP init, apptokens, startMachineProvisioning), starts the rest over (a busy SRP "complete" from
+   init, at most 2 runs before a 2FA code, since a wrong password's could count toward a lock, and 3 after
+   it; a busy provisioning from its start, at most 3), never replays the 2FA or developer-services
+   requests, and waits 0.4 s doubling to 4 s with jitter (or Retry-After; 2 to 4 s before each login
+   restart, for a short burst of 503s to pass), at most 60 s in all; the run
+   says "Apple's server is busy, retrying…" once while it waits, and a sign-in that still fails says it was
+   Apple's server, not the password (VENDORED.md). The password
    is typed, used for the one login, and zeroed. The whole login lives in memory and ends with the
    process, so each run asks again. No tracing subscriber is installed, and `DEBUG_SENSITIVE` is cleared
    at start.

@@ -6,7 +6,7 @@ use crate::{
     anisette::{AnisetteData, AnisetteDataGenerator},
     auth::{
         builder::AppleAccountBuilder,
-        grandslam::{GrandSlam, GrandSlamErrorChecker},
+        grandslam::{GrandSlam, GrandSlamErrorChecker, unavailable_status},
     },
     util::plist::{PlistDataExtract, SensitivePlistAttachment},
 };
@@ -37,6 +37,21 @@ pub struct AppleAccount {
     debug: bool,
     last_error: Option<String>,
     err_429_retries: Option<u32>,
+}
+
+// Slashplayed: how many SRP exchanges one login_inner may start (each also waits out of the sign-in's budget).
+// Fewer for the first login: its password may be wrong, and Apple may count a proof it answered with a 503
+// toward locking the account. After a 2FA code, Apple has already accepted the password.
+const FIRST_LOGIN_RUNS: u32 = 2;
+const LOGIN_AGAIN_RUNS: u32 = 3;
+// Slashplayed: the wait before each of those restarts, as wait_busy's attempt number: its cap, 2 to 4 s. With so
+// few runs, the first resend's 0.2 to 0.4 s could spend them all inside one short burst of 503s.
+const LOGIN_RESTART_WAIT: u32 = 5;
+
+/// Slashplayed: one SRP exchange's end: Apple's answer, or GrandSlam unavailable for its "complete".
+enum LoginPair {
+    Done(LoginState),
+    CompleteUnavailable(Report),
 }
 
 #[derive(Debug, Clone)]
@@ -201,7 +216,7 @@ impl AppleAccount {
         }
 
         self.login_state = self
-            .login_inner(password)
+            .login_inner(password, FIRST_LOGIN_RUNS)
             .await
             .context("Failed to log in to Apple ID")?;
 
@@ -307,7 +322,7 @@ impl AppleAccount {
                 LoginState::NeedsLogin => {
                     debug!("Logging in again...");
                     self.login_state = self
-                        .login_inner(password)
+                        .login_inner(password, LOGIN_AGAIN_RUNS)
                         .await
                         .context("Failed to login again")?;
                 }
@@ -748,7 +763,27 @@ impl AppleAccount {
         Ok(headers)
     }
 
-    async fn login_inner(&mut self, password: &str) -> Result<LoginState, Report> {
+    // Slashplayed: one SRP exchange (login_pair), started over from init with fresh SRP values when GrandSlam
+    // was too busy for its "complete", which is never resent (Apple may have acted on it before answering).
+    // Both the first login and the one after a 2FA code (NeedsLogin) come through here. A wrong password Apple
+    // answers is a 200 with an error code, so it's never retried; one behind a 503 is, up to max_runs.
+    async fn login_inner(&mut self, password: &str, max_runs: u32) -> Result<LoginState, Report> {
+        let mut runs = 0;
+        loop {
+            runs += 1;
+            match self.login_pair(password).await? {
+                LoginPair::Done(state) => return Ok(state),
+                LoginPair::CompleteUnavailable(e) => {
+                    if runs >= max_runs || !self.grandslam_client.wait_busy(LOGIN_RESTART_WAIT, None).await {
+                        return Err(e);
+                    }
+                    warn!("GrandSlam was unavailable for the proof, starting the login over");
+                }
+            }
+        }
+    }
+
+    async fn login_pair(&mut self, password: &str) -> Result<LoginPair, Report> {
         let anisette_data = self
             .anisette_generator
             .get_anisette_data(self.grandslam_client.clone())
@@ -846,17 +881,25 @@ impl AppleAccount {
         let mut close_headers = HeaderMap::new();
         close_headers.insert("Connection", HeaderValue::from_static("close"));
 
-        let response2 = self
+        let sent = self
             .grandslam_client
             .plist_request(
                 &gs_service_url,
                 &req2,
                 Some(close_headers),
                 self.err_429_retries,
+                false,
             )
             .await
-            .context("Failed to send proof login request")?
-            .check_grandslam_error()
+            .context("Failed to send proof login request")
+            .map_err(Report::into_dynamic);
+        let response2 = match sent {
+            Err(e) if unavailable_status(&e).is_some() => {
+                return Ok(LoginPair::CompleteUnavailable(e));
+            }
+            sent => sent?,
+        }
+        .check_grandslam_error()
             .context("GrandSlam error during proof login request")?;
 
         debug!("Login step 2 response received, verifying server proof");
@@ -888,14 +931,14 @@ impl AppleAccount {
         debug!("Login step 2 completed");
 
         if let Some(plist::Value::String(s)) = status.get("au") {
-            return Ok(match s.as_str() {
+            return Ok(LoginPair::Done(match s.as_str() {
                 "trustedDeviceSecondaryAuth" => LoginState::NeedsDevice2FA,
                 "secondaryAuth" => LoginState::NeedsSMS2FA(
                     1, /* Just start by trying 1, user can correct after */
                 ),
                 "repair" => LoginState::LoggedIn, // Just means that you don't have 2FA set up
                 unknown => LoginState::NeedsExtraStep(unknown.to_string()),
-            });
+            }));
         }
 
         if let Some(plist::Value::Integer(hsc)) = status.get("hsc") {
@@ -904,7 +947,7 @@ impl AppleAccount {
                 Some(409) => {
                     info!("2FA code already sent");
                     self.update_trusted_numbers().await;
-                    return Ok(LoginState::NeedsDevice2FAVerification);
+                    return Ok(LoginPair::Done(LoginState::NeedsDevice2FAVerification));
                 }
                 Some(code) => {
                     warn!("Unknown status code {}: {:?}", code, status);
@@ -915,7 +958,7 @@ impl AppleAccount {
             }
         }
 
-        Ok(LoginState::LoggedIn)
+        Ok(LoginPair::Done(LoginState::LoggedIn))
     }
 
     pub async fn get_app_token(&mut self, app: &str) -> Result<AppToken, Report> {
@@ -973,7 +1016,7 @@ impl AppleAccount {
 
         let resp = self
             .grandslam_client
-            .plist_request(&gs_service_url, &request, None, self.err_429_retries)
+            .plist_request(&gs_service_url, &request, None, self.err_429_retries, true)
             .await
             .context("Failed to send app token request")?
             .check_grandslam_error()
@@ -1047,7 +1090,7 @@ impl AppleAccount {
 
         Ok(self
             .grandslam_client
-            .plist_request(gs_service_url, &req1, None, self.err_429_retries)
+            .plist_request(gs_service_url, &req1, None, self.err_429_retries, true)
             .await
             .context("Failed to send initial login request")?)
     }

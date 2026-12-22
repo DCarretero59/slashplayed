@@ -131,6 +131,8 @@ pub enum Wait {
     Trust { device: String },
     /// Developer Mode is off, with Slashplayed installed: its steps on the device (DEVELOPER_MODE_STEPS).
     DeveloperMode { device: String },
+    /// The sign-in waiting out a busy Apple sign-in server (account.rs; issue #188).
+    AppleBusy,
 }
 
 impl Wait {
@@ -148,6 +150,7 @@ impl Wait {
             Wait::DeveloperMode { device } => {
                 format!("Developer Mode is off on {device}. On it: {}", DEVELOPER_MODE_STEPS.join(" "))
             }
+            Wait::AppleBusy => crate::account::BUSY.to_string(),
         }
     }
 }

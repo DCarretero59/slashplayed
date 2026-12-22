@@ -626,6 +626,12 @@ static NSString *signin_problem(NSDictionary *reply) {
     if (code == -20101 || code == -22406) return @"Apple didn’t accept that Apple ID and password.";
     if (code == -80045) return @"Apple refused the anisette server. Try again later, or another server.";
     if (message.length) return [NSString stringWithFormat:@"Apple said: %@", message];
+    // GrandSlam unavailable once isideload's retries ran out (issue #188). Not "busy" for certain (November's
+    // identity block came as a 503 too), but never a refused password, which GrandSlam sends as a 200.
+    long http = [reply[@"http_status"] isKindOfClass:NSNumber.class] ? [reply[@"http_status"] longValue] : 0;
+    if (http >= 502 && http <= 504)
+        return [NSString stringWithFormat:@"Apple’s sign-in server answered %ld (unavailable). This is usually on Apple’s side; "
+                                          @"try again in a few minutes. Your password wasn’t refused.", http];
     return @"The sign-in didn’t work. Check the network and the anisette server, then try again.";
 }
 
@@ -660,6 +666,8 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn)) {
     NSString *team = dot.location == NSNotFound ? nil : [appid substringToIndex:dot.location];
     __block __weak UIViewController *weak = nil;
     __block BOOL kept = NO, closed = NO;
+    // `run`, below, for a busy step to wait again with; weak, as `run` holds `handle`.
+    __block __weak void (^again)(NSDictionary *) = nil;
     // Every step's reply, on the main thread: the screen's next step. Once the screen's closed, a step still
     // under way is dropped when it answers, whatever it says: a Cancel never keeps a token.
     void (^handle)(NSDictionary *) = ^(NSDictionary *reply) {
@@ -678,6 +686,14 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn)) {
                         [code isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@" (code %@)", code] : @"",
                         [http isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@" (HTTP %@)", http] : @""]);
             if (screen) sp_apple_screen_show(screen, @{@"step": @"form", @"status": signin_problem(reply)});
+            return;
+        }
+        // isideload waiting out a busy GrandSlam: said on the screen, then the next step is waited for.
+        if ([reply[@"step"] isEqual:@"busy"]) {
+            signin_say(@"Apple's server is busy; retrying");
+            if (screen) sp_apple_screen_show(screen, reply);
+            void (^wait)(NSDictionary *) = again;
+            if (wait) wait(@{@"op": @"login_wait"});
             return;
         }
         if ([reply[@"step"] isEqual:@"code"]) {
@@ -703,6 +719,7 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn)) {
             dispatch_async(dispatch_get_main_queue(), ^{ handle(reply); });
         });
     };
+    again = run;
     void (^close)(void) = ^{
         closed = YES;
         dispatch_async(queue, ^{ call_zeroed(@{@"op": @"login_cancel"}); });

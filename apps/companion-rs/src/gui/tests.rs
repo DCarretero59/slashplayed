@@ -244,9 +244,9 @@ fn every_drill_state_opens() {
             "sign-in" | "sign-in-installed" | "sign-in-twice" => "Sign in with your Apple ID",
             "code" => "Enter the code",
             "team" => "Pick a team",
-            "installing" | "cert-limit" => "Installing",
+            "installing" | "cert-limit" | "busy" => "Installing",
             "done" | "paired" => "All set",
-            "error" => "Something went wrong",
+            "error" | "error-unavailable" => "Something went wrong",
             other => panic!("no title for the drill state {other}"),
         };
         assert!(h.query_by_label(title).is_some(), "{state}: not the {title:?} screen");

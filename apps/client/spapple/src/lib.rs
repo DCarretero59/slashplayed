@@ -19,6 +19,8 @@
 //     "answer": "code" (with "code"), "sms" (with that number's "id"), "devices", or "resend", and replies the
 //     same way. When it's done, "step" is "done" and "token" is what the device keeps (Token's fields), after
 //     checking the Apple ID is on the team, without which the token renews nothing ("problem": "team").
+//     While isideload waits out a busy GrandSlam (it answers 502/503/504 now and then: issue #188), a reply's
+//     "step" is "busy", and "login_wait" waits for the next step without answering anything.
 //     "login_cancel" ends a sign-in that's waiting. One sign-in at a time: a new "login" ends the last.
 // Every reply has "ok"; a failed one has "error" (for the log and the person) and, when Apple answered with
 // one, "code": its developer-services or GrandSlam error number, and "message": Apple's own words for it,
@@ -48,7 +50,10 @@ use isideload::{
         AnisetteClientInfo,
         remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
     },
-    auth::apple_account::{AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    auth::{
+        apple_account::{AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+        grandslam::BusyCallback,
+    },
     dev::{
         app_ids::AppIdsApi, developer_session::DeveloperSession, teams::TeamsApi,
     },
@@ -323,9 +328,11 @@ impl Drop for AnswerRequest {
     }
 }
 
-/// What a sign-in under way tells the waiting call: Apple wants a code, or it's over (its reply).
+/// What a sign-in under way tells the waiting call: Apple wants a code, GrandSlam is busy and isideload is
+/// waiting to try again (issue #188), or it's over (its reply).
 enum Event {
     Prompt(TwoFactorCallbackParams),
+    Busy,
     Done(Value),
 }
 
@@ -353,7 +360,7 @@ fn waiting() -> std::sync::MutexGuard<'static, Option<Login>> {
 /// The sign-in itself, as slashplayed-companion's (apps/companion-rs/src/account.rs) with its client identity
 /// and anisette server, then the token the device keeps. The password is taken out of the request and zeroed
 /// as soon as the login returns.
-async fn login<C>(mut req: LoginRequest, two_factor: C) -> Result<Value, Report>
+async fn login<C>(mut req: LoginRequest, two_factor: C, on_busy: BusyCallback) -> Result<Value, Report>
 where
     C: isideload::util::callbacks::TwoFactorCallback,
 {
@@ -362,6 +369,7 @@ where
     let provider = RemoteV3AnisetteProvider::new(&req.anisette_url, Box::new(storage.clone()), "0".into())?
         .set_client_info_override(Some(identity.clone()));
     let mut account = AppleAccount::builder(&req.email).anisette_provider(provider).build().await?;
+    account.grandslam_client.set_on_busy(Some(on_busy));
     let password = Zeroizing::new(std::mem::take(&mut req.password));
     let result = account.login(&password, two_factor).await;
     drop(password);
@@ -424,7 +432,11 @@ async fn login_task(
             answers.lock().await.recv().await.ok_or_else(|| report!("the sign-in was closed"))
         }
     };
-    let reply = login(req, two_factor).await.unwrap_or_else(|e| error_reply(&e));
+    let busy = events.clone();
+    let on_busy: BusyCallback = Arc::new(move |_| {
+        let _ = busy.send(Event::Busy);
+    });
+    let reply = login(req, two_factor, on_busy).await.unwrap_or_else(|e| error_reply(&e));
     let _ = events.send(Event::Done(reply));
 }
 
@@ -436,6 +448,11 @@ fn login_wait(mut login: Login) -> Result<Value, Report> {
         Err(_) => Err(report!("Apple didn't answer within 2 minutes")),
         Ok(None) => Err(report!("the sign-in ended")),
         Ok(Some(Event::Done(reply))) => Ok(reply),
+        // The screen says so, then waits again with "login_wait".
+        Ok(Some(Event::Busy)) => {
+            *waiting() = Some(login);
+            Ok(json!({ "ok": true, "step": "busy" }))
+        }
         Ok(Some(Event::Prompt(p))) => {
             *waiting() = Some(login);
             // Apple's trusted numbers come masked; the screen shows them only to the person signing in.
@@ -516,6 +533,10 @@ fn call(request: &[u8]) -> Value {
         Some("login_answer") => match serde_json::from_slice::<AnswerRequest>(request) {
             Err(_) => Err(report!("a login answer without its fields")),
             Ok(req) => login_answer(req),
+        },
+        Some("login_wait") => match waiting().take() {
+            None => Err(report!("no sign-in is waiting")),
+            Some(login) => login_wait(login),
         },
         Some("login_cancel") => {
             drop(waiting().take());
