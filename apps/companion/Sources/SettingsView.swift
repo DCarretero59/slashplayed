@@ -119,6 +119,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var games: some View {
+        let _ = pipeline.gamesRevision
         if pipeline.devices.isEmpty {
             Section { Text("No device is paired.").foregroundStyle(.secondary) }
         } else {
@@ -126,6 +127,7 @@ struct SettingsView: View {
             // Its own section, as switches: beside the games' checkboxes it read as one more game. Shown with
             // no game here too, disabled, with the reason first: hidden, it looked missing (the rc6 run).
             let none = Flavor.installed.isEmpty
+            let compactable = none ? [] : pipeline.devices.filter { $0.copiesGameFiles && $0.holdsDataSubset }
             Section {
                 if none {
                     Text("No game is installed on this Mac, so every game streams on the device. To copy instead, install one with Battle.net (Game Install).")
@@ -133,24 +135,30 @@ struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(pipeline.devices) { device in
-                    let _ = pipeline.gamesRevision
                     Toggle(device.name, isOn: Binding(
                         get: { device.copiesGameFiles && !none },
                         set: { pipeline.setCopiesGameFiles($0, for: device) }))
                         .toggleStyle(.switch)
                         .disabled(none)
-                    if device.copiesGameFiles && !none && device.holdsDataSubset {
-                        Toggle("Compact \(device.name)'s game files", isOn: Binding(
-                            get: { device.compactsGameFiles },
-                            set: { pipeline.setCompactsGameFiles($0, for: device) }))
-                            .toggleStyle(.switch)
-                            .padding(.leading, 16)
-                    }
                 }
             } header: {
                 Text("Copy Game Files from This Mac")
             } footer: {
                 caption("Off: the game streams its data from Blizzard. On: Play copies this Mac's files first so nothing has to stream. When only some of this Mac's games are selected, compacting repacks just their data (for example Forever about 51 GB instead of 147 GB shared with Retail).")
+            }
+            if !compactable.isEmpty {
+                Section {
+                    ForEach(compactable) { device in
+                        Toggle(device.name, isOn: Binding(
+                            get: { device.compactsGameFiles },
+                            set: { pipeline.setCompactsGameFiles($0, for: device) }))
+                            .toggleStyle(.switch)
+                    }
+                } header: {
+                    Text("Compact Shared Game Files")
+                } footer: {
+                    caption("Repacks only the games selected for each device before copying so unused games aren't copied.")
+                }
             }
         }
     }
