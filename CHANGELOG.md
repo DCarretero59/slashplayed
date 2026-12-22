@@ -8,6 +8,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- Companion's **Copy Game Files from This Mac** now automatically compacts shared CASC game stores when
+  copying a subset of your Mac's installed games (enabled by default under **Settings > Games**, e.g.,
+  repacking Forever alone to ~51 GB instead of ~147 GB shared with Retail) and caches the compacted store
+  across devices and resumes so your device holds 100% of its game files offline without unused games.
 - Private GitHub addon repositories now work with **Add from GitHub…** via an optional read-only **GitHub
   Access Token…** saved only in the device's keychain (sent strictly to `api.github.com` and stripped before
   asset redirects). Multi-zip GitHub releases without `release.json` also skip auxiliary `-upgrade.zip`
@@ -78,6 +82,16 @@ All notable changes to Slashplayed are documented here. The format is based on
   a local server is used.
 
 ### Fixed
+
+- Pausing and switching away from Slashplayed (for example, to reply to a message) no longer triggers
+  background Metal GPU rejection errors (`DeviceLost`), asset flickering, or a missing UI on return:
+  the AppKit shim now flushes deferred frame-paced drawables, drains in-flight command buffers before
+  entering the background, parks worker GPU submissions while backgrounded, and resumes cleanly in
+  the foreground.
+- Reduced Metal shim CPU and GPU overhead while playing on iPhone and iPad by sampling GPU timing on
+  1 in 16 command buffers instead of every buffer, removing per-frame heap allocations in strip
+  capture, and throttling idle keyboard-strip readbacks when the on-screen keyboard is closed and no
+  recent touch input has occurred.
 
 - Sign-in details and temporary Battle.net token files are no longer left behind on the device or Mac if
   the game crashes, quits early, or fails to start, and staged credentials stay out of logs and diagnostics

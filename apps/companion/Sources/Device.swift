@@ -153,6 +153,23 @@ struct Device: Identifiable, Hashable, Sendable {
         defaults.set(on, forKey: copyGameFilesKey)
     }
 
+    /// Whether subset game-file copies compact the Mac's shared CASC pool down to just the chosen
+    /// games' blocks before copying (for example ~51 GB for Forever instead of ~147 GB shared with
+    /// Retail). Defaults to true when copying a subset saves at least 4 GB.
+    static let compactsGameFilesByDefault = true
+
+    var compactGameFilesKey: String { "compactGameFiles.\(udid)" }
+
+    var compactsGameFiles: Bool { compactsGameFiles(UserDefaults.standard) }
+
+    func compactsGameFiles(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: compactGameFilesKey) as? Bool ?? Self.compactsGameFilesByDefault
+    }
+
+    func setCompactsGameFiles(_ on: Bool, _ defaults: UserDefaults = .standard) {
+        defaults.set(on, forKey: compactGameFilesKey)
+    }
+
     /// Set once the devices known before copying became a choice were given it.
     static let copyGameFilesSettledKey = "copyGameFilesSettled"
 

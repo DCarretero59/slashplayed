@@ -139,11 +139,18 @@ struct SettingsView: View {
                         set: { pipeline.setCopiesGameFiles($0, for: device) }))
                         .toggleStyle(.switch)
                         .disabled(none)
+                    if device.copiesGameFiles && !none && device.holdsDataSubset {
+                        Toggle("Compact \(device.name)'s game files", isOn: Binding(
+                            get: { device.compactsGameFiles },
+                            set: { pipeline.setCompactsGameFiles($0, for: device) }))
+                            .toggleStyle(.switch)
+                            .padding(.leading, 16)
+                    }
                 }
             } header: {
                 Text("Copy Game Files from This Mac")
             } footer: {
-                caption("Off: the game streams its data from Blizzard. On: Play copies this Mac's files first (Classic Era about 25 GB, Retail about 150 GB).")
+                caption("Off: the game streams its data from Blizzard. On: Play copies this Mac's files first so nothing has to stream. When only some of this Mac's games are selected, compacting repacks just their data (for example Forever about 51 GB instead of 147 GB shared with Retail).")
             }
         }
     }

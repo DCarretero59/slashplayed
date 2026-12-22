@@ -145,6 +145,7 @@ targets:
       - Sources/GameFiles.swift
       - Sources/GameInstall.swift
       - Sources/GameStore.swift
+      - Sources/GameStoreCompactor.swift
       - Sources/SetupStatus.swift
       - Sources/Shell.swift
       - Sources/Signing.swift

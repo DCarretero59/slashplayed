@@ -153,6 +153,9 @@ enum Paths {
     /// BlizzardCDN's downloads: the configs, manifest chunks, and arm64 slices of each game's current build.
     static var cdn: URL { directory(support.appending(path: "cdn")) }
 
+    /// Cached compacted single-flavor CASC stores built from the Mac's shared World of Warcraft install.
+    static var compactedStore: URL { directory(support.appending(path: "compacted")) }
+
     /// The device's build dir (one per platform).
     static func clientDir(_ device: Device) -> URL { directory(support.appending(path: "client-\(device.platform)")) }
 

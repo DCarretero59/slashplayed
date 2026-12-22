@@ -65,6 +65,8 @@ final class Pipeline {
     private(set) var playGame: Flavor?
     /// Whether Play copies game files to the device (Device.copiesGameFiles). Change it with setCopiesGameFiles.
     private(set) var copiesGameFiles: Bool
+    /// Whether subset copies compact the shared Mac store first (Device.compactsGameFiles).
+    private(set) var compactsGameFiles: Bool
     /// The device's games whose client it got itself is newer than Blizzard's build as the last action
     /// asked (ClientBuild.clientCopy's newerOnDevice), by version: the main window says so.
     private(set) var updatedOnDevice: [Flavor: String]
@@ -235,6 +237,7 @@ final class Pipeline {
         games = device.flavors
         playGame = device.playGame
         copiesGameFiles = device.copiesGameFiles
+        compactsGameFiles = device.compactsGameFiles
         updatedOnDevice = ClientBuild.aheadOnDevice(device)
         steps = Self.freshSteps(device)
         launcher.onLog = { [weak self] in self?.appendLog($0) }
@@ -328,6 +331,17 @@ final class Pipeline {
         }
     }
 
+    /// Turns compacted single-flavor game-file copying on or off for a device (Settings > Games).
+    func setCompactsGameFiles(_ on: Bool, for device: Device) {
+        guard !isBusy else { return }
+        device.setCompactsGameFiles(on)
+        gamesRevision += 1
+        if device == self.device {
+            compactsGameFiles = on
+            refreshGamesSize()
+        }
+    }
+
     /// The game install changed (Settings, onboarding, or a read found it changed: GameInstall.onChange):
     /// what the games need is worked out again.
     func installChanged() {
@@ -378,7 +392,8 @@ final class Pipeline {
     private func refreshGamesSize() {
         sizeTask?.cancel()
         let games = copiesGameFiles ? games.filter(Flavor.installed.contains) : []
-        let key = games.map(\.rawValue).joined(separator: "+") + "@\(Flavor.installRoot.path)@\(GameFiles.installDate?.timeIntervalSince1970 ?? 0)"
+        let compact = compactsGameFiles
+        let key = games.map(\.rawValue).joined(separator: "+") + "@\(compact ? "c" : "r")@\(Flavor.installRoot.path)@\(GameFiles.installDate?.timeIntervalSince1970 ?? 0)"
         if let cached = sizeCache[key] {
             gamesSize = cached
             return
@@ -386,7 +401,7 @@ final class Pipeline {
         gamesSize = nil
         guard !games.isEmpty else { return }
         sizeTask = Task {
-            guard let size = try? await GameFiles.size(of: games), !Task.isCancelled else { return }
+            guard let size = try? await GameFiles.size(of: games, compact: compact), !Task.isCancelled else { return }
             sizeCache[key] = size
             gamesSize = size
         }
@@ -1651,10 +1666,57 @@ final class Pipeline {
                     builds.append(try await GameFiles.build(f, version: version))
                 }
             }
+            // Prepare a compacted single-flavor CASC store when copying a subset of the Mac's shared
+            // install saves at least 4 GB (for example Forever ~51 GB instead of ~147 GB shared with Retail).
+            // Skip compaction if the Mac's build doesn't match or hasn't run since its last patch (plan will keep the store).
+            var compactedDataDir: URL?
+            let chosenInstalled = device.installedFlavors
+            if device.compactsGameFiles && device.holdsDataSubset && !chosenInstalled.isEmpty {
+                let products = chosenInstalled.map(\.product)
+                let root = Flavor.installRoot
+                if asked {
+                    let macRows = (try? GameStore.installTable(root).byProduct) ?? [:]
+                    let differs = products.filter { p in macRows[p]?["Build Key"] != clients[p] }
+                    let unplayed = GameFiles.unplayedSincePatch(root: root, rows: macRows,
+                                                                games: chosenInstalled.map { ($0.product, $0.folder) })
+                    if differs.isEmpty && unplayed.isEmpty && aheadProducts.isEmpty {
+                        let analysis = try await Task.detached {
+                            try GameStoreCompactor.analyze(root: root, products: products)
+                        }.value
+                        if analysis.savingsBytes >= GameStoreCompactor.defaultMinSavingsBytes {
+                            let gameNames = chosenInstalled.map(\.name).joined(separator: " + ")
+                            let noun = device.noun
+                            do {
+                                let compacted = try await Task.detached {
+                                    try GameStoreCompactor.prepare(root: root, products: products) { progress in
+                                        Task { @MainActor in
+                                            let detail = "\(Self.bytes(progress.bytesWritten)) of \(Self.bytes(progress.totalBytes)) — repacking only \(gameNames) so nothing has to stream on the \(noun)"
+                                            self.set(.files, .active, title: "Compacting \(gameNames) game files…",
+                                                     detail: detail, progress: progress.fractionCompleted)
+                                        }
+                                    }
+                                }.value
+                                compactedDataDir = compacted.dataDir
+                                appendLog("[companion] \(compacted.fromCache ? "reused cached" : "built") compacted store for \(gameNames): \(SetupStatus.count(compacted.archiveCount, "archive")), \(Self.bytes(compacted.totalBytes)) (saved \(Self.bytes(analysis.savingsBytes)))")
+                            } catch let e as CancellationError {
+                                throw e
+                            } catch {
+                                appendLog("[companion] compaction skipped (\(error.localizedDescription)); falling back to uncompacted Mac archives")
+                            }
+                        }
+                    }
+                } else if let cached = await Task.detached(operation: { GameStoreCompactor.cached(root: root, products: products) }).value {
+                    // Resuming an unfinished copy on a device whose toggle was turned off: reuse the existing compacted cache.
+                    compactedDataDir = cached.dataDir
+                }
+            }
+            set(.files, .active, title: "Checking game files…",
+                detail: asked ? "Comparing the \(device.noun)'s files with the Mac's." : "Getting the game's build files from Blizzard.")
             // Asked only when the device's last copy stopped and copying is off: finishing it needs the install.
             let finishFix = "The last copy of game files to the \(device.noun) stopped before it finished, and finishing it reads the install. Press Play again once the drive answers."
             plan = try await GameFiles.plan(flavors, on: device, copy: asked, builds: builds, clients: clients,
                                             ahead: aheadProducts, forceCopy: forceCopy,
+                                            compactedDataDir: compactedDataDir,
                                             macInstall: { try await self.readInstall(for: .files, fix: finishFix).hasBuildInfo })
         } catch let e as CancellationError {
             throw e
@@ -1973,6 +2035,7 @@ final class Pipeline {
             games = device.flavors
             playGame = device.playGame
             copiesGameFiles = device.copiesGameFiles
+        compactsGameFiles = device.compactsGameFiles
             updatedOnDevice = ClientBuild.aheadOnDevice(device)
             pendingFree = 0
             refreshGamesSize()

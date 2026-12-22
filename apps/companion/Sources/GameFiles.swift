@@ -199,6 +199,7 @@ enum GameFiles {
     static func plan(_ flavors: [Flavor], on device: Device, copy asked: Bool, builds: [Build],
                      clients: [String: String], ahead: [String] = [],
                      forceCopy: Set<String> = [],
+                     compactedDataDir: URL? = nil,
                      journal: CopyJournal.Store? = nil,
                      installRoot: URL = Flavor.installRoot,
                      installedFlavors: [Flavor]? = nil,
@@ -312,14 +313,44 @@ enum GameFiles {
             }
         }
         let subset = holdsDataSubset ?? device.holdsDataSubset
-        let archives = copyStore && subset ? try await archives(chosenInstalled) : nil
+        let activeCompactedDir = copyStore ? compactedDataDir : nil
+        let compactedFiles = activeCompactedDir.map { dir in
+            macFiles(dir).sorted { $0.relative < $1.relative }
+        } ?? []
+        let compactedArchives: Set<Int>? = activeCompactedDir == nil ? nil : Set(compactedFiles.compactMap { item in
+            item.relative.firstMatch(of: /^data\.([0-9]{3})$/).flatMap { Int($0.1) }
+        })
+        let chosenProducts = Set(chosenInstalled.map(\.product))
+        let archives: Set<Int>? = if let compactedArchives {
+            compactedArchives
+        } else if copyStore && subset {
+            try await archives(chosenInstalled)
+        } else {
+            nil
+        }
         for (url, relative, info) in macData {
             // Configs and CDN indexes are named by their content, so a copy only ever adds, and one the
             // device has is the same file whatever its date; the rest of Data/ is the store.
             let byContent = namedByContent(relative)
             if !byContent {
                 guard copyStore else { continue }
-                if let archives, let n = relative.firstMatch(of: /^data\/data\.([0-9]{3})$/), !archives.contains(Int(n.1)!) {
+                if activeCompactedDir != nil {
+                    if relative.hasPrefix("data/") {
+                        // Watch the Mac's real .idx files so a Battle.net update mid-copy triggers a replan,
+                        // while the compacted directory supplies data.NNN and compacted .idx files below.
+                        if relative.hasSuffix(".idx") {
+                            watchedSources.append(Transfer.WatchedSource(
+                                source: url, destination: prefix + relative,
+                                stamp: Transfer.Stamp(size: info.size, date: info.date)))
+                        }
+                        continue
+                    }
+                    // Skip per-product folders belonging to unchosen flavors (e.g., Data/wow/ when only Forever is chosen).
+                    if let slash = relative.firstIndex(of: "/") {
+                        let top = String(relative[..<slash])
+                        if top != "ecache" && !chosenProducts.contains(top) { continue }
+                    }
+                } else if let archives, let n = relative.firstMatch(of: /^data\/data\.([0-9]{3})$/), !archives.contains(Int(n.1)!) {
                     continue
                 }
                 if !isVolatileSource(relative) {
@@ -329,6 +360,15 @@ enum GameFiles {
                 }
             }
             consider(url, prefix + relative, sizeOnly: byContent)
+        }
+        if activeCompactedDir != nil {
+            for (url, relative, info) in compactedFiles {
+                let dest = prefix + "data/" + relative
+                watchedSources.append(Transfer.WatchedSource(
+                    source: url, destination: dest,
+                    stamp: Transfer.Stamp(size: info.size, date: info.date)))
+                consider(url, dest, sizeOnly: false)
+            }
         }
         if let merged, merged.text != deviceText {
             // Dated a second after the device's (or after the Mac's, when the store is copied), so it never
@@ -366,13 +406,20 @@ enum GameFiles {
                         sourceDate: attributes(url)?.date)
         }
         let sorted = try ordered(copies, includeMarker: !unfinished, marker: { try marker(copyMarkerCopying) })
-        let stale = copyStore ? staleIndexes(onDevice: onDevice, data: data, before: min(mac!.date, deviceDate ?? .distantPast)) : []
-        let keptArchives = archives != nil && !device.missingFlavors.isEmpty
+        let stale = copyStore ? staleIndexes(onDevice: onDevice, data: data, compactedDataDir: activeCompactedDir,
+                                             before: min(mac!.date, deviceDate ?? .distantPast)) : []
+        let missingChosen = flavors.filter { !chosenInstalled.contains($0) }
+        let keptArchives = archives != nil && !missingChosen.isEmpty
         let unused = keptArchives ? [] : archives.map { unusedArchives(onDevice: onDevice, using: $0, data: data) } ?? []
         let bytes = { (paths: [String]) in paths.reduce(Int64(0)) { $0 + (onDevice[$1]?.size ?? 0) } }
-        let snapshot = copyStore
-            ? Transfer.StoreSnapshot(installRoot: installRoot, watched: watchedSources, selectedArchives: archives)
-            : Transfer.StoreSnapshot()
+        let snapshot = if !copyStore {
+            Transfer.StoreSnapshot()
+        } else if activeCompactedDir != nil {
+            Transfer.StoreSnapshot(installRoot: nil, watched: watchedSources, selectedArchives: archives,
+                                   compactedIndexRoot: data.appending(path: "data"))
+        } else {
+            Transfer.StoreSnapshot(installRoot: installRoot, watched: watchedSources, selectedArchives: archives)
+        }
         return Plan(copies: sorted, staleIndexes: stale, staleIndexBytes: bytes(stale),
                     unusedArchives: unused, unusedArchiveBytes: bytes(unused), keptArchives: keptArchives,
                     storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
@@ -505,12 +552,36 @@ enum GameFiles {
         }
     }
 
-    /// What the flavors need on a device, from the Mac's install: the archives they use (all of them if
-    /// they're every installed flavor), the rest of Data/, and .build.info. Slow (GameStore reads every
-    /// index; a few seconds), so the caller caches it.
-    static func size(of flavors: [Flavor]) async throws -> Int64 {
+    /// What the flavors need on a device, from the Mac's install: when copying a compacted subset
+    /// saves at least 4 GB, returns the compacted footprint (~51 GB for Forever instead of ~147 GB
+    /// shared with Retail); otherwise sums the archives they use, the rest of Data/, and .build.info.
+    /// Slow (reads every index; a few seconds), so the caller caches it.
+    static func size(of flavors: [Flavor], compact: Bool = true) async throws -> Int64 {
+        let installed = flavors.filter(Flavor.installed.contains)
         let subset = !Flavor.installed.allSatisfy(flavors.contains)
-        let used = subset ? try await archives(flavors.filter(Flavor.installed.contains)) : nil
+        if subset && compact && !installed.isEmpty {
+            let analysis = try await Task.detached {
+                try GameStoreCompactor.analyze(root: Flavor.installRoot, products: installed.map(\.product))
+            }.value
+            if analysis.savingsBytes >= GameStoreCompactor.defaultMinSavingsBytes {
+                let chosenProducts = Set(installed.map(\.product))
+                return try await Task.detached {
+                    let data = Flavor.installRoot.appending(path: "Data")
+                    var total = (attributes(buildInfo)?.size ?? 0) + analysis.compactedBytes
+                    for (_, relative, info) in macFiles(data) {
+                        if relative.hasPrefix("data/") { continue }
+                        if !namedByContent(relative), let slash = relative.firstIndex(of: "/") {
+                            let top = String(relative[..<slash])
+                            if top != "ecache" && !chosenProducts.contains(top) { continue }
+                        }
+                        total += info.size
+                    }
+                    try Task.checkCancellation()
+                    return total
+                }.value
+            }
+        }
+        let used = subset ? try await archives(installed) : nil
         return try await Task.detached {
             let data = Flavor.installRoot.appending(path: "Data")
             var total = attributes(buildInfo)?.size ?? 0
@@ -535,22 +606,45 @@ enum GameFiles {
     /// an .idx only when the Mac has another index for its bucket (the first two hex digits of the name,
     /// e.g. 0a00000012.idx), which the sync copies, so a bucket never loses its last index, even if the
     /// Mac's Data/ is half gone.
-    private static func staleIndexes(onDevice: [String: (size: Int64, date: Date)], data: URL, before patched: Date) -> [String] {
+    private static func staleIndexes(onDevice: [String: (size: Int64, date: Date)], data: URL,
+                                     compactedDataDir: URL? = nil, before patched: Date) -> [String] {
         let prefix = "Documents/Data/"
         var macBuckets: [String: Set<String>] = [:]  // directory -> buckets
+        var compactedMaxVersion: [String: Int] = [:] // bucket hex -> version in compactedDataDir
+        if let compactedDataDir {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: compactedDataDir.path)) ?? []
+            for name in names where name.hasSuffix(".idx") && name.count == 14 {
+                if let ver = Int(name.dropFirst(2).prefix(8), radix: 16) {
+                    let b = String(name.prefix(2))
+                    compactedMaxVersion[b] = max(compactedMaxVersion[b] ?? -1, ver)
+                }
+            }
+        }
         var deletions: [String] = []
-        for (path, info) in onDevice.sorted(by: { $0.key < $1.key }) where path.hasPrefix(prefix) && info.date < patched {
+        for (path, info) in onDevice.sorted(by: { $0.key < $1.key }) where path.hasPrefix(prefix) {
             let relative = String(path.dropFirst(prefix.count))
             let dir = (relative as NSString).deletingLastPathComponent
             let name = (relative as NSString).lastPathComponent
+            // When replacing with a compacted store, any device data/*.idx strictly below the
+            // compacted bucket's version is superseded regardless of its mtime.
+            let supersededByCompacted: Bool = if dir == "data", compactedDataDir != nil,
+                                                 name.hasSuffix(".idx"), name.count == 14,
+                                                 let ver = Int(name.dropFirst(2).prefix(8), radix: 16),
+                                                 let maxVer = compactedMaxVersion[String(name.prefix(2))] {
+                ver < maxVer
+            } else {
+                false
+            }
+            guard info.date < patched || supersededByCompacted else { continue }
+            let sourceDir = (dir == "data" && compactedDataDir != nil) ? compactedDataDir! : data.appending(path: dir)
             guard name.hasSuffix(".idx") || (dir == "indices" && name.hasSuffix(".index")),
-                  !FileManager.default.fileExists(atPath: data.appending(path: relative).path) else { continue }
+                  !FileManager.default.fileExists(atPath: sourceDir.appending(path: name).path) else { continue }
             if name.hasSuffix(".index") {
                 deletions.append(path)
                 continue
             }
             if macBuckets[dir] == nil {
-                let names = (try? FileManager.default.contentsOfDirectory(atPath: data.appending(path: dir).path)) ?? []
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: sourceDir.path)) ?? []
                 macBuckets[dir] = Set(names.filter { $0.hasSuffix(".idx") && $0.count == 14 }.map { String($0.prefix(2)) })
             }
             if name.count == 14, macBuckets[dir]!.contains(String(name.prefix(2))) { deletions.append(path) }
@@ -791,12 +885,15 @@ enum GameFiles {
         /// Plan-time snapshot of the Mac store (both file stamps and live path set), used to detect
         /// modified, deleted, or newly added store files before finalizing `done`.
         struct StoreSnapshot: Equatable, Sendable {
-            /// Mac install root (`Data/` lives underneath), nil when no store copy is active.
+            /// Mac install root (`Data/` lives underneath), nil when no store copy is active or when
+            /// copying from a compacted store (which uses `compactedIndexRoot` instead).
             var installRoot: URL?
             /// Plan-time full-precision stamps for `.build.info` and all relevant non-volatile store files.
             var watched: [WatchedSource] = []
             /// Selected archive numbers (`data.NNN`) for subset devices, or nil for all archives.
             var selectedArchives: Set<Int>?
+            /// Mac `Data/data/` directory watched for newly added `.idx` files when copying a compacted store.
+            var compactedIndexRoot: URL? = nil
         }
 
         /// Differences detected between a snapshotted store and live Mac disk state.
@@ -975,6 +1072,17 @@ enum GameFiles {
                         continue
                     }
                     let dest = prefix + relative
+                    if !known.contains(dest), seenAdded.insert(dest).inserted {
+                        added.append(dest)
+                    }
+                }
+                added.sort()
+            } else if let idxRoot = snapshot.compactedIndexRoot {
+                let known = Set(snapshot.watched.map(\.destination))
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: idxRoot.path)) ?? []
+                var seenAdded: Set<String> = []
+                for name in names where name.hasSuffix(".idx") {
+                    let dest = "Documents/Data/data/" + name
                     if !known.contains(dest), seenAdded.insert(dest).inserted {
                         added.append(dest)
                     }
