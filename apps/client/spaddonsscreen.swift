@@ -135,6 +135,9 @@ final class Addons: ObservableObject {
     @Published var ask: AddonAsk?
     @Published var linkShown = false
     @Published var link = ""
+    @Published var tokenShown = false
+    @Published var tokenInput = ""
+    @Published var hasGitHubToken = sp_addons_has_github_token()
     @Published var automatic = sp_addons_auto()
     @Published var stuckRecovery = false
     private var previewing = false  // serializes preview lookups so a late completion can never replace `ask`
@@ -148,9 +151,28 @@ final class Addons: ObservableObject {
     }
 
     func reload() {
+        hasGitHubToken = sp_addons_has_github_token()
         stuckRecovery = sp_addons_has_stuck_recovery(flavor)
         rows = sp_addons_rows(flavor).map { AddonRow($0 as NSDictionary) }
         offered = sp_addons_browse(flavor).map { CatalogAddon($0 as NSDictionary) }
+    }
+
+    func saveGitHubToken() {
+        let value = tokenInput
+        tokenInput = ""
+        if let err = sp_addons_set_github_token(value) {
+            problem = err
+            return
+        }
+        hasGitHubToken = sp_addons_has_github_token()
+        refreshed = false
+        refreshOnce()
+    }
+
+    func clearGitHubToken() {
+        tokenInput = ""
+        _ = sp_addons_clear_github_token()
+        hasGitHubToken = sp_addons_has_github_token()
     }
 
     func clearStuckRecovery() {
@@ -635,9 +657,14 @@ struct AddonsView: View {
             BusyOr(busy: addons.busy.contains("link")) {
                 Button("Add from GitHub…") { addons.linkShown = true }
             }
+            Button { addons.tokenShown = true } label: {
+                LabeledContent("GitHub Access Token…") {
+                    Text(addons.hasGitHubToken ? "Saved" : "None").foregroundStyle(.secondary)
+                }
+            }
             Button("Open AddOns Folder") { addons.openFolder() }
         } footer: {
-            Text("Each addon downloads from where its author publishes it, verified against its SHA-256 digest and checked before unpacking. Add from GitHub previews the latest release of a repository the catalog doesn’t have.")
+            Text("Each addon downloads from where its author publishes it, verified against its SHA-256 digest and checked before unpacking. Add from GitHub previews the latest release of a repository the catalog doesn’t have; private repositories can use a read-only GitHub token kept in this device’s keychain.")
         }
     }
 }
@@ -765,6 +792,18 @@ private struct AddonAlerts: ViewModifier {
             }
             .onChange(of: addons.linkShown) { _, shown in
                 if !shown { addons.resolvePendingLink() }
+            }
+            .alert("GitHub Access Token", isPresented: $addons.tokenShown) {
+                SecureField("github_pat_…", text: $addons.tokenInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Save") { addons.saveGitHubToken() }
+                if addons.hasGitHubToken {
+                    Button("Remove Token", role: .destructive) { addons.clearGitHubToken() }
+                }
+                Button("Cancel", role: .cancel) { addons.tokenInput = "" }
+            } message: {
+                Text("Optional fine-grained personal access token (Contents: Read) for private GitHub addon repositories. Kept only in this device’s keychain and sent only to api.github.com.")
             }
     }
 

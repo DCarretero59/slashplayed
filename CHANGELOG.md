@@ -8,6 +8,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- Private GitHub addon repositories now work with **Add from GitHub…** via an optional read-only **GitHub
+  Access Token…** saved only in the device's keychain (sent strictly to `api.github.com` and stripped before
+  asset redirects). Multi-zip GitHub releases without `release.json` also skip auxiliary `-upgrade.zip`
+  archives when a single primary zip is present, and adding a GitHub repository can adopt an existing
+  hand-added folder of the same name after preview confirmation.
 - Slashplayed's start screen now shows at-a-glance launch readiness below the logo: your connected
   controller's name, battery level, and charging state; LocalDevVPN readiness on iPhone and iPad, with a
   quick **Open LocalDevVPN** button when it's off; and a signing-expiry countdown badge (always shown on a

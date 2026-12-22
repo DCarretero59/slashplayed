@@ -149,7 +149,11 @@ Each game's **Addons** in Slashplayed's Settings (the gear on the start screen) 
   Slashplayed offers to install both.
 - **Add from GitHub** previews the latest release of a repository that isn't in the catalog, entered as
   `owner/repo` (`Stanzilla/AdvancedInterfaceOptions`) or its link, showing its release tag, asset name, and
-  SHA-256 fingerprint before installing. Slashplayed pins that repository and each installed release's
+  SHA-256 fingerprint before installing (skipping auxiliary `-upgrade.zip` archives when a release has no
+  `release.json` and one primary zip, and adopting an existing hand-added folder of the same name after
+  confirmation). For a private repository, save a fine-grained read-only personal access token (`Contents:
+  Read`) under **GitHub Access Token…** (kept only in this device's keychain and sent only to
+  `api.github.com`). Slashplayed pins that repository and each installed release's
   fingerprint on the device, warns if a release's file later changes, and refuses to overwrite folders
   owned by another addon.
 - **Update**, **Update All**, and **Remove** work on what Slashplayed installed; each installed addon shows

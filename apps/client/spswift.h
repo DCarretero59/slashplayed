@@ -72,6 +72,9 @@ BOOL sp_addons_has_stuck_recovery(NSString *flavor);
 void sp_addons_clear_stuck_recovery(NSString *flavor, void (^done)(void));
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
+BOOL sp_addons_has_github_token(void);
+NSString *_Nullable sp_addons_set_github_token(NSString *token);
+BOOL sp_addons_clear_github_token(void);
 
 // spvpn.m: the tunnel interfaces of the VPNs connected now (the Settings drill `vpn-choice` logs them).
 NSArray<NSString *> *sp_vpn_others(void);

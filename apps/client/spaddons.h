@@ -53,9 +53,23 @@ BOOL sp_addons_content_type_ok(NSString *_Nullable contentType, SPAddonsExpected
 
 // Fetches `url` using a hardened ephemeral URLSession (enforcing sp_addons_url_ok, sp_addons_redirect_ok up to
 // 5 hops, sp_addons_content_type_ok, and a streaming `maxBytes` cap before returning). `config` may be nil for
-// the default ephemeral configuration or supplied by tests (e.g., with a custom URLProtocol).
+// the default ephemeral configuration or supplied by tests (e.g., with a custom URLProtocol). On iOS/visionOS,
+// attaches any saved GitHub access token only to requests targeting `api.github.com`.
 NSData *_Nullable sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
                                   NSURLSessionConfiguration *_Nullable config, NSString *_Nullable *_Nonnull problem);
+
+// Same as sp_addons_fetch, with an explicit optional `githubToken` attached only to `api.github.com` requests
+// (never forwarded across redirects to CDN or asset hosts). Used by sp_addons_fetch and unit tests.
+NSData *_Nullable sp_addons_fetch_with_token(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                                             NSURLSessionConfiguration *_Nullable config,
+                                             NSString *_Nullable githubToken,
+                                             NSString *_Nullable *_Nonnull problem);
+
+// Optional GitHub personal access token for private addon repositories, kept in this device's Keychain
+// (WhenUnlockedThisDeviceOnly, never synced, never logged). On macOS test builds, has returns NO.
+BOOL sp_addons_has_github_token(void);
+NSString *_Nullable sp_addons_set_github_token(NSString *token);
+BOOL sp_addons_clear_github_token(void);
 
 // ---- the catalog
 
@@ -88,7 +102,8 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
 // A GitHub repository link ("https://github.com/owner/repo", "owner/repo") resolved to something to install
 // for `flavor`: the catalog's entry when the catalog has the repo, else its latest release's file, chosen by
 // the BigWigs packager's release.json (verified against its release digest when present), else its one zip,
-// else a zip named for the game. nil and *problem when there's none or release metadata fails validation.
+// else a zip named for the game, else its one non-upgrade zip. Private repositories use GitHub's release asset
+// API URL with the Keychain token. nil and *problem when there's none or release metadata fails validation.
 NSDictionary *_Nullable sp_addons_github(NSString *link, NSString *flavor, NSDictionary *_Nullable catalog, SPFetch fetch,
                                          NSString *_Nullable *_Nonnull problem);
 

@@ -1856,4 +1856,171 @@ final class AddonsTests: XCTestCase {
         XCTAssertEqual(pins?["v1"], oldSha)
         XCTAssertEqual(pins?["v2"], Self.sha(v2))
     }
+
+    /// Private GitHub repositories use API asset URLs with `Accept: application/octet-stream` and
+    /// `Authorization: Bearer` only on `api.github.com` (never forwarded on 302 redirects to CDN hosts),
+    /// exclude auxiliary `-upgrade.zip` assets when no `release.json` is attached, persist `"private": true`
+    /// across checks and updates, and allow interactive hand-added folder adoption while blocking auto takeover.
+    func testPrivateGitHubRepoAndUpgradeZipSelection() throws {
+        // 1. Redirect policy allows only release asset API URLs -> GitHub asset CDN hosts.
+        var problem: NSString?
+        XCTAssertTrue(sp_addons_redirect_ok(
+            URL(string: "https://api.github.com/repos/owner/MorbidUI/releases/assets/906382802"),
+            URL(string: "https://release-assets.githubusercontent.com/dl/MorbidUI-0.60.0.zip"),
+            &problem
+        ))
+        XCTAssertTrue(sp_addons_redirect_ok(
+            URL(string: "https://api.github.com/repositories/1503359835/releases/assets/906382802"),
+            URL(string: "https://objects.githubusercontent.com/dl/MorbidUI-0.60.0.zip"),
+            &problem
+        ))
+        XCTAssertFalse(sp_addons_redirect_ok(
+            URL(string: "https://api.github.com/repos/owner/MorbidUI/releases/assets/906382802"),
+            URL(string: "https://github.com/owner/MorbidUI"),
+            &problem
+        ))
+        XCTAssertFalse(sp_addons_redirect_ok(
+            URL(string: "https://api.github.com/repos/owner/MorbidUI/releases/assets/906382802"),
+            URL(string: "https://evil.example/MorbidUI.zip"),
+            &problem
+        ))
+
+        // 2. End-to-end URLProtocol check: Bearer token + octet-stream go to api.github.com only;
+        // redirect to release-assets.githubusercontent.com strips Authorization completely.
+        final class PrivateMockProtocol: URLProtocol {
+            nonisolated(unsafe) static var seenAuthByHost: [String: String?] = [:]
+            nonisolated(unsafe) static var seenAcceptByHost: [String: String?] = [:]
+            nonisolated(unsafe) static var payload = Data()
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let url = request.url, let host = url.host else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                Self.seenAuthByHost[host] = request.value(forHTTPHeaderField: "Authorization")
+                Self.seenAcceptByHost[host] = request.value(forHTTPHeaderField: "Accept")
+                if host == "api.github.com" {
+                    let next = URL(string: "https://release-assets.githubusercontent.com/dl/MorbidUI-0.60.0.zip")!
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1",
+                                               headerFields: ["Location": next.absoluteString])!
+                    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: next), redirectResponse: resp)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Type": "application/octet-stream"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Self.payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let v1Zip = Self.zip([
+            "MorbidUI/MorbidUI.toc": "## Interface: 16001, 120107\n## Title: Morbid UI\n## Version: 0.60.0\n",
+            "MorbidUI/main.lua": "v0.60.0",
+        ])
+        let upgradeZip = Self.zip([
+            "MorbidUI/MorbidUI.toc": "## Interface: 16001, 120107\n## Title: Morbid UI\n## Version: 0.60.0\n",
+            "SlashplateHUD/SlashplateHUD.toc": "## Interface: 16001\n## Title: Bridge\n",
+        ])
+        PrivateMockProtocol.payload = v1Zip
+        PrivateMockProtocol.seenAuthByHost = [:]
+        PrivateMockProtocol.seenAcceptByHost = [:]
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [PrivateMockProtocol.self]
+        problem = nil
+        let fetched = sp_addons_fetch_with_token(
+            URL(string: "https://api.github.com/repos/owner/MorbidUI/releases/assets/906382802")!,
+            .zip, 1024 * 1024, cfg, "github_pat_test_secret_value", &problem
+        )
+        XCTAssertEqual(fetched, v1Zip, problem as String? ?? "")
+        XCTAssertEqual(PrivateMockProtocol.seenAuthByHost["api.github.com"] ?? nil, "Bearer github_pat_test_secret_value")
+        XCTAssertEqual(PrivateMockProtocol.seenAcceptByHost["api.github.com"] ?? nil, "application/octet-stream")
+        XCTAssertNil(PrivateMockProtocol.seenAuthByHost["release-assets.githubusercontent.com"] ?? "leaked")
+
+        // 3. Multi-zip private release without release.json selects MorbidUI-0.60.0.zip (ignoring -upgrade.zip),
+        // resolves asset API URL, adopts existing hand-added MorbidUI folder after interactive preview,
+        // and updates cleanly to v0.61.0 using persisted private flag + repo_id.
+        try put("MorbidUI/MorbidUI.toc", "## Interface: 16001\n## Title: Morbid UI\n## Version: 0.59.0\n")
+        try put("MorbidUI/main.lua", "hand-old")
+
+        let server = Server()
+        let v1AssetAPI = "https://api.github.com/repos/owner/MorbidUI/releases/assets/906382802"
+        let v1UpgradeAPI = "https://api.github.com/repos/owner/MorbidUI/releases/assets/906382798"
+        server.files["https://api.github.com/repos/owner/MorbidUI"] = try JSONSerialization.data(withJSONObject: [
+            "id": 1503359835, "full_name": "owner/MorbidUI", "private": true,
+        ])
+        server.files["https://api.github.com/repositories/1503359835/releases/latest"] = try JSONSerialization.data(withJSONObject: [
+            "tag_name": "v0.60.0",
+            "assets": [
+                [
+                    "name": "MorbidUI-0.60.0-upgrade.zip",
+                    "size": upgradeZip.count,
+                    "url": v1UpgradeAPI,
+                    "browser_download_url": "https://github.com/owner/MorbidUI/releases/download/v0.60.0/MorbidUI-0.60.0-upgrade.zip",
+                    "digest": "sha256:" + Self.sha(upgradeZip),
+                ],
+                [
+                    "name": "MorbidUI-0.60.0.zip",
+                    "size": v1Zip.count,
+                    "url": v1AssetAPI,
+                    "browser_download_url": "https://github.com/owner/MorbidUI/releases/download/v0.60.0/MorbidUI-0.60.0.zip",
+                    "digest": "sha256:" + Self.sha(v1Zip),
+                ],
+            ],
+        ])
+        server.files[v1AssetAPI] = v1Zip
+
+        problem = nil
+        let previews = sp_addons_resolve_preview("link", "owner/MorbidUI", "forever", nil,
+                                                 game.path, record.path, staging.path, server.fetch, &problem) as? [[String: Any]]
+        XCTAssertEqual(previews?.count, 1, problem as String? ?? "")
+        let p1 = previews![0]
+        XCTAssertEqual(p1["private"] as? Bool, true)
+        XCTAssertEqual((p1["file"] as? [String: Any])?["name"] as? String, "MorbidUI-0.60.0.zip")
+        XCTAssertEqual((p1["file"] as? [String: Any])?["url"] as? String, v1AssetAPI)
+        XCTAssertEqual(p1["_overwrites_hand"] as? [String], ["MorbidUI"])
+
+        // Auto-update path still refuses hand-added folder takeover.
+        problem = nil
+        XCTAssertNil(sp_addons_install_checked(p1, "forever", nil, game.path, record.path, staging.path, server.fetch, { true }, &problem))
+        XCTAssertTrue((problem as String?)?.contains("already exists in AddOns") == true, problem as String? ?? "")
+
+        // Interactive confirmed install adopts MorbidUI cleanly and persists private=true.
+        problem = nil
+        let installLine = sp_addons_install(p1, "forever", nil, game.path, record.path, staging.path, server.fetch, &problem)
+        XCTAssertNotNil(installLine, problem as String? ?? "")
+        XCTAssertEqual(text("MorbidUI/main.lua"), "v0.60.0")
+
+        // Next release v0.61.0 is discovered by sp_addons_check_github and updated via API asset URL without /repos/.
+        let v2Zip = Self.zip([
+            "MorbidUI/MorbidUI.toc": "## Interface: 16001, 120107\n## Title: Morbid UI\n## Version: 0.61.0\n",
+            "MorbidUI/main.lua": "v0.61.0",
+        ])
+        let v2AssetAPI = "https://api.github.com/repos/owner/MorbidUI/releases/assets/906399999"
+        server.files.removeValue(forKey: "https://api.github.com/repos/owner/MorbidUI")
+        server.files["https://api.github.com/repositories/1503359835/releases/latest"] = try JSONSerialization.data(withJSONObject: [
+            "tag_name": "v0.61.0",
+            "assets": [[
+                "name": "MorbidUI-0.61.0.zip",
+                "size": v2Zip.count,
+                "url": v2AssetAPI,
+                "browser_download_url": "https://github.com/owner/MorbidUI/releases/download/v0.61.0/MorbidUI-0.61.0.zip",
+                "digest": "sha256:" + Self.sha(v2Zip),
+            ]],
+        ])
+        server.files[v2AssetAPI] = v2Zip
+
+        XCTAssertEqual(sp_addons_check_github(record.path, "forever", server.fetch), "owner/MorbidUI v0.61.0")
+        problem = nil
+        let updatePreviews = sp_addons_resolve_preview("update", "github:owner/morbidui", "forever", nil,
+                                                       game.path, record.path, staging.path, server.fetch, &problem) as? [[String: Any]]
+        XCTAssertEqual(updatePreviews?.count, 1, problem as String? ?? "")
+        XCTAssertEqual((updatePreviews?[0]["file"] as? [String: Any])?["url"] as? String, v2AssetAPI)
+        problem = nil
+        let updateLine = sp_addons_install(updatePreviews![0], "forever", nil, game.path, record.path, staging.path, server.fetch, &problem)
+        XCTAssertNotNil(updateLine, problem as String? ?? "")
+        XCTAssertEqual(text("MorbidUI/main.lua"), "v0.61.0")
+    }
 }

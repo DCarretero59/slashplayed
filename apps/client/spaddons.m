@@ -15,12 +15,15 @@
 // written with O_NOFOLLOW | O_EXCL. Each folder is unpacked under Library/ and swapped into AddOns under
 // swap_lock() with ownership checks and transactional rollback if any swap or manifest write fails.
 #import "spaddons.h"
+#import <Security/Security.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <TargetConditionals.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -198,14 +201,11 @@ static NSString *normalized_public_host(NSURLComponents *c) {
     return tldHasLetter ? host : nil;
 }
 
-static BOOL is_github_download_host(NSString *host) {
+static BOOL is_github_asset_cdn_host(NSString *host) {
     static NSSet<NSString *> *hosts;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         hosts = [NSSet setWithArray:@[
-            @"github.com",
-            @"www.github.com",
-            @"codeload.github.com",
             @"objects.githubusercontent.com",
             @"objects-origin.githubusercontent.com",
             @"release-assets.githubusercontent.com",
@@ -213,6 +213,58 @@ static BOOL is_github_download_host(NSString *host) {
         ]];
     });
     return [hosts containsObject:host];
+}
+
+static BOOL is_github_download_host(NSString *host) {
+    return [host isEqualToString:@"github.com"] ||
+           [host isEqualToString:@"www.github.com"] ||
+           [host isEqualToString:@"codeload.github.com"] ||
+           is_github_asset_cdn_host(host);
+}
+
+// Forward declaration for GitHub owner/repo validation used by is_github_api_asset_url.
+static NSString *github_repo(NSString *link);
+
+static BOOL is_ascii_digits(NSString *s) {
+    if (![s isKindOfClass:NSString.class] || !s.length || s.length > 20) return NO;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar ch = [s characterAtIndex:i];
+        if (ch < '0' || ch > '9') return NO;
+    }
+    return YES;
+}
+
+// Strict allowlist for private GitHub Release asset API URLs:
+//   https://api.github.com/repos/<owner>/<name>/releases/assets/<id>
+//   https://api.github.com/repositories/<repo_id>/releases/assets/<id>
+// Never allows arbitrary api.github.com endpoints, query strings, or fragments.
+static BOOL is_github_api_asset_url(NSURL *url) {
+    NSString *why = nil;
+    if (!sp_addons_url_ok(url, &why)) return NO;
+    NSURLComponents *c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
+    if (!c || c.query != nil || c.fragment != nil) return NO;
+    NSString *host = normalized_public_host(c);
+    if (![host isEqualToString:@"api.github.com"]) return NO;
+    NSString *path = c.path;
+    if (![path hasPrefix:@"/"]) return NO;
+    NSArray<NSString *> *parts = [[path substringFromIndex:1] componentsSeparatedByString:@"/"];
+    if (parts.count == 6 &&
+        [parts[0] isEqualToString:@"repos"] &&
+        [parts[3] isEqualToString:@"releases"] &&
+        [parts[4] isEqualToString:@"assets"] &&
+        is_ascii_digits(parts[5])) {
+        NSString *pair = [NSString stringWithFormat:@"%@/%@", parts[1], parts[2]];
+        return github_repo(pair) != nil;
+    }
+    if (parts.count == 5 &&
+        [parts[0] isEqualToString:@"repositories"] &&
+        is_ascii_digits(parts[1]) &&
+        [parts[2] isEqualToString:@"releases"] &&
+        [parts[3] isEqualToString:@"assets"] &&
+        is_ascii_digits(parts[4])) {
+        return YES;
+    }
+    return NO;
 }
 
 static BOOL is_provider_domain(NSString *host, NSString *domain) {
@@ -254,6 +306,7 @@ BOOL sp_addons_redirect_ok(NSURL *from, NSURL *to, NSString **problem) {
     NSString *fromHost = normalized_public_host([NSURLComponents componentsWithURL:from resolvingAgainstBaseURL:YES]);
     NSString *toHost = normalized_public_host([NSURLComponents componentsWithURL:to resolvingAgainstBaseURL:YES]);
     if ([fromHost isEqualToString:toHost]) return YES;
+    if (is_github_api_asset_url(from) && is_github_asset_cdn_host(toHost)) return YES;
     if (is_github_download_host(fromHost) && is_github_download_host(toHost)) return YES;
     if (is_provider_domain(fromHost, @"wowinterface.com") && is_provider_domain(toHost, @"wowinterface.com")) return YES;
     if (is_provider_domain(fromHost, @"tukui.org") && is_provider_domain(toHost, @"tukui.org")) return YES;
@@ -300,12 +353,129 @@ BOOL sp_addons_content_type_ok(NSString *contentType, SPAddonsExpectedKind kind,
     return ok;
 }
 
+// ---- optional GitHub token in Keychain (for private addon repositories; never logged)
+
+static NSString *const github_token_service = @"Slashplayed GitHub Addons";
+static NSString *const github_token_account = @"token";
+
+static NSString *validated_github_token(NSString *raw, NSString **problem) {
+    if (![raw isKindOfClass:NSString.class]) {
+        if (problem) *problem = @"Enter a GitHub personal access token.";
+        return nil;
+    }
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) {
+        if (problem) *problem = @"Enter a GitHub personal access token.";
+        return nil;
+    }
+    if (trimmed.length > 512) {
+        if (problem) *problem = @"That GitHub token is too long.";
+        return nil;
+    }
+    for (NSUInteger i = 0; i < trimmed.length; i++) {
+        unichar ch = [trimmed characterAtIndex:i];
+        if (ch <= 0x20 || ch >= 0x7F) {
+            if (problem) *problem = @"GitHub tokens cannot contain spaces or control characters.";
+            return nil;
+        }
+    }
+    return trimmed;
+}
+
+static NSString *load_github_token(void) {
+#if TARGET_OS_IPHONE
+    CFTypeRef out = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef) @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: github_token_service,
+        (__bridge id)kSecAttrAccount: github_token_account,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    }, &out);
+    NSData *data = CFBridgingRelease(out);
+    if (st != errSecSuccess || !data.length) return nil;
+    NSString *raw = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return validated_github_token(raw, NULL);
+#else
+    return nil;
+#endif
+}
+
+BOOL sp_addons_has_github_token(void) {
+#if TARGET_OS_IPHONE
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef) @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: github_token_service,
+        (__bridge id)kSecAttrAccount: github_token_account,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    }, NULL);
+    return st == errSecSuccess;
+#else
+    return NO;
+#endif
+}
+
+BOOL sp_addons_clear_github_token(void) {
+#if TARGET_OS_IPHONE
+    OSStatus st = SecItemDelete((__bridge CFDictionaryRef) @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: github_token_service,
+        (__bridge id)kSecAttrAccount: github_token_account,
+    });
+    if (st == errSecSuccess) fprintf(stderr, "[sp:launch] addons: github token cleared\n");
+    return st == errSecSuccess || st == errSecItemNotFound;
+#else
+    return YES;
+#endif
+}
+
+NSString *sp_addons_set_github_token(NSString *token) {
+    NSString *why = nil;
+    NSString *clean = validated_github_token(token, &why);
+    if (!clean) return why;
+#if TARGET_OS_IPHONE
+    NSMutableData *buf = [[clean dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    if (!buf.length) return @"That GitHub token couldn’t be encoded.";
+    SecItemDelete((__bridge CFDictionaryRef) @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: github_token_service,
+        (__bridge id)kSecAttrAccount: github_token_account,
+    });
+    OSStatus st = SecItemAdd((__bridge CFDictionaryRef) @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: github_token_service,
+        (__bridge id)kSecAttrAccount: github_token_account,
+        (__bridge id)kSecValueData: buf,
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        (__bridge id)kSecAttrSynchronizable: @NO,
+    }, NULL);
+    memset_s(buf.mutableBytes, buf.length, 0, buf.length);
+    if (st != errSecSuccess) {
+        return [NSString stringWithFormat:@"Couldn’t save the GitHub token to the keychain (%d).", (int)st];
+    }
+    fprintf(stderr, "[sp:launch] addons: github token saved\n");
+    return nil;
+#else
+    return nil;
+#endif
+}
+
+static void apply_github_api_headers(NSMutableURLRequest *request, SPAddonsExpectedKind kind, NSString *githubToken) {
+    NSString *accept = (kind == SPAddonsExpectedKindJSON) ? @"application/vnd.github+json" : @"application/octet-stream";
+    [request setValue:accept forHTTPHeaderField:@"Accept"];
+    [request setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
+    if (githubToken.length) {
+        [request setValue:[@"Bearer " stringByAppendingString:githubToken] forHTTPHeaderField:@"Authorization"];
+    }
+}
+
 // Per-request URLSession delegate enforcing redirect policy, response status, Content-Type, and a streaming
-// wire-size cap before returning bytes.
+// wire-size cap before returning bytes. Never forwards GitHub credentials to any host other than api.github.com.
 @interface SPAddonsFetchDelegate : NSObject <NSURLSessionDataDelegate>
 @property (nonatomic, strong) NSURL *originalURL;
 @property (nonatomic) SPAddonsExpectedKind kind;
 @property (nonatomic) NSUInteger maxBytes;
+@property (nonatomic, copy, nullable) NSString *githubToken;
 @property (nonatomic) NSInteger redirects;
 @property (nonatomic, strong) NSMutableData *buffer;
 @property (nonatomic, copy, nullable) NSString *problem;
@@ -335,12 +505,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return;
     }
     self.redirects++;
+    // Fresh request strips Authorization and API headers on cross-host redirects (e.g. to release-assets).
     NSMutableURLRequest *next = [NSMutableURLRequest requestWithURL:request.URL];
     next.HTTPMethod = @"GET";
     NSString *nextHost = normalized_public_host([NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:YES]);
     if ([nextHost isEqualToString:@"api.github.com"]) {
-        [next setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-        [next setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
+        apply_github_api_headers(next, self.kind, self.githubToken);
     }
     completionHandler(next);
 }
@@ -419,8 +589,8 @@ didReceiveResponse:(NSURLResponse *)response
 }
 @end
 
-NSData *sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
-                        NSURLSessionConfiguration *config, NSString **problem) {
+NSData *sp_addons_fetch_with_token(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                                   NSURLSessionConfiguration *config, NSString *githubToken, NSString **problem) {
     if (!sp_addons_url_ok(url, problem)) return nil;
     NSURLSessionConfiguration *cfg = config ? [config copy] : NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.URLCache = nil;
@@ -434,18 +604,19 @@ NSData *sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxByt
         cfg.timeoutIntervalForRequest = 30;
         cfg.timeoutIntervalForResource = 300;
     }
+    NSString *cleanToken = githubToken.length ? validated_github_token(githubToken, NULL) : nil;
     SPAddonsFetchDelegate *delegate = [SPAddonsFetchDelegate new];
     delegate.originalURL = url;
     delegate.kind = kind;
     delegate.maxBytes = maxBytes;
+    delegate.githubToken = cleanToken;
     delegate.done = dispatch_semaphore_create(0);
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"GET";
     NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
     if ([host isEqualToString:@"api.github.com"]) {
-        [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-        [request setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
+        apply_github_api_headers(request, kind, cleanToken);
     }
 
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
@@ -459,6 +630,11 @@ NSData *sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxByt
         return nil;
     }
     return delegate.buffer;
+}
+
+NSData *sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                        NSURLSessionConfiguration *config, NSString **problem) {
+    return sp_addons_fetch_with_token(url, kind, maxBytes, config, load_github_token(), problem);
 }
 
 typedef NSData *_Nullable (^SPAddonsFetch)(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
@@ -1277,6 +1453,7 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
         if (is_sha256(a[@"sha256"])) row[@"sha256"] = [a[@"sha256"] lowercaseString];
         NSNumber *repoID = positive_id(a[@"repo_id"]);
         if (repoID) row[@"repo_id"] = repoID;
+        if ([a[@"private"] isKindOfClass:NSNumber.class] && [a[@"private"] boolValue]) row[@"private"] = @YES;
         if ([a[@"source"] isEqual:@"github"]) {
             BOOL mismatch = [a[@"digest_mismatch"] isKindOfClass:NSNumber.class] && [a[@"digest_mismatch"] boolValue];
             if ([a[@"latest"] isKindOfClass:NSString.class] && [a[@"latest"] length]) {
@@ -1391,20 +1568,32 @@ static NSString *github_repo(NSString *link) {
     return [NSString stringWithFormat:@"%@/%@", owner, name];
 }
 
-// Validates a GitHub Release asset download URL: public HTTPS on a trusted GitHub release/asset host.
-static NSURL *github_asset_url(id raw, NSString **problem) {
+// Validates a GitHub Release asset download URL: public HTTPS on a trusted GitHub release/asset host,
+// or (for private repositories) a GitHub Releases asset API endpoint (/repos/.../releases/assets/<id> or
+// /repositories/<id>/releases/assets/<id>).
+static NSURL *github_asset_url(id raw, BOOL allowAPI, NSString **problem) {
     if (![raw isKindOfClass:NSString.class] || ![(NSString *)raw length]) {
         *problem = @"a missing download URL";
         return nil;
     }
     NSURL *url = [NSURL URLWithString:(NSString *)raw];
     if (!sp_addons_url_ok(url, problem)) return nil;
+    if (allowAPI && is_github_api_asset_url(url)) return url;
     NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
     if (!host || !is_github_download_host(host)) {
         *problem = @"a download URL outside GitHub";
         return nil;
     }
     return url;
+}
+
+// Chooses the asset's download URL: private repositories must download via GitHub's API asset URL with
+// `Accept: application/octet-stream` and `Authorization: Bearer` (browser_download_url returns 404).
+static NSURL *github_asset_download_url(NSDictionary *asset, BOOL isPrivate, NSString **problem) {
+    if (isPrivate && [asset[@"url"] isKindOfClass:NSString.class] && [(NSString *)asset[@"url"] length]) {
+        return github_asset_url(asset[@"url"], YES, problem);
+    }
+    return github_asset_url(asset[@"browser_download_url"], NO, problem);
 }
 
 static id fetch_json(SPAddonsFetch fetch, NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
@@ -1446,7 +1635,8 @@ static NSArray<NSString *> *name_hints(NSString *flavor) {
 // `existingID` is given (updating a recorded GitHub addon, including a legacy record without repo_id whose
 // repo was renamed), preserves `existingID` as `id` while updating `repo` to the canonical repository name.
 static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NSString *existingID,
-                                      NSString *flavor, NSDictionary *catalog, SPAddonsFetch fetch, NSString **problem) {
+                                      BOOL existingPrivate, NSString *flavor, NSDictionary *catalog,
+                                      SPAddonsFetch fetch, NSString **problem) {
     NSString *repo = github_repo(link);
     if (!repo) { *problem = @"That isn’t a GitHub repository. Enter it as owner/repo, or paste its link."; return nil; }
     if (!pinnedRepoID && !existingID) {
@@ -1461,12 +1651,20 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
     NSString *why = nil;
     NSNumber *repoID = positive_id(pinnedRepoID);
     NSString *canonicalRepo = repo;
+    BOOL isPrivate = existingPrivate;
     if (!repoID) {
         NSURL *repoURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@", repo]];
         NSDictionary *meta = fetch_json(fetch, repoURL, SPAddonsExpectedKindJSON, max_json_bytes, nil, nil, &why);
         if (![meta isKindOfClass:NSDictionary.class]) {
-            *problem = [why isEqual:SPCDNNotFound] ? [NSString stringWithFormat:@"%@ wasn’t found on GitHub.", repo]
-                                                   : [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", repo, why ?: @"no repository"];
+            if ([why isEqual:SPCDNNotFound]) {
+                *problem = sp_addons_has_github_token()
+                    ? [NSString stringWithFormat:@"%@ wasn’t found on GitHub. Check the repository name and that your GitHub token has Contents read access.", repo]
+                    : [NSString stringWithFormat:@"%@ wasn’t found on GitHub. If it’s a private repository, add a GitHub token in Addons settings.", repo];
+            } else if (([why isEqual:@"HTTP 401"] || [why isEqual:@"HTTP 403"]) && sp_addons_has_github_token()) {
+                *problem = [NSString stringWithFormat:@"GitHub rejected your token for %@ (%@). Check that it hasn’t expired and has Contents read access.", repo, why];
+            } else {
+                *problem = [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", repo, why ?: @"no repository"];
+            }
             return nil;
         }
         repoID = positive_id(meta[@"id"]);
@@ -1474,6 +1672,7 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
             *problem = [NSString stringWithFormat:@"GitHub returned no valid repository ID for %@.", repo];
             return nil;
         }
+        isPrivate = [meta[@"private"] isKindOfClass:NSNumber.class] && [meta[@"private"] boolValue];
         NSString *fullName = github_repo(meta[@"full_name"]);
         if (fullName) canonicalRepo = fullName;
     }
@@ -1481,8 +1680,15 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
     NSURL *apiURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repositories/%@/releases/latest", repoID]];
     NSDictionary *release = fetch_json(fetch, apiURL, SPAddonsExpectedKindJSON, max_json_bytes, nil, nil, &why);
     if (![release isKindOfClass:NSDictionary.class] || ![release[@"assets"] isKindOfClass:NSArray.class]) {
-        *problem = [why isEqual:SPCDNNotFound] ? [NSString stringWithFormat:@"%@ has no release on GitHub.", canonicalRepo]
-                                               : [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", canonicalRepo, why ?: @"no release"];
+        if ([why isEqual:SPCDNNotFound]) {
+            *problem = (isPrivate && !sp_addons_has_github_token())
+                ? [NSString stringWithFormat:@"%@ couldn’t be reached on GitHub. Add a GitHub token in Addons settings for private repositories.", canonicalRepo]
+                : [NSString stringWithFormat:@"%@ has no release on GitHub.", canonicalRepo];
+        } else if (([why isEqual:@"HTTP 401"] || [why isEqual:@"HTTP 403"]) && sp_addons_has_github_token()) {
+            *problem = [NSString stringWithFormat:@"GitHub rejected your token for %@ (%@). Check that it hasn’t expired and has Contents read access.", canonicalRepo, why];
+        } else {
+            *problem = [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", canonicalRepo, why ?: @"no release"];
+        }
         return nil;
     }
     NSString *rawTag = [release[@"tag_name"] isKindOfClass:NSString.class]
@@ -1498,7 +1704,7 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
     NSDictionary *chosen = nil;
     if (assets[@"release.json"]) {
         NSDictionary *rj = assets[@"release.json"];
-        NSURL *rjURL = github_asset_url(rj[@"browser_download_url"], &why);
+        NSURL *rjURL = github_asset_download_url(rj, isPrivate, &why);
         if (!rjURL) {
             *problem = [NSString stringWithFormat:@"%@’s release.json has %@.", canonicalRepo, why];
             return nil;
@@ -1542,15 +1748,17 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
             return nil;
         }
     } else {
-        NSMutableArray<NSDictionary *> *zips = [NSMutableArray array], *hinted = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *zips = [NSMutableArray array], *hinted = [NSMutableArray array],
+                                       *primary = [NSMutableArray array];
         for (NSDictionary *a in assets.allValues) {
             NSString *n = [a[@"name"] lowercaseString];
             if (![n hasSuffix:@".zip"] || [n containsString:@"nolib"]) continue;
             [zips addObject:a];
+            if (![n hasSuffix:@"-upgrade.zip"] && ![n hasSuffix:@"_upgrade.zip"]) [primary addObject:a];
             for (NSString *h in name_hints(flavor))
                 if ([n containsString:h]) { [hinted addObject:a]; break; }
         }
-        chosen = zips.count == 1 ? zips[0] : hinted.count == 1 ? hinted[0] : nil;
+        chosen = zips.count == 1 ? zips[0] : hinted.count == 1 ? hinted[0] : primary.count == 1 ? primary[0] : nil;
         if (!chosen) {
             *problem = zips.count ? [NSString stringWithFormat:@"%@’s latest release has %lu zips, and none says it’s for this game.",
                                                                canonicalRepo, (unsigned long)zips.count]
@@ -1558,7 +1766,7 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
             return nil;
         }
     }
-    NSURL *assetURL = github_asset_url(chosen[@"browser_download_url"], &why);
+    NSURL *assetURL = github_asset_download_url(chosen, isPrivate, &why);
     if (!assetURL) {
         *problem = [NSString stringWithFormat:@"%@’s release asset has %@.", canonicalRepo, why];
         return nil;
@@ -1581,13 +1789,15 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
     if (assetSha) file[@"sha256"] = assetSha;
     NSString *displayRepo = pinnedRepoID ? repo : canonicalRepo;
     NSString *entryID = existingID.length ? existingID : [@"github:" stringByAppendingString:displayRepo.lowercaseString];
-    return @{@"id": entryID, @"name": [displayRepo componentsSeparatedByString:@"/"][1],
-             @"version": rawTag, @"tag": rawTag, @"source": @"github", @"repo": displayRepo, @"repo_id": repoID,
-             @"home": [@"https://github.com/" stringByAppendingString:displayRepo], @"file": file};
+    NSMutableDictionary *entry = [@{@"id": entryID, @"name": [displayRepo componentsSeparatedByString:@"/"][1],
+                                    @"version": rawTag, @"tag": rawTag, @"source": @"github", @"repo": displayRepo, @"repo_id": repoID,
+                                    @"home": [@"https://github.com/" stringByAppendingString:displayRepo], @"file": file} mutableCopy];
+    if (isPrivate) entry[@"private"] = @YES;
+    return entry;
 }
 
 NSDictionary *sp_addons_github(NSString *link, NSString *flavor, NSDictionary *catalog, SPFetch fetch, NSString **problem) {
-    return addons_github_ex(link, nil, nil, flavor, catalog, wrap_fetch(fetch), problem);
+    return addons_github_ex(link, nil, nil, NO, flavor, catalog, wrap_fetch(fetch), problem);
 }
 
 static NSString *addons_check_github(NSString *record, NSString *flavor, SPAddonsFetch fetch) {
@@ -1612,6 +1822,8 @@ static NSString *addons_check_github(NSString *record, NSString *flavor, SPAddon
             if ([a[@"latest"] isKindOfClass:NSString.class]) t[@"latest"] = a[@"latest"];
             if ([a[@"digest_mismatch"] isKindOfClass:NSNumber.class] && [a[@"digest_mismatch"] boolValue])
                 t[@"digest_mismatch"] = @YES;
+            if ([a[@"private"] isKindOfClass:NSNumber.class] && [a[@"private"] boolValue])
+                t[@"private"] = @YES;
             [targets addObject:t];
         }
     }
@@ -1621,7 +1833,8 @@ static NSString *addons_check_github(NSString *record, NSString *flavor, SPAddon
     NSMutableDictionary<NSString *, NSDictionary *> *results = [NSMutableDictionary dictionary];
     for (NSDictionary *t in targets) {
         NSString *why = nil;
-        NSDictionary *e = addons_github_ex(t[@"repo"], t[@"repo_id"], t[@"id"], flavor, nil, fetch, &why);
+        BOOL isPriv = [t[@"private"] isKindOfClass:NSNumber.class] && [t[@"private"] boolValue];
+        NSDictionary *e = addons_github_ex(t[@"repo"], t[@"repo_id"], t[@"id"], isPriv, flavor, nil, fetch, &why);
         if (!e) {
             [lines addObject:[NSString stringWithFormat:@"%@: %@", t[@"repo"], why]];
             continue;
@@ -2172,8 +2385,8 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
         return nil;
     }
     if (isGitHub) {
-        NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
-        if (!host || !is_github_download_host(host)) {
+        BOOL isPrivate = [entry[@"private"] isKindOfClass:NSNumber.class] && [entry[@"private"] boolValue];
+        if (!github_asset_url(url.absoluteString, isPrivate, &why)) {
             cleanupStaged();
             *problem = [NSString stringWithFormat:@"%@’s download URL isn’t on GitHub, so it wasn’t installed.", name];
             return nil;
@@ -2328,7 +2541,8 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
 
     // Ownership & collision check under swap_lock() (APFS-equivalent): never overwrite another recorded addon's
     // folders, and never overwrite an unowned hand-added folder unless that exact folder was approved during an
-    // interactive catalog preview (`_overwrites_hand`).
+    // interactive preview (`_overwrites_hand`). Background automatic updates (`allowCommit != nil`) never take
+    // over unowned hand-added folders.
     NSSet<NSString *> *otherKeys = others_folder_keys(addons, entry[@"id"]);
     NSMutableSet<NSString *> *myOldKeys = [NSMutableSet set];
     for (id old in [was[@"folders"] isKindOfClass:NSArray.class] ? was[@"folders"] : @[])
@@ -2336,7 +2550,7 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
     NSDictionary<NSString *, NSArray<NSString *> *> *diskByKey = existing_disk_by_key(dir);
     NSSet<NSString *> *diskKeys = [NSSet setWithArray:diskByKey.allKeys];
     NSMutableSet<NSString *> *approvedHandKeys = [NSMutableSet set];
-    if (!isGitHub && allowCommit == nil && [entry[@"_overwrites_hand"] isKindOfClass:NSArray.class]) {
+    if (allowCommit == nil && [entry[@"_overwrites_hand"] isKindOfClass:NSArray.class]) {
         for (id f in entry[@"_overwrites_hand"])
             if ([f isKindOfClass:NSString.class] && [f length]) [approvedHandKeys addObject:apfs_key(f)];
     }
@@ -2487,6 +2701,10 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
     if (isGitHub) {
         NSNumber *finalRepoID = entryRepoID ?: positive_id(was[@"repo_id"]);
         if (finalRepoID) now[@"repo_id"] = finalRepoID;
+        if (([entry[@"private"] isKindOfClass:NSNumber.class] && [entry[@"private"] boolValue]) ||
+            ([was[@"private"] isKindOfClass:NSNumber.class] && [was[@"private"] boolValue])) {
+            now[@"private"] = @YES;
+        }
         NSString *tag = [entry[@"tag"] isKindOfClass:NSString.class] && [entry[@"tag"] length]
                             ? entry[@"tag"]
                             : (newVersion.length ? newVersion : nil);
@@ -2711,7 +2929,8 @@ static NSDictionary *prepare_preview_entry(NSDictionary *entry, NSString *flavor
     NSMutableSet<NSString *> *ghMyOldKeys = [NSMutableSet set];
     for (id old in [was[@"folders"] isKindOfClass:NSArray.class] ? was[@"folders"] : @[])
         if ([old isKindOfClass:NSString.class]) [ghMyOldKeys addObject:apfs_key(old)];
-    NSSet<NSString *> *ghDiskKeys = existing_disk_keys(addons_dir(game));
+    NSDictionary<NSString *, NSArray<NSString *> *> *ghDiskByKey = existing_disk_by_key(addons_dir(game));
+    NSSet<NSString *> *ghDiskKeys = [NSSet setWithArray:ghDiskByKey.allKeys];
     [swap_lock() unlock];
     if (constraintErr) {
         *problem = constraintErr;
@@ -2719,11 +2938,23 @@ static NSDictionary *prepare_preview_entry(NSDictionary *entry, NSString *flavor
     }
     NSMutableDictionary *out = [entry mutableCopy];
     if (bindingRepoID) out[@"_binding_repo_id"] = @YES;
-    if (expectedSha) return out;
+    if (expectedSha) {
+        // When adopting an existing hand-added folder whose name matches the repository (e.g., MorbidUI),
+        // surface it in the interactive confirmation preview so the user explicitly approves replacing it.
+        if (!was && name.length) {
+            NSString *k = apfs_key(name);
+            if (![ghOtherKeys containsObject:k] && ![ghMyOldKeys containsObject:k] && [ghDiskKeys containsObject:k]) {
+                NSArray<NSString *> *matched = ghDiskByKey[k];
+                if (matched.count) out[@"_overwrites_hand"] = matched;
+            }
+        }
+        return out;
+    }
 
     // Digestless GitHub release: download, validate size/TOC/Interface/pin/ownership, hash, and stage before confirming.
     NSString *why = nil;
-    NSURL *url = github_asset_url(file[@"url"], &why);
+    BOOL isPrivate = [entry[@"private"] isKindOfClass:NSNumber.class] && [entry[@"private"] boolValue];
+    NSURL *url = github_asset_url(file[@"url"], isPrivate, &why);
     if (!url) {
         *problem = [NSString stringWithFormat:@"%@’s release asset has %@.", name, why];
         return nil;
@@ -2762,6 +2993,7 @@ static NSDictionary *prepare_preview_entry(NSDictionary *entry, NSString *flavor
                                               [interfaces componentsJoinedByString:@", "]];
         return nil;
     }
+    NSMutableArray<NSString *> *overwritesHand = [NSMutableArray array];
     for (NSDictionary *f in zipFolders) {
         NSString *fn = f[@"name"];
         NSString *k = apfs_key(fn);
@@ -2770,10 +3002,15 @@ static NSDictionary *prepare_preview_entry(NSDictionary *entry, NSString *flavor
             return nil;
         }
         if (![ghMyOldKeys containsObject:k] && [ghDiskKeys containsObject:k]) {
-            *problem = [NSString stringWithFormat:@"%@ can’t be installed because %@ already exists in AddOns.", name, fn];
-            return nil;
+            if (!was) {
+                [overwritesHand addObject:fn];
+            } else {
+                *problem = [NSString stringWithFormat:@"%@ can’t be installed because %@ already exists in AddOns.", name, fn];
+                return nil;
+            }
         }
     }
+    if (overwritesHand.count) out[@"_overwrites_hand"] = overwritesHand;
     if (![NSFileManager.defaultManager createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:nil]) {
         *problem = [NSString stringWithFormat:@"%@ couldn’t be staged for verification.", name];
         return nil;
@@ -2811,8 +3048,9 @@ static NSArray<NSDictionary *> *updates_for(NSString *flavor, NSDictionary *cata
         NSDictionary *e = nil;
         if ([row[@"source"] isEqual:@"github"]) {
             // Pass nil for catalog (matching addons_check_github), preserve existing record ID across renames,
-            // and use pinned repo_id when present.
-            e = addons_github_ex(row[@"repo"], positive_id(row[@"repo_id"]), row[@"id"], flavor, nil, fetch, &why);
+            // preserve private-repo flag, and use pinned repo_id when present.
+            BOOL isPriv = [row[@"private"] isKindOfClass:NSNumber.class] && [row[@"private"] boolValue];
+            e = addons_github_ex(row[@"repo"], positive_id(row[@"repo_id"]), row[@"id"], isPriv, flavor, nil, fetch, &why);
             if (recorded && e) {
                 NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
                 if (!is_sha256(ef[@"sha256"])) {
@@ -2850,7 +3088,7 @@ static NSArray<NSDictionary *> *resolve_preview_internal(NSString *action, NSStr
     NSMutableArray<NSDictionary *> *raw = [NSMutableArray array];
     if ([action isEqual:@"link"]) {
         NSString *why = nil;
-        NSDictionary *e = addons_github_ex(argument, nil, nil, flavor, catalog, fetch, &why);
+        NSDictionary *e = addons_github_ex(argument, nil, nil, NO, flavor, catalog, fetch, &why);
         if (e) {
             NSMutableDictionary *m = [e mutableCopy];
             m[@"_intent"] = @"install";
