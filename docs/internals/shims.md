@@ -292,13 +292,17 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   the game stops drawing until it's answered. Making the view's `paste:` take Cmd+V (a paste through the
   system doesn't ask) didn't work on an iPhone: neither the system's shortcut nor a `UIKeyCommand` of the
   view's own reached it. Nothing logs the text or its length.
-- **Look highlights (visionOS).** visionOS never tells an app where the user is looking, so the game
-  gets no hover from gaze. The `SPHover` addon draws the rects of the visible clickable UI as a
-  3-pixel strip of colored blocks along the bottom of the screen; `sphover.m` blits those rows out of
-  each drawable in the client's own command buffer, decodes them, crops the strip out of the picture
-  with `contentsRect`, and places clear UIViews with a `hoverStyle` over the rects. The system draws
-  its gaze glow on those, out of process. Addons don't run on the login and character screens, so
-  those get no highlights.
+- **Look highlights (visionOS) and strip capture.** visionOS never tells an app where the user is
+  looking, so the game gets no hover from gaze. The `SPHover` addon (and `SPKeyboard` on iPhone and
+  iPad) draws a 3-pixel strip of colored blocks along the bottom of the screen. By default, `sphover.m`
+  reads those rows through a scissored tile-memory Metal framebuffer-fetch render pass (`[[color(0)]]`
+  with `colorWriteMask = None`, touching only the bottom tile row) so `CAMetalLayer.framebufferOnly`
+  stays `YES` and preserves Apple Silicon TBDR lossless framebuffer compression, falling back
+  automatically to blit readback (`framebufferOnly = NO`) if the client cleared `framebufferOnly`, if
+  `SP_HOVER_BLIT=1` is set, or if pipeline creation or GPU execution fails. A thin opaque black cover
+  view hides the strip along the bottom of `sp_game_rect` while keeping `contentsRect` at `(0, 0, 1, 1)`
+  so WindowServer preserves 1:1 pixel-exact output and direct scanout without resampling the whole
+  framebuffer. Addons don't run on the login and character screens, so those get no highlights.
 - **Skipping a cinematic by touch.** The game's movie frame leaves a movie only on a key (Escape,
   Space, or Enter opens its skip dialog, whose Yes and No are clickable). The `SPMovie` addon, on
   every device, has the frame take clicks and opens that dialog on one, so a tap does what Escape
@@ -313,15 +317,21 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 - **AudioToolbox.** The client asks for the macOS HAL output unit, which doesn't exist on visionOS or
   iPadOS; it gets RemoteIO. `CurrentDevice` is accepted and ignored, and a playback audio session
   (mixing with others) is set up first.
-- **The RemoteIO sample-rate bug.** Before it's initialized, RemoteIO reports its output stream
-  format with a **sample rate of 0**, where the Mac's AUHAL reports the device's (44.1 kHz,
-  interleaved float). The client mixes at the rate it reads there. At 0 its mixer spent ~20 ms of CPU
-  per 10 ms callback, the overrunning real-time IO thread garbled **all** audio on the headset (other
-  apps' too), and the client eventually died. The shim reports AUHAL's format for RemoteIO units;
-  callbacks now take ~0.08 ms.
-- **Interruptions.** When the app goes to the background the system interrupts the session and
-  RemoteIO stops. Nothing in the client restarts it, so the shim reactivates the session and restarts
-  the units the client had started.
+- **The RemoteIO sample-rate bug and hardware rate matching.** Before it's initialized, RemoteIO
+  reports its output stream format with a **sample rate of 0**, where the Mac's AUHAL reports the
+  device's format. The client mixes at the rate it reads there. At 0 its mixer spent ~20 ms of CPU per
+  10 ms callback, the overrunning real-time IO thread garbled **all** audio on the headset (other apps'
+  too), and the client eventually died. The shim matches the active `AVAudioSession`'s native hardware
+  sample rate (typically 48 kHz; overridable via `SP_AUDIO_RATE`) and requests a power-of-two IO buffer
+  (1024 frames by default; overridable via `SP_AUDIO_BUFFER_FRAMES`) so RemoteIO avoids continuous
+  44.1→48 kHz software sample-rate conversion and unaligned fractional callbacks. The diagnostic render
+  callback wrapper and stall watcher thread are gated behind `SP_AUDIO_DIAG=1` so normal gameplay passes
+  the client's render callback straight to RemoteIO with zero per-callback syscalls, peak scans, or
+  polling wakeups.
+- **Interruptions and backgrounding.** When the app goes to the background, the shim stops started
+  RemoteIO units so audio mixing does not burn CPU during background grace tasks; when an interruption
+  ends or the app becomes active again, the shim reactivates the session and restarts the units the
+  client had started.
 - **No voice chat, no microphone.** On the Mac the client runs voice chat in a separate helper app
   (`WowVoiceProxy.app`, with the Vivox SDK) that it launches at world entry and talks to across
   processes. The device can't launch it ([One app, every game](device-app.md#one-app-every-game)) and the

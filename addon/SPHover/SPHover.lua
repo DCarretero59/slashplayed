@@ -19,6 +19,7 @@ local STRIP_PIXELS = 3
 local SCAN_INTERVAL = 0.2
 local MAX_RECTS = 400
 local CLICKABLE = { Button = true, CheckButton = true, EditBox = true, Slider = true }
+local POW2 = { 128, 64, 32, 16, 8, 4, 2, 1 }
 
 local floor, max, min = math.floor, math.max, math.min
 
@@ -30,10 +31,12 @@ strip:SetPoint("BOTTOMLEFT")
 strip:SetPoint("BOTTOMRIGHT")
 
 local blocks = {}
+local blockColors = {}
 for i = 1, N_BLOCKS do
     local t = strip:CreateTexture(nil, "OVERLAY")
     t:SetColorTexture(0, 0, 0, 1)
     blocks[i] = t
+    blockColors[i] = 0
 end
 
 local laidOutWidth, laidOutHeight
@@ -91,10 +94,11 @@ local function quantize(v)
 end
 
 -- The message for the current UI, as a string of bytes.
+local scanOut = {}
 local function scan()
     local sw = UIParent:GetWidth() * UIParent:GetEffectiveScale()
     local sh = UIParent:GetHeight() * UIParent:GetEffectiveScale()
-    local out, n = {}, 0
+    local n = 0
     local f = EnumerateFrames()
     while f and n < MAX_RECTS do
         if not isForbidden(f) and CLICKABLE[f:GetObjectType()] and f:IsVisible() and mouseEnabled(f)
@@ -107,14 +111,14 @@ local function scan()
                     local x, y = quantize(l / sw), quantize(b / sh)
                     local w, h = quantize((r - l) / sw), quantize((t - b) / sh)
                     n = n + 1
-                    out[n] = string.char(floor(x / 16), x % 16 * 16 + floor(y / 256), y % 256,
-                                         floor(w / 16), w % 16 * 16 + floor(h / 256), h % 256)
+                    scanOut[n] = string.char(floor(x / 16), x % 16 * 16 + floor(y / 256), y % 256,
+                                             floor(w / 16), w % 16 * 16 + floor(h / 256), h % 256)
                 end
             end
         end
         f = EnumerateFrames(f)
     end
-    return string.char(floor(n / 256), n % 256) .. table.concat(out)
+    return string.char(floor(n / 256), n % 256) .. table.concat(scanOut, "", 1, n)
 end
 
 -- ---- sending
@@ -147,15 +151,19 @@ end
 
 local function showChunk(bytes)
     local bit = 0  -- index into the frame's bits, most significant first
-    local function nextBit()
-        local byte = bytes[floor(bit / 8) + 1]
-        local v = floor(byte / 2 ^ (7 - bit % 8)) % 2
-        bit = bit + 1
-        return v
-    end
     for i = 1, N_BLOCKS do
-        local r, g, b = nextBit(), nextBit(), nextBit()
-        blocks[i]:SetColorTexture(r, g, b, 1)
+        local b1 = bit
+        local r = floor(bytes[floor(b1 / 8) + 1] / POW2[(b1 % 8) + 1]) % 2
+        local b2 = b1 + 1
+        local g = floor(bytes[floor(b2 / 8) + 1] / POW2[(b2 % 8) + 1]) % 2
+        local b3 = b1 + 2
+        local b = floor(bytes[floor(b3 / 8) + 1] / POW2[(b3 % 8) + 1]) % 2
+        bit = b1 + 3
+        local packed = r * 4 + g * 2 + b
+        if blockColors[i] ~= packed then
+            blockColors[i] = packed
+            blocks[i]:SetColorTexture(r, g, b, 1)
+        end
     end
 end
 

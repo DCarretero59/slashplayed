@@ -34,10 +34,12 @@ All notable changes to Slashplayed are documented here. The format is based on
   remains the default; with Thermal Saver on, Slashplayed steps the frame rate down to 30 fps when the
   device gets hot (20 fps if critical) and steps back up once it cools.
 - Each installed game in Slashplayed's Settings on the device now has a **Gamepad Mode** toggle and a
-  **Graphics Preset** picker (**Battery / Handheld**, **Balanced**, and **High**, or **Custom** when
-  customized) that safely update `WTF/Config.wtf` while leaving your other settings untouched, so you no
-  longer have to hand-edit `Config.wtf` in Files. Changes apply the next time the game starts and can
-  still be adjusted in the game.
+  **Graphics Preset** picker (**Battery / Handheld**, **Cool 60 (Endurance)**, **Balanced**, and **High**,
+  or **Custom** when customized) that safely update `WTF/Config.wtf` (including high-wattage settings such
+  as volumetric fog, global illumination, SSAO, depth and compute effects, shadow cascade blending, clip
+  distances, FSR 1.0 upscaling, and in-engine frame-rate caps) while leaving your other settings
+  untouched, so you no longer have to hand-edit `Config.wtf` in Files. Changes apply the next time the
+  game starts and can still be adjusted in the game.
 - On an iPad or iPhone, the on-screen keyboard's bar now has a **Paste** button beside **Done**, so
   you can paste an authenticator code, chat text, or a single-line macro straight into the focused
   box (line breaks become spaces). Pasting from another app may ask first unless **Paste from Other
@@ -88,10 +90,14 @@ All notable changes to Slashplayed are documented here. The format is based on
   the AppKit shim now flushes deferred frame-paced drawables, drains in-flight command buffers before
   entering the background, parks worker GPU submissions while backgrounded, and resumes cleanly in
   the foreground.
-- Reduced Metal shim CPU and GPU overhead while playing on iPhone and iPad by sampling GPU timing on
-  1 in 16 command buffers instead of every buffer, removing per-frame heap allocations in strip
-  capture, and throttling idle keyboard-strip readbacks when the on-screen keyboard is closed and no
-  recent touch input has occurred.
+- Reduced Metal, audio, and CPU overhead for longer, cooler 60 fps sessions on iPhone and iPad:
+  removed the always-on 500 Hz audio diagnostic polling thread and real-time sample-rate conversion
+  (matching hardware 48 kHz audio and pausing audio output in the background); kept
+  `CAMetalLayer.framebufferOnly` enabled via a bottom-row tile-memory strip read with automatic blit
+  fallback and replaced the full-frame vertical `contentsRect` crop with a thin bottom cover view for
+  pixel-exact 1:1 UI and direct scanout; moved foreground Metal GPU gating onto a lock-free atomic fast
+  path with unbiased GPU timing sampling; cached iPhone scene geometry and eliminated per-event input,
+  cursor, idle tracing, TLS `-9803` log spam, and `SPKeyboard` / `SPHover` addon polling overhead.
 
 - Sign-in details and temporary Battle.net token files are no longer left behind on the device or Mac if
   the game crashes, quits early, or fails to start, and staged credentials stay out of logs and diagnostics
