@@ -774,6 +774,39 @@ NSString *sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset)
     return config_user_error(problem ?: @"", YES);
 }
 
+NSString *sp_game_network_read(NSString *flavor, BOOL *fastLoading, BOOL *ipv6) {
+    *fastLoading = NO;
+    *ipv6 = NO;
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (!sp_config_read_network_state_in_root(home_path(@"Documents"), flavor, fastLoading, ipv6, &problem)) {
+        return config_user_error(problem ?: @"", NO);
+    }
+    return nil;
+}
+
+NSString *sp_game_set_fast_loading(NSString *flavor, BOOL enabled) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (sp_config_set_fast_loading_in_root(home_path(@"Documents"), flavor, enabled, &problem)) {
+        say([NSString stringWithFormat:@"fast loading %@ (Settings): %@", flavor, enabled ? @"on" : @"off"]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"fast loading %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
+}
+
+NSString *sp_game_set_ipv6(NSString *flavor, BOOL enabled) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (sp_config_set_ipv6_in_root(home_path(@"Documents"), flavor, enabled, &problem)) {
+        say([NSString stringWithFormat:@"ipv6 %@ (Settings): %@", flavor, enabled ? @"on" : @"off"]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"ipv6 %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
+}
+
 // As Battle.net launches each flavor, less the launch credentials it adds (flavors.plist).
 static NSArray<NSString *> *battle_net_arguments(NSString *flavor) {
     return flavor_entry(flavor)[@"arguments"] ?: @[@"-launcherlogin"];

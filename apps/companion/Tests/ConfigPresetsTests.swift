@@ -60,10 +60,13 @@ final class ConfigPresetsTests: XCTestCase {
 
     func testAllowlistExcludesAccountAndUnrelatedCVars() {
         let allowlist = Set(sp_config_allowlisted_cvars().map { $0.lowercased() })
-        XCTAssertEqual(allowlist.count, 29)
+        XCTAssertEqual(allowlist.count, 31)
         XCTAssertTrue(allowlist.contains("gamepadenable"))
         for key in sp_config_graphics_cvars() {
             XCTAssertTrue(allowlist.contains(key.lowercased()), "missing graphics CVar \(key)")
+        }
+        for key in sp_config_network_cvars() {
+            XCTAssertTrue(allowlist.contains(key.lowercased()), "missing network CVar \(key)")
         }
         for sensitive in ["accountname", "accountlist", "realmname", "portal", "textlocale", "audiolocale"] {
             XCTAssertFalse(allowlist.contains(sensitive), "allowlist must never contain \(sensitive)")
@@ -929,6 +932,53 @@ final class ConfigPresetsTests: XCTestCase {
         XCTAssertNil(problem)
         XCTAssertTrue(gamepad.boolValue)
         XCTAssertEqual(preset, .balanced)
+    }
+
+    func testCellularNetworkCVarsAreOrthogonalToGraphicsPresets() throws {
+        let docs = tempDir.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+
+        var problem: NSString?
+        var fastLoading: ObjCBool = true
+        var ipv6: ObjCBool = true
+        // Missing Config.wtf reads both cellular toggles as false without creating _forever_/.
+        XCTAssertTrue(sp_config_read_network_state_in_root(docs.path, "forever", &fastLoading, &ipv6, &problem))
+        XCTAssertNil(problem)
+        XCTAssertFalse(fastLoading.boolValue)
+        XCTAssertFalse(ipv6.boolValue)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: docs.appendingPathComponent("_forever_").path))
+
+        // Apply Cool 60 (Endurance), then toggle both cellular CVars ON: preset detection stays .endurance.
+        XCTAssertTrue(sp_config_apply_preset_in_root(docs.path, "forever", .endurance, &problem))
+        XCTAssertNil(problem)
+        XCTAssertTrue(sp_config_set_fast_loading_in_root(docs.path, "forever", true, &problem))
+        XCTAssertNil(problem)
+        XCTAssertTrue(sp_config_set_ipv6_in_root(docs.path, "forever", true, &problem))
+        XCTAssertNil(problem)
+
+        XCTAssertTrue(sp_config_read_network_state_in_root(docs.path, "forever", &fastLoading, &ipv6, &problem))
+        XCTAssertNil(problem)
+        XCTAssertTrue(fastLoading.boolValue)
+        XCTAssertTrue(ipv6.boolValue)
+
+        var gamepad: ObjCBool = false
+        var preset: SPGraphicsPreset = .custom
+        XCTAssertTrue(sp_config_read_state_in_root(docs.path, "forever", &gamepad, &preset, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(preset, .endurance)
+
+        // Toggle both OFF and confirm preset stays .endurance.
+        XCTAssertTrue(sp_config_set_fast_loading_in_root(docs.path, "forever", false, &problem))
+        XCTAssertNil(problem)
+        XCTAssertTrue(sp_config_set_ipv6_in_root(docs.path, "forever", false, &problem))
+        XCTAssertNil(problem)
+        XCTAssertTrue(sp_config_read_network_state_in_root(docs.path, "forever", &fastLoading, &ipv6, &problem))
+        XCTAssertNil(problem)
+        XCTAssertFalse(fastLoading.boolValue)
+        XCTAssertFalse(ipv6.boolValue)
+        XCTAssertTrue(sp_config_read_state_in_root(docs.path, "forever", &gamepad, &preset, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(preset, .endurance)
     }
 
     func testAtomicReplacementChangesInodeLeavesNoTempFilesAndSurvivesReadOnlyDir() throws {

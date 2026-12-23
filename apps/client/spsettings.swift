@@ -94,11 +94,20 @@ private func frameRateCapOptions(displayMaxHz: Int, currentCap: Int) -> [Int] {
 // Touch > Click With's key, read by the AppKit shim (spevent.m's sp_chord_resolve, which has the same
 // literal): whether a two- or three-finger press clicks where the rightmost finger is, not the leftmost.
 private let chordRightFingerKey = "sp_chord_right_finger"
+// Touch > Touch Response's key, read by spevent.m's sp_chord_window: "standard" (50 ms), "responsive"
+// (25 ms + early drag resolution), or "instant" (0 ms synchronous resolution).
+private let touchResponseKey = "sp_touch_response"
 
 private func setChordRightFinger(_ right: Bool) {
     if right { UserDefaults.standard.set(true, forKey: chordRightFingerKey) }
     else { UserDefaults.standard.removeObject(forKey: chordRightFingerKey) }
     say("touch: click with " + (right ? "right" : "left") + " finger")
+}
+
+private func setTouchResponse(_ mode: String) {
+    if mode == "responsive" || mode == "instant" { UserDefaults.standard.set(mode, forKey: touchResponseKey) }
+    else { UserDefaults.standard.removeObject(forKey: touchResponseKey) }
+    say("touch: response " + mode)
 }
 
 // The license files in the app's licenses/ (apps/client/build.sh, the companion's ClientAssembly), by name,
@@ -148,6 +157,8 @@ struct Snapshot {
         let account: String?  // its WoW account (sp_game_account), nil for none: the game asks
         let gamepadMode: Bool  // WTF/Config.wtf GamePadEnable (spconfig.m), read without writing
         let graphicsPreset: SPGraphicsPreset  // WTF/Config.wtf graphics preset match (spconfig.m)
+        let fastLoading: Bool  // WTF/Config.wtf worldPreloadNonCritical == "0" (spconfig.m)
+        let preferIPv6: Bool   // WTF/Config.wtf useIPv6 == "1" (spconfig.m)
         let configReadProblem: String?  // non-nil if WTF/Config.wtf couldn't be read (e.g. symlink)
         var picked: Bool { regionSource == "picked" }
     }
@@ -169,6 +180,7 @@ struct Snapshot {
     var displayMaxHz = 60
     #endif
     var chordRightFinger = false
+    var touchResponse = "standard"
     var games: [Game] = []
     var version = "Unknown"
 }
@@ -254,6 +266,8 @@ final class Settings: ObservableObject {
         s.displayMaxHz = effectiveDisplayHz(for: host)
         #endif
         s.chordRightFinger = UserDefaults.standard.bool(forKey: chordRightFingerKey)
+        let resp = UserDefaults.standard.string(forKey: touchResponseKey) ?? "standard"
+        s.touchResponse = (resp == "responsive" || resp == "instant") ? resp : "standard"
         s.games = flavors.map { flavor in
             var source: NSString?
             let version = sp_game_build(flavor, &source)?["Version"]
@@ -261,12 +275,18 @@ final class Settings: ObservableObject {
             let installed = sp_game_has_image(flavor)
             var gamepad: ObjCBool = false
             var preset: SPGraphicsPreset = .custom
-            let configProblem = installed ? sp_game_config_read(flavor, &gamepad, &preset) : nil
+            var fastLoading: ObjCBool = false
+            var ipv6: ObjCBool = false
+            var configProblem = installed ? sp_game_config_read(flavor, &gamepad, &preset) : nil
+            if installed && configProblem == nil {
+                configProblem = sp_game_network_read(flavor, &fastLoading, &ipv6)
+            }
             return .init(flavor: flavor, name: sp_flavor_name(flavor), version: version, source: source as String?,
                          installed: installed, region: region["Region"] ?? "us",
                          regionSource: region["Source"] ?? "device", fallback: region["Default"] ?? "us", mac: region["Mac"] != nil,
                          account: sp_game_account(flavor), gamepadMode: gamepad.boolValue,
-                         graphicsPreset: preset, configReadProblem: configProblem)
+                         graphicsPreset: preset, fastLoading: fastLoading.boolValue,
+                         preferIPv6: ipv6.boolValue, configReadProblem: configProblem)
         }
         s.version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
         now = s
@@ -349,6 +369,18 @@ final class Settings: ObservableObject {
     func setGraphicsPreset(_ flavor: String, _ preset: SPGraphicsPreset) {
         guard preset != .custom else { return }
         configErrorByFlavor[flavor] = sp_game_set_graphics_preset(flavor, preset)
+        reload()
+    }
+
+    // Per-game WTF/Config.wtf Fast Loading (Cellular) toggle (SET worldPreloadNonCritical "0" / "2").
+    func setFastLoading(_ flavor: String, _ enabled: Bool) {
+        configErrorByFlavor[flavor] = sp_game_set_fast_loading(flavor, enabled)
+        reload()
+    }
+
+    // Per-game WTF/Config.wtf Prefer IPv6 toggle (SET useIPv6 "1" / "0").
+    func setPreferIPv6(_ flavor: String, _ enabled: Bool) {
+        configErrorByFlavor[flavor] = sp_game_set_ipv6(flavor, enabled)
         reload()
     }
 
@@ -791,10 +823,20 @@ struct SettingsView: View {
                 .fixedSize()
             }
             .id("touch")
+            LabeledContent("Touch Response") {
+                Picker("Touch Response", selection: Binding(get: { settings.now.touchResponse },
+                                                            set: { setTouchResponse($0); settings.reload() })) {
+                    Text("Standard").tag("standard")
+                    Text("Responsive").tag("responsive")
+                    Text("Instant").tag("instant")
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
         } header: {
             Text("Touch")
         } footer: {
-            Text("Press with two fingers together to right-click, or three to middle-click. The click is where the left or right finger is. Hold two fingers still for a moment, then lift them, for Copy, Paste, Keyboard, Center Cursor, and live Display controls. With Accessibility Zoom on, three-finger presses lag.")
+            Text("Press with two fingers together to right-click, or three to middle-click. Touch Response sets the chord hold window: Standard (50 ms) gives the widest two- and three-finger window, Responsive (25 ms) cuts drag delay with early movement detection, and Instant (0 ms) triggers single-finger presses immediately. Hold two fingers still for a moment, then lift them, for Copy, Paste, Keyboard, Center Cursor, and live Display controls. With Accessibility Zoom on, three-finger presses lag.")
         }
     }
     #endif
@@ -844,6 +886,10 @@ struct SettingsView: View {
                     .labelsHidden()  // LabeledContent's is the label
                     .disabled(configUnavailable)
                 }
+                Toggle("Fast Loading (Cellular)", isOn: Binding(get: { g.fastLoading }, set: { settings.setFastLoading(g.flavor, $0) }))
+                    .disabled(configUnavailable)
+                Toggle("Prefer IPv6", isOn: Binding(get: { g.preferIPv6 }, set: { settings.setPreferIPv6(g.flavor, $0) }))
+                    .disabled(configUnavailable)
                 if let problem = settings.configErrorByFlavor[g.flavor] ?? g.configReadProblem {
                     Text(problem).font(.subheadline).foregroundStyle(.red)
                 }
@@ -864,7 +910,7 @@ struct SettingsView: View {
             + " A change applies the next time the game starts."
             + " WoW Account is the one this game signs in to when your Battle.net account has several, by the name the game’s account list shows, such as WoW1. Leave it empty to choose in the game."
         if g.installed {
-            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling, shadows, lighting, fog, SSAO, clip distance, particles, anti-aliasing, and frame-rate cap in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sustained 60 fps with low heat, while Display > Frame Rate and Thermal Saver can still cap lower live); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
+            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling, shadows, lighting, fog, SSAO, clip distance, particles, anti-aliasing, and frame-rate cap in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sustained 60 fps with low heat, while Display > Frame Rate and Thermal Saver can still cap lower live). Fast Loading (Cellular) defers non-critical asset preloading on loading screens (worldPreloadNonCritical 0), and Prefer IPv6 lets the client use native IPv6 on cellular carriers (useIPv6 1); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
         }
         return text
     }

@@ -33,6 +33,9 @@ NSArray<NSString *> *sp_config_allowlisted_cvars(void);
 // Ordered list of graphics CVar names managed by graphics presets (canonical casing).
 NSArray<NSString *> *sp_config_graphics_cvars(void);
 
+// Ordered list of per-game cellular/network CVar names managed orthogonally from graphics presets.
+NSArray<NSString *> *sp_config_network_cvars(void);
+
 // Canonical CVar values for `preset` (empty dictionary for SPGraphicsPresetCustom).
 NSDictionary<NSString *, NSString *> *sp_config_preset_cvars(SPGraphicsPreset preset);
 
@@ -46,6 +49,12 @@ NSDictionary<NSString *, NSString *> *sp_config_parse_managed(NSString *_Nullabl
 // default is 1 (Retail and Classic flavors default to 0).
 BOOL sp_config_gamepad_enabled_in_text(NSString *_Nullable text);
 BOOL sp_config_gamepad_enabled_in_text_for_flavor(NSString *_Nullable text, NSString *_Nullable flavor);
+
+// Reads per-game cellular/network CVars from `text`:
+// - Fast Loading (Cellular): YES iff worldPreloadNonCritical == "0" (defers non-critical streaming assets).
+// - Prefer IPv6: YES iff useIPv6 == "1" (allows native IPv6 on IPv6-only/5G cellular carriers).
+BOOL sp_config_fast_loading_in_text(NSString *_Nullable text);
+BOOL sp_config_ipv6_enabled_in_text(NSString *_Nullable text);
 
 // Detects whether `text`'s allowlisted graphics CVars match a built-in preset, or returns
 // SPGraphicsPresetCustom when missing or customized. Compares numeric graphics CVars with strict
@@ -109,6 +118,19 @@ BOOL sp_config_apply_preset_in_root(NSString *documentsDir,
                                     NSString *flavor,
                                     SPGraphicsPreset preset,
                                     NSString *_Nullable *_Nullable problem);
+BOOL sp_config_read_network_state_in_root(NSString *documentsDir,
+                                          NSString *flavor,
+                                          BOOL *fastLoadingOut,
+                                          BOOL *ipv6Out,
+                                          NSString *_Nullable *_Nullable problem);
+BOOL sp_config_set_fast_loading_in_root(NSString *documentsDir,
+                                        NSString *flavor,
+                                        BOOL enabled,
+                                        NSString *_Nullable *_Nullable problem);
+BOOL sp_config_set_ipv6_in_root(NSString *documentsDir,
+                                NSString *flavor,
+                                BOOL enabled,
+                                NSString *_Nullable *_Nullable problem);
 
 // Root-anchored atomic read-modify-write for launcher-owned Config.wtf updates (region, intro seed,
 // first-run renderScale). Distinguishes missing (ENOENT) from unreadable/symlink/non-regular files

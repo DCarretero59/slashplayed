@@ -20,7 +20,7 @@ The hand-written families:
 
 | Directory | Library | What it does |
 |---|---|---|
-| `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
+| `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi↔cellular handoff recovery (`spnet_tune.h`). Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
 | `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
@@ -108,6 +108,21 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   launch with fresh ones, which come only from Play with My Mac's Battle.net, writes no file and keeps
   the saved sign-in for the next launch. **Forget My Sign-In** in the start screen's Settings forgets the
   saved sign-in at the tap. The client's own typed login form doesn't work (see `docs/research.md`).
+- **Cellular socket QoS and handoff recovery (`spsystem.c`, `spnet_tune.h`).** Non-loopback TCP sockets
+  are tuned inside `connect()` before handing off to the kernel (preserving `errno`, letting any later
+  client `setsockopt` win, and disableable with `SP_NET_TUNE=0`): non-bulk sockets get `TCP_NODELAY`,
+  and non-HTTP/HTTPS game sockets also receive `NET_SERVICE_TYPE_RD` plus cellular-safe TCP keepalives
+  (60 s idle, 15 s interval, 8 probes = 180 s drop tolerance, keeping carrier CGNAT/NAT64 mappings warm
+  without dropping live 1-bar sessions during transient stalls). Bulk download sockets on ports 80/443
+  — identified either via optional `$SP_NET_BULK_HOSTS` (with dual-tag protection in `getaddrinfo` so
+  shared auth IPs are never demoted) or behaviorally once `TCP_CONNECTION_INFO.tcpi_rxbytes` reaches
+  1 MiB — are demoted to `NET_SERVICE_TYPE_BK`, engaging XNU's receive-side LEDBAT (`<= 40 ms` target
+  downlink queueing delay whenever foreground game traffic is active, reverting to full line rate when
+  idle). A Utility-QoS watchdog polls `getifaddrs()` every 2 s and, if a tracked game socket's bound
+  local source address disappears for more than an 8 s grace period (absorbing brief Wi-Fi flaps), calls
+  `shutdown(fd, SHUT_RDWR)` under the socket-table lock so a Wi-Fi-to-cellular switch reconnects in
+  ~8–10 s instead of stalling in XNU's multi-minute address-wait state. The loopback Agent stand-in
+  thread runs at Background QoS with `SO_NOSIGPIPE`.
 
 ## The event loop coroutine
 
@@ -120,8 +135,8 @@ So `spuikit.m` runs them as coroutines on one thread:
   its own autorelease pool stack (objc's per-thread TSD slot is swapped with the stack).
 - A `BeforeWaiting` run loop observer switches back to the client each time UIKit's run loop is about
   to sleep.
-- The client's `nextEventMatchingMask:…` switches to UIKit for one run loop iteration when its event
-  queue is empty; `-run` does the same in a loop.
+- The client's `nextEventMatchingMask:…` switches to UIKit for one run loop iteration when no matching
+  event is queued; `-run` does the same in a loop.
 
 The toy client pumps at ~59 fps for minutes with this. A watcher thread logs the main thread's stack
 when the client hasn't pumped for 3 s, which is how spins in stubbed methods are found.
@@ -178,7 +193,9 @@ The client takes input the standard AppKit way (overriding `sendEvent:`; its vie
 and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 
 - **Events.** `SPEvent`, an NSEvent subclass with real state, is queued for
-  `nextEventMatchingMask:`. `sendEvent:` delivers keys to the first responder, mouse and scroll events
+  `nextEventMatchingMask:`. When the queue holds only events that do not match the caller's restricted
+  mask, `nextEventMatchingMask:` still pumps UIKit once so pending touches and frame ticks cannot starve
+  behind unmatched events. `sendEvent:` delivers keys to the first responder, mouse and scroll events
   to the content view, and mouse moves to tracking-area owners, as AppKit does. The first 60 key,
   click, and modifier events go to the device log as `input:` lines, with their key codes, modifier
   flags, and locations. Keys that type text (letters, digits, space, punctuation) are left out
@@ -195,13 +212,17 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   right click; hover becomes mouse moves; a scroll pan becomes precise `scrollWheel:`. Each change in
   a pointer touch's button mask is a press or release, and GameController's `GCMouse` reports buttons
   too, because UIKit's mask misses a button released while another is held (both-button autorun).
-- **Finger chords (iPhone and iPad).** Fingers that land within `SP_CHORD_MS` (50 ms) of each other
-  press one button: one left, two right, three middle, held while they're down, so a two-finger drag is
-  mouselook. No button goes down until the window closes (a press can't be taken back), so a left click
-  waits out the window. The press is at the leftmost finger, or the rightmost with Settings > Touch.
-  With Accessibility Zoom on, iOS holds three-finger touches about half a second before the app gets them.
+- **Finger chords and Touch Response (iPhone and iPad).** Fingers that land within `SP_CHORD_MS` of each
+  other press one button: one left, two right, three middle, held while they're down, so a two-finger
+  drag is mouselook. **Settings > Touch > Touch Response** (`sp_touch_response`, overridden in dev runs by
+  `SP_CHORD_MS`) selects **Standard** (50 ms chord window), **Responsive** (25 ms window, resolving
+  early as a left press as soon as the finger moves 8 pt), or **Instant** (0 ms synchronous left press
+  with no wait, while a second finger landing together still triggers right-click/mouselook). The press
+  is at the leftmost finger, or the rightmost with Settings > Touch. With Accessibility Zoom on, iOS
+  holds three-finger touches about half a second before the app gets them.
 - **Touch edit menu and quick controls (iPhone and iPad).** Two fingers held still for half a second
-  open iOS's edit menu (`UIEditMenuInteraction`) as they lift, with Copy, Paste, Keyboard (omitted
+  (tracking initial positions for every finger so moving the second finger into mouselook cancels the
+  hold) open iOS's edit menu (`UIEditMenuInteraction`) as they lift, with Copy, Paste, Keyboard (omitted
   when a hardware keyboard is connected or the on-screen keyboard is already up), Center Cursor, and
   Display; the chord's right press is unchanged. Copy presses Cmd+C. Paste is the system's own, so it
   reads the clipboard without an "Allow Paste" prompt (`spclipboard.m` keeps the copy while
@@ -283,8 +304,8 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 - **Touchpad swipes.** A one-finger swipe of two-fifths of a DualSense's or DualShock 4's touchpad
   within 0.6 s, with no click, presses F16 (up), F17 (down), F18 (left), or F19 (right), for addon key
   bindings (`sptouchpad.m`). The game's own touchpad cursor still moves. Controllers are polled from the
-  event pump rather than given handlers, since an element has one handler slot and the client's own
-  would be replaced.
+  event pump (at 4 ms while a swipe is active, 60 ms when idle) rather than given handlers, since an
+  element has one handler slot and the client's own would be replaced.
 - **Clipboard.** `NSPasteboard` is the general pasteboard over `UIPasteboard`, text only
   (`spclipboard.m`); `NSPasteboardTypeString` and `NSPasteboardTypeFileURL` have macOS's values, so a
   file check answers no. Pasting another app's text shows iOS's Allow Paste prompt, once per copy,

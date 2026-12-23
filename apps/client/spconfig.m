@@ -3,8 +3,8 @@
 //
 // Privacy (CLAUDE.md): Config.wtf can hold account identifiers (accountName, accountList, realmName).
 // The allowlisted APIs enforce an explicit allowlist of managed CVars (GamePadEnable + 28 graphics
-// and frame-pacing CVars): every other line is treated as an opaque string, never inspected beyond
-// its CVar name, never returned by readers, and never logged.
+// and frame-pacing CVars + 2 cellular/network CVars): every other line is treated as an opaque
+// string, never inspected beyond its CVar name, never returned by readers, and never logged.
 #import "spconfig.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -62,12 +62,25 @@ NSArray<NSString *> *sp_config_graphics_cvars(void) {
     return cvars;
 }
 
+NSArray<NSString *> *sp_config_network_cvars(void) {
+    static NSArray<NSString *> *cvars;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cvars = @[
+            @"worldPreloadNonCritical",
+            @"useIPv6",
+        ];
+    });
+    return cvars;
+}
+
 NSArray<NSString *> *sp_config_allowlisted_cvars(void) {
     static NSArray<NSString *> *all;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableArray<NSString *> *list = [NSMutableArray arrayWithObject:@"GamePadEnable"];
         [list addObjectsFromArray:sp_config_graphics_cvars()];
+        [list addObjectsFromArray:sp_config_network_cvars()];
         all = [list copy];
     });
     return all;
@@ -514,6 +527,24 @@ BOOL sp_config_gamepad_enabled_in_text(NSString *text) {
 
 BOOL sp_config_gamepad_enabled_in_text_for_flavor(NSString *text, NSString *flavor) {
     return gamepad_enabled_from_managed(sp_config_parse_managed(text), flavor);
+}
+
+static BOOL fast_loading_from_managed(NSDictionary<NSString *, NSString *> *managed) {
+    NSString *val = managed[@"worldPreloadNonCritical"];
+    return val != nil && [val isEqualToString:@"0"];
+}
+
+static BOOL ipv6_enabled_from_managed(NSDictionary<NSString *, NSString *> *managed) {
+    NSString *val = managed[@"useIPv6"];
+    return val != nil && [val isEqualToString:@"1"];
+}
+
+BOOL sp_config_fast_loading_in_text(NSString *text) {
+    return fast_loading_from_managed(sp_config_parse_managed(text));
+}
+
+BOOL sp_config_ipv6_enabled_in_text(NSString *text) {
+    return ipv6_enabled_from_managed(sp_config_parse_managed(text));
 }
 
 // Strict C-locale positive decimal parser (digits with at most one '.'); rejects whitespace, signs,
@@ -1381,6 +1412,32 @@ BOOL sp_config_apply_preset_in_root(NSString *documentsDir, NSString *flavor, SP
         return NO;
     }
     return update_in_root(documentsDir, flavor, cvars, sp_config_graphics_cvars(), problem);
+}
+
+BOOL sp_config_read_network_state_in_root(NSString *documentsDir,
+                                          NSString *flavor,
+                                          BOOL *fastLoadingOut,
+                                          BOOL *ipv6Out,
+                                          NSString **problem) {
+    *fastLoadingOut = NO;
+    *ipv6Out = NO;
+    NSDictionary<NSString *, NSString *> *managed = sp_config_read_managed_in_root(documentsDir, flavor, problem);
+    if (!managed) return NO;
+    *fastLoadingOut = fast_loading_from_managed(managed);
+    *ipv6Out = ipv6_enabled_from_managed(managed);
+    return YES;
+}
+
+BOOL sp_config_set_fast_loading_in_root(NSString *documentsDir, NSString *flavor, BOOL enabled, NSString **problem) {
+    return update_in_root(documentsDir, flavor,
+                          @{@"worldPreloadNonCritical": enabled ? @"0" : @"2"},
+                          @[@"worldPreloadNonCritical"], problem);
+}
+
+BOOL sp_config_set_ipv6_in_root(NSString *documentsDir, NSString *flavor, BOOL enabled, NSString **problem) {
+    return update_in_root(documentsDir, flavor,
+                          @{@"useIPv6": enabled ? @"1" : @"0"},
+                          @[@"useIPv6"], problem);
 }
 
 BOOL sp_config_remove_in_root(NSString *documentsDir, NSString *flavor, BOOL *removedOut, NSString **problem) {

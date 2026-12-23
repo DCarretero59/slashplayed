@@ -29,6 +29,9 @@ NSString *sp_game_reset(NSString *flavor);
 NSString *_Nullable sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraphicsPreset *preset);
 NSString *_Nullable sp_game_set_gamepad(NSString *flavor, BOOL enabled);
 NSString *_Nullable sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset);
+NSString *_Nullable sp_game_network_read(NSString *flavor, BOOL *fastLoading, BOOL *ipv6);
+NSString *_Nullable sp_game_set_fast_loading(NSString *flavor, BOOL enabled);
+NSString *_Nullable sp_game_set_ipv6(NSString *flavor, BOOL enabled);
 // The game's region and languages (spcdn.h's sp_game_region: Region, Text, Speech, Source, Default, Mac).
 NSDictionary<NSString *, NSString *> *sp_game_region_now(NSString *flavor);
 // Settings' Region: `region` saved as the pick, or "" to delete it (Follow Mac, or Automatic), applied from the
