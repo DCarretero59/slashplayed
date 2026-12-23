@@ -23,18 +23,19 @@ static _Atomic uint64_t sp_test_stats_cbs;
 static _Atomic uint64_t sp_test_stats_sampled;
 static _Atomic uint64_t sp_test_stats_gpu_ns;
 
-// Mirrors spstats.m's 1-in-16 sampling stride so tests verify the exact sampling behavior.
-#define SP_TEST_STATS_SAMPLE_STRIDE 16
+#include "../../../shims/appkit/spgpu_gate.h"
+
+// Mirrors spstats.m's unbiased 1-in-16 hashed sampler so tests verify the exact sampling behavior.
 static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
     uint64_t n = atomic_fetch_add_explicit(&sp_test_stats_cbs, 1, memory_order_relaxed);
-    if ((n & (SP_TEST_STATS_SAMPLE_STRIDE - 1)) != 0) return;
+    if (!sp_stats_should_sample_cb(n)) return;
     atomic_fetch_add_explicit(&sp_test_stats_sampled, 1, memory_order_relaxed);
     if ([cb respondsToSelector:@selector(addCompletedHandler:)]) {
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             CFTimeInterval t = done.GPUEndTime - done.GPUStartTime;
             if (t > 0 && t < 10)
                 atomic_fetch_add_explicit(&sp_test_stats_gpu_ns,
-                                          (uint64_t)(t * 1e9) * SP_TEST_STATS_SAMPLE_STRIDE,
+                                          (uint64_t)(t * 1e9) * SP_STATS_GPU_SAMPLE_STRIDE,
                                           memory_order_relaxed);
         }];
     }
@@ -127,15 +128,15 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
                   drainCommitMs:(uint64_t)commitMs
                 waitCompletedMs:(uint64_t)waitMs {
     pthread_mutex_lock(&sp_gpu_lock);
-    sp_gpu_state = SP_GPU_ACTIVE;
-    atomic_store_explicit(&sp_gpu_state_fast, SP_GPU_ACTIVE, memory_order_release);
-    sp_gpu_in_enqueue = 0;
-    sp_gpu_enqueued_open = 0;
-    sp_gpu_in_commit = 0;
-    sp_gpu_parked_count = 0;
-    sp_gpu_dropped_main_count = 0;
-    for (int i = 0; i < SP_GPU_RING_SIZE; i++) sp_gpu_ring[i] = nil;
-    sp_gpu_ring_head = 0;
+    atomic_store_explicit(&sp_gpu_gate, SP_GPU_ACTIVE, memory_order_release);
+    atomic_store_explicit(&sp_gpu_parked_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&sp_gpu_dropped_main_count, 0, memory_order_relaxed);
+    for (uint32_t i = 0; i < SP_GPU_RING_SIZE; i++) {
+        void *p = atomic_exchange_explicit(&sp_gpu_ring[i], NULL, memory_order_acq_rel);
+        if (p) CFRelease(p);
+    }
+    atomic_store_explicit(&sp_gpu_ring_head, 0, memory_order_relaxed);
+    sp_gpu_overflow = nil;
     sp_gpu_drain_enqueue_ms = enqueueMs;
     sp_gpu_drain_commit_ms = commitMs;
     sp_gpu_wait_completed_ms = waitMs;
@@ -173,17 +174,11 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
 }
 
 + (uint64_t)parkedWorkerCount {
-    pthread_mutex_lock(&sp_gpu_lock);
-    uint64_t n = sp_gpu_parked_count;
-    pthread_mutex_unlock(&sp_gpu_lock);
-    return n;
+    return atomic_load_explicit(&sp_gpu_parked_count, memory_order_acquire);
 }
 
 + (uint64_t)droppedMainCount {
-    pthread_mutex_lock(&sp_gpu_lock);
-    uint64_t n = sp_gpu_dropped_main_count;
-    pthread_mutex_unlock(&sp_gpu_lock);
-    return n;
+    return atomic_load_explicit(&sp_gpu_dropped_main_count, memory_order_acquire);
 }
 
 + (void)setSimulateMainThreadForCurrentThread:(BOOL)isMain {

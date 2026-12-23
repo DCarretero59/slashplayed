@@ -41,6 +41,7 @@
 @end
 
 static void sp_hover_attach(CALayer *layer);  // sphover.m
+static void sp_hover_layout_cover(CGRect game);  // sphover.m
 static void sp_thermal_refresh_display_hz(void);  // spthermal.m
 static void sp_thermal_detach_layer(CALayer *old);  // spthermal.m
 
@@ -501,6 +502,7 @@ static void sp_window_track_scene(void) {
     sp_told_rect = game;
     if (layer) sp_set_layer_frame(layer, game);
     sp_game_moved(game);
+    sp_hover_layout_cover(game);
     if (!resized && !layer_resized) return;  // moved, or the layer displaced, only
     CGRect frame = CGRectMake(0, 0, size.width, size.height);
     sp_set_rect(window, &sp_frame_key, frame);

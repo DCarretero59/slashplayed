@@ -8,19 +8,21 @@
 // triggering hundreds of DeviceLost resets while GPU work is blocked and leaving textures, UI
 // atlases, and drawables flickering or missing on foreground resume.
 //
-// Three-state gate (ACTIVE -> DRAINING -> PAUSED -> ACTIVE) hooked on the concrete MTLCommandBuffer
-// class's enqueue/commit and CAMetalLayer's nextDrawable:
-// - ACTIVE: normal foreground execution; commits record into a small 64-slot ring (zero per-CB
-//   allocations) and invoke sampled GPU stats.
+// Three-state lock-free gate (ACTIVE -> DRAINING -> PAUSED -> ACTIVE) packed into a single 64-bit
+// atomic word (`spgpu_gate.h`), hooked on the concrete MTLCommandBuffer class's enqueue/commit and
+// CAMetalLayer's nextDrawable:
+// - ACTIVE: zero-mutex foreground fast path. Commit and enqueue update the packed gate word via
+//   CAS/fetch_sub and record committed buffers into a lock-free 256-slot retained atomic ring
+//   (moving any still-live evicted buffer to an overflow list so no live CB can slip past drain).
 // - DRAINING (start of sceneDidEnterBackground:): blocks new enqueue/nextDrawable/un-enqueued
 //   commits while allowing any already-enqueued command buffer to commit so its command queue does
 //   not stall behind it, then transitions to PAUSED and waits for in-flight commit calls to exit.
 // - PAUSED (before sceneDidEnterBackground: returns): drains every still-running command buffer
-//   from the ring with a bounded waitUntilCompleted timeout, parks worker-thread GPU calls on a
-//   condition variable, and keeps spuikit.m's main thread parked in UIKit's run loop (so the client
-//   main thread can never deadlock waiting on a parked render worker, and sceneWillEnterForeground:
-//   is always delivered immediately).
-// - ACTIVE (sceneWillEnterForeground: / sceneDidBecomeActive:): wakes all parked worker threads and
+//   from the 256-slot ring and overflow list with a bounded waitUntilCompleted timeout, parks
+//   worker-thread GPU calls on a condition variable, and keeps spuikit.m's main thread parked in
+//   UIKit's run loop.
+// - ACTIVE (sceneWillEnterForeground: / sceneDidBecomeActive:): clears the state bits (and any
+//   leaked enqueued_open count from uncommitted buffers), wakes all parked worker threads, and
 //   wakes UIKit's run loop to hand control back to the client seamlessly.
 
 #import <Metal/Metal.h>
@@ -30,13 +32,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
-enum {
-    SP_GPU_ACTIVE = 0,
-    SP_GPU_DRAINING = 1,
-    SP_GPU_PAUSED = 2,
-};
-
-#define SP_GPU_RING_SIZE 64
+#include "spgpu_gate.h"
 
 typedef void (*sp_gpu_void_fn)(id, SEL);
 typedef id (*sp_gpu_drawable_fn)(id, SEL);
@@ -45,16 +41,16 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb);  // spstats.m
 
 static pthread_mutex_t sp_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sp_gpu_cond = PTHREAD_COND_INITIALIZER;
-static int sp_gpu_state = SP_GPU_ACTIVE;
-static _Atomic int sp_gpu_state_fast = SP_GPU_ACTIVE;
+static _Atomic uint64_t sp_gpu_gate = SP_GPU_ACTIVE;
 static _Atomic int sp_gpu_hooked = 0;
-static int sp_gpu_in_enqueue = 0;
-static int sp_gpu_enqueued_open = 0;
-static int sp_gpu_in_commit = 0;
-static uint64_t sp_gpu_parked_count = 0;
-static uint64_t sp_gpu_dropped_main_count = 0;
-static id<MTLCommandBuffer> sp_gpu_ring[SP_GPU_RING_SIZE];
-static unsigned sp_gpu_ring_head = 0;
+static _Atomic uint64_t sp_gpu_parked_count = 0;
+static _Atomic uint64_t sp_gpu_dropped_main_count = 0;
+
+// Lock-free retained ring of recent command buffers (+1 CFBridgingRetain ownership per slot).
+static _Atomic(void *) sp_gpu_ring[SP_GPU_RING_SIZE];
+static _Atomic uint32_t sp_gpu_ring_head = 0;
+// Protected by sp_gpu_lock; only touched if an evicted 256-old slot is still live on the GPU.
+static NSMutableArray<id<MTLCommandBuffer>> *sp_gpu_overflow;
 
 static _Atomic(void *) sp_gpu_enqueue_orig_imp;
 static _Atomic(void *) sp_gpu_commit_orig_imp;
@@ -83,7 +79,13 @@ static BOOL sp_gpu_is_main_thread(void) {
 // Returns NO before Metal hooks are attached so the start screen is never held in UIKit.
 static BOOL sp_gpu_is_paused(void) {
     return atomic_load_explicit(&sp_gpu_hooked, memory_order_acquire) != 0 &&
-           atomic_load_explicit(&sp_gpu_state_fast, memory_order_acquire) != SP_GPU_ACTIVE;
+           sp_gpu_word_state(atomic_load_explicit(&sp_gpu_gate, memory_order_acquire)) != SP_GPU_ACTIVE;
+}
+
+static void sp_gpu_kick_waiters(void) {
+    pthread_mutex_lock(&sp_gpu_lock);
+    pthread_cond_broadcast(&sp_gpu_cond);
+    pthread_mutex_unlock(&sp_gpu_lock);
 }
 
 static void sp_gpu_wait_cond_ms_locked(uint64_t timeout_ms) {
@@ -93,6 +95,37 @@ static void sp_gpu_wait_cond_ms_locked(uint64_t timeout_ms) {
     ts.tv_sec += (time_t)(timeout_ms / 1000 + nsec / 1000000000ULL);
     ts.tv_nsec = (long)(nsec % 1000000000ULL);
     pthread_cond_timedwait(&sp_gpu_cond, &sp_gpu_lock, &ts);
+}
+
+static void sp_gpu_park_worker(void) {
+    pthread_mutex_lock(&sp_gpu_lock);
+    if (sp_gpu_word_state(atomic_load_explicit(&sp_gpu_gate, memory_order_acquire)) != SP_GPU_ACTIVE) {
+        atomic_fetch_add_explicit(&sp_gpu_parked_count, 1, memory_order_relaxed);
+        while (sp_gpu_word_state(atomic_load_explicit(&sp_gpu_gate, memory_order_acquire)) != SP_GPU_ACTIVE)
+            pthread_cond_wait(&sp_gpu_cond, &sp_gpu_lock);
+    }
+    pthread_mutex_unlock(&sp_gpu_lock);
+}
+
+static void sp_gpu_retire_evicted(void *old_ptr) {
+    id<MTLCommandBuffer> old = (__bridge_transfer id<MTLCommandBuffer>)old_ptr;
+    MTLCommandBufferStatus st = old.status;
+    if (st == MTLCommandBufferStatusCommitted || st == MTLCommandBufferStatusScheduled) {
+        pthread_mutex_lock(&sp_gpu_lock);
+        if (!sp_gpu_overflow) sp_gpu_overflow = [NSMutableArray new];
+        // Prune already-completed entries if the overflow list ever grows past 64.
+        if (sp_gpu_overflow.count >= 64) {
+            NSMutableArray<id<MTLCommandBuffer>> *live = [NSMutableArray arrayWithCapacity:sp_gpu_overflow.count];
+            for (id<MTLCommandBuffer> item in sp_gpu_overflow) {
+                MTLCommandBufferStatus ist = item.status;
+                if (ist == MTLCommandBufferStatusCommitted || ist == MTLCommandBufferStatusScheduled)
+                    [live addObject:item];
+            }
+            sp_gpu_overflow = live;
+        }
+        [sp_gpu_overflow addObject:old];
+        pthread_mutex_unlock(&sp_gpu_lock);
+    }
 }
 
 static dispatch_queue_t sp_gpu_drain_queue(void) {
@@ -108,106 +141,84 @@ static dispatch_queue_t sp_gpu_drain_queue(void) {
 
 static void sp_gpu_enqueue(id<MTLCommandBuffer> cb, SEL _cmd) {
     BOOL was_not_enqueued = ([cb status] == MTLCommandBufferStatusNotEnqueued);
-    pthread_mutex_lock(&sp_gpu_lock);
-    if (sp_gpu_state != SP_GPU_ACTIVE) {
-        if (sp_gpu_is_main_thread()) {
-            sp_gpu_dropped_main_count++;
-            pthread_mutex_unlock(&sp_gpu_lock);
-            return;
+    uint64_t w = atomic_load_explicit(&sp_gpu_gate, memory_order_relaxed);
+    for (;;) {
+        if (sp_gpu_word_state(w) != SP_GPU_ACTIVE) {
+            if (sp_gpu_is_main_thread()) {
+                atomic_fetch_add_explicit(&sp_gpu_dropped_main_count, 1, memory_order_relaxed);
+                return;
+            }
+            sp_gpu_park_worker();
+            w = atomic_load_explicit(&sp_gpu_gate, memory_order_relaxed);
+            continue;
         }
-        sp_gpu_parked_count++;
-        while (sp_gpu_state != SP_GPU_ACTIVE)
-            pthread_cond_wait(&sp_gpu_cond, &sp_gpu_lock);
+        uint64_t add_open = (was_not_enqueued && sp_gpu_word_open_enqueued(w) < SP_GPU_OPEN_MASK)
+                            ? SP_GPU_ONE_OPEN : 0ULL;
+        uint64_t next = w + SP_GPU_ONE_ENQ + add_open;
+        if (atomic_compare_exchange_weak_explicit(&sp_gpu_gate, &w, next,
+                                                  memory_order_acquire, memory_order_relaxed))
+            break;
     }
-    sp_gpu_in_enqueue++;
-    if (was_not_enqueued) sp_gpu_enqueued_open++;
-    pthread_mutex_unlock(&sp_gpu_lock);
 
     sp_gpu_void_fn orig = (sp_gpu_void_fn)atomic_load_explicit(&sp_gpu_enqueue_orig_imp, memory_order_acquire);
     if (orig) orig(cb, _cmd);
 
-    pthread_mutex_lock(&sp_gpu_lock);
-    sp_gpu_in_enqueue--;
-    if (sp_gpu_in_enqueue == 0 && sp_gpu_state != SP_GPU_ACTIVE)
-        pthread_cond_broadcast(&sp_gpu_cond);
-    pthread_mutex_unlock(&sp_gpu_lock);
+    uint64_t prev = atomic_fetch_sub_explicit(&sp_gpu_gate, SP_GPU_ONE_ENQ, memory_order_release);
+    if (sp_gpu_word_state(prev) != SP_GPU_ACTIVE && sp_gpu_word_in_enqueue(prev) == 1)
+        sp_gpu_kick_waiters();
 }
 
 static void sp_gpu_commit(id<MTLCommandBuffer> cb, SEL _cmd) {
+    uint64_t w = atomic_load_explicit(&sp_gpu_gate, memory_order_relaxed);
+    BOOL asked_status = NO;
     BOOL was_enqueued = NO;
-    // Check status outside sp_gpu_lock when open explicitly-enqueued buffers exist or while draining.
-    if (atomic_load_explicit(&sp_gpu_state_fast, memory_order_acquire) == SP_GPU_DRAINING) {
-        was_enqueued = ([cb status] == MTLCommandBufferStatusEnqueued);
-    }
-    pthread_mutex_lock(&sp_gpu_lock);
-    if (!was_enqueued && sp_gpu_enqueued_open > 0) {
-        pthread_mutex_unlock(&sp_gpu_lock);
-        was_enqueued = ([cb status] == MTLCommandBufferStatusEnqueued);
-        pthread_mutex_lock(&sp_gpu_lock);
-    }
-    BOOL draining_enqueued = NO;
-    for (;;) {
-        if (sp_gpu_state == SP_GPU_ACTIVE) break;
-        if (sp_gpu_state == SP_GPU_DRAINING) {
-            if (!was_enqueued) {
-                pthread_mutex_unlock(&sp_gpu_lock);
-                was_enqueued = ([cb status] == MTLCommandBufferStatusEnqueued);
-                pthread_mutex_lock(&sp_gpu_lock);
-            }
-            if (was_enqueued && sp_gpu_state == SP_GPU_DRAINING) {
-                draining_enqueued = YES;
-                break;
-            }
-            if (sp_gpu_state == SP_GPU_ACTIVE) break;
-        }
-        if (sp_gpu_is_main_thread()) {
-            sp_gpu_dropped_main_count++;
-            pthread_mutex_unlock(&sp_gpu_lock);
-            return;
-        }
-        sp_gpu_parked_count++;
-        while (sp_gpu_state != SP_GPU_ACTIVE)
-            pthread_cond_wait(&sp_gpu_cond, &sp_gpu_lock);
-        break;
-    }
-    if (was_enqueued && sp_gpu_enqueued_open > 0) {
-        sp_gpu_enqueued_open--;
-        if (sp_gpu_enqueued_open == 0 && sp_gpu_state == SP_GPU_DRAINING)
-            pthread_cond_broadcast(&sp_gpu_cond);
-    }
-    sp_gpu_in_commit++;
-    unsigned slot = sp_gpu_ring_head++ & (SP_GPU_RING_SIZE - 1);
-    id<MTLCommandBuffer> evicted = sp_gpu_ring[slot];
-    sp_gpu_ring[slot] = cb;
-    BOOL record_stats = !draining_enqueued;
-    pthread_mutex_unlock(&sp_gpu_lock);
-    evicted = nil;  // Release outside sp_gpu_lock.
+    int entry_state = SP_GPU_ACTIVE;
 
-    if (record_stats) sp_stats_record_commit(cb);
+    for (;;) {
+        if (!asked_status && (sp_gpu_word_state(w) != SP_GPU_ACTIVE || sp_gpu_word_open_enqueued(w) > 0)) {
+            was_enqueued = ([cb status] == MTLCommandBufferStatusEnqueued);
+            asked_status = YES;
+        }
+        entry_state = sp_gpu_word_state(w);
+        if (entry_state == SP_GPU_PAUSED || (entry_state == SP_GPU_DRAINING && !was_enqueued)) {
+            if (sp_gpu_is_main_thread()) {
+                atomic_fetch_add_explicit(&sp_gpu_dropped_main_count, 1, memory_order_relaxed);
+                return;
+            }
+            sp_gpu_park_worker();
+            w = atomic_load_explicit(&sp_gpu_gate, memory_order_relaxed);
+            continue;
+        }
+        BOOL dec_open = was_enqueued && sp_gpu_word_open_enqueued(w) > 0;
+        uint64_t next = w + SP_GPU_ONE_COMMIT - (dec_open ? SP_GPU_ONE_OPEN : 0ULL);
+        if (atomic_compare_exchange_weak_explicit(&sp_gpu_gate, &w, next,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            if (dec_open && entry_state == SP_GPU_DRAINING && sp_gpu_word_open_enqueued(w) == 1)
+                sp_gpu_kick_waiters();
+            break;
+        }
+    }
+
+    uint32_t slot = atomic_fetch_add_explicit(&sp_gpu_ring_head, 1, memory_order_relaxed) & (SP_GPU_RING_SIZE - 1);
+    void *old = atomic_exchange_explicit(&sp_gpu_ring[slot], (__bridge_retained void *)cb, memory_order_acq_rel);
+    if (old) sp_gpu_retire_evicted(old);
+
+    if (entry_state == SP_GPU_ACTIVE) sp_stats_record_commit(cb);
     sp_gpu_void_fn orig = (sp_gpu_void_fn)atomic_load_explicit(&sp_gpu_commit_orig_imp, memory_order_acquire);
     if (orig) orig(cb, _cmd);
 
-    pthread_mutex_lock(&sp_gpu_lock);
-    sp_gpu_in_commit--;
-    if (sp_gpu_in_commit == 0 && sp_gpu_state != SP_GPU_ACTIVE)
-        pthread_cond_broadcast(&sp_gpu_cond);
-    pthread_mutex_unlock(&sp_gpu_lock);
+    uint64_t prev = atomic_fetch_sub_explicit(&sp_gpu_gate, SP_GPU_ONE_COMMIT, memory_order_release);
+    if (sp_gpu_word_state(prev) != SP_GPU_ACTIVE && sp_gpu_word_in_commit(prev) == 1)
+        sp_gpu_kick_waiters();
 }
 
 static id sp_gpu_next_drawable(id self, SEL _cmd) {
-    if (atomic_load_explicit(&sp_gpu_state_fast, memory_order_acquire) != SP_GPU_ACTIVE) {
-        pthread_mutex_lock(&sp_gpu_lock);
-        if (sp_gpu_state != SP_GPU_ACTIVE) {
-            if (sp_gpu_is_main_thread()) {
-                sp_gpu_dropped_main_count++;
-                pthread_mutex_unlock(&sp_gpu_lock);
-                return nil;
-            }
-            sp_gpu_parked_count++;
-            while (sp_gpu_state != SP_GPU_ACTIVE)
-                pthread_cond_wait(&sp_gpu_cond, &sp_gpu_lock);
+    while (sp_gpu_word_state(atomic_load_explicit(&sp_gpu_gate, memory_order_acquire)) != SP_GPU_ACTIVE) {
+        if (sp_gpu_is_main_thread()) {
+            atomic_fetch_add_explicit(&sp_gpu_dropped_main_count, 1, memory_order_relaxed);
+            return nil;
         }
-        pthread_mutex_unlock(&sp_gpu_lock);
+        sp_gpu_park_worker();
     }
     sp_gpu_drawable_fn orig = (sp_gpu_drawable_fn)atomic_load_explicit(&sp_gpu_next_drawable_orig_imp, memory_order_acquire);
     return orig ? orig(self, _cmd) : nil;
@@ -260,23 +271,26 @@ static void sp_gpu_enter_background(void) {
 #endif
 
     uint64_t t0 = sp_gpu_now_ns();
-    id<MTLCommandBuffer> snap[SP_GPU_RING_SIZE];
-    int snap_count = 0;
+    NSMutableArray<id<MTLCommandBuffer>> *snapshot = nil;
 
     pthread_mutex_lock(&sp_gpu_lock);
-    if (sp_gpu_state != SP_GPU_ACTIVE) {
+    if (sp_gpu_word_state(atomic_load_explicit(&sp_gpu_gate, memory_order_acquire)) != SP_GPU_ACTIVE) {
         pthread_mutex_unlock(&sp_gpu_lock);
         return;
     }
-    sp_gpu_state = SP_GPU_DRAINING;
-    atomic_store_explicit(&sp_gpu_state_fast, SP_GPU_DRAINING, memory_order_release);
-    sp_gpu_parked_count = 0;
-    sp_gpu_dropped_main_count = 0;
+    atomic_store_explicit(&sp_gpu_parked_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&sp_gpu_dropped_main_count, 0, memory_order_relaxed);
+    if (!sp_gpu_gate_transition_state(&sp_gpu_gate, SP_GPU_ACTIVE, SP_GPU_DRAINING, false)) {
+        pthread_mutex_unlock(&sp_gpu_lock);
+        return;
+    }
 
     // Wait briefly for in-flight enqueue calls and already-enqueued command buffers to reach commit.
-    if ((sp_gpu_in_enqueue > 0 || sp_gpu_enqueued_open > 0) && sp_gpu_drain_enqueue_ms > 0) {
+    if (sp_gpu_drain_enqueue_ms > 0) {
         uint64_t deadline = sp_gpu_now_ns() + sp_gpu_drain_enqueue_ms * 1000000ULL;
-        while (sp_gpu_in_enqueue > 0 || sp_gpu_enqueued_open > 0) {
+        for (;;) {
+            uint64_t w = atomic_load_explicit(&sp_gpu_gate, memory_order_acquire);
+            if (sp_gpu_word_in_enqueue(w) == 0 && sp_gpu_word_open_enqueued(w) == 0) break;
             uint64_t now = sp_gpu_now_ns();
             if (now >= deadline) break;
             uint64_t rem_ms = (deadline - now + 999999ULL) / 1000000ULL;
@@ -284,13 +298,14 @@ static void sp_gpu_enter_background(void) {
         }
     }
 
-    sp_gpu_state = SP_GPU_PAUSED;
-    atomic_store_explicit(&sp_gpu_state_fast, SP_GPU_PAUSED, memory_order_release);
+    sp_gpu_gate_transition_state(&sp_gpu_gate, SP_GPU_DRAINING, SP_GPU_PAUSED, false);
 
     // Wait for every thread already inside commit_orig to finish recording and exiting.
-    if (sp_gpu_in_commit > 0 && sp_gpu_drain_commit_ms > 0) {
+    if (sp_gpu_drain_commit_ms > 0) {
         uint64_t deadline = sp_gpu_now_ns() + sp_gpu_drain_commit_ms * 1000000ULL;
-        while (sp_gpu_in_commit > 0) {
+        for (;;) {
+            uint64_t w = atomic_load_explicit(&sp_gpu_gate, memory_order_acquire);
+            if (sp_gpu_word_in_commit(w) == 0) break;
             uint64_t now = sp_gpu_now_ns();
             if (now >= deadline) break;
             uint64_t rem_ms = (deadline - now + 999999ULL) / 1000000ULL;
@@ -298,23 +313,29 @@ static void sp_gpu_enter_background(void) {
         }
     }
 
-    // Snapshot and clear the ring under the lock so no CB references linger in background memory.
-    for (int i = 0; i < SP_GPU_RING_SIZE; i++) {
-        if (sp_gpu_ring[i]) {
-            snap[snap_count++] = sp_gpu_ring[i];
-            sp_gpu_ring[i] = nil;
+    // Snapshot and clear the 256-slot ring and any live-eviction overflow entries.
+    snapshot = [NSMutableArray arrayWithCapacity:SP_GPU_RING_SIZE];
+    if (sp_gpu_overflow.count > 0) {
+        [snapshot addObjectsFromArray:sp_gpu_overflow];
+        sp_gpu_overflow = nil;
+    }
+    for (uint32_t i = 0; i < SP_GPU_RING_SIZE; i++) {
+        void *p = atomic_exchange_explicit(&sp_gpu_ring[i], NULL, memory_order_acq_rel);
+        if (p) {
+            id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)p;
+            [snapshot addObject:cb];
         }
     }
-    sp_gpu_ring_head = 0;
+    atomic_store_explicit(&sp_gpu_ring_head, 0, memory_order_relaxed);
     pthread_mutex_unlock(&sp_gpu_lock);
 
-    NSMutableArray<id<MTLCommandBuffer>> *pending = [NSMutableArray arrayWithCapacity:(NSUInteger)snap_count];
-    for (int i = 0; i < snap_count; i++) {
-        MTLCommandBufferStatus st = snap[i].status;
+    NSMutableArray<id<MTLCommandBuffer>> *pending = [NSMutableArray arrayWithCapacity:snapshot.count];
+    for (id<MTLCommandBuffer> cb in snapshot) {
+        MTLCommandBufferStatus st = cb.status;
         if (st == MTLCommandBufferStatusCommitted || st == MTLCommandBufferStatusScheduled)
-            [pending addObject:snap[i]];
-        snap[i] = nil;
+            [pending addObject:cb];
     }
+    snapshot = nil;
 
     BOOL timed_out = NO;
     if (pending.count > 0) {
@@ -340,14 +361,17 @@ static void sp_gpu_enter_background(void) {
 static void sp_gpu_enter_foreground(void) {
     if (!atomic_load_explicit(&sp_gpu_hooked, memory_order_acquire)) return;
     pthread_mutex_lock(&sp_gpu_lock);
-    if (sp_gpu_state == SP_GPU_ACTIVE) {
+    uint64_t w = atomic_load_explicit(&sp_gpu_gate, memory_order_acquire);
+    int st = sp_gpu_word_state(w);
+    if (st == SP_GPU_ACTIVE) {
         pthread_mutex_unlock(&sp_gpu_lock);
         return;
     }
-    uint64_t parked = sp_gpu_parked_count;
-    uint64_t dropped = sp_gpu_dropped_main_count;
-    sp_gpu_state = SP_GPU_ACTIVE;
-    atomic_store_explicit(&sp_gpu_state_fast, SP_GPU_ACTIVE, memory_order_release);
+    uint64_t parked = atomic_load_explicit(&sp_gpu_parked_count, memory_order_relaxed);
+    uint64_t dropped = atomic_load_explicit(&sp_gpu_dropped_main_count, memory_order_relaxed);
+    // Clear any leaked enqueued_open count (e.g. a buffer enqueued before background that was
+    // discarded without committing) so subsequent commits stay on the lock-free fast path.
+    sp_gpu_gate_transition_state(&sp_gpu_gate, st, SP_GPU_ACTIVE, true);
     pthread_cond_broadcast(&sp_gpu_cond);
     pthread_mutex_unlock(&sp_gpu_lock);
 

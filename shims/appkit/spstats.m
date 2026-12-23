@@ -42,13 +42,13 @@ static void sp_stats_frame(void) {
 
 static _Atomic uint64_t sp_stats_gpu_ns, sp_stats_cbs;
 
-// Sample GPU timing on 1 in 16 command buffers (~62 callbacks/s instead of ~1,000/s) to cut
-// per-buffer completion-handler allocations and IOGPU callback wakeups by ~94% while keeping
-// the 30-second GPU load metric accurate. Called from spgpu.m's commit hook.
-#define SP_STATS_GPU_SAMPLE_STRIDE 16
+// Sample GPU timing on an unbiased 1-in-16 Fibonacci-hashed subset of command buffers (~62
+// callbacks/s instead of ~1,000/s) to cut completion-handler allocations and IOGPU callback
+// wakeups by ~94% without phase-locking onto fixed per-frame command-buffer positions. Called from
+// spgpu.m's commit hook.
 static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
     uint64_t n = atomic_fetch_add_explicit(&sp_stats_cbs, 1, memory_order_relaxed);
-    if ((n & (SP_STATS_GPU_SAMPLE_STRIDE - 1)) != 0) return;
+    if (!sp_stats_should_sample_cb(n)) return;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         CFTimeInterval t = done.GPUEndTime - done.GPUStartTime;
         if (t > 0 && t < 10)
@@ -146,6 +146,7 @@ static NSString *sp_stats_scenes(void) {
 
 static void *sp_stats_watch(void *unused) {
     (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     uint64_t last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (;;) {
         sleep(30);
