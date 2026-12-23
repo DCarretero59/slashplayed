@@ -2,12 +2,12 @@
 // AudioUnit calls, passed through to visionOS's AudioToolbox and logged. The client asks for the
 // macOS HAL output unit ('ahal'); it gets RemoteIO, made to look like AUHAL:
 // - CurrentDevice is accepted and ignored (RemoteIO plays to the system's route).
-// - Its stream format reads as the device's (44.1 kHz interleaved float), not RemoteIO's
-//   pre-initialization rate 0. The client mixes at the rate it reads there; with 0 its mixer spun for
-//   ~20 ms of CPU per 10 ms callback, and the overrunning IO thread garbled the whole headset's audio.
-// - A playback audio session is set up before the unit is created.
-// - After an interruption (the app going to the background, e.g. the headset taken off), the session is
-//   reactivated and the units the client had started are started again; nothing in the client does it.
+// - Its stream format reads as the device's native hardware rate (typically 48 kHz interleaved
+//   float), not RemoteIO's pre-initialization rate 0. The client mixes at the rate it reads there;
+//   with 0 its mixer spun for ~20 ms of CPU per 10 ms callback, and with a mismatched 44.1 kHz rate
+//   RemoteIO ran continuous software sample-rate conversion with unaligned 941-frame callbacks.
+// - A playback audio session is set up before the unit is created, paused on background entry, and
+//   resumed after interruptions or foreground return.
 // - The microphone is never opened (see "no microphone" below).
 #include "spaudiolog.h"
 #include <objc/message.h>
@@ -26,6 +26,7 @@ static int sp_frame_dladdr(const void *pc, Dl_info *info) {
 }
 
 static void sp_audio_resume(const char *why);
+static void sp_audio_pause(const char *why);
 
 // ---- no microphone. Voice chat can't work on the device: on the Mac the client runs it in a separate
 // helper app it launches, and the device can't launch one. So the app has no
@@ -105,6 +106,14 @@ static void sp_audio_session(void) {
         BOOL ok = ((BOOL (*)(id, SEL, NSString *, NSUInteger, NSError **))objc_msgSend)(
             session, sel_getUid("setCategory:withOptions:error:"), @"AVAudioSessionCategoryPlayback", 1, &err);
         SP_LOGF(5, "AVAudioSession setCategory Playback: %d %s", ok, err.description.UTF8String ?: "");
+        double target_rate = sp_audio_client_rate();
+        uint32_t target_frames = sp_audio_preferred_buffer_frames();
+        err = nil;
+        ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
+            session, sel_getUid("setPreferredSampleRate:error:"), target_rate, &err);
+        err = nil;
+        ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
+            session, sel_getUid("setPreferredIOBufferDuration:error:"), (double)target_frames / target_rate, &err);
         err = nil;
         ok = ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(session, sel_getUid("setActive:error:"), YES, &err);
         SP_LOGF(5, "AVAudioSession setActive: %d %s", ok, err.description.UTF8String ?: "");
@@ -121,6 +130,10 @@ static void sp_audio_session(void) {
         }];
         [nc addObserverForName:@"AVAudioSessionMediaServicesWereResetNotification" object:nil queue:nil
                     usingBlock:^(NSNotification *note) { sp_stub_log("audio: media services were reset"); }];
+        // Stop started RemoteIO units while backgrounded so audio mixing does not burn CPU during
+        // background grace tasks; UIApplicationDidBecomeActiveNotification resumes them on return.
+        [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil
+                    usingBlock:^(NSNotification *note) { sp_audio_pause("app entered background"); }];
         // An interruption doesn't always report its end; becoming active again is the other cue.
         [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification" object:nil queue:nil
                     usingBlock:^(NSNotification *note) { sp_audio_resume("app became active"); }];
@@ -225,6 +238,25 @@ SPStatus sp_AudioOutputUnitStop(void *unit) {
     return st;
 }
 
+// Stops started RemoteIO units while backgrounded without clearing sp_rio_started so
+// sp_audio_resume restarts them on foreground return.
+static void sp_audio_pause(const char *why) {
+    SP_REAL(SPUnitFn, AudioOutputUnitStop);
+    int stopped = 0;
+    for (int i = 0; i < SP_MAX_RIO_UNITS; i++) {
+        void *unit = atomic_load_explicit(&sp_rio_units[i], memory_order_acquire);
+        if (unit && atomic_load_explicit(&sp_rio_started[i], memory_order_acquire) && real) {
+            real(unit);
+            stopped++;
+        }
+    }
+    if (stopped) {
+        char buf[128];
+        snprintf(buf, sizeof buf, "audio: paused %d unit%s (%s)", stopped, stopped == 1 ? "" : "s", why);
+        sp_stub_log(buf);
+    }
+}
+
 // Reactivates the session and starts again the units the client had running (starting a running
 // unit does nothing).
 static void sp_audio_resume(const char *why) {
@@ -235,8 +267,9 @@ static void sp_audio_resume(const char *why) {
     NSMutableString *msg = [NSMutableString stringWithFormat:@"audio: resume (%s): setActive %d%s%@", why, ok,
                             err ? " " : "", err ? err.localizedDescription : @""];
     for (int i = 0; i < SP_MAX_RIO_UNITS; i++) {
-        void *unit = sp_rio_units[i];
-        if (unit && sp_rio_started[i] && real) [msg appendFormat:@", start %p = %d", unit, real(unit)];
+        void *unit = atomic_load_explicit(&sp_rio_units[i], memory_order_acquire);
+        if (unit && atomic_load_explicit(&sp_rio_started[i], memory_order_acquire) && real)
+            [msg appendFormat:@", start %p = %d", unit, real(unit)];
     }
     sp_stub_log(msg.UTF8String);
 }
@@ -269,7 +302,8 @@ SPStatus sp_AudioUnitGetProperty(void *unit, uint32_t prop, uint32_t scope, uint
         // device's format, and the client mixes at that rate (see the top of the file).
         st = real ? real(unit, prop, scope, elem, out, size) : -1;
         if (st == 0 && *(double *)out == 0) {
-            double rate = SP_CLIENT_RATE;
+            sp_audio_session();
+            double rate = sp_audio_client_rate();
             uint32_t asbd[10] = {0, 0, 'lpcm', 1 | 8 /* float, packed */, 8, 1, 8, 2, 32, 0};
             memcpy(asbd, &rate, sizeof rate);
             memcpy(out, asbd, sizeof asbd);
@@ -285,15 +319,23 @@ SPStatus sp_AudioUnitGetProperty(void *unit, uint32_t prop, uint32_t scope, uint
     return st;
 }
 
-// ---- the client's render callbacks, wrapped to log the output's health every ~30 s (callback rate,
-// CPU time, peak level), and, from a watcher thread, the audio thread's stack (frame-pointer walk,
-// image + offset per frame) whenever a callback runs past 12 ms. A 10 ms callback normally takes ~0.06 ms.
+// ---- opt-in audio callback diagnostics (SP_AUDIO_DIAG=1). In production, the client's render
+// callback is passed directly to RemoteIO with zero wrapper, zero thread-CPU syscalls, zero sample
+// peak-scan, and zero polling watcher thread. When SP_AUDIO_DIAG=1 is set for bring-up or glitch
+// triage, a detached Utility-QoS watcher logs the audio thread's stack if a callback runs past 12 ms.
+
+static bool sp_audio_diag_enabled(void) {
+    const char *v = getenv("SP_AUDIO_DIAG");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
 
 static _Atomic thread_act_t sp_audio_thread;
 static _Atomic uint64_t sp_callback_entered;  // mach time, 0 when not in a callback
+static mach_timebase_info_data_t sp_audio_tb;
 
 static void sp_log_audio_stack(double ms) {
-    thread_act_t thread = sp_audio_thread;
+    thread_act_t thread = atomic_load_explicit(&sp_audio_thread, memory_order_acquire);
+    if (!thread) return;
     arm_thread_state64_t st;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     uintptr_t pcs[48];
@@ -303,7 +345,7 @@ static void sp_log_audio_stack(double ms) {
         pcs[n++] = (uintptr_t)arm_thread_state64_get_pc(st);
         pcs[n++] = (uintptr_t)arm_thread_state64_get_lr(st);
         uintptr_t *fp = (uintptr_t *)arm_thread_state64_get_fp(st);
-        for (; fp && n < 48 && !((uintptr_t)fp & 7); fp = (uintptr_t *)fp[0]) {
+        while (fp && n < 48 && !((uintptr_t)fp & 7)) {
             vm_size_t got;
             uintptr_t frame[2];
             if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof frame, (vm_address_t)frame, &got))
@@ -311,36 +353,51 @@ static void sp_log_audio_stack(double ms) {
             if (!frame[1]) break;
             pcs[n++] = frame[1];
             if (frame[0] <= (uintptr_t)fp) break;
+            fp = (uintptr_t *)frame[0];
         }
     }
     thread_resume(thread);
-    NSMutableString *msg = [NSMutableString stringWithFormat:@"render callback running %.1f ms:", ms];
-    for (int i = 0; i < n; i++) {
-        Dl_info info;
-        if (sp_frame_dladdr((void *)pcs[i], &info) && info.dli_fname)
-            [msg appendFormat:@"\n    %2d %s+0x%lx (%s)", i, strrchr(info.dli_fname, '/') + 1,
-                              pcs[i] - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?"];
-        else
-            [msg appendFormat:@"\n    %2d 0x%lx", i, pcs[i]];
+    @autoreleasepool {
+        NSMutableString *msg = [NSMutableString stringWithFormat:@"render callback running %.1f ms:", ms];
+        for (int i = 0; i < n; i++) {
+            Dl_info info;
+            if (sp_frame_dladdr((void *)pcs[i], &info) && info.dli_fname)
+                [msg appendFormat:@"\n    %2d %s+0x%lx (%s)", i, strrchr(info.dli_fname, '/') + 1,
+                                  pcs[i] - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?"];
+            else
+                [msg appendFormat:@"\n    %2d 0x%lx", i, pcs[i]];
+        }
+        sp_stub_log(msg.UTF8String);
     }
-    sp_stub_log(msg.UTF8String);
 }
 
 static void *sp_callback_watch(void *arg) {
-    mach_timebase_info_data_t tb;
-    mach_timebase_info(&tb);
+    (void)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     uint64_t sampled = 0;
     for (int samples = 0; samples < 6;) {
-        usleep(2000);
-        uint64_t entered = sp_callback_entered;
+        usleep(10000);
+        uint64_t entered = atomic_load_explicit(&sp_callback_entered, memory_order_acquire);
         if (!entered || entered == sampled) continue;
-        double ms = (mach_absolute_time() - entered) * tb.numer / tb.denom / 1e6;
+        double ms = (mach_absolute_time() - entered) * sp_audio_tb.numer / sp_audio_tb.denom / 1e6;
         if (ms < 12) continue;
         sampled = entered;
         samples++;
         sp_log_audio_stack(ms);
     }
+    thread_act_t t = atomic_exchange_explicit(&sp_audio_thread, MACH_PORT_NULL, memory_order_acq_rel);
+    if (t != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), t);
     return NULL;
+}
+
+static void sp_audio_start_diag_watcher(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mach_timebase_info(&sp_audio_tb);
+        pthread_t watcher;
+        if (pthread_create(&watcher, NULL, sp_callback_watch, NULL) == 0)
+            pthread_detach(watcher);
+    });
 }
 
 enum { SP_MAX_CALLBACKS = 8 };
@@ -353,17 +410,17 @@ static SPStatus sp_watched_render(void *refCon, uint32_t *flags, const void *ts,
     static long k;  // callbacks so far (one IO thread calls this)
     static uint64_t last_log, worst, cpu_ns;
     static float peak;
-    static mach_timebase_info_data_t tb;
     if (k == 0) {
-        mach_timebase_info(&tb);
-        sp_audio_thread = mach_thread_self();
-        pthread_t watcher;
-        pthread_create(&watcher, NULL, sp_callback_watch, NULL);
+        thread_act_t expected = MACH_PORT_NULL;
+        thread_act_t self_port = mach_thread_self();
+        if (!atomic_compare_exchange_strong_explicit(&sp_audio_thread, &expected, self_port,
+                                                     memory_order_release, memory_order_relaxed))
+            mach_port_deallocate(mach_task_self(), self_port);
     }
     uint64_t t0 = mach_absolute_time(), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-    sp_callback_entered = t0;
+    atomic_store_explicit(&sp_callback_entered, t0, memory_order_release);
     SPStatus st = cb->proc(cb->refCon, flags, ts, bus, frames, buffers);
-    sp_callback_entered = 0;
+    atomic_store_explicit(&sp_callback_entered, 0, memory_order_release);
     uint64_t t1 = mach_absolute_time();
     cpu_ns += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0;
     if (t1 - t0 > worst) worst = t1 - t0;
@@ -372,8 +429,8 @@ static SPStatus sp_watched_render(void *refCon, uint32_t *flags, const void *ts,
         for (uint32_t i = 0; i < list->bytes / sizeof(float); i++) peak = fmaxf(peak, fabsf(list->data[i]));
     if (k == 0 || k % 3000 == 0) {
         SP_LOGF(100, "render callback #%ld: %u frames = %d; since last: %.1f s, %.1f ms cpu, slowest %.2f ms, peak %.3f",
-                k, frames, st, last_log ? (t1 - last_log) * tb.numer / tb.denom / 1e9 : 0, cpu_ns / 1e6,
-                worst * tb.numer / tb.denom / 1e6, peak);
+                k, frames, st, last_log ? (t1 - last_log) * sp_audio_tb.numer / sp_audio_tb.denom / 1e9 : 0, cpu_ns / 1e6,
+                worst * sp_audio_tb.numer / sp_audio_tb.denom / 1e6, peak);
         last_log = t1;
         worst = cpu_ns = 0;
         peak = 0;
@@ -387,7 +444,8 @@ SPStatus sp_AudioUnitSetProperty(void *unit, uint32_t prop, uint32_t scope, uint
     SP_REAL(SPUnitSet, AudioUnitSetProperty);
     SPRenderCallback wrapped;
     if (prop == 23 /* kAudioUnitProperty_SetRenderCallback */ && data && size >= sizeof wrapped &&
-        ((const SPRenderCallback *)data)->proc) {
+        ((const SPRenderCallback *)data)->proc && sp_audio_diag_enabled()) {
+        sp_audio_start_diag_watcher();
         int i = atomic_fetch_add(&sp_ncallbacks, 1);
         if (i < SP_MAX_CALLBACKS) {
             sp_callbacks[i] = *(const SPRenderCallback *)data;
@@ -413,7 +471,7 @@ SPStatus sp_AudioUnitSetProperty(void *unit, uint32_t prop, uint32_t scope, uint
         uint32_t asbd[10];
         memcpy(asbd, data, sizeof asbd);
         sp_audio_session();
-        double rate = SP_CLIENT_RATE;
+        double rate = sp_audio_client_rate();
         memcpy(asbd, &rate, sizeof rate);
         st = real ? real(unit, prop, scope, elem, asbd, sizeof asbd) : -1;
         how = " (RemoteIO: client rate)";
