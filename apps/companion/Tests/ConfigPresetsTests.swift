@@ -60,7 +60,7 @@ final class ConfigPresetsTests: XCTestCase {
 
     func testAllowlistExcludesAccountAndUnrelatedCVars() {
         let allowlist = Set(sp_config_allowlisted_cvars().map { $0.lowercased() })
-        XCTAssertEqual(allowlist.count, 10)
+        XCTAssertEqual(allowlist.count, 29)
         XCTAssertTrue(allowlist.contains("gamepadenable"))
         for key in sp_config_graphics_cvars() {
             XCTAssertTrue(allowlist.contains(key.lowercased()), "missing graphics CVar \(key)")
@@ -261,15 +261,18 @@ final class ConfigPresetsTests: XCTestCase {
     func testPresetMetadataAndDefinitions() {
         XCTAssertEqual(sp_graphics_preset_name(.custom), "Custom")
         XCTAssertEqual(sp_graphics_preset_name(.battery), "Battery / Handheld")
+        XCTAssertEqual(sp_graphics_preset_name(.endurance), "Cool 60 (Endurance)")
         XCTAssertEqual(sp_graphics_preset_name(.balanced), "Balanced")
         XCTAssertEqual(sp_graphics_preset_name(.high), "High")
 
         XCTAssertEqual(sp_graphics_preset_slug(.custom), "custom")
         XCTAssertEqual(sp_graphics_preset_slug(.battery), "battery")
+        XCTAssertEqual(sp_graphics_preset_slug(.endurance), "endurance")
         XCTAssertEqual(sp_graphics_preset_slug(.balanced), "balanced")
         XCTAssertEqual(sp_graphics_preset_slug(.high), "high")
 
         XCTAssertEqual(sp_graphics_preset_from_slug("battery"), .battery)
+        XCTAssertEqual(sp_graphics_preset_from_slug("ENDURANCE"), .endurance)
         XCTAssertEqual(sp_graphics_preset_from_slug("BALANCED"), .balanced)
         XCTAssertEqual(sp_graphics_preset_from_slug("High"), .high)
         XCTAssertEqual(sp_graphics_preset_from_slug("custom"), .custom)
@@ -278,8 +281,8 @@ final class ConfigPresetsTests: XCTestCase {
 
         XCTAssertTrue(sp_config_preset_cvars(.custom).isEmpty)
         let graphicsKeys = Set(sp_config_graphics_cvars())
-        XCTAssertEqual(graphicsKeys.count, 9)
-        for preset in [SPGraphicsPreset.battery, .balanced, .high] {
+        XCTAssertEqual(graphicsKeys.count, 28)
+        for preset in [SPGraphicsPreset.battery, .endurance, .balanced, .high] {
             let cvars = sp_config_preset_cvars(preset)
             XCTAssertEqual(Set(cvars.keys), graphicsKeys)
         }
@@ -305,8 +308,8 @@ final class ConfigPresetsTests: XCTestCase {
         XCTAssertNil(problem)
         XCTAssertEqual(try readRaw(path), seed)
 
-        // Cycle through Battery, Balanced, High, and back to Battery.
-        for preset in [SPGraphicsPreset.battery, .balanced, .high, .battery] {
+        // Cycle through Battery, Endurance, Balanced, High, and back to Battery.
+        for preset in [SPGraphicsPreset.battery, .endurance, .balanced, .high, .battery] {
             XCTAssertTrue(sp_config_apply_preset_file(path, preset, &problem))
             XCTAssertNil(problem)
             XCTAssertEqual(sp_config_read_preset_file(path, &problem), preset)
@@ -386,13 +389,32 @@ final class ConfigPresetsTests: XCTestCase {
         let sixDecimalBalanced = """
         SET graphicsQuality "5.000000"
         SET RenderScale "0.750000"
+        SET ResampleQuality "3.000000"
         SET graphicsShadowQuality "1.000000"
+        SET shadowBlendCascades "0.000000"
+        SET shadowRt "0.000000"
         SET graphicsLiquidDetail "1.000000"
         SET graphicsParticleDensity "2.000000"
+        SET graphicsSpellDensity "2.000000"
+        SET graphicsSSAO "1.000000"
+        SET graphicsDepthEffects "0.000000"
+        SET graphicsComputeEffects "0.000000"
+        SET volumeFogLevel "0.000000"
+        SET giQuality "1.000000"
+        SET graphicsOutlineMode "1.000000"
+        SET graphicsProjectedTextures "1.000000"
         SET graphicsViewDistance "4.000000"
+        SET farclip "3500.000000"
+        SET horizonClip "4000.000000"
         SET graphicsEnvironmentDetail "4.000000"
         SET graphicsGroundClutter "3.000000"
         SET MSAAQuality "0.000000,0"
+        SET ffxAntiAliasingMode "1.000000"
+        SET GxMaxFrameLatency "2.000000"
+        SET useMaxFPS "1.000000"
+        SET maxFPS "60.000000"
+        SET useMaxFPSBk "1.000000"
+        SET maxFPSBk "15.000000"
         """ + "\n"
         XCTAssertEqual(sp_config_detect_preset_in_text(sixDecimalBalanced), .balanced)
 
@@ -409,13 +431,18 @@ final class ConfigPresetsTests: XCTestCase {
         )
         XCTAssertEqual(sp_config_detect_preset_in_text(badCoverage), .custom)
 
-        // High preset after Retail/Classic drops EVERY compiled-in default (RenderScale=1, Shadow=3,
-        // Liquid=2, ViewDistance=6, EnvironmentDetail=6) still uniquely matches High on Retail and Classic.
+        // High preset after Retail/Classic drops EVERY compiled-in default still uniquely matches High.
         let postExitRetailHigh = """
         SET graphicsQuality "7"
         SET graphicsParticleDensity "3"
+        SET graphicsSSAO "2"
+        SET graphicsDepthEffects "1"
+        SET graphicsComputeEffects "1"
+        SET volumeFogLevel "1"
         SET graphicsGroundClutter "5"
         SET MSAAQuality "1,0"
+        SET maxFPS "0"
+        SET maxFPSBk "15"
         """ + "\n"
         XCTAssertEqual(sp_config_detect_preset_in_text(postExitRetailHigh), .high)
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitRetailHigh, "retail"), .high)
@@ -426,16 +453,31 @@ final class ConfigPresetsTests: XCTestCase {
         // Setting a previously-omitted default CVar to a non-default value flips High back to Custom.
         XCTAssertEqual(sp_config_detect_preset_in_text(postExitRetailHigh + "SET graphicsShadowQuality \"4\"\n"), .custom)
 
-        // Forever post-exit Balanced: Forever defaults graphicsQuality=5 and MSAAQuality=0, so both
-        // can be omitted on save while Balanced's other 7 CVars remain.
+        // Forever post-exit Balanced: Forever defaults graphicsQuality=5, ResampleQuality=3, shadowRt=0,
+        // graphicsProjectedTextures=1, MSAAQuality=0, and useMaxFPSBk=1, so omitting them still matches Balanced.
         let postExitForeverBalanced = """
         SET RenderScale "0.750000"
         SET graphicsShadowQuality "1"
+        SET shadowBlendCascades "0"
         SET graphicsLiquidDetail "1"
         SET graphicsParticleDensity "2"
+        SET graphicsSpellDensity "2"
+        SET graphicsSSAO "1"
+        SET graphicsDepthEffects "0"
+        SET graphicsComputeEffects "0"
+        SET volumeFogLevel "0"
+        SET giQuality "1"
+        SET graphicsOutlineMode "1"
         SET graphicsViewDistance "4"
+        SET farclip "3500"
+        SET horizonClip "4000"
         SET graphicsEnvironmentDetail "4"
         SET graphicsGroundClutter "3"
+        SET ffxAntiAliasingMode "1"
+        SET GxMaxFrameLatency "2"
+        SET useMaxFPS "1"
+        SET maxFPS "60"
+        SET maxFPSBk "15"
         """ + "\n"
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverBalanced, "forever"), .balanced)
         // On Retail, graphicsQuality defaults to 6 (not 5), so omitting it must NOT match Balanced.
@@ -444,12 +486,18 @@ final class ConfigPresetsTests: XCTestCase {
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverBalanced + "SET graphicsQuality \"6\"\n", "forever"), .custom)
 
         // Forever post-exit High: Forever defaults RenderScale=1, Shadow=3, Liquid=2, ParticleDensity=3,
-        // and GroundClutter=5, leaving High's 4 Forever-non-default CVars on disk.
+        // and GroundClutter=5, leaving High's Forever-non-default CVars on disk.
         let postExitForeverHigh = """
         SET graphicsQuality "7"
+        SET graphicsSSAO "2"
+        SET graphicsDepthEffects "1"
+        SET graphicsComputeEffects "1"
+        SET volumeFogLevel "1"
         SET graphicsViewDistance "6"
         SET graphicsEnvironmentDetail "6"
         SET MSAAQuality "1"
+        SET maxFPS "0"
+        SET maxFPSBk "15"
         """ + "\n"
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh, "forever"), .high)
         // On Retail, ParticleDensity defaults to 4 and GroundClutter to 6, so omitting them is Custom.
@@ -462,15 +510,29 @@ final class ConfigPresetsTests: XCTestCase {
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor("", "forever"), .custom)
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor("SET portal \"us\"\n", "forever"), .custom)
 
-        // Classic-engine flavors (classic_era, anniversary, classic) strip unknown graphicsViewDistance on exit.
+        // Classic-engine flavors (classic_era, anniversary, classic) strip unknown graphicsViewDistance,
+        // giQuality, and shadowRt on exit.
         let postExitClassicBattery = """
         SET graphicsQuality "2"
         SET RenderScale "0.500000"
         SET graphicsShadowQuality "0"
+        SET shadowBlendCascades "0"
         SET graphicsLiquidDetail "0"
         SET graphicsParticleDensity "1"
+        SET graphicsSpellDensity "0"
+        SET graphicsSSAO "0"
+        SET graphicsDepthEffects "0"
+        SET graphicsComputeEffects "0"
+        SET volumeFogLevel "0"
+        SET graphicsOutlineMode "0"
+        SET farclip "1500"
+        SET horizonClip "2000"
         SET graphicsEnvironmentDetail "1"
         SET graphicsGroundClutter "1"
+        SET GxMaxFrameLatency "2"
+        SET useMaxFPS "1"
+        SET maxFPS "60"
+        SET maxFPSBk "8"
         """ + "\n"
         for classicFlavor in ["classic_era", "anniversary", "classic"] {
             XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitClassicBattery, classicFlavor), .battery, classicFlavor)
@@ -485,6 +547,19 @@ final class ConfigPresetsTests: XCTestCase {
         for mainlineFlavor in ["retail", "forever"] {
             XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitClassicBattery, mainlineFlavor), .custom, mainlineFlavor)
         }
+
+        // Cool 60 (Endurance) round-trip and Classic-stripped detection.
+        var problem: NSString?
+        let enduranceText = try XCTUnwrap(sp_config_apply_updates("", sp_config_preset_cvars(.endurance), sp_config_graphics_cvars(), &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(enduranceText, "forever"), .endurance)
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(enduranceText, "retail"), .endurance)
+        let classicEndurance = enduranceText
+            .replacingOccurrences(of: "SET graphicsViewDistance \"3\"\n", with: "")
+            .replacingOccurrences(of: "SET giQuality \"0\"\n", with: "")
+            .replacingOccurrences(of: "SET shadowRt \"0\"\n", with: "")
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(classicEndurance, "classic_era"), .endurance)
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(classicEndurance, "forever"), .custom)
     }
 
     func testRawUTF8BOMPreservedOnDiskAndSkipsNoOpRewrite() throws {
@@ -910,7 +985,7 @@ final class ConfigPresetsTests: XCTestCase {
                 if i % 2 == 0 {
                     ok = sp_config_set_gamepad_file(path, (i / 2) % 2 == 0, &problem)
                 } else {
-                    let presets: [SPGraphicsPreset] = [.battery, .balanced, .high]
+                    let presets: [SPGraphicsPreset] = [.battery, .endurance, .balanced, .high]
                     ok = sp_config_apply_preset_file(path, presets[i % presets.count], &problem)
                 }
                 if !ok {
@@ -1006,8 +1081,14 @@ final class ConfigPresetsTests: XCTestCase {
         try writeRaw(highConfig.path, text: """
         SET graphicsQuality "7"
         SET graphicsParticleDensity "3"
+        SET graphicsSSAO "2"
+        SET graphicsDepthEffects "1"
+        SET graphicsComputeEffects "1"
+        SET volumeFogLevel "1"
         SET graphicsGroundClutter "5"
         SET MSAAQuality "1"
+        SET maxFPS "0"
+        SET maxFPSBk "15"
         """ + "\n")
         var gamepad: ObjCBool = false
         var preset: SPGraphicsPreset = .custom

@@ -2,9 +2,9 @@
 // helpers, and symlink-refusing atomic writer. Foundation only so SPCompanionTests tests it directly.
 //
 // Privacy (CLAUDE.md): Config.wtf can hold account identifiers (accountName, accountList, realmName).
-// The allowlisted APIs enforce an explicit allowlist of managed CVars (GamePadEnable + 9 graphics
-// CVars): every other line is treated as an opaque string, never inspected beyond its CVar name,
-// never returned by readers, and never logged.
+// The allowlisted APIs enforce an explicit allowlist of managed CVars (GamePadEnable + 28 graphics
+// and frame-pacing CVars): every other line is treated as an opaque string, never inspected beyond
+// its CVar name, never returned by readers, and never logged.
 #import "spconfig.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -31,13 +31,32 @@ NSArray<NSString *> *sp_config_graphics_cvars(void) {
         cvars = @[
             @"graphicsQuality",
             @"RenderScale",
+            @"ResampleQuality",
             @"graphicsShadowQuality",
+            @"shadowBlendCascades",
+            @"shadowRt",
             @"graphicsLiquidDetail",
             @"graphicsParticleDensity",
+            @"graphicsSpellDensity",
+            @"graphicsSSAO",
+            @"graphicsDepthEffects",
+            @"graphicsComputeEffects",
+            @"volumeFogLevel",
+            @"giQuality",
+            @"graphicsOutlineMode",
+            @"graphicsProjectedTextures",
             @"graphicsViewDistance",
+            @"farclip",
+            @"horizonClip",
             @"graphicsEnvironmentDetail",
             @"graphicsGroundClutter",
             @"MSAAQuality",
+            @"ffxAntiAliasingMode",
+            @"GxMaxFrameLatency",
+            @"useMaxFPS",
+            @"maxFPS",
+            @"useMaxFPSBk",
+            @"maxFPSBk",
         ];
     });
     return cvars;
@@ -69,12 +88,18 @@ static NSString *_Nullable canonical_cvar_name(NSString *raw) {
 }
 
 // Classic-engine flavors (Classic Era, TBC Anniversary, MoP Classic) do not register
-// graphicsViewDistance in Blizzard's GraphicsOverrides and strip it when saving Config.wtf.
+// graphicsViewDistance, giQuality, or shadowRt and strip them when saving Config.wtf.
 static BOOL is_classic_flavor(NSString *_Nullable flavor) {
     if (![flavor isKindOfClass:NSString.class]) return NO;
     return [flavor isEqualToString:@"classic_era"] ||
            [flavor isEqualToString:@"anniversary"] ||
            [flavor isEqualToString:@"classic"];
+}
+
+static BOOL is_classic_stripped_cvar(NSString *key) {
+    return [key isEqualToString:@"graphicsViewDistance"] ||
+           [key isEqualToString:@"giQuality"] ||
+           [key isEqualToString:@"shadowRt"];
 }
 
 // Forever uses its own compiled-in CVar defaults (GamePadEnable=1, graphicsQuality=5,
@@ -86,6 +111,7 @@ static BOOL is_forever_flavor(NSString *_Nullable flavor) {
 NSString *sp_graphics_preset_name(SPGraphicsPreset preset) {
     switch (preset) {
         case SPGraphicsPresetBattery: return @"Battery / Handheld";
+        case SPGraphicsPresetEndurance: return @"Cool 60 (Endurance)";
         case SPGraphicsPresetBalanced: return @"Balanced";
         case SPGraphicsPresetHigh: return @"High";
         case SPGraphicsPresetCustom:
@@ -96,6 +122,7 @@ NSString *sp_graphics_preset_name(SPGraphicsPreset preset) {
 NSString *sp_graphics_preset_slug(SPGraphicsPreset preset) {
     switch (preset) {
         case SPGraphicsPresetBattery: return @"battery";
+        case SPGraphicsPresetEndurance: return @"endurance";
         case SPGraphicsPresetBalanced: return @"balanced";
         case SPGraphicsPresetHigh: return @"high";
         case SPGraphicsPresetCustom:
@@ -107,6 +134,7 @@ SPGraphicsPreset sp_graphics_preset_from_slug(NSString *slug) {
     if (![slug isKindOfClass:NSString.class]) return SPGraphicsPresetCustom;
     NSString *s = slug.lowercaseString;
     if ([s isEqualToString:@"battery"]) return SPGraphicsPresetBattery;
+    if ([s isEqualToString:@"endurance"]) return SPGraphicsPresetEndurance;
     if ([s isEqualToString:@"balanced"]) return SPGraphicsPresetBalanced;
     if ([s isEqualToString:@"high"]) return SPGraphicsPresetHigh;
     return SPGraphicsPresetCustom;
@@ -114,53 +142,134 @@ SPGraphicsPreset sp_graphics_preset_from_slug(NSString *slug) {
 
 NSDictionary<NSString *, NSString *> *sp_config_preset_cvars(SPGraphicsPreset preset) {
     // Verified against Blizzard's Graphics.lua, GraphicsOverrides.lua, and CVars.lua across
-    // Classic Era, MoP Classic, Retail, and Forever (Retail/Classic defaults shown below; see
-    // wow_cvar_defaults_for_flavor for Forever's defaults of 5/3):
-    //   graphicsQuality:           0..9 stored, displayed as 1..10 (2 / 5 / 7; Retail/Classic default 6)
-    //   RenderScale:               float multiplier (0.5 / 0.75 / 1.0; default 1.0)
-    //   graphicsShadowQuality:     0..5 (0=Low, 1=Fair, 3=High; default 3)
-    //   graphicsLiquidDetail:      0..3 (0=Low, 1=Fair, 2=Good/Medium; default 2)
-    //   graphicsParticleDensity:   0..4 with secondary lighting or 0..5 otherwise (1 / 2 / 3; never 0/Disabled)
-    //   graphicsViewDistance:      0..9 stored, displayed as 1..10 on Retail (default 6) and Forever (default 5) (1 / 4 / 6)
-    //   graphicsEnvironmentDetail: 0..9 stored, displayed as 1..10 (1 / 4 / 6; Retail/Classic default 6)
-    //   graphicsGroundClutter:     0..9 stored, displayed as 1..10 (1 / 3 / 5; Retail/Classic default 6)
-    //   MSAAQuality:               0..3 (0=None, 1=2x MSAA; default 0)
+    // Classic Era, MoP Classic, Retail, and Forever. Writing graphicsQuality alone in Config.wtf
+    // does NOT cascade to sub-CVars on launch, so each preset explicitly sets both tier CVars and
+    // high-wattage engine CVars (volumetric fog, GI, SSAO, depth/compute effects, shadow cascades,
+    // ray-traced shadows, clip distances, FSR 1.0 upscaling, frame latency, and maxFPS).
     switch (preset) {
         case SPGraphicsPresetBattery:
             return @{
                 @"graphicsQuality": @"2",
                 @"RenderScale": @"0.5",
+                @"ResampleQuality": @"3",
                 @"graphicsShadowQuality": @"0",
+                @"shadowBlendCascades": @"0",
+                @"shadowRt": @"0",
                 @"graphicsLiquidDetail": @"0",
                 @"graphicsParticleDensity": @"1",
+                @"graphicsSpellDensity": @"0",
+                @"graphicsSSAO": @"0",
+                @"graphicsDepthEffects": @"0",
+                @"graphicsComputeEffects": @"0",
+                @"volumeFogLevel": @"0",
+                @"giQuality": @"0",
+                @"graphicsOutlineMode": @"0",
+                @"graphicsProjectedTextures": @"1",
                 @"graphicsViewDistance": @"1",
+                @"farclip": @"1500",
+                @"horizonClip": @"2000",
                 @"graphicsEnvironmentDetail": @"1",
                 @"graphicsGroundClutter": @"1",
                 @"MSAAQuality": @"0",
+                @"ffxAntiAliasingMode": @"0",
+                @"GxMaxFrameLatency": @"2",
+                @"useMaxFPS": @"1",
+                @"maxFPS": @"60",
+                @"useMaxFPSBk": @"1",
+                @"maxFPSBk": @"8",
+            };
+        case SPGraphicsPresetEndurance:
+            return @{
+                @"graphicsQuality": @"3",
+                @"RenderScale": @"0.55",
+                @"ResampleQuality": @"3",
+                @"graphicsShadowQuality": @"1",
+                @"shadowBlendCascades": @"0",
+                @"shadowRt": @"0",
+                @"graphicsLiquidDetail": @"1",
+                @"graphicsParticleDensity": @"2",
+                @"graphicsSpellDensity": @"1",
+                @"graphicsSSAO": @"0",
+                @"graphicsDepthEffects": @"0",
+                @"graphicsComputeEffects": @"0",
+                @"volumeFogLevel": @"0",
+                @"giQuality": @"0",
+                @"graphicsOutlineMode": @"0",
+                @"graphicsProjectedTextures": @"1",
+                @"graphicsViewDistance": @"3",
+                @"farclip": @"2500",
+                @"horizonClip": @"3000",
+                @"graphicsEnvironmentDetail": @"3",
+                @"graphicsGroundClutter": @"2",
+                @"MSAAQuality": @"0",
+                @"ffxAntiAliasingMode": @"1",
+                @"GxMaxFrameLatency": @"2",
+                @"useMaxFPS": @"1",
+                @"maxFPS": @"60",
+                @"useMaxFPSBk": @"1",
+                @"maxFPSBk": @"8",
             };
         case SPGraphicsPresetBalanced:
             return @{
                 @"graphicsQuality": @"5",
                 @"RenderScale": @"0.75",
+                @"ResampleQuality": @"3",
                 @"graphicsShadowQuality": @"1",
+                @"shadowBlendCascades": @"0",
+                @"shadowRt": @"0",
                 @"graphicsLiquidDetail": @"1",
                 @"graphicsParticleDensity": @"2",
+                @"graphicsSpellDensity": @"2",
+                @"graphicsSSAO": @"1",
+                @"graphicsDepthEffects": @"0",
+                @"graphicsComputeEffects": @"0",
+                @"volumeFogLevel": @"0",
+                @"giQuality": @"1",
+                @"graphicsOutlineMode": @"1",
+                @"graphicsProjectedTextures": @"1",
                 @"graphicsViewDistance": @"4",
+                @"farclip": @"3500",
+                @"horizonClip": @"4000",
                 @"graphicsEnvironmentDetail": @"4",
                 @"graphicsGroundClutter": @"3",
                 @"MSAAQuality": @"0",
+                @"ffxAntiAliasingMode": @"1",
+                @"GxMaxFrameLatency": @"2",
+                @"useMaxFPS": @"1",
+                @"maxFPS": @"60",
+                @"useMaxFPSBk": @"1",
+                @"maxFPSBk": @"15",
             };
         case SPGraphicsPresetHigh:
             return @{
                 @"graphicsQuality": @"7",
                 @"RenderScale": @"1.0",
+                @"ResampleQuality": @"3",
                 @"graphicsShadowQuality": @"3",
+                @"shadowBlendCascades": @"1",
+                @"shadowRt": @"0",
                 @"graphicsLiquidDetail": @"2",
                 @"graphicsParticleDensity": @"3",
+                @"graphicsSpellDensity": @"4",
+                @"graphicsSSAO": @"2",
+                @"graphicsDepthEffects": @"1",
+                @"graphicsComputeEffects": @"1",
+                @"volumeFogLevel": @"1",
+                @"giQuality": @"2",
+                @"graphicsOutlineMode": @"2",
+                @"graphicsProjectedTextures": @"1",
                 @"graphicsViewDistance": @"6",
+                @"farclip": @"5000",
+                @"horizonClip": @"5000",
                 @"graphicsEnvironmentDetail": @"6",
                 @"graphicsGroundClutter": @"5",
                 @"MSAAQuality": @"1",
+                @"ffxAntiAliasingMode": @"0",
+                @"GxMaxFrameLatency": @"3",
+                @"useMaxFPS": @"0",
+                @"maxFPS": @"0",
+                @"useMaxFPSBk": @"1",
+                @"maxFPSBk": @"15",
             };
         case SPGraphicsPresetCustom:
         default:
@@ -180,13 +289,32 @@ static NSDictionary<NSString *, NSString *> *wow_cvar_defaults_for_flavor(NSStri
             foreverDefaults = @{
                 @"graphicsQuality": @"5",
                 @"RenderScale": @"1.0",
+                @"ResampleQuality": @"3",
                 @"graphicsShadowQuality": @"3",
+                @"shadowBlendCascades": @"1",
+                @"shadowRt": @"0",
                 @"graphicsLiquidDetail": @"2",
                 @"graphicsParticleDensity": @"3",
+                @"graphicsSpellDensity": @"4",
+                @"graphicsSSAO": @"3",
+                @"graphicsDepthEffects": @"2",
+                @"graphicsComputeEffects": @"2",
+                @"volumeFogLevel": @"2",
+                @"giQuality": @"2",
+                @"graphicsOutlineMode": @"2",
+                @"graphicsProjectedTextures": @"1",
                 @"graphicsViewDistance": @"5",
+                @"farclip": @"5000",
+                @"horizonClip": @"5000",
                 @"graphicsEnvironmentDetail": @"5",
                 @"graphicsGroundClutter": @"5",
                 @"MSAAQuality": @"0",
+                @"ffxAntiAliasingMode": @"0",
+                @"GxMaxFrameLatency": @"3",
+                @"useMaxFPS": @"0",
+                @"maxFPS": @"100",
+                @"useMaxFPSBk": @"1",
+                @"maxFPSBk": @"30",
             };
         });
         return foreverDefaults;
@@ -197,12 +325,31 @@ static NSDictionary<NSString *, NSString *> *wow_cvar_defaults_for_flavor(NSStri
         defaults = @{
             @"graphicsQuality": @"6",
             @"RenderScale": @"1.0",
+            @"ResampleQuality": @"3",
             @"graphicsShadowQuality": @"3",
+            @"shadowBlendCascades": @"1",
+            @"shadowRt": @"0",
             @"graphicsLiquidDetail": @"2",
+            @"graphicsSpellDensity": @"4",
+            @"graphicsSSAO": @"3",
+            @"graphicsDepthEffects": @"2",
+            @"graphicsComputeEffects": @"2",
+            @"volumeFogLevel": @"2",
+            @"giQuality": @"2",
+            @"graphicsOutlineMode": @"2",
+            @"graphicsProjectedTextures": @"1",
             @"graphicsViewDistance": @"6",
+            @"farclip": @"5000",
+            @"horizonClip": @"5000",
             @"graphicsEnvironmentDetail": @"6",
             @"graphicsGroundClutter": @"6",
             @"MSAAQuality": @"0",
+            @"ffxAntiAliasingMode": @"0",
+            @"GxMaxFrameLatency": @"3",
+            @"useMaxFPS": @"0",
+            @"maxFPS": @"100",
+            @"useMaxFPSBk": @"1",
+            @"maxFPSBk": @"30",
         };
     });
     return defaults;
@@ -429,8 +576,9 @@ static BOOL managed_matches_preset(NSDictionary<NSString *, NSString *> *managed
         NSString *want = expected[key];
         NSString *have = managed[key];
         if (!have) {
-            // Classic-engine flavors do not register graphicsViewDistance and drop it on save.
-            if (classic && [key isEqualToString:@"graphicsViewDistance"]) continue;
+            // Classic-engine flavors do not register graphicsViewDistance, giQuality, or shadowRt
+            // and drop them on save.
+            if (classic && is_classic_stripped_cvar(key)) continue;
             // WoW omits CVars whose value equals the client's compiled-in default on save.
             NSString *defVal = defaults[key];
             if (defVal && decimal_strings_equal(want, defVal)) continue;
@@ -450,6 +598,7 @@ static SPGraphicsPreset detect_preset_from_managed(NSDictionary<NSString *, NSSt
                                                    NSString *_Nullable flavor) {
     static const SPGraphicsPreset candidates[] = {
         SPGraphicsPresetBattery,
+        SPGraphicsPresetEndurance,
         SPGraphicsPresetBalanced,
         SPGraphicsPresetHigh,
     };

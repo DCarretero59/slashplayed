@@ -836,6 +836,7 @@ struct SettingsView: View {
                             Text(sp_graphics_preset_name(.custom)).tag(SPGraphicsPreset.custom)
                         }
                         Text(sp_graphics_preset_name(.battery)).tag(SPGraphicsPreset.battery)
+                        Text(sp_graphics_preset_name(.endurance)).tag(SPGraphicsPreset.endurance)
                         Text(sp_graphics_preset_name(.balanced)).tag(SPGraphicsPreset.balanced)
                         Text(sp_graphics_preset_name(.high)).tag(SPGraphicsPreset.high)
                     }
@@ -863,7 +864,7 @@ struct SettingsView: View {
             + " A change applies the next time the game starts."
             + " WoW Account is the one this game signs in to when your Battle.net account has several, by the name the game’s account list shows, such as WoW1. Leave it empty to choose in the game."
         if g.installed {
-            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, shadows, water, particles, view distance, environment detail, ground clutter, and MSAA in WTF/Config.wtf while leaving your other settings untouched; changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
+            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling, shadows, lighting, fog, SSAO, clip distance, particles, anti-aliasing, and frame-rate cap in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sustained 60 fps with low heat, while Display > Frame Rate and Thermal Saver can still cap lower live); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
         }
         return text
     }

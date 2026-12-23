@@ -10,19 +10,20 @@ extern const NSUInteger SPConfigMaxFileBytes;
 
 // Built-in mobile graphics presets written to WTF/Config.wtf.
 typedef NS_ENUM(NSInteger, SPGraphicsPreset) {
-    SPGraphicsPresetCustom = 0,    // Current CVars do not match a built-in preset (or no Config.wtf yet)
-    SPGraphicsPresetBattery = 1,   // Battery / Handheld: low shadows/water/distance, 50% render scale, no MSAA
-    SPGraphicsPresetBalanced = 2,  // Balanced: medium detail, 75% render scale, no MSAA
-    SPGraphicsPresetHigh = 3,      // High: high detail, 100% render scale, 2x MSAA
+    SPGraphicsPresetCustom = 0,     // Current CVars do not match a built-in preset (or no Config.wtf yet)
+    SPGraphicsPresetBattery = 1,    // Battery / Handheld: minimum GPU wattage, 50% scale + FSR, 60 fps cap
+    SPGraphicsPresetBalanced = 2,   // Balanced: medium detail, 75% scale + FSR, 60 fps cap, no MSAA
+    SPGraphicsPresetHigh = 3,       // High: high detail, 100% render scale, 2x MSAA, uncapped FPS
+    SPGraphicsPresetEndurance = 4,  // Cool 60 (Endurance): tuned for sustained locked 60 fps and low heat
 };
 
-// Display name for Settings UI ("Custom", "Battery / Handheld", "Balanced", "High").
+// Display name for Settings UI ("Custom", "Battery / Handheld", "Cool 60 (Endurance)", "Balanced", "High").
 NSString *sp_graphics_preset_name(SPGraphicsPreset preset);
 
-// Stable slug for logs and Settings drills ("custom", "battery", "balanced", "high").
+// Stable slug for logs and Settings drills ("custom", "battery", "endurance", "balanced", "high").
 NSString *sp_graphics_preset_slug(SPGraphicsPreset preset);
 
-// Parses a slug ("battery", "balanced", "high"); returns SPGraphicsPresetCustom for anything else.
+// Parses a slug ("battery", "endurance", "balanced", "high"); returns SPGraphicsPresetCustom otherwise.
 SPGraphicsPreset sp_graphics_preset_from_slug(NSString *_Nullable slug);
 
 // Explicit allowlist of Config.wtf CVar names that spconfig may inspect or modify, in canonical casing.
