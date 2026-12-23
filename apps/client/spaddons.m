@@ -589,8 +589,19 @@ didReceiveResponse:(NSURLResponse *)response
 }
 @end
 
-NSData *sp_addons_fetch_with_token(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
-                                   NSURLSessionConfiguration *config, NSString *githubToken, NSString **problem) {
+static NSLock *bg_session_lock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static NSURLSession *bg_active_session;
+static BOOL bg_cancelled;
+
+static NSData *sp_addons_fetch_impl(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                                    NSURLSessionConfiguration *config, NSString *githubToken,
+                                    BOOL trackAsBackground, NSString **problem) {
     if (!sp_addons_url_ok(url, problem)) return nil;
     NSURLSessionConfiguration *cfg = config ? [config copy] : NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.URLCache = nil;
@@ -620,9 +631,25 @@ NSData *sp_addons_fetch_with_token(NSURL *url, SPAddonsExpectedKind kind, NSUInt
     }
 
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
+    if (trackAsBackground) {
+        [bg_session_lock() lock];
+        if (bg_cancelled) {
+            [bg_session_lock() unlock];
+            [session invalidateAndCancel];
+            *problem = @"cancelled: a game started";
+            return nil;
+        }
+        bg_active_session = session;
+        [bg_session_lock() unlock];
+    }
     NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
     [task resume];
     dispatch_semaphore_wait(delegate.done, DISPATCH_TIME_FOREVER);
+    if (trackAsBackground) {
+        [bg_session_lock() lock];
+        if (bg_active_session == session) bg_active_session = nil;
+        [bg_session_lock() unlock];
+    }
     [session invalidateAndCancel];
 
     if (delegate.problem || !delegate.buffer) {
@@ -630,6 +657,11 @@ NSData *sp_addons_fetch_with_token(NSURL *url, SPAddonsExpectedKind kind, NSUInt
         return nil;
     }
     return delegate.buffer;
+}
+
+NSData *sp_addons_fetch_with_token(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
+                                   NSURLSessionConfiguration *config, NSString *githubToken, NSString **problem) {
+    return sp_addons_fetch_impl(url, kind, maxBytes, config, githubToken, NO, problem);
 }
 
 NSData *sp_addons_fetch(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
@@ -656,6 +688,20 @@ static SPAddonsFetch wrap_fetch(SPFetch fetch) {
 static SPAddonsFetch live_fetch(void) {
     return ^NSData *(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes, NSString **problem) {
         return sp_addons_fetch(url, kind, maxBytes, nil, problem);
+    };
+}
+
+// Background auto-update fetcher: refuses cellular/hotspot and Low Data Mode transfers so
+// automatic checks never saturate a 1-bar cellular connection, and cancels immediately when a
+// game starts (sp_addons_hold).
+static SPAddonsFetch background_fetch(void) {
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.allowsExpensiveNetworkAccess = NO;
+    cfg.allowsConstrainedNetworkAccess = NO;
+    cfg.timeoutIntervalForRequest = 15;
+    cfg.timeoutIntervalForResource = 90;
+    return ^NSData *(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes, NSString **problem) {
+        return sp_addons_fetch_impl(url, kind, maxBytes, cfg, load_github_token(), YES, problem);
     };
 }
 
@@ -3349,7 +3395,7 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
             return;
         }
         if (!shouldCheck || !sp_addons_auto()) return;
-        SPAddonsFetch fetch = live_fetch();
+        SPAddonsFetch fetch = background_fetch();
         NSString *problem = nil;
         NSDictionary *catalog = refresh_catalog(fetch, &problem);
         if (!catalog) { say([@"check: " stringByAppendingString:problem]); return; }
@@ -3375,6 +3421,15 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
 }
 
 void sp_addons_hold(void) {
+    // Cancel any in-flight automatic background download immediately so launching a game never
+    // competes with orphaned addon transfers over cellular.
+    [bg_session_lock() lock];
+    bg_cancelled = YES;
+    NSURLSession *activeBg = bg_active_session;
+    bg_active_session = nil;
+    [bg_session_lock() unlock];
+    if (activeBg) [activeBg invalidateAndCancel];
+
     [swap_lock() lock];
     if (!held) {
         if (!recover_staging_locked(staging_path(), nil, nil, nil, YES))

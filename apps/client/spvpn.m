@@ -40,6 +40,7 @@
 // may be some other listener now.
 #import <CFNetwork/CFNetwork.h>
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
@@ -138,11 +139,6 @@ static int connect_addr_timeout(const struct sockaddr *a, socklen_t size, int ti
     }
     close(fd);
     return err;
-}
-
-// 0 when a TCP connect to `a` goes through within 3 s, else the errno.
-static int connect_addr(const struct sockaddr *a, socklen_t size) {
-    return connect_addr_timeout(a, size, 3000, NULL, 0);
 }
 
 static int connect_errno_timeout(int port, int timeout_ms, atomic_uint *cancel_gen, unsigned int expected_gen) {
@@ -734,15 +730,87 @@ NSString *sp_device_noun(void);  // spjit.m
 
 static void net_say(NSString *s) { sp_launch_say([@"net: " stringByAppendingString:s]); }
 
-// nil when a TCP connect to host:443 goes through, else why not (the name's resolve, or the last address's errno).
-static NSString *internet_problem(NSString *host) {
-    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, *info = NULL;
-    int gai = getaddrinfo(host.UTF8String, "443", &hints, &info);
-    if (gai) return [NSString stringWithFormat:@"resolve: %s", gai_strerror(gai)];
-    int err = EHOSTUNREACH;
-    for (struct addrinfo *a = info; a && err; a = a->ai_next) err = connect_addr(a->ai_addr, a->ai_addrlen);
-    freeaddrinfo(info);
-    return err ? [NSString stringWithFormat:@"errno %d (%s)", err, strerror(err)] : nil;
+// nil when a TCP connect to host:443 goes through using Apple's Happy Eyeballs (RFC 8305) and
+// DNS64/NAT64 stack, else why not. Cancels promptly when `isCancelled()` flips true (Start Anyway)
+// or the 3.5 s per-attempt budget expires so a broken IPv6/IPv4 candidate never blocks for 12+ s.
+static NSString *internet_problem(NSString *host, BOOL (^isCancelled)(void)) {
+    nw_endpoint_t endpoint = nw_endpoint_create_host(host.UTF8String, "443");
+    nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,
+                                                             NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    nw_connection_t conn = nw_connection_create(endpoint, params);
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSObject *stateLock = [NSObject new];
+    __block BOOL finished = NO;
+    __block NSString *result = nil;
+    __block NSString *waitingNote = nil;
+
+    nw_connection_set_queue(conn, q);
+    nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
+        if (state == nw_connection_state_ready) {
+            @synchronized (stateLock) {
+                if (!finished) {
+                    finished = YES;
+                    result = nil;
+                    dispatch_semaphore_signal(sem);
+                }
+            }
+            nw_connection_cancel(conn);
+        } else if (state == nw_connection_state_failed) {
+            NSString *msg = @"connection failed";
+            if (error) {
+                int code = nw_error_get_error_code(error);
+                nw_error_domain_t dom = nw_error_get_error_domain(error);
+                if (dom == nw_error_domain_posix)
+                    msg = [NSString stringWithFormat:@"errno %d (%s)", code, strerror(code)];
+                else if (dom == nw_error_domain_dns)
+                    msg = [NSString stringWithFormat:@"resolve error %d", code];
+                else
+                    msg = [NSString stringWithFormat:@"network error %d/%d", (int)dom, code];
+            }
+            @synchronized (stateLock) {
+                if (!finished) {
+                    finished = YES;
+                    result = msg;
+                    dispatch_semaphore_signal(sem);
+                }
+            }
+            nw_connection_cancel(conn);
+        } else if (state == nw_connection_state_waiting) {
+            NSString *note = @"waiting for network";
+            if (error) {
+                int code = nw_error_get_error_code(error);
+                nw_error_domain_t dom = nw_error_get_error_domain(error);
+                if (dom == nw_error_domain_posix)
+                    note = [NSString stringWithFormat:@"waiting (errno %d: %s)", code, strerror(code)];
+                else if (dom == nw_error_domain_dns)
+                    note = [NSString stringWithFormat:@"waiting (resolve %d)", code];
+                else
+                    note = [NSString stringWithFormat:@"waiting (error %d/%d)", (int)dom, code];
+            }
+            @synchronized (stateLock) {
+                waitingNote = note;
+            }
+        }
+    });
+    nw_connection_start(conn);
+
+    double deadline = now() + 3.5;
+    for (;;) {
+        if (isCancelled && isCancelled()) {
+            nw_connection_cancel(conn);
+            return @"cancelled";
+        }
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
+            @synchronized (stateLock) { return result; }
+        }
+        if (now() >= deadline) {
+            nw_connection_cancel(conn);
+            @synchronized (stateLock) {
+                return waitingNote ?: @"timed out";
+            }
+        }
+    }
 }
 
 void sp_net_wait(void (^pump)(double), NSString *region) {
@@ -753,17 +821,19 @@ void sp_net_wait(void (^pump)(double), NSString *region) {
     NSObject *lock = [NSObject new];
     __block NSString *problem = @"";
     __block BOOL over = NO;
+    BOOL (^isOver)(void) = ^BOOL {
+        @synchronized (lock) { return over; }
+    };
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         for (;;) {
+            if (isOver()) return;
+            NSString *p = internet_problem(host, isOver);
             @synchronized (lock) {
                 if (over) return;
-            }
-            NSString *p = internet_problem(host);
-            @synchronized (lock) {
                 problem = p;
                 if (!p) return;
             }
-            sleep(1);
+            for (int i = 0; i < 10 && !isOver(); i++) usleep(100000);
         }
     });
     NSString *(^latest)(void) = ^NSString * {

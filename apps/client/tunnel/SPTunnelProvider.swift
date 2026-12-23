@@ -37,20 +37,32 @@ final class SPTunnelProvider: NEPacketTunnelProvider {
         completionHandler()
     }
 
-    // Reads a batch, writes it back turned around, and reads again: readPackets calls back once per batch.
+    // Reads a batch, reflects only valid IPv4 packets between local (10.7.1.1) and peer (10.7.0.1)
+    // with source and destination swapped, and drops unexpected stray packets.
     private func turnAround() {
         packetFlow.readPackets { [weak self] packets, protocols in
             guard let self else { return }
-            let back = packets.map { packet -> Data in
-                // IPv4 only (the route is IPv4), with a whole header: the source at 12, the destination at 16.
-                guard packet.count >= 20, packet[packet.startIndex] >> 4 == 4 else { return packet }
+            var back: [Data] = []
+            var backProtos: [NSNumber] = []
+            back.reserveCapacity(packets.count)
+            backProtos.reserveCapacity(packets.count)
+            for (packet, proto) in zip(packets, protocols) {
+                guard packet.count >= 20, packet[packet.startIndex] >> 4 == 4 else { continue }
+                let s = packet.startIndex
+                guard packet[s + 12] == 10, packet[s + 13] == 7, packet[s + 14] == 1, packet[s + 15] == 1,
+                      packet[s + 16] == 10, packet[s + 17] == 7, packet[s + 18] == 0, packet[s + 19] == 1 else {
+                    continue
+                }
                 var p = packet
                 p.withUnsafeMutableBytes { b in
                     for i in 12..<16 { b.swapAt(i, i + 4) }
                 }
-                return p
+                back.append(p)
+                backProtos.append(proto)
             }
-            self.packetFlow.writePackets(back, withProtocols: protocols)
+            if !back.isEmpty {
+                self.packetFlow.writePackets(back, withProtocols: backProtos)
+            }
             self.turnAround()
         }
     }
