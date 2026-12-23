@@ -106,11 +106,12 @@ static void sp_cf_dict_log(const char *prefix, CFDictionaryRef d) {
 } while (0)
 
 // Same cap with a pre-format guard so callers skip string formatting, FNV-1a hashing, and extra
-// kernel IPC once a site has reached its limit.
-#define SP_ID_LOG_BODY(limit, body) do { \
+// kernel IPC once a site has reached its limit. Variadic so multi-declaration bodies with commas
+// inside braces don't split across macro arguments.
+#define SP_ID_LOG_BODY(limit, ...) do { \
     static atomic_int sp_logged_; \
     if (atomic_load_explicit(&sp_logged_, memory_order_relaxed) < (limit) && \
         atomic_fetch_add_explicit(&sp_logged_, 1, memory_order_relaxed) < (limit)) { \
-        body \
+        __VA_ARGS__ \
     } \
 } while (0)

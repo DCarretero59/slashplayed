@@ -113,7 +113,7 @@ static CGRect sp_game_rect(void) {
     // Cache the computed game rect across per-frame event/input queries. Include
     // interfaceOrientation in the key so rotating between LandscapeLeft and LandscapeRight
     // (which keeps identical bounds and symmetric insets) invalidates immediately.
-    UIInterfaceOrientation orient = scene.interfaceOrientation;
+    UIInterfaceOrientation orient = scene.effectiveGeometry.interfaceOrientation;
     static BOOL cache_valid;
     static __weak UIWindow *cache_win;
     static __weak UIScreen *cache_screen;
