@@ -37,6 +37,8 @@
 #include <sys/mman.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/sysctl.h>
@@ -48,6 +50,7 @@
 #include <TargetConditionals.h>
 #include <time.h>
 #include <unistd.h>
+#include "spnet_tune.h"
 
 #define PAGE 0x4000
 
@@ -299,16 +302,22 @@ static const char *redirect(const char *p, char *buf) {
 static char agent_dat[PATH_MAX];
 
 static void *agent_serve(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     int ls = (int)(intptr_t)arg;
     ssize_t (*rd)(int, void *, size_t) = real("read");
     ssize_t (*wr)(int, const void *, size_t) = real("write");
     int (*cl)(int) = real("close");
+    int (*sso)(int, int, int, const void *, socklen_t) = real("setsockopt");
     for (unsigned n = 0;; n++) {
         int c = accept(ls, NULL, NULL);
         if (c < 0) {
             if (errno != EINTR) usleep(10000);
             continue;
         }
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        if (sso) sso(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+#endif
         char req[2048];
         ssize_t len = rd(c, req, sizeof req - 1);
         if (len > 0 && n < 3) {  // the request line, for the first few
@@ -984,11 +993,275 @@ static const char *sa_str(const struct sockaddr *sa, char *buf, size_t len) {
     return buf;
 }
 
+// ---- Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi/cellular handoff recovery.
+// Disabled via SP_NET_TUNE=0 for clean A/B benchmarking. Never alters wire formats or client-visible
+// errno, and never logs hostnames or IP addresses (scrub line).
+#if !TARGET_OS_OSX
+static pthread_mutex_t sp_net_lock = PTHREAD_MUTEX_INITIALIZER;
+static sp_net_addr_tag sp_net_hosts[SP_NET_HOST_CACHE];
+static uint32_t sp_net_host_cursor;
+static sp_net_sock_entry sp_net_socks[SP_NET_MAX_SOCKETS];
+static int sp_net_sock_count;
+static _Atomic uint8_t sp_net_tracked_fd[1024];  // fast lock-free filter for sp_close()
+static _Atomic int sp_net_watch_started;
+
+static bool sp_net_tuning_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char *env = getenv("SP_NET_TUNE");
+    v = (env && strcmp(env, "0") == 0) ? 0 : 1;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v != 0;
+}
+
+static const char *sp_net_bulk_hosts_env(void) {
+    static const char *val;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ val = getenv("SP_NET_BULK_HOSTS"); });
+    return val;
+}
+
+static uint64_t sp_net_now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void sp_net_record_gai(const char *host, const struct addrinfo *res) {
+    if (!sp_net_tuning_enabled() || !host || !res) return;
+    const char *bulk_csv = sp_net_bulk_hosts_env();
+    if (!bulk_csv || !bulk_csv[0]) return;
+    bool is_bulk = sp_net_host_matches_list(host, bulk_csv);
+    pthread_mutex_lock(&sp_net_lock);
+    for (const struct addrinfo *a = res; a; a = a->ai_next) {
+        uint8_t fam = 0, bytes[16];
+        if (sp_net_sockaddr_bytes(a->ai_addr, &fam, bytes, NULL) &&
+            !sp_net_addr_is_local_special(fam, bytes)) {
+            sp_net_tag_record(sp_net_hosts, &sp_net_host_cursor, fam, bytes, is_bulk);
+        }
+    }
+    pthread_mutex_unlock(&sp_net_lock);
+}
+
+static bool sp_net_addr_in_ifaddrs(uint8_t family, const uint8_t addr[16], const struct ifaddrs *ifa) {
+    for (const struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+        uint8_t fam = 0, cur[16];
+        if (sp_net_sockaddr_bytes(p->ifa_addr, &fam, cur, NULL) &&
+            sp_net_addr_equal(family, addr, fam, cur)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void *sp_net_watch(void *unused) {
+    (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    int (*real_sso)(int, int, int, const void *, socklen_t) = real("setsockopt");
+    int (*real_gso)(int, int, int, void *, socklen_t *) = real("getsockopt");
+    int (*real_gsn)(int, struct sockaddr *, socklen_t *) = real("getsockname");
+    int (*real_sh)(int, int) = real("shutdown");
+
+    for (;;) {
+        int active = 0;
+        pthread_mutex_lock(&sp_net_lock);
+        active = sp_net_sock_count;
+        pthread_mutex_unlock(&sp_net_lock);
+        if (active == 0) {
+            sleep(4);
+            continue;
+        }
+        sleep(2);
+
+        struct ifaddrs *ifa = NULL;
+        bool have_ifa = (getifaddrs(&ifa) == 0);
+        uint64_t now_ns = sp_net_now_ns();
+
+        pthread_mutex_lock(&sp_net_lock);
+        sp_net_init_table_locked();
+        for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+            sp_net_sock_entry *e = &sp_net_socks[i];
+            if (e->fd < 0) continue;
+
+            // Lazily capture bound local IP once the non-blocking connect has chosen an interface.
+            if (!e->has_local && real_gsn) {
+                struct sockaddr_storage ss;
+                socklen_t sl = sizeof ss;
+                uint8_t lfam = 0, lbytes[16];
+                if (real_gsn(e->fd, (struct sockaddr *)&ss, &sl) == 0 &&
+                    sp_net_sockaddr_bytes((const struct sockaddr *)&ss, &lfam, lbytes, NULL) &&
+                    !sp_net_addr_is_unspecified(lfam, lbytes) &&
+                    !sp_net_addr_is_local_special(lfam, lbytes)) {
+                    e->family = lfam;
+                    memcpy(e->local_addr, lbytes, 16);
+                    e->has_local = 1;
+                }
+            }
+
+            // Behavioral bulk-download classification: if a port 80/443 stream has received
+            // >= 1 MiB, move it to NET_SERVICE_TYPE_BK so XNU's receive-side LEDBAT shrinks its
+            // advertised receive window whenever interactive game traffic is active (<=40 ms target).
+#if defined(TCP_CONNECTION_INFO) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_BK)
+            if (!e->is_bulk && (e->remote_port == 80 || e->remote_port == 443) && real_gso && real_sso) {
+                struct tcp_connection_info info;
+                socklen_t ilen = sizeof info;
+                if (real_gso(e->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &ilen) == 0 &&
+                    info.tcpi_rxbytes >= SP_NET_BULK_RX_THRESHOLD) {
+                    int bk = NET_SERVICE_TYPE_BK;
+                    if (real_sso(e->fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &bk, sizeof bk) == 0) {
+                        e->is_bulk = 1;
+                        vlog("net: demoted bulk stream (port %u, rx %llu KB) to background QoS\n",
+                             (unsigned)e->remote_port, (unsigned long long)(info.tcpi_rxbytes >> 10));
+                    }
+                }
+            }
+#endif
+
+            // Wi-Fi <-> cellular handoff zombie recovery: when an interactive socket's bound source
+            // IP vanishes from active interfaces for >= 8 s, shut it down so the client reconnects
+            // promptly on the new interface instead of waiting minutes for the dead IP to return.
+            if (have_ifa && !e->is_bulk && e->has_local && !e->shutdown_sent && real_sh) {
+                bool present = sp_net_addr_in_ifaddrs(e->family, e->local_addr, ifa);
+                if (sp_net_check_addr_loss(e, present, now_ns, SP_NET_HANDOFF_GRACE_NS)) {
+                    real_sh(e->fd, SHUT_RDWR);
+                    vlog("net: source interface address lost >8s, closed orphaned socket (port %u)\n",
+                         (unsigned)e->remote_port);
+                }
+            }
+        }
+        pthread_mutex_unlock(&sp_net_lock);
+        if (have_ifa) freeifaddrs(ifa);
+    }
+    return NULL;
+}
+
+static bool sp_net_socks_init;
+
+static void sp_net_init_table_locked(void) {
+    if (sp_net_socks_init) return;
+    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) sp_net_socks[i].fd = -1;
+    sp_net_socks_init = true;
+}
+
+static void sp_net_ensure_watch(void) {
+    if (atomic_load_explicit(&sp_net_watch_started, memory_order_acquire)) return;
+    if (atomic_exchange_explicit(&sp_net_watch_started, 1, memory_order_acq_rel) != 0) return;
+    pthread_mutex_lock(&sp_net_lock);
+    sp_net_init_table_locked();
+    pthread_mutex_unlock(&sp_net_lock);
+    pthread_t t;
+    if (pthread_create(&t, NULL, sp_net_watch, NULL) == 0) pthread_detach(t);
+}
+
+static void sp_net_tune_and_track(int fd, const struct sockaddr *sa) {
+    if (!sp_net_tuning_enabled() || fd < 0 || !sa) return;
+    int saved_errno = errno;
+    uint8_t fam = 0, bytes[16];
+    uint16_t port = 0;
+    if (!sp_net_sockaddr_bytes(sa, &fam, bytes, &port) || sp_net_addr_is_local_special(fam, bytes)) {
+        errno = saved_errno;
+        return;
+    }
+    int (*real_gso)(int, int, int, void *, socklen_t *) = real("getsockopt");
+    int (*real_sso)(int, int, int, const void *, socklen_t) = real("setsockopt");
+    if (!real_gso || !real_sso) { errno = saved_errno; return; }
+    int stype = 0;
+    socklen_t slen = sizeof stype;
+    if (real_gso(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_STREAM) {
+        errno = saved_errno;
+        return;
+    }
+
+    sp_net_ensure_watch();
+    pthread_mutex_lock(&sp_net_lock);
+    sp_net_init_table_locked();
+    // Avoid re-tuning if the client polls connect() repeatedly on a non-blocking socket.
+    int slot = -1, free_slot = -1;
+    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+        if (sp_net_socks[i].fd == fd) { slot = i; break; }
+        if (free_slot < 0 && sp_net_socks[i].fd < 0) free_slot = i;
+    }
+    if (slot >= 0) {
+        pthread_mutex_unlock(&sp_net_lock);
+        errno = saved_errno;
+        return;
+    }
+    bool is_bulk = sp_net_tag_is_bulk(sp_net_hosts, fam, bytes);
+    if (free_slot >= 0) {
+        sp_net_sock_entry *e = &sp_net_socks[free_slot];
+        memset(e, 0, sizeof *e);
+        e->fd = fd;
+        e->remote_port = port;
+        e->family = fam;
+        e->is_bulk = is_bulk ? 1 : 0;
+        sp_net_sock_count++;
+        if (fd < 1024) atomic_store_explicit(&sp_net_tracked_fd[fd], 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&sp_net_lock);
+
+    if (is_bulk) {
+#if defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_BK)
+        int bk = NET_SERVICE_TYPE_BK;
+        real_sso(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &bk, sizeof bk);
+#endif
+    } else {
+        int on = 1;
+        real_sso(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+        if (port != 80 && port != 443) {
+#if defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_RD)
+            int rd = NET_SERVICE_TYPE_RD;
+            real_sso(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &rd, sizeof rd);
+#endif
+            real_sso(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+#ifdef TCP_KEEPALIVE
+            int idle = SP_NET_KEEPIDLE_SEC;
+            real_sso(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof idle);
+#endif
+#ifdef TCP_KEEPINTVL
+            int intvl = SP_NET_KEEPINTVL_SEC;
+            real_sso(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#endif
+#ifdef TCP_KEEPCNT
+            int cnt = SP_NET_KEEPCNT;
+            real_sso(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+        }
+    }
+    errno = saved_errno;
+}
+
+// Closes a tracked socket while holding sp_net_lock so the OS cannot reuse the fd while
+// sp_net_watch holds sp_net_lock for getsockname/setsockopt/shutdown.
+static int sp_net_close_if_tracked(int fd, int (*real_close)(int)) {
+    if (fd < 0) return real_close(fd);
+    bool maybe = (fd >= 1024)
+                 ? (atomic_load_explicit(&sp_net_watch_started, memory_order_acquire) != 0)
+                 : (atomic_load_explicit(&sp_net_tracked_fd[fd], memory_order_acquire) != 0);
+    if (!maybe) return real_close(fd);
+    pthread_mutex_lock(&sp_net_lock);
+    sp_net_init_table_locked();
+    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+        if (sp_net_socks[i].fd == fd) {
+            sp_net_socks[i].fd = -1;
+            if (sp_net_sock_count > 0) sp_net_sock_count--;
+            break;
+        }
+    }
+    if (fd < 1024) atomic_store_explicit(&sp_net_tracked_fd[fd], 0, memory_order_release);
+    int r = real_close(fd);
+    pthread_mutex_unlock(&sp_net_lock);
+    return r;
+}
+#endif
+
 int sp_getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints, struct addrinfo **res)
     __asm__("_getaddrinfo");
 int sp_getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints, struct addrinfo **res) {
     REAL(int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **), "getaddrinfo");
     int r = fn(host, serv, hints, res);
+#if !TARGET_OS_OSX
+    if (r == 0 && res && *res) sp_net_record_gai(host, *res);
+#endif
     if (__builtin_expect(tracing, 0)) {
         char a[80] = "";
         if (!r && res && *res) sa_str((*res)->ai_addr, a, sizeof a);
@@ -1010,6 +1283,9 @@ static int watching(int fd) {
 int sp_connect(int fd, const struct sockaddr *sa, socklen_t len) __asm__("_connect");
 int sp_connect(int fd, const struct sockaddr *sa, socklen_t len) {
     REAL(int (*)(int, const struct sockaddr *, socklen_t), "connect");
+#if !TARGET_OS_OSX
+    sp_net_tune_and_track(fd, sa);
+#endif
     int r = fn(fd, sa, len);
     if (__builtin_expect(tracing, 0)) {
         char a[80];
@@ -1118,7 +1394,11 @@ int sp_close(int fd) {
     int w = watching(fd);
     int login = fd;
     int was = fd >= 0 && atomic_compare_exchange_strong(&login_fd, &login, -1);
+#if !TARGET_OS_OSX
+    int r = sp_net_close_if_tracked(fd, fn);
+#else
     int r = fn(fd);
+#endif
     if (was) login_closed();
     if (w) {
         TRACE("close(%d) = %d %s", fd, r, ERR(r < 0));
