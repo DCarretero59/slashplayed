@@ -1054,6 +1054,14 @@ static bool sp_net_addr_in_ifaddrs(uint8_t family, const uint8_t addr[16], const
     return false;
 }
 
+static bool sp_net_socks_init;
+
+static void sp_net_init_table_locked(void) {
+    if (sp_net_socks_init) return;
+    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) sp_net_socks[i].fd = -1;
+    sp_net_socks_init = true;
+}
+
 static void *sp_net_watch(void *unused) {
     (void)unused;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
@@ -1133,14 +1141,6 @@ static void *sp_net_watch(void *unused) {
         if (have_ifa) freeifaddrs(ifa);
     }
     return NULL;
-}
-
-static bool sp_net_socks_init;
-
-static void sp_net_init_table_locked(void) {
-    if (sp_net_socks_init) return;
-    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) sp_net_socks[i].fd = -1;
-    sp_net_socks_init = true;
 }
 
 static void sp_net_ensure_watch(void) {
