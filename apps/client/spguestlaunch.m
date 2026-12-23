@@ -19,8 +19,12 @@
 //   MH_EXECUTE ("cannot dlopen a main executable"); every game plays into the world with it.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #import <UIKit/UIKit.h>
@@ -93,8 +97,68 @@ static void *prepare_text(void *text, size_t size, void *context) {
 static NSDictionary<NSString *, NSString *> *map;
 
 static const char *rewrite(const char *install, void *context) {
+    (void)context;
     NSString *to = map[@(install)];
     return to ? to.fileSystemRepresentation : install;
+}
+
+// Opt-in Apple Silicon E-core thread QoS shaping (SP_QOS_SHAPE=1) and role observation
+// (SP_QOS_OBSERVE=1). Confined to guest imports via SPGuestOptions.symbol so libspSystem stays
+// untouched and the launcher calls Darwin's real pthread_setname_np directly without recursion.
+// Only demotes clearly non-frame-critical background I/O/downloader/telemetry worker threads to
+// QOS_CLASS_UTILITY, preserving main, render, audio, high-priority pools, and already-lower QoS.
+static BOOL sp_qos_shape_on;
+static BOOL sp_qos_observe_on;
+static _Atomic uint32_t sp_qos_demoted_count;
+static _Atomic uint32_t sp_qos_seen_count;
+
+static BOOL sp_qos_is_background_worker_name(const char *name) {
+    if (!name || !name[0]) return NO;
+    return strcasestr(name, "download") != NULL ||
+           strcasestr(name, "curl") != NULL ||
+           strcasestr(name, "telemetry") != NULL ||
+           strcasestr(name, "analytics") != NULL ||
+           strcasestr(name, "ingest") != NULL;
+}
+
+static int sp_guest_pthread_setname_np(const char *name) {
+    int r = pthread_setname_np(name);
+    int saved_errno = errno;
+    if (r == 0 && !pthread_main_np() && name && name[0]) {
+        BOOL demote = sp_qos_is_background_worker_name(name);
+        if (sp_qos_observe_on) {
+            uint32_t seen = atomic_fetch_add_explicit(&sp_qos_seen_count, 1, memory_order_relaxed);
+            if (seen < 64 && demote) {
+                qos_class_t cur = QOS_CLASS_UNSPECIFIED;
+                int rel = 0;
+                pthread_get_qos_class_np(pthread_self(), &cur, &rel);
+                say([NSString stringWithFormat:@"qos: matched background worker (current qos=0x%x, shape=%d)",
+                     (unsigned)cur, (int)sp_qos_shape_on]);
+            }
+        }
+        if (sp_qos_shape_on && demote) {
+            qos_class_t cur = QOS_CLASS_UNSPECIFIED;
+            int rel = 0;
+            if (pthread_get_qos_class_np(pthread_self(), &cur, &rel) == 0 &&
+                cur != QOS_CLASS_BACKGROUND && cur != QOS_CLASS_UTILITY) {
+                if (pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0) {
+                    uint32_t n = atomic_fetch_add_explicit(&sp_qos_demoted_count, 1, memory_order_relaxed) + 1;
+                    if (n <= 16)
+                        say([NSString stringWithFormat:@"qos: demoted background worker #%u to Utility (from 0x%x)",
+                             n, (unsigned)cur]);
+                }
+            }
+        }
+    }
+    errno = saved_errno;
+    return r;
+}
+
+static void *sp_guest_symbol_hook(const char *name, void *context) {
+    (void)context;
+    if ((sp_qos_shape_on || sp_qos_observe_on) && name && strcmp(name, "_pthread_setname_np") == 0)
+        return (void *)sp_guest_pthread_setname_np;
+    return NULL;
 }
 
 NSString *sp_guest_hooks_problem(void) {
@@ -133,9 +197,22 @@ int sp_guest_main(NSString *path, int argc, char **argv, void (^detached)(void),
     say([NSString stringWithFormat:@"loading Library/spgames/%@ (%.1f MB), %lu libraries in the rewrite map", path.lastPathComponent,
                                    [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileSize / 1e6,
                                    (unsigned long)map.count]);
+    const char *qos_shape = getenv("SP_QOS_SHAPE");
+    const char *qos_obs = getenv("SP_QOS_OBSERVE");
+    sp_qos_shape_on = qos_shape && qos_shape[0] && strcmp(qos_shape, "0") != 0;
+    sp_qos_observe_on = qos_obs && qos_obs[0] && strcmp(qos_obs, "0") != 0;
+    if (sp_qos_shape_on || sp_qos_observe_on)
+        say([NSString stringWithFormat:@"qos: thread shaping %s, observation %s",
+             sp_qos_shape_on ? "on" : "off", sp_qos_observe_on ? "on" : "off"]);
+
     double t0 = now();
     char err[512];
-    SPGuestOptions o = {.prepare_text = prepare_text, .rewrite = rewrite, .log = say_line};
+    SPGuestOptions o = {
+        .prepare_text = prepare_text,
+        .rewrite = rewrite,
+        .symbol = (sp_qos_shape_on || sp_qos_observe_on) ? sp_guest_symbol_hook : NULL,
+        .log = say_line,
+    };
     SPGuest *g = spguest_load(path.fileSystemRepresentation, &o, err, sizeof err);
     if (!g) {
         say([NSString stringWithFormat:@"FAIL load: %s", err]);
@@ -164,6 +241,7 @@ int sp_guest_main(NSString *path, int argc, char **argv, void (^detached)(void),
         *problem = @(err);
         return 1;
     }
+    map = nil;  // rewrite dictionary is no longer needed after binding finishes
     // Every image the client links is initialized now. No microphone: the app has no
     // NSMicrophoneUsageDescription (voice chat can't work on the device), so a capture permission request
     // would get the process killed; the AudioToolbox shim makes AVCaptureDevice answer "denied"

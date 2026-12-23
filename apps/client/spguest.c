@@ -103,6 +103,11 @@ static uint32_t command_struct_size(uint32_t cmd) {
 }
 
 static void spguest_free(SPGuest *g) {
+    if (!g->linked) {
+        if (g->text_w && g->text_size && (!g->base || g->text_w != g->base + g->text_off))
+            munmap(g->text_w, g->text_size);
+        if (g->base && g->span) munmap(g->base, g->span);
+    }
     for (int i = 0; i < g->nlibs; i++) free(g->libs[i]);
     free(g->linkedit_copy);
     free(g->path);
@@ -311,6 +316,8 @@ SPGuest *spguest_load(const char *path, const SPGuestOptions *options, char *err
             o += n;
         }
     }
+    close(g->fd);
+    g->fd = -1;
     g->t_load = now() - t0;
     the_guest = g;
     glog(g, "loaded %s: %d segments, span 0x%llx at %p (slide %#lx), __TEXT 0x%llx", path, g->nseg,
@@ -384,20 +391,22 @@ static struct {
     size_t size, align;
     uintptr_t vars, vars_size;
     pthread_key_t key;
-    pthread_once_t once;
+    bool key_ready;
 } tls;
 
 static void tls_free(void *p) { free(p); }
-static void tls_init_key(void) { pthread_key_create(&tls.key, tls_free); }
 
 void *spguest_tlv_address(const uint64_t d[3]);
 void *spguest_tlv_address(const uint64_t d[3]) {
-    pthread_once(&tls.once, tls_init_key);
     uint8_t *s = pthread_getspecific(tls.key);
-    if (!s) {
-        if (posix_memalign((void **)&s, tls.align < sizeof(void *) ? sizeof(void *) : tls.align, tls.size)) abort();
+    if (__builtin_expect(!s, 0)) {
+        size_t align = tls.align < sizeof(void *) ? sizeof(void *) : tls.align;
+        if (posix_memalign((void **)&s, align, tls.size) != 0) abort();
         memcpy(s, tls.tmpl, tls.size);
-        pthread_setspecific(tls.key, s);
+        if (pthread_setspecific(tls.key, s) != 0) {
+            free(s);
+            abort();
+        }
     }
     return s + d[2];
 }
@@ -695,11 +704,29 @@ bool spguest_link(SPGuest *g, char *error, size_t es) {
     }
     if (unresolved) return fail(error, es, "%zu imports unresolved", unresolved);
 
+    // Release temporary linkedit metadata and library name strings now that all bindings are done.
+    free(g->linkedit_copy);
+    g->linkedit_copy = NULL;
+    for (int i = 0; i < g->nlibs; i++) {
+        free(g->libs[i]);
+        g->libs[i] = NULL;
+    }
+    g->nlibs = 0;
+
     // Thread-locals: the template is the image's thread-data and thread-bss as fixups left them.
+    // Create the pthread key eagerly here so spguest_tlv_address never runs pthread_once on the hot path.
     if (g->tls_size) {
+        if (!tls.key_ready) {
+            int kr = pthread_key_create(&tls.key, tls_free);
+            if (kr != 0) return fail(error, es, "pthread_key_create: %s", strerror(kr));
+            tls.key_ready = true;
+        }
+        uint8_t *tmpl = malloc(g->tls_size);
+        if (!tmpl) return fail(error, es, "cannot allocate TLS template (%zu bytes)", g->tls_size);
+        free(tls.tmpl);
         tls.size = g->tls_size;
         tls.align = g->tls_align;
-        tls.tmpl = malloc(tls.size);
+        tls.tmpl = tmpl;
         memcpy(tls.tmpl, at(g, g->tls_addr), tls.size);
         glog(g, "TLS template %zu bytes, %llu descriptors", tls.size, (unsigned long long)(g->tls_vars_size / 24));
     }
