@@ -422,6 +422,11 @@ static void sp_thermal_refresh_display_hz(void) {
     if (!atomic_load_explicit(&sp_thermal_feature_active, memory_order_relaxed)) return;
     int cached = atomic_load_explicit(&sp_thermal_cached_hz, memory_order_relaxed);
     if (!cached) return;
+    // Throttle screen refresh queries to at most 2 Hz so active caps don't hit UIKit on every pump.
+    static uint64_t last_check_ns;
+    uint64_t now = sp_thermal_now_ns();
+    if (now - last_check_ns < 500000000ULL) return;
+    last_check_ns = now;
     int hz = sp_thermal_read_display_hz();
     if (hz == cached) return;
     sp_thermal_state snap;

@@ -54,9 +54,11 @@ CFLocaleRef sp_CFLocaleCopyCurrent(void) __asm__("_CFLocaleCopyCurrent");
 CFLocaleRef sp_CFLocaleCopyCurrent(void) {
     SP_CF_REAL(CFLocaleRef (*)(void), "CFLocaleCopyCurrent");
     CFLocaleRef r = fn();
-    char id[220];
-    sp_cf_locale_id(r, id, sizeof id);
-    SP_CF_LOG(40, "cf: CFLocaleCopyCurrent() = %s from +0x%lx", id, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char id[220];
+        sp_cf_locale_id(r, id, sizeof id);
+        SP_ID_LOG(40, "cf: CFLocaleCopyCurrent() = %s from +0x%lx", id, SP_CALLER);
+    }
     return r;
 }
 
@@ -64,9 +66,11 @@ CFLocaleRef sp_CFLocaleGetSystem(void) __asm__("_CFLocaleGetSystem");
 CFLocaleRef sp_CFLocaleGetSystem(void) {
     SP_CF_REAL(CFLocaleRef (*)(void), "CFLocaleGetSystem");
     CFLocaleRef r = fn();
-    char id[220];
-    sp_cf_locale_id(r, id, sizeof id);
-    SP_CF_LOG(40, "cf: CFLocaleGetSystem() = %s from +0x%lx", id, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char id[220];
+        sp_cf_locale_id(r, id, sizeof id);
+        SP_ID_LOG(40, "cf: CFLocaleGetSystem() = %s from +0x%lx", id, SP_CALLER);
+    }
     return r;
 }
 
@@ -74,23 +78,27 @@ CFTypeRef sp_CFLocaleGetValue(CFLocaleRef l, CFStringRef key) __asm__("_CFLocale
 CFTypeRef sp_CFLocaleGetValue(CFLocaleRef l, CFStringRef key) {
     SP_CF_REAL(CFTypeRef (*)(CFLocaleRef, CFStringRef), "CFLocaleGetValue");
     CFTypeRef r = fn(l, key);
-    char id[220], k[128], v[220];
-    sp_cf_locale_id(l, id, sizeof id);
-    sp_cf_cstr(key, k, sizeof k);
-    sp_cf_plain(r, v, sizeof v);
-    SP_CF_LOG(80, "cf: CFLocaleGetValue(%s, %s) = %s from +0x%lx", id, k, v, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char id[220], k[128], v[220];
+        sp_cf_locale_id(l, id, sizeof id);
+        sp_cf_cstr(key, k, sizeof k);
+        sp_cf_plain(r, v, sizeof v);
+        SP_ID_LOG(80, "cf: CFLocaleGetValue(%s, %s) = %s from +0x%lx", id, k, v, SP_CALLER);
+    }
     return r;
 }
 
 CFTimeZoneRef sp_CFTimeZoneCopySystem(void) __asm__("_CFTimeZoneCopySystem");
 CFTimeZoneRef sp_CFTimeZoneCopySystem(void) {
     SP_CF_REAL(CFTimeZoneRef (*)(void), "CFTimeZoneCopySystem");
-    static CFStringRef (*name)(CFTimeZoneRef);
-    if (!name) name = (CFStringRef (*)(CFTimeZoneRef))sp_real_cf("CFTimeZoneGetName");
     CFTimeZoneRef r = fn();
-    char n[220];
-    sp_cf_plain(r && name ? name(r) : NULL, n, sizeof n);
-    SP_CF_LOG(40, "cf: CFTimeZoneCopySystem() = %s from +0x%lx", n, SP_CALLER);
+    if (sp_cf_tracing()) {
+        static CFStringRef (*name)(CFTimeZoneRef);
+        if (!name) name = (CFStringRef (*)(CFTimeZoneRef))sp_real_cf("CFTimeZoneGetName");
+        char n[220];
+        sp_cf_plain(r && name ? name(r) : NULL, n, sizeof n);
+        SP_ID_LOG(40, "cf: CFTimeZoneCopySystem() = %s from +0x%lx", n, SP_CALLER);
+    }
     return r;
 }
 
@@ -106,11 +114,13 @@ CFPropertyListRef sp_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef app)
 CFPropertyListRef sp_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef app) {
     SP_CF_REAL(CFPropertyListRef (*)(CFStringRef, CFStringRef), "CFPreferencesCopyAppValue");
     CFPropertyListRef r = fn(key, app);
-    char k[128], a[128], v[96];
-    sp_cf_cstr(key, k, sizeof k);
-    sp_cf_cstr(app, a, sizeof a);
-    sp_cf_desc(r, v, sizeof v);
-    SP_CF_LOG(200, "cf: CFPreferencesCopyAppValue(\"%s\", %s) = %s from +0x%lx", k, a, v, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char k[128], a[128], v[96];
+        sp_cf_cstr(key, k, sizeof k);
+        sp_cf_cstr(app, a, sizeof a);
+        sp_cf_desc(r, v, sizeof v);
+        SP_ID_LOG(200, "cf: CFPreferencesCopyAppValue(\"%s\", %s) = %s from +0x%lx", k, a, v, SP_CALLER);
+    }
     return r;
 }
 
@@ -120,11 +130,13 @@ CFIndex sp_CFPreferencesGetAppIntegerValue(CFStringRef key, CFStringRef app, Boo
     SP_CF_REAL(CFIndex (*)(CFStringRef, CFStringRef, Boolean *), "CFPreferencesGetAppIntegerValue");
     Boolean mine;
     CFIndex r = fn(key, app, ok ? ok : &mine);
-    char k[128], a[128];
-    sp_cf_cstr(key, k, sizeof k);
-    sp_cf_cstr(app, a, sizeof a);
-    SP_CF_LOG(100, "cf: CFPreferencesGetAppIntegerValue(\"%s\", %s) = %ld (%s) from +0x%lx", k, a, (long)r,
-              (ok ? *ok : mine) ? "set" : "unset", SP_CALLER);
+    if (sp_cf_tracing()) {
+        char k[128], a[128];
+        sp_cf_cstr(key, k, sizeof k);
+        sp_cf_cstr(app, a, sizeof a);
+        SP_ID_LOG(100, "cf: CFPreferencesGetAppIntegerValue(\"%s\", %s) = %ld (%s) from +0x%lx", k, a, (long)r,
+                  (ok ? *ok : mine) ? "set" : "unset", SP_CALLER);
+    }
     return r;
 }
 
@@ -133,10 +145,12 @@ CFTypeRef sp_CFBundleGetValueForInfoDictionaryKey(CFBundleRef b, CFStringRef key
 CFTypeRef sp_CFBundleGetValueForInfoDictionaryKey(CFBundleRef b, CFStringRef key) {
     SP_CF_REAL(CFTypeRef (*)(CFBundleRef, CFStringRef), "CFBundleGetValueForInfoDictionaryKey");
     CFTypeRef r = fn(b, key);
-    char k[128], v[220];
-    sp_cf_cstr(key, k, sizeof k);
-    sp_cf_plain(r, v, sizeof v);
-    SP_CF_LOG(100, "cf: CFBundleGetValueForInfoDictionaryKey(\"%s\") = %s from +0x%lx", k, v, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char k[128], v[220];
+        sp_cf_cstr(key, k, sizeof k);
+        sp_cf_plain(r, v, sizeof v);
+        SP_ID_LOG(100, "cf: CFBundleGetValueForInfoDictionaryKey(\"%s\") = %s from +0x%lx", k, v, SP_CALLER);
+    }
     return r;
 }
 
@@ -152,9 +166,11 @@ CFStringRef sp_CFBundleGetIdentifier(CFBundleRef b) __asm__("_CFBundleGetIdentif
 CFStringRef sp_CFBundleGetIdentifier(CFBundleRef b) {
     SP_CF_REAL(CFStringRef (*)(CFBundleRef), "CFBundleGetIdentifier");
     CFStringRef r = fn(b);
-    char v[220];
-    sp_cf_plain(r, v, sizeof v);
-    SP_CF_LOG(60, "cf: CFBundleGetIdentifier() = %s from +0x%lx", v, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char v[220];
+        sp_cf_plain(r, v, sizeof v);
+        SP_ID_LOG(60, "cf: CFBundleGetIdentifier() = %s from +0x%lx", v, SP_CALLER);
+    }
     return r;
 }
 
@@ -162,9 +178,11 @@ CFBundleRef sp_CFBundleCreate(CFAllocatorRef a, CFURLRef url) __asm__("_CFBundle
 CFBundleRef sp_CFBundleCreate(CFAllocatorRef a, CFURLRef url) {
     SP_CF_REAL(CFBundleRef (*)(CFAllocatorRef, CFURLRef), "CFBundleCreate");
     CFBundleRef r = fn(a, url);
-    char u[96];
-    sp_cf_desc(url, u, sizeof u);
-    SP_CF_LOG(40, "cf: CFBundleCreate(%s) = %s from +0x%lx", u, r ? "bundle" : "NULL", SP_CALLER);
+    if (sp_cf_tracing()) {
+        char u[96];
+        sp_cf_desc(url, u, sizeof u);
+        SP_ID_LOG(40, "cf: CFBundleCreate(%s) = %s from +0x%lx", u, r ? "bundle" : "NULL", SP_CALLER);
+    }
     return r;
 }
 
@@ -172,10 +190,12 @@ CFDictionaryRef sp_CFBundleCopyInfoDictionaryForURL(CFURLRef url) __asm__("_CFBu
 CFDictionaryRef sp_CFBundleCopyInfoDictionaryForURL(CFURLRef url) {
     SP_CF_REAL(CFDictionaryRef (*)(CFURLRef), "CFBundleCopyInfoDictionaryForURL");
     CFDictionaryRef r = fn(url);
-    char u[96], v[96];
-    sp_cf_desc(url, u, sizeof u);
-    sp_cf_desc(r, v, sizeof v);
-    SP_CF_LOG(40, "cf: CFBundleCopyInfoDictionaryForURL(%s) = %s from +0x%lx", u, v, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char u[96], v[96];
+        sp_cf_desc(url, u, sizeof u);
+        sp_cf_desc(r, v, sizeof v);
+        SP_ID_LOG(40, "cf: CFBundleCopyInfoDictionaryForURL(%s) = %s from +0x%lx", u, v, SP_CALLER);
+    }
     return r;
 }
 
@@ -183,9 +203,11 @@ CFArrayRef sp_CFBundleGetAllBundles(void) __asm__("_CFBundleGetAllBundles");
 CFArrayRef sp_CFBundleGetAllBundles(void) {
     SP_CF_REAL(CFArrayRef (*)(void), "CFBundleGetAllBundles");
     CFArrayRef r = fn();
-    char v[96];
-    sp_cf_desc(r, v, sizeof v);
-    SP_CF_LOG(40, "cf: CFBundleGetAllBundles() = %s from +0x%lx", v, SP_CALLER);
+    if (sp_cf_tracing()) {
+        char v[96];
+        sp_cf_desc(r, v, sizeof v);
+        SP_ID_LOG(40, "cf: CFBundleGetAllBundles() = %s from +0x%lx", v, SP_CALLER);
+    }
     return r;
 }
 

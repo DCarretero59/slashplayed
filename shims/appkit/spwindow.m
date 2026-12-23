@@ -53,16 +53,28 @@ static void sp_thermal_detach_layer(CALayer *old);  // spthermal.m
 // and type-checked, so a renamed key or a shape that isn't one rect falls back to the safe-area
 // inset instead of crashing the game. A notch's rect would be cut to the same way.
 static CGRect sp_island_rect(UIScreen *screen) {
+    static __weak UIScreen *cached_screen;
+    static BOOL cached_valid;
+    static CGRect cached_rect;
+    if (cached_valid && cached_screen == screen) return cached_rect;
     id rect = nil;
     @try {
         id shape = [screen valueForKey:@"_exclusionArea"];
         if (shape) rect = [shape valueForKey:@"rect"];
     } @catch (NSException *e) {
         SP_LOG_ONCE("screen has no _exclusionArea rect: the island's cut is the safe-area inset");
+        cached_screen = screen;
+        cached_rect = CGRectNull;
+        cached_valid = YES;
         return CGRectNull;
     }
-    if (![rect isKindOfClass:NSValue.class] || strcmp([rect objCType], @encode(CGRect))) return CGRectNull;
-    return [rect CGRectValue];
+    CGRect result = (![rect isKindOfClass:NSValue.class] || strcmp([rect objCType], @encode(CGRect)))
+                        ? CGRectNull
+                        : [rect CGRectValue];
+    cached_screen = screen;
+    cached_rect = result;
+    cached_valid = YES;
+    return result;
 }
 #endif
 
@@ -86,11 +98,36 @@ static CGRect sp_game_rect(void) {
     if (!sp_window) return CGRectMake(0, 0, 1280, 720);
     CGRect b = sp_window.bounds;
 #if !TARGET_OS_VISION
-    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return b;
+    static BOOL idiom_checked, is_phone;
+    if (!idiom_checked) {
+        is_phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+        idiom_checked = YES;
+    }
+    if (!is_phone) return b;
     UIEdgeInsets in = sp_window.safeAreaInsets;
     CGFloat inset = MAX(in.left, in.right);
-    UIScreen *screen = sp_window.windowScene.screen;
+    UIWindowScene *scene = sp_window.windowScene;
+    UIScreen *screen = scene.screen;
     if (inset <= 0 || inset * 2 >= b.size.width || !screen) return b;
+
+    // Cache the computed game rect across per-frame event/input queries. Include
+    // interfaceOrientation in the key so rotating between LandscapeLeft and LandscapeRight
+    // (which keeps identical bounds and symmetric insets) invalidates immediately.
+    UIInterfaceOrientation orient = scene.interfaceOrientation;
+    static BOOL cache_valid;
+    static __weak UIWindow *cache_win;
+    static __weak UIScreen *cache_screen;
+    static CGRect cache_bounds, cache_result;
+    static UIEdgeInsets cache_insets;
+    static UIInterfaceOrientation cache_orient;
+    if (cache_valid && orient != UIInterfaceOrientationUnknown &&
+        cache_win == sp_window && cache_screen == screen &&
+        cache_orient == orient &&
+        CGRectEqualToRect(cache_bounds, b) &&
+        UIEdgeInsetsEqualToEdgeInsets(cache_insets, in)) {
+        return cache_result;
+    }
+
     id<UICoordinateSpace> fixed = screen.fixedCoordinateSpace;
     CGPoint top = [fixed convertPoint:CGPointMake(CGRectGetMidX(fixed.bounds), 0) toCoordinateSpace:sp_window];
     // Near the middle across: the island is at the top or bottom (portrait, mid-rotation), no side.
@@ -117,6 +154,15 @@ static CGRect sp_game_rect(void) {
     }
     if (left) b.origin.x += cut;
     b.size.width -= cut;
+    if (orient != UIInterfaceOrientationUnknown) {
+        cache_win = sp_window;
+        cache_screen = screen;
+        cache_bounds = sp_window.bounds;
+        cache_insets = in;
+        cache_orient = orient;
+        cache_result = b;
+        cache_valid = YES;
+    }
 #endif
     return b;
 }
@@ -178,11 +224,6 @@ static id sp_client_window;  // the client's one NSWindow
 
 static char sp_style_key, sp_frame_key, sp_content_view_key, sp_window_key, sp_layer_key, sp_wants_layer_key;
 
-static CGRect sp_get_rect(id obj, void *key, CGRect fallback) {
-    NSValue *v = objc_getAssociatedObject(obj, key);
-    return v ? v.CGRectValue : fallback;
-}
-
 static void sp_set_rect(id obj, void *key, CGRect r) {
     objc_setAssociatedObject(obj, key, [NSValue valueWithCGRect:r], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -240,7 +281,8 @@ static void sp_set_rect(id obj, void *key, CGRect r) {
     objc_setAssociatedObject(self, &sp_style_key, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 - (CGRect)frame {
-    return sp_get_rect(self, &sp_frame_key, sp_scene_rect());
+    NSValue *v = objc_getAssociatedObject(self, &sp_frame_key);
+    return v ? v.CGRectValue : sp_scene_rect();
 }
 // The client's one window is the UIKit scene window, so its frame is always that window's size,
 // whatever the client asks for (it asks for 960x540, 3/4 of the screen, and would render into only that
@@ -358,10 +400,12 @@ static void sp_scene_connect_late(void) {
 }
 // Until it has one of its own, a view is as big as its window's content, or the screen.
 - (CGRect)frame {
+    NSValue *v = objc_getAssociatedObject(self, &sp_frame_key);
+    if (v) return v.CGRectValue;
     NSWindow *w = [self window];
     CGRect fallback = w ? [w frame] : sp_scene_rect();
     fallback.origin = CGPointMake(0, 0);
-    return sp_get_rect(self, &sp_frame_key, fallback);
+    return fallback;
 }
 - (void)setFrame:(CGRect)frame {
     static int logged;
@@ -473,9 +517,12 @@ static void sp_window_track_scene(void) {
     id window = sp_client_window;
     NSView *view = objc_getAssociatedObject(window, &sp_content_view_key);
     CALayer *layer = view ? objc_getAssociatedObject(view, &sp_layer_key) : nil;
-    if (![layer isKindOfClass:NSClassFromString(@"CALayer")]) layer = nil;
-    BOOL layer_off = layer && !CGRectEqualToRect(layer.frame, sp_told_rect);
-    BOOL layer_resized = layer && !CGSizeEqualToSize(layer.frame.size, sp_told_rect.size);
+    static Class calayer_cls;
+    if (!calayer_cls) calayer_cls = NSClassFromString(@"CALayer");
+    if (![layer isKindOfClass:calayer_cls]) layer = nil;
+    CGRect lf = layer ? layer.frame : CGRectZero;
+    BOOL layer_off = layer && !CGRectEqualToRect(lf, sp_told_rect);
+    BOOL layer_resized = layer && !CGSizeEqualToSize(lf.size, sp_told_rect.size);
     BOOL resized = !CGSizeEqualToSize(size, sp_told_rect.size);
     BOOL moved = !CGPointEqualToPoint(game.origin, sp_told_rect.origin);
     if (!resized && !moved && !layer_off) return;

@@ -110,14 +110,19 @@ static UIFont *sp_loading_face(CGFloat size, UIFontTextStyle style, CGFloat maxi
 }
 
 // percent 0-100 during the setup; -1 before it and after.
+static int sp_loading_last_percent = -999;
+
 static void sp_loading_show_progress(int percent) {
     if (!sp_loading_view) return;
     if (sp_loading_drill >= 0) percent = sp_loading_drill;
-    BOOL setup = percent >= 0;
-    sp_loading_status.text = setup ? [NSString stringWithFormat:@"Preparing game data… %d%%", MIN(percent, 100)]
+    int clamped = percent >= 0 ? MIN(percent, 100) : -1;
+    if (clamped == sp_loading_last_percent) return;
+    sp_loading_last_percent = clamped;
+    BOOL setup = clamped >= 0;
+    sp_loading_status.text = setup ? [NSString stringWithFormat:@"Preparing game data… %d%%", clamped]
                                    : @"Loading…";
     sp_loading_bar.hidden = !setup;
-    if (setup) sp_loading_set_fill(MIN(percent, 100) / 100.0);
+    if (setup) sp_loading_set_fill(clamped / 100.0);
     sp_loading_spinner.hidden = setup;
     sp_loading_commit();
 }
@@ -174,6 +179,7 @@ static void sp_loading_remove(void) {
     if (!sp_loading_view) return;
     [sp_loading_view removeFromSuperview];
     sp_loading_view = nil;
+    sp_loading_last_percent = -999;
     sp_loading_status = nil;
     sp_loading_bar = nil;
     sp_loading_fill = nil;

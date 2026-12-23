@@ -380,6 +380,7 @@ static void sp_uikit_main(void) {
 static _Atomic uint64_t sp_pumps;
 
 static void *sp_stall_watch(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     thread_act_t main_thread = (thread_act_t)(uintptr_t)arg;
     uint64_t last = 0;
     for (;;) {
@@ -388,10 +389,10 @@ static void *sp_stall_watch(void *arg) {
         // and may be stopped in the debugger's prepare: leave it alone. Likewise while the GPU is
         // intentionally paused in the background.
         if (!sp_NSApp || sp_gpu_is_paused()) {
-            last = sp_pumps;
+            last = atomic_load_explicit(&sp_pumps, memory_order_relaxed);
             continue;
         }
-        uint64_t now = sp_pumps;
+        uint64_t now = atomic_load_explicit(&sp_pumps, memory_order_relaxed);
         if (now != last) {
             last = now;
             continue;
@@ -405,7 +406,7 @@ static void *sp_stall_watch(void *arg) {
             pcs[n++] = (uintptr_t)arm_thread_state64_get_pc(st);
             pcs[n++] = (uintptr_t)arm_thread_state64_get_lr(st);
             uintptr_t *fp = (uintptr_t *)arm_thread_state64_get_fp(st);
-            for (; fp && n < 64 && !((uintptr_t)fp & 7); fp = (uintptr_t *)fp[0]) {
+            while (fp && n < 64 && !((uintptr_t)fp & 7)) {
                 vm_size_t got;
                 uintptr_t frame[2];
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof frame, (vm_address_t)frame, &got))
@@ -413,19 +414,22 @@ static void *sp_stall_watch(void *arg) {
                 if (!frame[1]) break;
                 pcs[n++] = frame[1];
                 if (frame[0] <= (uintptr_t)fp) break;
+                fp = (uintptr_t *)frame[0];
             }
         }
         thread_resume(main_thread);
-        NSMutableString *msg = [NSMutableString stringWithFormat:@"main thread hasn't pumped events for 3 s:"];
-        for (int i = 0; i < n; i++) {
-            Dl_info info;
-            if (sp_frame_dladdr((void *)pcs[i], &info) && info.dli_fname)
-                [msg appendFormat:@"\n    %2d %s+0x%lx (%s)", i, strrchr(info.dli_fname, '/') + 1,
-                                  pcs[i] - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?"];
-            else
-                [msg appendFormat:@"\n    %2d 0x%lx", i, pcs[i]];
+        @autoreleasepool {
+            NSMutableString *msg = [NSMutableString stringWithFormat:@"main thread hasn't pumped events for 3 s:"];
+            for (int i = 0; i < n; i++) {
+                Dl_info info;
+                if (sp_frame_dladdr((void *)pcs[i], &info) && info.dli_fname)
+                    [msg appendFormat:@"\n    %2d %s+0x%lx (%s)", i, strrchr(info.dli_fname, '/') + 1,
+                                      pcs[i] - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?"];
+                else
+                    [msg appendFormat:@"\n    %2d 0x%lx", i, pcs[i]];
+            }
+            sp_stub_log(msg.UTF8String);
         }
-        sp_stub_log(msg.UTF8String);
     }
     return NULL;
 }
@@ -445,7 +449,8 @@ static void sp_uikit_start(void) {
     sp_uikit_ctx.lr = (uint64_t)sp_uikit_main;
     sp_uikit_ctx.fp = 0;  // end of the frame chain, for unwinders
     pthread_t watcher;
-    pthread_create(&watcher, NULL, sp_stall_watch, (void *)(uintptr_t)mach_thread_self());
+    if (pthread_create(&watcher, NULL, sp_stall_watch, (void *)(uintptr_t)mach_thread_self()) == 0)
+        pthread_detach(watcher);
     sp_stats_start();
     sp_switch_to(YES);
 }
@@ -454,7 +459,7 @@ static void sp_uikit_start(void) {
 // arrives; without, it's woken so it doesn't.
 static void sp_uikit_pump(BOOL wait) {
     if (sp_in_uikit) return;
-    sp_pumps++;
+    atomic_fetch_add_explicit(&sp_pumps, 1, memory_order_relaxed);
     if (!wait) CFRunLoopWakeUp(CFRunLoopGetMain());
     sp_switch_to(YES);
 }

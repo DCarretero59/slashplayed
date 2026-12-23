@@ -93,12 +93,24 @@ static void sp_cf_dict_log(const char *prefix, CFDictionaryRef d) {
     if (vals != stack_vals) free(vals);
 }
 
-// At most `limit` lines per call site.
+// At most `limit` lines per call site. Fast-path with a relaxed load so exhausted sites never
+// execute an atomic read-modify-write.
 #define SP_ID_LOG(limit, ...) do { \
     static atomic_int sp_logged_; \
-    if (atomic_fetch_add(&sp_logged_, 1) < (limit)) { \
+    if (atomic_load_explicit(&sp_logged_, memory_order_relaxed) < (limit) && \
+        atomic_fetch_add_explicit(&sp_logged_, 1, memory_order_relaxed) < (limit)) { \
         char buf_[400]; \
         snprintf(buf_, sizeof buf_, __VA_ARGS__); \
         sp_stub_log(buf_); \
+    } \
+} while (0)
+
+// Same cap with a pre-format guard so callers skip string formatting, FNV-1a hashing, and extra
+// kernel IPC once a site has reached its limit.
+#define SP_ID_LOG_BODY(limit, body) do { \
+    static atomic_int sp_logged_; \
+    if (atomic_load_explicit(&sp_logged_, memory_order_relaxed) < (limit) && \
+        atomic_fetch_add_explicit(&sp_logged_, 1, memory_order_relaxed) < (limit)) { \
+        body \
     } \
 } while (0)

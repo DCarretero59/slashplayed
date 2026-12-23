@@ -24,8 +24,10 @@ static unsigned long sp_client_base(void) {
 #define SP_CALLER ((unsigned long)__builtin_return_address(0) - sp_client_base())
 
 #define SP_LOG_ONCE(what) do { \
-    static atomic_flag once = ATOMIC_FLAG_INIT; \
-    if (!atomic_flag_test_and_set(&once)) sp_stub_log(what); \
+    static _Atomic int sp_once_; \
+    if (!atomic_load_explicit(&sp_once_, memory_order_relaxed) && \
+        !atomic_exchange_explicit(&sp_once_, 1, memory_order_relaxed)) \
+        sp_stub_log(what); \
 } while (0)
 
 // Catch-all for stubbed classes: log every selector once (per class), then return zero/nil.

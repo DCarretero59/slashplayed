@@ -96,12 +96,14 @@ static void sp_swipe_sample(SPTouchpad *p, GCControllerDirectionPad *primary, GC
 // The PlayStation controllers connected: each one's touchpad state. Weak keys, so a controller that
 // goes away takes its entry with it.
 static NSMapTable<GCController *, SPTouchpad *> *sp_touchpads;
+static _Atomic int sp_touchpad_count;
 
 static void sp_touchpad_connect(GCController *c) {
     GCExtendedGamepad *gp = c.extendedGamepad;
     if (![gp isKindOfClass:GCDualSenseGamepad.class] && ![gp isKindOfClass:GCDualShockGamepad.class]) return;
     if ([sp_touchpads objectForKey:c]) return;
     [sp_touchpads setObject:[[SPTouchpad alloc] init] forKey:c];
+    atomic_store_explicit(&sp_touchpad_count, (int)sp_touchpads.count, memory_order_release);
     sp_touchpad_say([NSString stringWithFormat:@"swipes on for %@ (%s)", c.vendorName, object_getClassName(gp)]);
 }
 
@@ -111,19 +113,24 @@ static void sp_touchpad_setup(void) {
     [nc addObserverForName:GCControllerDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *n) { sp_touchpad_connect(n.object); }];
     [nc addObserverForName:GCControllerDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue
-                usingBlock:^(NSNotification *n) { [sp_touchpads removeObjectForKey:n.object]; }];
+                usingBlock:^(NSNotification *n) {
+        [sp_touchpads removeObjectForKey:n.object];
+        atomic_store_explicit(&sp_touchpad_count, (int)sp_touchpads.count, memory_order_release);
+    }];
     for (GCController *c in GCController.controllers) sp_touchpad_connect(c);
 }
 
-// From -nextEventMatchingMask:… (spevent.m), which the client calls many times a frame: sampled at most
-// every 8 ms.
+// From -nextEventMatchingMask:… (spevent.m), which the client calls many times a frame: returns
+// immediately with zero syscalls when no PlayStation touchpad controller is connected, and samples
+// at most every 8 ms when one is.
 static void sp_touchpad_poll(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sp_touchpad_setup(); });
+    if (atomic_load_explicit(&sp_touchpad_count, memory_order_acquire) == 0) return;
     static uint64_t last;
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (now_ns - last < 8000000) return;
     last = now_ns;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ sp_touchpad_setup(); });
     NSTimeInterval now = now_ns / 1e9;
     for (GCController *c in sp_touchpads) {
         SPTouchpad *p = [sp_touchpads objectForKey:c];

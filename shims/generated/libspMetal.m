@@ -24,8 +24,10 @@ static unsigned long sp_client_base(void) {
 #define SP_CALLER ((unsigned long)__builtin_return_address(0) - sp_client_base())
 
 #define SP_LOG_ONCE(what) do { \
-    static atomic_flag once = ATOMIC_FLAG_INIT; \
-    if (!atomic_flag_test_and_set(&once)) sp_stub_log(what); \
+    static _Atomic int sp_once_; \
+    if (!atomic_load_explicit(&sp_once_, memory_order_relaxed) && \
+        !atomic_exchange_explicit(&sp_once_, 1, memory_order_relaxed)) \
+        sp_stub_log(what); \
 } while (0)
 
 // Catch-all for stubbed classes: log every selector once (per class), then return zero/nil.
@@ -97,8 +99,9 @@ static id sp_newLibraryWithData(id self, SEL _cmd, dispatch_data_t data, NSError
     __attribute__((objc_precise_lifetime)) dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
     const uint8_t *b = p;
     if (n >= 16 && !memcmp(b, "MTLB", 4) && (b[5] & 0x80) && b[6] == 2 && b[7] == 0 && b[8] < 6 && b[9] == 0) {
-        static int retagged;
-        if (retagged++ == 0)
+        static _Atomic int retagged;
+        if (atomic_load_explicit(&retagged, memory_order_relaxed) == 0 &&
+            atomic_fetch_add_explicit(&retagged, 1, memory_order_relaxed) == 0)
             sp_stub_log([NSString stringWithFormat:@"newLibraryWithData: clearing macOS flag of v2.%d metallib (%zu bytes)", b[8], n].UTF8String);
         uint8_t *copy = malloc(n);
         memcpy(copy, b, n);
@@ -120,9 +123,11 @@ static id (*sp_nextDrawable_orig)(id, SEL);
 static id sp_nextDrawable(id self, SEL _cmd) {
     static _Atomic uint64_t frames;
     static CGSize last;
-    uint64_t n = ++frames;
+    static SEL drawable_size_sel;
+    if (!drawable_size_sel) drawable_size_sel = sel_registerName("drawableSize");
+    uint64_t n = atomic_fetch_add_explicit(&frames, 1, memory_order_relaxed) + 1;
     id d = sp_nextDrawable_orig(self, _cmd);
-    CGSize size = ((CGSize (*)(id, SEL))objc_msgSend)(self, sel_registerName("drawableSize"));
+    CGSize size = ((CGSize (*)(id, SEL))objc_msgSend)(self, drawable_size_sel);
     BOOL changed = n > 1 && (size.width != last.width || size.height != last.height);
     last = size;
     if (n == 1 || n % 600 == 0 || changed) {

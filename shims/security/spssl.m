@@ -26,10 +26,12 @@ static void *sp_real_sec(const char *sym) {
     static __typeof__(type) fn; \
     if (!fn) fn = (type)sp_real_sec(name)
 
-// At most `limit` lines per call site.
+// At most `limit` lines per call site. Fast-path with a relaxed load so exhausted sites never
+// execute an atomic read-modify-write.
 #define SP_SEC_LOG(limit, ...) do { \
     static atomic_int sp_logged_; \
-    if (atomic_fetch_add(&sp_logged_, 1) < (limit)) { \
+    if (atomic_load_explicit(&sp_logged_, memory_order_relaxed) < (limit) && \
+        atomic_fetch_add_explicit(&sp_logged_, 1, memory_order_relaxed) < (limit)) { \
         char buf[256]; \
         snprintf(buf, sizeof buf, __VA_ARGS__); \
         sp_stub_log(buf); \
@@ -103,12 +105,13 @@ int32_t sp_SSLSetCertificate(SPSSL c, CFArrayRef certs) {
     return r;
 }
 
-// Every handshake step's result (errSSLWouldBlock -9803 repeats while waiting), up to a limit.
+// Log handshake completion and real errors, skipping repeating non-blocking errSSLWouldBlock
+// (-9803) polls just like SSLRead/SSLWrite.
 int32_t sp_SSLHandshake(SPSSL c) __asm__("_SSLHandshake");
 int32_t sp_SSLHandshake(SPSSL c) {
     SP_SEC_REAL(int32_t (*)(SPSSL), "SSLHandshake");
     int32_t r = fn(c);
-    SP_SEC_LOG(200, "SSLHandshake(%p) = %d", c, r);
+    if (r != -9803) SP_SEC_LOG(80, "SSLHandshake(%p) = %d", c, r);
     return r;
 }
 

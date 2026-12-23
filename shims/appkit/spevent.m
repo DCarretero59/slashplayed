@@ -617,15 +617,26 @@ static NSMutableArray *sp_cursor_rects;  // [view, rect, cursor], in the order a
 // A gamepad connected (GCController lists gamepads, not mice or keyboards): the look highlights are off
 // then, since a controller player doesn't pinch and the glow only distracts. SP_HOVER_CONTROLLER=1 keeps
 // them with a gamepad connected.
+static BOOL sp_gamepad_present;
+static BOOL sp_hover_with_controller;
+
+static void sp_gamepad_refresh(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sp_hover_with_controller = getenv("SP_HOVER_CONTROLLER") != NULL; });
+    sp_gamepad_present = GCController.controllers.count > 0;
+}
+
 static BOOL sp_gamepad_connected(void) {
-    return !getenv("SP_HOVER_CONTROLLER") && GCController.controllers.count > 0;
+    return !sp_hover_with_controller && sp_gamepad_present;
 }
 
 static void sp_cursor_update(void) {
-    sp_hover_layer.hidden = sp_pointer_inside || sp_gamepad_connected();
+    BOOL hide_hover = sp_pointer_inside || sp_gamepad_connected();
+    if (sp_hover_layer && sp_hover_layer.hidden != hide_hover)
+        sp_hover_layer.hidden = hide_hover;
     if (!sp_cursor_view) return;
     BOOL show = sp_cursor_current && !sp_cursor_hide_count && sp_pointer_inside;
-    sp_cursor_view.hidden = !show;
+    if (sp_cursor_view.hidden != !show) sp_cursor_view.hidden = !show;
     if (!show) return;
     CGPoint at = sp_to_uikit(sp_mouse);
     CGPoint origin = CGPointMake(at.x - sp_cursor_hot.x, at.y - sp_cursor_hot.y);
@@ -642,8 +653,13 @@ static void sp_cursor_set(id cursor) {
         return;
     }
     NSInteger w = [rep pixelsWide], h = [rep pixelsHigh], row = [rep bytesPerRow];
-    NSData *pixels = [NSData dataWithBytes:[rep bitmapData] length:row * h];
-    if (cursor == sp_cursor_current && [pixels isEqualToData:sp_cursor_pixels]) return;
+    unsigned char *raw = [rep bitmapData];
+    if (!raw || w <= 0 || h <= 0 || row <= 0) return;
+    size_t len = (size_t)row * (size_t)h;
+    if (cursor == sp_cursor_current && sp_cursor_pixels && sp_cursor_pixels.length == len &&
+        memcmp(sp_cursor_pixels.bytes, raw, len) == 0)
+        return;
+    NSData *pixels = [NSData dataWithBytes:raw length:len];
     sp_cursor_current = cursor;
     sp_cursor_pixels = pixels;
     // NSBitmapFormatAlphaFirst = 1, NSBitmapFormatAlphaNonpremultiplied = 2.
@@ -938,9 +954,13 @@ static double sp_chord_window(void) {
         [self addInteraction:gc];
     }
     // The look highlights follow whether a gamepad is connected (sp_gamepad_connected).
+    sp_gamepad_refresh();
     for (NSNotificationName name in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification])
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
-                                                    usingBlock:^(NSNotification *n) { sp_cursor_update(); }];
+                                                    usingBlock:^(NSNotification *n) {
+            sp_gamepad_refresh();
+            sp_cursor_update();
+        }];
     // Above the client's CAMetalLayer, which is added to this view's layer later.
     sp_hover_layer = [[SPHoverLayer alloc] initWithFrame:self.bounds];
     sp_hover_layer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1254,10 +1274,11 @@ static double sp_chord_window(void) {
 // iPhone's AssistiveTouch left click) is the primary button, so the buttons down are the union over
 // all the touches.
 - (void)sp_buttons:(UIEventButtonMask)mask at:(CGPoint)p {
-    static int logged;
-    if (mask != _mask && logged++ < 20)
-        sp_stub_log([NSString stringWithFormat:@"input: button mask 0x%lx -> 0x%lx", (long)_mask, (long)mask].UTF8String);
     UIEventButtonMask changed = mask ^ _mask;
+    if (!changed) return;
+    static int logged;
+    if (logged++ < 20)
+        sp_stub_log([NSString stringWithFormat:@"input: button mask 0x%lx -> 0x%lx", (long)_mask, (long)mask].UTF8String);
     _mask = mask;
     for (NSInteger b = 0; b < 8; b++)
         if (changed & (1 << b)) sp_mouse_button(b, !!(mask & (1 << b)), p);
@@ -1397,7 +1418,12 @@ static double sp_chord_window(void) {
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (!_touches.count || ![touches intersectsSet:[NSSet setWithArray:_touches]]) return;
+    if (!_touches.count) return;
+    BOOL hasTracked = NO;
+    for (UITouch *t in _touches) {
+        if ([touches containsObject:t]) { hasTracked = YES; break; }
+    }
+    if (!hasTracked) return;
 #if !TARGET_OS_VISION
     [self sp_press_moved:touches];
 #endif
@@ -1411,7 +1437,11 @@ static double sp_chord_window(void) {
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
 #if !TARGET_OS_VISION
     // A finger lifting in the window resolves the chord first, so a quick tap is a click.
-    if ([touches intersectsSet:[NSSet setWithArray:_chord]]) [self sp_chord_resolve];
+    if (_chord.count) {
+        for (UITouch *t in _chord) {
+            if ([touches containsObject:t]) { [self sp_chord_resolve]; break; }
+        }
+    }
 #endif
     CGPoint p = _touches.count > touches.count ? sp_pointer : [self sp_location:[self sp_mover:touches]];
     [self sp_remove:touches];
@@ -1655,11 +1685,13 @@ static NSMutableArray *sp_tracking_areas(id view) {
 
 // The cursor of the cursor rect under the mouse. Views, the window and the screen share coordinates.
 static void sp_cursor_from_rects(void) {
-    for (NSArray *e in sp_cursor_rects.reverseObjectEnumerator)
+    for (NSInteger i = (NSInteger)sp_cursor_rects.count - 1; i >= 0; i--) {
+        NSArray *e = sp_cursor_rects[(NSUInteger)i];
         if (CGRectContainsPoint([e[1] CGRectValue], sp_mouse)) {
             sp_cursor_set(e[2]);
             return;
         }
+    }
 }
 
 // ---- NSWindow: first responder, delegate, event delivery
@@ -1671,7 +1703,9 @@ static void sp_send(id target, SEL sel, NSEvent *e) {
 }
 
 static void sp_send_to_tracking_areas(id view, NSEvent *e, NSUInteger option, SEL sel) {
-    for (SPTrackingArea *t in [sp_tracking_areas(view) copy]) {
+    NSMutableArray *areas = sp_tracking_areas(view);
+    if (!areas.count) return;
+    for (SPTrackingArea *t in [areas copy]) {
         if (![t isKindOfClass:SPTrackingArea.class] || !(t->options & option)) continue;
         ((SPEvent *)e)->trackingArea = t;
         sp_send(t->owner, sel, e);
@@ -1805,8 +1839,14 @@ static void sp_quit_drill(NSApplication *app) {
     SP_LOG_ONCE("-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:] (pumps UIKit)");
     sp_quit_drill(self);
     // Pump UIKit only when nothing is queued, so a burst of input drains before more is collected.
-    if (!sp_events.count) sp_uikit_pump(NO);
-    sp_window_track_scene();
+    // Track scene geometry after an actual UIKit pump (or before first fit) rather than on every
+    // queued-event drain.
+    BOOL pumped = NO;
+    if (!sp_events.count) {
+        sp_uikit_pump(NO);
+        pumped = YES;
+    }
+    if (pumped || !sp_told_rect.size.width) sp_window_track_scene();
     sp_key_repeats();
     sp_touchpad_poll();
     for (NSUInteger i = 0; i < sp_events.count; i++) {
@@ -1832,10 +1872,12 @@ static void sp_quit_drill(NSApplication *app) {
 }
 - (void)sendEvent:(NSEvent *)e {
     if (![e isKindOfClass:SPEvent.class]) return;
-    for (NSArray *monitor in [sp_local_monitors copy]) {
-        if (!([monitor[0] unsignedLongLongValue] & (1ull << ((SPEvent *)e)->type))) continue;
-        e = ((NSEvent * (^)(NSEvent *))monitor[1])(e);
-        if (!e) return;
+    if (sp_local_monitors.count) {
+        for (NSArray *monitor in [sp_local_monitors copy]) {
+            if (!([monitor[0] unsignedLongLongValue] & (1ull << ((SPEvent *)e)->type))) continue;
+            e = ((NSEvent * (^)(NSEvent *))monitor[1])(e);
+            if (!e) return;
+        }
     }
     SPEvent *previous = sp_current_event;
     sp_current_event = (SPEvent *)e;

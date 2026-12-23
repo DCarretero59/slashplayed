@@ -256,6 +256,7 @@ static void init_redirect(void) {
 static _Atomic int redirect_ready = 0;
 
 static void ensure_redirect(void) {
+    if (__builtin_expect(atomic_load_explicit(&redirect_ready, memory_order_acquire) != 0, 1)) return;
     static dispatch_once_t once;
     dispatch_once_f(&once, NULL, (void (*)(void *))init_redirect);
     atomic_store_explicit(&redirect_ready, 1, memory_order_release);
@@ -304,7 +305,10 @@ static void *agent_serve(void *arg) {
     int (*cl)(int) = real("close");
     for (unsigned n = 0;; n++) {
         int c = accept(ls, NULL, NULL);
-        if (c < 0) continue;
+        if (c < 0) {
+            if (errno != EINTR) usleep(10000);
+            continue;
+        }
         char req[2048];
         ssize_t len = rd(c, req, sizeof req - 1);
         if (len > 0 && n < 3) {  // the request line, for the first few
@@ -985,9 +989,11 @@ int sp_getaddrinfo(const char *host, const char *serv, const struct addrinfo *hi
 int sp_getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints, struct addrinfo **res) {
     REAL(int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **), "getaddrinfo");
     int r = fn(host, serv, hints, res);
-    char a[80] = "";
-    if (!r && res && *res) sa_str((*res)->ai_addr, a, sizeof a);
-    TRACE("getaddrinfo(\"%s\", \"%s\") = %d %s %s", host ?: "", serv ?: "", r, r ? gai_strerror(r) : "ok", a);
+    if (__builtin_expect(tracing, 0)) {
+        char a[80] = "";
+        if (!r && res && *res) sa_str((*res)->ai_addr, a, sizeof a);
+        TRACE("getaddrinfo(\"%s\", \"%s\") = %d %s %s", host ?: "", serv ?: "", r, r ? gai_strerror(r) : "ok", a);
+    }
     return r;
 }
 
@@ -1005,9 +1011,11 @@ int sp_connect(int fd, const struct sockaddr *sa, socklen_t len) __asm__("_conne
 int sp_connect(int fd, const struct sockaddr *sa, socklen_t len) {
     REAL(int (*)(int, const struct sockaddr *, socklen_t), "connect");
     int r = fn(fd, sa, len);
-    char a[80];
-    TRACE("connect(%d, %s) = %d %s", fd, sa_str(sa, a, sizeof a), r, ERR(r < 0));
-    if (fd >= 0 && fd < 1024) watched[fd] = WATCH_CALLS;
+    if (__builtin_expect(tracing, 0)) {
+        char a[80];
+        TRACE("connect(%d, %s) = %d %s", fd, sa_str(sa, a, sizeof a), r, ERR(r < 0));
+        if (fd >= 0 && fd < 1024) watched[fd] = WATCH_CALLS;
+    }
     return r;
 }
 
@@ -1016,10 +1024,13 @@ int sp_setsockopt(int fd, int level, int name, const void *val, socklen_t len) _
 int sp_setsockopt(int fd, int level, int name, const void *val, socklen_t len) {
     REAL(int (*)(int, int, int, const void *, socklen_t), "setsockopt");
     int r = fn(fd, level, name, val, len);
-    static _Atomic int n;
-    if (n++ < 100)
-        TRACE("setsockopt(%d, 0x%x, 0x%x, %d bytes: %d) = %d %s", fd, level, name, len,
-              val && len >= 4 ? *(const int *)val : -1, r, ERR(r < 0));
+    if (__builtin_expect(tracing, 0)) {
+        static _Atomic int n;
+        if (atomic_load_explicit(&n, memory_order_relaxed) < 100 &&
+            atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) < 100)
+            TRACE("setsockopt(%d, 0x%x, 0x%x, %d bytes: %d) = %d %s", fd, level, name, len,
+                  val && len >= 4 ? *(const int *)val : -1, r, ERR(r < 0));
+    }
     return r;
 }
 
@@ -1550,17 +1561,23 @@ extern size_t os_proc_available_memory(void);
 
 static void *memory_watch(void *unused) {
     (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     uint64_t last = 0;
+    int stable_ticks = 0;
     for (;;) {
         task_vm_info_data_t vm;
         mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS &&
             (vm.phys_footprint > last + (128 << 20) || vm.phys_footprint + (128 << 20) < last)) {
             last = vm.phys_footprint;
+            stable_ticks = 0;
             vlog("memory: footprint %llu MB, %zu MB available\n", vm.phys_footprint >> 20,
                  os_proc_available_memory() >> 20);
+        } else if (stable_ticks < 10) {
+            stable_ticks++;
         }
-        sleep(1);
+        // Poll every 1 s during loading / active footprint swings, relaxing to 5 s once steady.
+        sleep(stable_ticks >= 10 ? 5 : 1);
     }
 }
 

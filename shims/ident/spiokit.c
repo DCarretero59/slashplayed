@@ -127,9 +127,12 @@ sp_io_object_t sp_IOServiceGetMatchingService(unsigned port, CFDictionaryRef m) 
 sp_io_object_t sp_IOServiceGetMatchingService(unsigned port, CFDictionaryRef m) {
     SP_IO_REAL(sp_io_object_t (*)(unsigned, CFDictionaryRef), "IOServiceGetMatchingService");
     sp_io_object_t r = fn(port, m);  // consumes m
-    char c[128];
-    sp_io_class(r, c, sizeof c);
-    SP_ID_LOG(100, "ident: IOServiceGetMatchingService() = %s from +0x%lx", c, SP_CALLER);
+    SP_ID_LOG_BODY(100, {
+        char c[128], buf_[400];
+        sp_io_class(r, c, sizeof c);
+        snprintf(buf_, sizeof buf_, "ident: IOServiceGetMatchingService() = %s from +0x%lx", c, SP_CALLER);
+        sp_stub_log(buf_);
+    });
     return r;
 }
 
@@ -157,11 +160,14 @@ CFTypeRef sp_IORegistryEntryCreateCFProperty(sp_io_object_t e, CFStringRef key, 
 CFTypeRef sp_IORegistryEntryCreateCFProperty(sp_io_object_t e, CFStringRef key, CFAllocatorRef a, unsigned opts) {
     SP_IO_REAL(CFTypeRef (*)(sp_io_object_t, CFStringRef, CFAllocatorRef, unsigned), "IORegistryEntryCreateCFProperty");
     CFTypeRef r = SP_FAKE(e) ? sp_fake_property(e, key) : fn(e, key, a, opts);
-    char c[128], k[128], v[96];
-    sp_io_class(e, c, sizeof c);
-    sp_cf_cstr(key, k, sizeof k);
-    sp_cf_desc(r, v, sizeof v);
-    SP_ID_LOG(300, "ident: IORegistryEntryCreateCFProperty(%s, \"%s\") = %s from +0x%lx", c, k, v, SP_CALLER);
+    SP_ID_LOG_BODY(300, {
+        char c[128], k[128], v[96], buf_[400];
+        sp_io_class(e, c, sizeof c);
+        sp_cf_cstr(key, k, sizeof k);
+        sp_cf_desc(r, v, sizeof v);
+        snprintf(buf_, sizeof buf_, "ident: IORegistryEntryCreateCFProperty(%s, \"%s\") = %s from +0x%lx", c, k, v, SP_CALLER);
+        sp_stub_log(buf_);
+    });
     return r;
 }
 
@@ -174,15 +180,14 @@ sp_kern_return_t sp_IORegistryEntryCreateCFProperties(sp_io_object_t e, CFMutabl
     sp_kern_return_t r = SP_FAKE(e) ? (*d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
                                                                      &kCFTypeDictionaryValueCallBacks), 0)
                                    : fn(e, d, a, opts);
-    static atomic_int logged;
-    if (atomic_fetch_add(&logged, 1) < 40) {
+    SP_ID_LOG_BODY(40, {
         char c[128], line[200];
         sp_io_class(e, c, sizeof c);
         snprintf(line, sizeof line, "ident: IORegistryEntryCreateCFProperties(%s) = 0x%x, %ld keys from +0x%lx", c, r,
                  !r && d && *d ? (long)CFDictionaryGetCount(*d) : 0L, SP_CALLER);
         sp_stub_log(line);
         if (!r && d) sp_cf_dict_log("  ident:   ", *d);
-    }
+    });
     return r;
 }
 
@@ -193,12 +198,15 @@ CFTypeRef sp_IORegistryEntrySearchCFProperty(sp_io_object_t e, const char *plane
     SP_IO_REAL(CFTypeRef (*)(sp_io_object_t, const char *, CFStringRef, CFAllocatorRef, unsigned),
                "IORegistryEntrySearchCFProperty");
     CFTypeRef r = SP_FAKE(e) ? sp_fake_property(e, key) : fn(e, plane, key, a, opts);
-    char c[128], k[128], v[96];
-    sp_io_class(e, c, sizeof c);
-    sp_cf_cstr(key, k, sizeof k);
-    sp_cf_desc(r, v, sizeof v);
-    SP_ID_LOG(300, "ident: IORegistryEntrySearchCFProperty(%s, %s, \"%s\", opts 0x%x) = %s from +0x%lx", c,
-              plane ? plane : "", k, opts, v, SP_CALLER);
+    SP_ID_LOG_BODY(300, {
+        char c[128], k[128], v[96], buf_[400];
+        sp_io_class(e, c, sizeof c);
+        sp_cf_cstr(key, k, sizeof k);
+        sp_cf_desc(r, v, sizeof v);
+        snprintf(buf_, sizeof buf_, "ident: IORegistryEntrySearchCFProperty(%s, %s, \"%s\", opts 0x%x) = %s from +0x%lx", c,
+                 plane ? plane : "", k, opts, v, SP_CALLER);
+        sp_stub_log(buf_);
+    });
     return r;
 }
 
@@ -207,9 +215,12 @@ sp_kern_return_t sp_IORegistryEntryGetRegistryEntryID(sp_io_object_t e, unsigned
 sp_kern_return_t sp_IORegistryEntryGetRegistryEntryID(sp_io_object_t e, unsigned long long *id) {
     SP_IO_REAL(sp_kern_return_t (*)(sp_io_object_t, unsigned long long *), "IORegistryEntryGetRegistryEntryID");
     sp_kern_return_t r = SP_FAKE(e) ? (*id = e, 0) : fn(e, id);
-    char c[128];
-    sp_io_class(e, c, sizeof c);
-    SP_ID_LOG(100, "ident: IORegistryEntryGetRegistryEntryID(%s) = 0x%x from +0x%lx", c, r, SP_CALLER);
+    SP_ID_LOG_BODY(100, {
+        char c[128], buf_[400];
+        sp_io_class(e, c, sizeof c);
+        snprintf(buf_, sizeof buf_, "ident: IORegistryEntryGetRegistryEntryID(%s) = 0x%x from +0x%lx", c, r, SP_CALLER);
+        sp_stub_log(buf_);
+    });
     return r;
 }
 
@@ -221,11 +232,14 @@ sp_kern_return_t sp_IORegistryEntryGetParentEntry(sp_io_object_t e, const char *
     if (e == SP_FAKE_IF) *p = SP_FAKE_CTRL, r = 0;
     else if (SP_FAKE(e)) r = 0xe00002c0;  // kIOReturnNotFound
     else r = fn(e, plane, p);
-    char c[128], pc[128];
-    sp_io_class(e, c, sizeof c);
-    sp_io_class(!r && p ? *p : 0, pc, sizeof pc);
-    SP_ID_LOG(100, "ident: IORegistryEntryGetParentEntry(%s, %s) = %s from +0x%lx", c, plane ? plane : "", pc,
-              SP_CALLER);
+    SP_ID_LOG_BODY(100, {
+        char c[128], pc[128], buf_[400];
+        sp_io_class(e, c, sizeof c);
+        sp_io_class(!r && p ? *p : 0, pc, sizeof pc);
+        snprintf(buf_, sizeof buf_, "ident: IORegistryEntryGetParentEntry(%s, %s) = %s from +0x%lx", c,
+                 plane ? plane : "", pc, SP_CALLER);
+        sp_stub_log(buf_);
+    });
     return r;
 }
 
