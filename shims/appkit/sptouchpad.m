@@ -122,14 +122,14 @@ static void sp_touchpad_setup(void) {
 
 // From -nextEventMatchingMask:… (spevent.m), which the client calls many times a frame: returns
 // immediately with zero syscalls when no PlayStation touchpad controller is connected, and samples
-// at most every 8 ms when one is.
+// at most every 4 ms when one is.
 static void sp_touchpad_poll(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ sp_touchpad_setup(); });
     if (atomic_load_explicit(&sp_touchpad_count, memory_order_acquire) == 0) return;
     static uint64_t last;
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (now_ns - last < 8000000) return;
+    if (now_ns - last < 4000000) return;
     last = now_ns;
     NSTimeInterval now = now_ns / 1e9;
     for (GCController *c in sp_touchpads) {

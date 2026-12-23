@@ -873,10 +873,25 @@ static BOOL sp_finger(UITouch *t) {
     return t.type == UITouchTypeDirect && !(sp_assistive_mouse() && t.majorRadiusTolerance == 0);
 }
 
+// Touch Response mode (NSUserDefaults "sp_touch_response", Settings > Touch, or dev $SP_CHORD_MS):
+//   "standard"   (default): 50 ms chord window, preserves full 2/3-finger gesture compatibility
+//   "responsive"          : 25 ms chord window + early 8 pt drag resolution
+//   "instant"             : 0 ms synchronous resolution (immediate single-finger action)
 static double sp_chord_window(void) {
-    static double w = -1;
-    if (w < 0) w = (getenv("SP_CHORD_MS") ? atof(getenv("SP_CHORD_MS")) : 50) / 1000;
-    return w;
+    static double env_w = -2;
+    if (env_w < -1) {
+        const char *env = getenv("SP_CHORD_MS");
+        env_w = (env && env[0]) ? MAX(0.0, atof(env)) / 1000.0 : -1.0;
+    }
+    if (env_w >= 0) return env_w;
+    NSString *mode = [NSUserDefaults.standardUserDefaults stringForKey:@"sp_touch_response"];
+    if ([mode isEqualToString:@"instant"]) return 0.0;
+    if ([mode isEqualToString:@"responsive"]) return 0.025;
+    return 0.050;
+}
+
+static BOOL sp_chord_early_drag(void) {
+    return sp_chord_window() < 0.049;
 }
 
 // ---- the touch edit menu and quick controls (iPhone and iPad)
@@ -919,9 +934,9 @@ static double sp_chord_window(void) {
     NSUInteger _edit_menu_gen;            // bumped on each show, so an older menu's dismissal leaves a newer one
     UITouch *_press;                      // the first finger of the fingers down, for the edit menu's gesture
     NSTimeInterval _press_at;             // when it landed
-    CGPoint _press_start;                 // where (UIKit)
+    NSMapTable<UITouch *, NSValue *> *_press_starts;  // start points (UIKit) for all fingers in the hold
     NSUInteger _press_fingers;            // fingers that landed while it was down, it included
-    BOOL _press_moved;                    // it moved past a tap's slop
+    BOOL _press_moved;                    // any finger in the hold moved past a tap's slop
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -933,6 +948,7 @@ static double sp_chord_window(void) {
     _chord = [NSMutableArray array];
     _chord_at = [NSMapTable strongToStrongObjectsMapTable];
     _finger_button = [NSMapTable strongToStrongObjectsMapTable];
+    _press_starts = [NSMapTable strongToStrongObjectsMapTable];
     UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
     [self addGestureRecognizer:hover];
     // Scroll wheel and two-finger trackpad scrolls, without touches.
@@ -1140,21 +1156,32 @@ static double sp_chord_window(void) {
 - (void)sp_press_began:(UITouch *)t {
     if (!sp_finger(t)) {
         _press = nil;
+        [_press_starts removeAllObjects];
     } else if (_touches.count == 1) {
         _press = t;
         _press_at = t.timestamp;
-        _press_start = [t locationInView:self];
+        [_press_starts removeAllObjects];
+        [_press_starts setObject:[NSValue valueWithCGPoint:[t locationInView:self]] forKey:t];
         _press_fingers = 1;
         _press_moved = NO;
     } else if (_press) {
+        [_press_starts setObject:[NSValue valueWithCGPoint:[t locationInView:self]] forKey:t];
         _press_fingers++;
     }
 }
 
 - (void)sp_press_moved:(NSSet<UITouch *> *)touches {
-    if (!_press || ![touches containsObject:_press]) return;
-    CGPoint p = [_press locationInView:self];
-    if (hypot(p.x - _press_start.x, p.y - _press_start.y) > 10) _press_moved = YES;
+    if (!_press || _press_moved) return;
+    for (UITouch *t in touches) {
+        NSValue *start = [_press_starts objectForKey:t];
+        if (!start) continue;
+        CGPoint s = start.CGPointValue;
+        CGPoint p = [t locationInView:self];
+        if (hypot(p.x - s.x, p.y - s.y) > 10) {
+            _press_moved = YES;
+            return;
+        }
+    }
 }
 
 // When the last finger lifts: two fingers, still, for 0.5 s or more.
@@ -1164,6 +1191,7 @@ static double sp_chord_window(void) {
     BOOL show = !_press_moved && _press_fingers == 2 && held >= 0.5;
     CGPoint at = [_press locationInView:self];
     _press = nil;
+    [_press_starts removeAllObjects];
     if (show) [self sp_show_edit_menu:at];
 }
 #endif
@@ -1327,10 +1355,11 @@ static double sp_chord_window(void) {
         if (sp_finger(t) && (_chord.count || _touches.count == 1)) {
             [_chord addObject:t];
             [_chord_at setObject:[NSValue valueWithCGPoint:[t locationInView:self]] forKey:t];
-            if (_chord.count == 1) {
+            double window = sp_chord_window();
+            if (_chord.count == 1 && window > 0) {
                 NSUInteger gen = _chord_gen;
                 __weak SPInputView *weak = self;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sp_chord_window() * NSEC_PER_SEC)),
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(window * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     SPInputView *me = weak;
                     if (me && me->_chord_gen == gen) [me sp_chord_resolve];
@@ -1340,7 +1369,7 @@ static double sp_chord_window(void) {
 #endif
     }
 #if !TARGET_OS_VISION
-    if (_chord.count >= 3) [self sp_chord_resolve];
+    if (_chord.count >= 3 || (_chord.count > 0 && sp_chord_window() <= 0)) [self sp_chord_resolve];
 #endif
     [self sp_buttons:[self sp_mask:event touches:touches] at:[self sp_location:[self sp_mover:touches]]];
 }
@@ -1426,6 +1455,20 @@ static double sp_chord_window(void) {
     if (!hasTracked) return;
 #if !TARGET_OS_VISION
     [self sp_press_moved:touches];
+    // In Responsive touch mode (< 50 ms), resolve pending chords as soon as a finger drags past
+    // 8 pt of slop so camera turns and drags don't wait out the remaining chord timer.
+    if (_chord.count && sp_chord_early_drag()) {
+        for (UITouch *t in _chord) {
+            if (![touches containsObject:t]) continue;
+            NSValue *start = [_chord_at objectForKey:t];
+            if (!start) continue;
+            CGPoint s = start.CGPointValue, p = [t locationInView:self];
+            if (hypot(p.x - s.x, p.y - s.y) > 8) {
+                [self sp_chord_resolve];
+                break;
+            }
+        }
+    }
 #endif
     if (_chord.count) return;  // the press, and the moves after it, wait for the chord (sp_chord_resolve)
     UITouch *mover = [self sp_mover:touches];
@@ -1458,6 +1501,7 @@ static double sp_chord_window(void) {
     [self sp_remove:touches];
 #if !TARGET_OS_VISION
     _press = nil;
+    [_press_starts removeAllObjects];
 #endif
     if (_touches.count) {
         [self sp_buttons:[self sp_mask:event touches:touches] at:sp_pointer];
@@ -1838,15 +1882,19 @@ static void sp_quit_drill(NSApplication *app) {
 - (id)nextEventMatchingMask:(uint64_t)mask untilDate:(id)date inMode:(id)mode dequeue:(BOOL)dequeue {
     SP_LOG_ONCE("-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:] (pumps UIKit)");
     sp_quit_drill(self);
-    // Pump UIKit only when nothing is queued, so a burst of input drains before more is collected.
-    // Track scene geometry after an actual UIKit pump (or before first fit) rather than on every
-    // queued-event drain.
-    BOOL pumped = NO;
-    if (!sp_events.count) {
-        sp_uikit_pump(NO);
-        pumped = YES;
+    // Drain already-queued matching events first. If none matches `mask` (including when unrelated
+    // events sit in sp_events), pump UIKit once so restricted-mask queries can never starve UIKit.
+    for (NSUInteger i = 0; i < sp_events.count; i++) {
+        SPEvent *e = sp_events[i];
+        if (!(mask & (1ull << e->type))) continue;
+        if (!sp_told_rect.size.width) sp_window_track_scene();
+        sp_key_repeats();
+        sp_touchpad_poll();
+        if (dequeue) [sp_events removeObjectAtIndex:i];
+        return e;
     }
-    if (pumped || !sp_told_rect.size.width) sp_window_track_scene();
+    sp_uikit_pump(NO);
+    sp_window_track_scene();
     sp_key_repeats();
     sp_touchpad_poll();
     for (NSUInteger i = 0; i < sp_events.count; i++) {
