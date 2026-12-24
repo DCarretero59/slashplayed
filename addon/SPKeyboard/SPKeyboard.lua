@@ -38,10 +38,15 @@ for i = 1, N_BLOCKS do
 end
 
 local laidOutWidth, laidOutHeight
+local layoutElapsed = 0
 local function layout()
     local _, physH = GetPhysicalScreenSize()
-    local height = STRIP_PIXELS * 768 / physH / UIParent:GetEffectiveScale()
+    if not physH or physH <= 0 then return end
+    local scale = UIParent:GetEffectiveScale()
+    if not scale or scale <= 0 then return end
     local width = strip:GetWidth()
+    if not width or width <= 0 then return end
+    local height = STRIP_PIXELS * 768 / physH / scale
     if width == laidOutWidth and height == laidOutHeight then return end
     laidOutWidth, laidOutHeight = width, height
     strip:SetHeight(height)
@@ -140,8 +145,14 @@ local function showChunk(bytes)
 end
 
 -- Every frame: unfocused gameplay fast-paths with zero pcall, zero string allocations, and zero
--- geometry queries; layout updates on DISPLAY_SIZE_CHANGED / UI_SCALE_CHANGED.
-strip:SetScript("OnUpdate", function()
+-- geometry queries; layout updates immediately on events and re-checks at 4 Hz (and until first
+-- non-zero layout) so a stale/zero load-time UI scale always self-heals without waiting for an event.
+strip:SetScript("OnUpdate", function(_, elapsed)
+    layoutElapsed = layoutElapsed + (elapsed or 0)
+    if not laidOutWidth or layoutElapsed >= 0.25 then
+        layoutElapsed = 0
+        layout()
+    end
     local f = GetCurrentKeyBoardFocus and GetCurrentKeyBoardFocus()
     local ok, msg
     if not f then

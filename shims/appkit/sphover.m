@@ -10,14 +10,16 @@
 // format with frames of another kind: the text box with the keyboard's focus, which goes to the
 // on-screen keyboard (spkeyboard.m's sp_keyboard_focus).
 //
-// By default, strip capture uses a 3-row tile-memory Metal framebuffer-fetch pass (`[[color(0)]]`)
-// with colorWriteMask = None so CAMetalLayer.framebufferOnly stays YES (preserving Apple Silicon
-// TBDR lossless framebuffer compression). If the client cleared framebufferOnly itself, if
-// SP_HOVER_BLIT=1 is set, or if pipeline compilation or GPU execution ever fails, it falls back
-// automatically to the blit readback path.
+// Strip capture chooses its path per drawable texture (sphover_policy.h):
+// - If the client's drawable texture is already readable (framebufferOnly == NO, as WoW Forever
+//   sets after setLayer:), use the 3-row blit copy (~23 KB) without opening an extra render pass.
+// - If the drawable keeps framebufferOnly == YES (and SP_HOVER_BLIT=1 isn't set), use a 3-row
+//   tile-memory Metal framebuffer-fetch pass (`[[color(0)]]`, colorWriteMask = None) to preserve
+//   Apple Silicon TBDR lossless framebuffer compression, falling back to blit on any failure.
 
 #import <Metal/Metal.h>
 #include <os/lock.h>
+#include "sphover_policy.h"
 #include "sphoverstrip.h"
 
 __asm__(".linker_option \"-framework\", \"Metal\"");
@@ -42,8 +44,7 @@ static UIView *sp_hover_cover;
 static sph_assembler sp_hover_asm, sp_hover_focus_asm;
 static int sp_hover_misses = 1000;  // frames since a valid strip
 static BOOL sp_hover_cropped, sp_hover_testing;
-static _Atomic int sp_hover_force_blit;       // 1 when SP_HOVER_BLIT=1, client wants rw, or tile fetch failed
-static _Atomic int sp_hover_client_wants_rw;  // 1 if client itself cleared framebufferOnly before attach
+static _Atomic int sp_hover_force_blit;       // 1 when SP_HOVER_BLIT=1 or tile fetch failed
 static _Atomic int sp_hover_tile_building;
 static os_unfair_lock sp_hover_tile_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLDevice> sp_hover_tile_device;
@@ -325,37 +326,43 @@ static id<MTLRenderPipelineState> sp_hover_tile_pso(id<MTLDevice> dev, MTLPixelF
 // pass decoded block bits to the main thread.
 static void sp_hover_capture(id<MTLCommandBuffer> cb, id drawable, void *client_layer) {
     if (sp_gpu_is_paused() || !client_layer) return;
+    static _Atomic int sp_hover_first_logged;
+    BOOL first = atomic_load_explicit(&sp_hover_first_logged, memory_order_relaxed) == 0;
+
+#if !TARGET_OS_VISION
+    if (!first) {
+        BOOL kb_open = atomic_load_explicit(&sp_hover_kb_open, memory_order_acquire) != 0;
+        BOOL boosted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) <
+                       atomic_load_explicit(&sp_hover_boost_until_ns, memory_order_acquire);
+        BOOL absent = atomic_load_explicit(&sp_hover_strip_absent, memory_order_relaxed) != 0;
+        BOOL steady = atomic_load_explicit(&sp_hover_strip_steady, memory_order_relaxed) != 0;
+        uint64_t seq = (!sp_hover_testing && !kb_open && !boosted && (absent || steady))
+                       ? atomic_fetch_add_explicit(&sp_hover_capture_seq, 1, memory_order_relaxed) : 0;
+        if (sp_hover_should_skip_idle(sp_hover_testing, kb_open, boosted, absent, steady, seq))
+            return;
+    }
+#endif
+
     if (![drawable respondsToSelector:@selector(texture)]) return;
     id<MTLTexture> tex = [drawable texture];
     if (!tex) return;
     MTLPixelFormat format = tex.pixelFormat;
     size_t width = tex.width, height = tex.height;
-    static BOOL said;
-    if (!said) {
-        said = YES;
-        sp_stub_log([NSString stringWithFormat:@"hover: first present, %zux%zu pixel format %lu, framebufferOnly=%d, usage=0x%lx%s",
+    BOOL force_blit = atomic_load_explicit(&sp_hover_force_blit, memory_order_acquire) != 0;
+    sp_hover_capture_mode mode = sp_hover_choose_capture_mode(tex.framebufferOnly, force_blit);
+    if (first && atomic_exchange_explicit(&sp_hover_first_logged, 1, memory_order_acq_rel) == 0) {
+        CALayer *layer = (__bridge CALayer *)client_layer;
+        NSInteger max_drawables = [layer respondsToSelector:@selector(maximumDrawableCount)]
+                                  ? [[layer valueForKey:@"maximumDrawableCount"] integerValue] : -1;
+        sp_stub_log([NSString stringWithFormat:@"hover: first present, %zux%zu pixel format %lu, framebufferOnly=%d, usage=0x%lx, maxDrawables=%ld, mode=%s%s",
                      width, height, (unsigned long)format, (int)tex.framebufferOnly, (unsigned long)tex.usage,
+                     (long)max_drawables, mode == SP_HOVER_MODE_TILE ? "tile-memory" : "blit",
                      sp_hover_format_ok(format) ? "" : " (not handled)"].UTF8String);
     }
     if (!sp_hover_format_ok(format) || height < SPH_ROWS || width < SPH_BLOCKS) return;
 
-#if !TARGET_OS_VISION
-    if (!sp_hover_testing && !atomic_load_explicit(&sp_hover_kb_open, memory_order_acquire)) {
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now >= atomic_load_explicit(&sp_hover_boost_until_ns, memory_order_acquire)) {
-            uint64_t seq = atomic_fetch_add_explicit(&sp_hover_capture_seq, 1, memory_order_relaxed);
-            if (atomic_load_explicit(&sp_hover_strip_absent, memory_order_relaxed)) {
-                if ((seq & 7) != 0) return;  // 1 in 8 frames while no strip is present (glue/loading screens)
-            } else if (atomic_load_explicit(&sp_hover_strip_steady, memory_order_relaxed)) {
-                if ((seq & 3) != 0) return;  // 1 in 4 frames during idle gameplay with keyboard closed
-            }
-        }
-    }
-#endif
-
-    // Preferred path: tile-memory framebuffer fetch keeping framebufferOnly = YES (AFBC intact).
-    if (!atomic_load_explicit(&sp_hover_force_blit, memory_order_acquire) &&
-        !atomic_load_explicit(&sp_hover_client_wants_rw, memory_order_acquire)) {
+    // Tile-memory path: only used when the drawable keeps framebufferOnly = YES (AFBC intact).
+    if (mode == SP_HOVER_MODE_TILE) {
         id<MTLRenderPipelineState> pso = sp_hover_tile_pso(cb.device, format);
         if (!pso) return;  // async build in flight (or just switched to blit fallback)
 
@@ -502,15 +509,9 @@ static void sp_hover_attach(CALayer *layer) {
 
     BOOL client_fbo = [layer respondsToSelector:@selector(framebufferOnly)]
                       ? [[layer valueForKey:@"framebufferOnly"] boolValue] : YES;
-    NSInteger max_drawables = [layer respondsToSelector:@selector(maximumDrawableCount)]
-                              ? [[layer valueForKey:@"maximumDrawableCount"] integerValue] : -1;
-    NSUInteger pixel_format = [layer respondsToSelector:@selector(pixelFormat)]
-                              ? [[layer valueForKey:@"pixelFormat"] unsignedIntegerValue] : 0;
-    BOOL wants_rw = !client_fbo;
-    atomic_store_explicit(&sp_hover_client_wants_rw, wants_rw ? 1 : 0, memory_order_release);
     if (sp_hover_env_blit())
         atomic_store_explicit(&sp_hover_force_blit, 1, memory_order_release);
-    BOOL use_blit = wants_rw || atomic_load_explicit(&sp_hover_force_blit, memory_order_acquire) != 0;
+    BOOL force_blit = atomic_load_explicit(&sp_hover_force_blit, memory_order_acquire) != 0;
 
     if (sp_hover_metal_layer) {
         sp_hover_metal_layer = layer;
@@ -521,16 +522,16 @@ static void sp_hover_attach(CALayer *layer) {
 #if !TARGET_OS_VISION
         sp_hover_note_activity();
 #endif
-        if (use_blit) [layer setValue:@NO forKey:@"framebufferOnly"];
-        sp_stub_log([NSString stringWithFormat:@"hover: reading the strip from the client's new layer (%s, client framebufferOnly=%d)",
-                     use_blit ? "blit" : "tile-memory", (int)client_fbo].UTF8String);
+        if (force_blit) [layer setValue:@NO forKey:@"framebufferOnly"];
+        sp_stub_log([NSString stringWithFormat:@"hover: reading the strip from the client's new layer (auto, force_blit=%d, attach framebufferOnly=%d)",
+                     (int)force_blit, (int)client_fbo].UTF8String);
         return;
     }
     sp_hover_metal_layer = layer;
     sp_hover_testing = getenv("SP_HOVER_TEST") != NULL;
     sph_reset(&sp_hover_asm);
     sph_reset(&sp_hover_focus_asm);
-    if (use_blit) [layer setValue:@NO forKey:@"framebufferOnly"];
+    if (force_blit) [layer setValue:@NO forKey:@"framebufferOnly"];
     // The device's command buffer class: one made here is the same kind as the client's.
     id<MTLDevice> dev = [layer valueForKey:@"device"] ?: MTLCreateSystemDefaultDevice();
     id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
@@ -546,7 +547,6 @@ static void sp_hover_attach(CALayer *layer) {
     if (m_after) method_setImplementation(m_after, (IMP)sp_present_after);
     if (m_plain) method_setImplementation(m_plain, (IMP)sp_present);
     if (m_at) method_setImplementation(m_at, (IMP)sp_present_at);
-    sp_stub_log([NSString stringWithFormat:@"hover: reading the strip from presents on %s (%s, client framebufferOnly=%d, format=%lu, maxDrawables=%ld)",
-                 class_getName(c), use_blit ? "blit" : "tile-memory", (int)client_fbo,
-                 (unsigned long)pixel_format, (long)max_drawables].UTF8String);
+    sp_stub_log([NSString stringWithFormat:@"hover: reading the strip from presents on %s (auto, force_blit=%d, attach framebufferOnly=%d)",
+                 class_getName(c), (int)force_blit, (int)client_fbo].UTF8String);
 }

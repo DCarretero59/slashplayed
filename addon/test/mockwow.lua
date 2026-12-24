@@ -53,11 +53,11 @@ function hooksecurefunc(t, name, fn)
     t[name] = function(...) orig(...); fn(...) end
 end
 function Frame:CreateTexture()
-    local t = { color = { 0, 0, 0 } }
+    local t = { color = { 0, 0, 0 }, x = 0, w = 0, h = 0 }
     function t:SetColorTexture(r, g, b) self.color = { r, g, b } end
-    function t:ClearAllPoints() end
-    function t:SetPoint() end
-    function t:SetSize() end
+    function t:ClearAllPoints() self.x = 0 end
+    function t:SetPoint(_, _, _, x) self.x = x or 0 end
+    function t:SetSize(w, h) self.w = w or 0; self.h = h or 0 end
     self.textures[#self.textures + 1] = t
     return t
 end
@@ -65,8 +65,11 @@ end
 UIParent = newFrame("Frame", nil, { 0, 0, SCREEN_W, SCREEN_H })
 UIParent.mouse = false
 
+-- Simulate stale/narrow load-time width (reproducing the WoW login-time scale bug where layout()
+-- ran before UIParent settled and no DISPLAY_SIZE_CHANGED event fired afterwards).
+local loadStripW = SCREEN_W
 function CreateFrame(kind, name, parent)
-    local f = newFrame(kind, parent, { 0, 0, SCREEN_W, 1 })
+    local f = newFrame(kind, parent, { 0, 0, loadStripW, 1 })
     f.mouse = true
     return f
 end
@@ -120,6 +123,9 @@ if focusMode then
     editBox.scale = 0.5
     ChatFrame1EditBox = editBox
     expected = { { 250, 200, 100, 10 } }
+    -- Start SPKeyboard with a stale narrow width (0) at file-load time, then settle to SCREEN_W
+    -- on frame 1 WITHOUT firing DISPLAY_SIZE_CHANGED/UI_SCALE_CHANGED so OnUpdate must recover.
+    loadStripW = 0
 end
 
 dofile(arg[1])
@@ -128,19 +134,40 @@ for _, f in ipairs(frames) do
     if #f.textures > 0 then strip = f end
 end
 
+-- Sample the rendered strip by actual screen-coordinate block centers, just as sphover.m does.
+local function sampleStrip(s)
+    local n = #s.textures
+    local line = {}
+    for i = 1, n do
+        local cx = (i - 0.5) * SCREEN_W / n
+        local hit = nil
+        for _, t in ipairs(s.textures) do
+            if t.w > 0 and t.h > 0 and cx >= t.x and cx < t.x + t.w then
+                hit = t
+                break
+            end
+        end
+        if hit then
+            line[i] = tostring(math.floor(hit.color[1] * 4 + hit.color[2] * 2 + hit.color[3]))
+        else
+            line[i] = "0"
+        end
+    end
+    return table.concat(line)
+end
+
 print("expect " .. #expected)
 for _, r in ipairs(expected) do
     print(string.format("%.6f %.6f %.6f %.6f", r[1] / SCREEN_W, r[2] / SCREEN_H, r[3] / SCREEN_W, r[4] / SCREEN_H))
 end
 for frame = 1, tonumber(arg[2]) do
+    if focusMode and frame == 1 then
+        strip.rect[3] = SCREEN_W
+    end
     if focusMode and (frame == math.floor(tonumber(arg[2]) / 2) + 1 or frame == tonumber(arg[2]) - 1) then
         focus = editBox
         editBox:SetFocus()
     end
     strip.scripts.OnUpdate(strip, 1 / 60)
-    local line = {}
-    for i, t in ipairs(strip.textures) do
-        line[i] = tostring(math.floor(t.color[1] * 4 + t.color[2] * 2 + t.color[3]))
-    end
-    print(table.concat(line))
+    print(sampleStrip(strip))
 end
