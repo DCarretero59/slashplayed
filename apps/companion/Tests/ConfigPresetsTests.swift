@@ -285,10 +285,29 @@ final class ConfigPresetsTests: XCTestCase {
         XCTAssertTrue(sp_config_preset_cvars(.custom).isEmpty)
         let graphicsKeys = Set(sp_config_graphics_cvars())
         XCTAssertEqual(graphicsKeys.count, 28)
+        // Regression invariants proved on physical iPhone/Duo hardware:
+        // - Never manage vsync or nonexistent gxTripleBuffer.
+        XCTAssertFalse(graphicsKeys.contains("vsync"))
+        XCTAssertFalse(graphicsKeys.contains("gxTripleBuffer"))
         for preset in [SPGraphicsPreset.battery, .endurance, .balanced, .high] {
             let cvars = sp_config_preset_cvars(preset)
             XCTAssertEqual(Set(cvars.keys), graphicsKeys)
+            // GxMaxFrameLatency "2" + vsync "1" locks 60 Hz iOS displays to 30.0 fps.
+            XCTAssertEqual(cvars["GxMaxFrameLatency"], "3", "preset \(preset) must keep triple buffering (3)")
+            // useMaxFPS "1" + maxFPS "60" can fight 60 Hz VSync; keep off on presets.
+            XCTAssertEqual(cvars["useMaxFPS"], "0", "preset \(preset) must not fight VSync with useMaxFPS=1")
+            // giQuality "0" disables indirect bounce lighting and crushes Midnight/Silvermoon shadows.
+            XCTAssertGreaterThanOrEqual(Int(cvars["giQuality"] ?? "0") ?? 0, 1, "preset \(preset) must never set giQuality 0")
+            XCTAssertEqual(cvars["graphicsProjectedTextures"], "1")
         }
+        // Cool 60 and Balanced preserve sharp filtering (>=8x AF), environment shadows (>=2), and >=0.8 scale.
+        for sharpPreset in [SPGraphicsPreset.endurance, .balanced] {
+            let cvars = sp_config_preset_cvars(sharpPreset)
+            XCTAssertGreaterThanOrEqual(Int(cvars["textureFilteringMode"] ?? "0") ?? 0, 4)
+            XCTAssertGreaterThanOrEqual(Int(cvars["graphicsShadowQuality"] ?? "0") ?? 0, 2)
+            XCTAssertGreaterThanOrEqual(Double(cvars["RenderScale"] ?? "0") ?? 0, 0.8)
+        }
+        XCTAssertEqual(sp_config_preset_cvars(.balanced)["RenderScale"], "1.0")
     }
 
     func testApplyAndDetectEveryPresetAndCustom() throws {
@@ -391,30 +410,30 @@ final class ConfigPresetsTests: XCTestCase {
         // WoW (observed on TBC/Classic and Retail) can serialize numeric graphics CVars with 6 decimals.
         let sixDecimalBalanced = """
         SET graphicsQuality "5.000000"
-        SET RenderScale "0.750000"
+        SET RenderScale "1.000000"
         SET ResampleQuality "3.000000"
-        SET graphicsShadowQuality "1.000000"
-        SET shadowBlendCascades "0.000000"
+        SET ResampleSharpness "0.200000"
+        SET textureFilteringMode "4.000000"
+        SET graphicsShadowQuality "2.000000"
         SET shadowRt "0.000000"
-        SET graphicsLiquidDetail "1.000000"
-        SET graphicsParticleDensity "2.000000"
-        SET graphicsSpellDensity "2.000000"
-        SET graphicsSSAO "1.000000"
-        SET graphicsDepthEffects "0.000000"
-        SET graphicsComputeEffects "0.000000"
-        SET volumeFogLevel "0.000000"
+        SET graphicsLightMode "1.000000"
         SET giQuality "1.000000"
+        SET graphicsLiquidDetail "1.000000"
+        SET graphicsPBRLiquidDetail "0.000000"
+        SET graphicsParticleDensity "2.000000"
+        SET graphicsSpellDensity "1.000000"
+        SET graphicsSSAO "1.000000"
+        SET graphicsDepthEffects "1.000000"
+        SET graphicsComputeEffects "1.000000"
         SET graphicsOutlineMode "1.000000"
         SET graphicsProjectedTextures "1.000000"
         SET graphicsViewDistance "4.000000"
-        SET farclip "3500.000000"
-        SET horizonClip "4000.000000"
         SET graphicsEnvironmentDetail "4.000000"
         SET graphicsGroundClutter "3.000000"
         SET MSAAQuality "0.000000,0"
-        SET ffxAntiAliasingMode "1.000000"
-        SET GxMaxFrameLatency "2.000000"
-        SET useMaxFPS "1.000000"
+        SET ffxAntiAliasingMode "4.000000"
+        SET GxMaxFrameLatency "3.000000"
+        SET useMaxFPS "0.000000"
         SET maxFPS "60.000000"
         SET useMaxFPSBk "1.000000"
         SET maxFPSBk "15.000000"
@@ -423,8 +442,8 @@ final class ConfigPresetsTests: XCTestCase {
 
         // Non-integer fraction or invalid coverage suffix must be rejected as Custom.
         let fractionalShadow = sixDecimalBalanced.replacingOccurrences(
-            of: "SET graphicsShadowQuality \"1.000000\"",
-            with: "SET graphicsShadowQuality \"1.500000\""
+            of: "SET graphicsShadowQuality \"2.000000\"",
+            with: "SET graphicsShadowQuality \"2.500000\""
         )
         XCTAssertEqual(sp_config_detect_preset_in_text(fractionalShadow), .custom)
 
@@ -434,135 +453,88 @@ final class ConfigPresetsTests: XCTestCase {
         )
         XCTAssertEqual(sp_config_detect_preset_in_text(badCoverage), .custom)
 
-        // High preset after Retail/Classic drops EVERY compiled-in default still uniquely matches High.
-        let postExitRetailHigh = """
-        SET graphicsQuality "7"
-        SET graphicsParticleDensity "3"
-        SET graphicsSSAO "2"
-        SET graphicsDepthEffects "1"
-        SET graphicsComputeEffects "1"
-        SET volumeFogLevel "1"
-        SET graphicsGroundClutter "5"
-        SET MSAAQuality "1,0"
-        SET maxFPS "0"
-        SET maxFPSBk "15"
-        """ + "\n"
-        XCTAssertEqual(sp_config_detect_preset_in_text(postExitRetailHigh), .high)
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitRetailHigh, "retail"), .high)
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitRetailHigh, "classic_era"), .high)
-        // On Forever, ViewDistance and EnvironmentDetail default to 5 (not 6), so omitting them is Custom.
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitRetailHigh, "forever"), .custom)
+        // Independent compiled-in defaults fixture (Forever build 71139 CVars.lua + Retail/Classic).
+        // For every preset and flavor, stripping every default-equal line and every flavor-stripped
+        // CVar (simulating WoW's Config.wtf save on exit) must still re-detect the exact same preset.
+        let foreverDefaults: [String: String] = [
+            "graphicsQuality": "5", "RenderScale": "1.0", "ResampleQuality": "3",
+            "ResampleSharpness": "0.2", "textureFilteringMode": "5", "graphicsShadowQuality": "3",
+            "shadowRt": "0", "graphicsLightMode": "2", "giQuality": "1",
+            "graphicsLiquidDetail": "2", "graphicsPBRLiquidDetail": "1", "graphicsParticleDensity": "3",
+            "graphicsSpellDensity": "1", "graphicsSSAO": "3", "graphicsDepthEffects": "3",
+            "graphicsComputeEffects": "2", "graphicsOutlineMode": "1", "graphicsProjectedTextures": "1",
+            "graphicsViewDistance": "5", "graphicsEnvironmentDetail": "5", "graphicsGroundClutter": "5",
+            "MSAAQuality": "0", "ffxAntiAliasingMode": "4", "GxMaxFrameLatency": "3",
+            "useMaxFPS": "0", "maxFPS": "120", "useMaxFPSBk": "1", "maxFPSBk": "30",
+        ]
+        let retailDefaults: [String: String] = [
+            "graphicsQuality": "6", "RenderScale": "1.0", "ResampleQuality": "3",
+            "ResampleSharpness": "0.2", "textureFilteringMode": "5", "graphicsShadowQuality": "3",
+            "shadowRt": "0", "graphicsLiquidDetail": "2", "graphicsParticleDensity": "4",
+            "graphicsSpellDensity": "1", "graphicsSSAO": "3", "graphicsDepthEffects": "2",
+            "graphicsComputeEffects": "2", "graphicsOutlineMode": "1", "graphicsProjectedTextures": "1",
+            "graphicsViewDistance": "6", "graphicsEnvironmentDetail": "6", "graphicsGroundClutter": "6",
+            "MSAAQuality": "0", "ffxAntiAliasingMode": "4", "GxMaxFrameLatency": "3",
+            "useMaxFPS": "0", "maxFPS": "100", "useMaxFPSBk": "1", "maxFPSBk": "30",
+        ]
+        let foreverOnlyKeys: Set<String> = ["giQuality", "graphicsLightMode", "graphicsPBRLiquidDetail"]
+        let classicStrippedKeys: Set<String> = foreverOnlyKeys.union(["graphicsViewDistance", "shadowRt"])
 
-        // Setting a previously-omitted default CVar to a non-default value flips High back to Custom.
-        XCTAssertEqual(sp_config_detect_preset_in_text(postExitRetailHigh + "SET graphicsShadowQuality \"4\"\n"), .custom)
+        func simulateWoWSave(_ preset: SPGraphicsPreset, flavor: String) -> String {
+            let defaults = flavor == "forever" ? foreverDefaults : retailDefaults
+            let stripped: Set<String> = flavor == "forever" ? [] : (flavor == "retail" ? foreverOnlyKeys : classicStrippedKeys)
+            var lines: [String] = []
+            for key in sp_config_graphics_cvars() {
+                if stripped.contains(key) { continue }
+                let val = sp_config_preset_cvars(preset)[key]!
+                if let def = defaults[key], Double(val) == Double(def) { continue }
+                lines.append("SET \(key) \"\(val)\"")
+            }
+            return lines.joined(separator: "\n") + "\n"
+        }
 
-        // Forever post-exit Balanced: Forever defaults graphicsQuality=5, ResampleQuality=3, shadowRt=0,
-        // graphicsProjectedTextures=1, MSAAQuality=0, and useMaxFPSBk=1, so omitting them still matches Balanced.
-        let postExitForeverBalanced = """
-        SET RenderScale "0.750000"
-        SET graphicsShadowQuality "1"
-        SET shadowBlendCascades "0"
-        SET graphicsLiquidDetail "1"
-        SET graphicsParticleDensity "2"
-        SET graphicsSpellDensity "2"
-        SET graphicsSSAO "1"
-        SET graphicsDepthEffects "0"
-        SET graphicsComputeEffects "0"
-        SET volumeFogLevel "0"
-        SET giQuality "1"
-        SET graphicsOutlineMode "1"
-        SET graphicsViewDistance "4"
-        SET farclip "3500"
-        SET horizonClip "4000"
-        SET graphicsEnvironmentDetail "4"
-        SET graphicsGroundClutter "3"
-        SET ffxAntiAliasingMode "1"
-        SET GxMaxFrameLatency "2"
-        SET useMaxFPS "1"
-        SET maxFPS "60"
-        SET maxFPSBk "15"
-        """ + "\n"
+        for flavor in ["forever", "retail", "classic_era", "anniversary", "classic"] {
+            for preset in [SPGraphicsPreset.battery, .endurance, .balanced, .high] {
+                let saved = simulateWoWSave(preset, flavor: flavor)
+                XCTAssertEqual(
+                    sp_config_detect_preset_in_text_for_flavor(saved, flavor),
+                    preset,
+                    "post-exit save round-trip failed for \(flavor) / \(preset)"
+                )
+            }
+        }
+
+        // Flavor separation: Forever High omits ParticleDensity=3 and GroundClutter=5 (Forever defaults),
+        // which do NOT match Retail defaults (4 and 6).
+        let postExitForeverHigh = simulateWoWSave(.high, flavor: "forever")
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh, "forever"), .high)
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh, "retail"), .custom)
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh + "SET graphicsParticleDensity \"4\"\n", "forever"), .custom)
+
+        // Forever Balanced omits graphicsQuality=5 (Forever default) and giQuality=1 (Forever default),
+        // which must NOT match Retail (graphicsQuality default 6).
+        let postExitForeverBalanced = simulateWoWSave(.balanced, flavor: "forever")
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverBalanced, "forever"), .balanced)
-        // On Retail, graphicsQuality defaults to 6 (not 5), so omitting it must NOT match Balanced.
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverBalanced, "retail"), .custom)
-        // Explicit mismatched graphicsQuality flips Forever Balanced back to Custom.
         XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverBalanced + "SET graphicsQuality \"6\"\n", "forever"), .custom)
 
-        // Forever post-exit High: Forever defaults RenderScale=1, Shadow=3, Liquid=2, ParticleDensity=3,
-        // and GroundClutter=5, leaving High's Forever-non-default CVars on disk.
-        let postExitForeverHigh = """
-        SET graphicsQuality "7"
-        SET graphicsSSAO "2"
-        SET graphicsDepthEffects "1"
-        SET graphicsComputeEffects "1"
-        SET volumeFogLevel "1"
-        SET graphicsViewDistance "6"
-        SET graphicsEnvironmentDetail "6"
-        SET MSAAQuality "1"
-        SET maxFPS "0"
-        SET maxFPSBk "15"
-        """ + "\n"
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh, "forever"), .high)
-        // On Retail, ParticleDensity defaults to 4 and GroundClutter to 6, so omitting them is Custom.
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh, "retail"), .custom)
-        // Mutating an omitted Forever default flips High back to Custom.
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh + "SET graphicsParticleDensity \"4\"\n", "forever"), .custom)
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitForeverHigh + "SET graphicsGroundClutter \"6\"\n", "forever"), .custom)
-
-        // Empty Forever Config.wtf must still detect as Custom (never mistaken for Balanced or High).
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor("", "forever"), .custom)
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor("SET portal \"us\"\n", "forever"), .custom)
-
-        // Classic-engine flavors (classic_era, anniversary, classic) strip unknown graphicsViewDistance,
-        // giQuality, and shadowRt on exit.
-        let postExitClassicBattery = """
-        SET graphicsQuality "2"
-        SET RenderScale "0.500000"
-        SET graphicsShadowQuality "0"
-        SET shadowBlendCascades "0"
-        SET graphicsLiquidDetail "0"
-        SET graphicsParticleDensity "1"
-        SET graphicsSpellDensity "0"
-        SET graphicsSSAO "0"
-        SET graphicsDepthEffects "0"
-        SET graphicsComputeEffects "0"
-        SET volumeFogLevel "0"
-        SET graphicsOutlineMode "0"
-        SET farclip "1500"
-        SET horizonClip "2000"
-        SET graphicsEnvironmentDetail "1"
-        SET graphicsGroundClutter "1"
-        SET GxMaxFrameLatency "2"
-        SET useMaxFPS "1"
-        SET maxFPS "60"
-        SET maxFPSBk "8"
-        """ + "\n"
+        // Classic Battery strips graphicsViewDistance/shadowRt/Forever-only CVars; mainline flavors must reject it.
+        let postExitClassicBattery = simulateWoWSave(.battery, flavor: "classic_era")
         for classicFlavor in ["classic_era", "anniversary", "classic"] {
             XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitClassicBattery, classicFlavor), .battery, classicFlavor)
-            // An explicit mismatched graphicsViewDistance still yields Custom even on Classic.
             XCTAssertEqual(
                 sp_config_detect_preset_in_text_for_flavor(postExitClassicBattery + "SET graphicsViewDistance \"9\"\n", classicFlavor),
                 .custom,
                 classicFlavor
             )
         }
-        // On Retail (default 6) and Forever (default 5), graphicsViewDistance IS registered, so missing "1" is Custom.
         for mainlineFlavor in ["retail", "forever"] {
             XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(postExitClassicBattery, mainlineFlavor), .custom, mainlineFlavor)
         }
 
-        // Cool 60 (Endurance) round-trip and Classic-stripped detection.
-        var problem: NSString?
-        let enduranceText = try XCTUnwrap(sp_config_apply_updates("", sp_config_preset_cvars(.endurance), sp_config_graphics_cvars(), &problem))
-        XCTAssertNil(problem)
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(enduranceText, "forever"), .endurance)
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(enduranceText, "retail"), .endurance)
-        let classicEndurance = enduranceText
-            .replacingOccurrences(of: "SET graphicsViewDistance \"3\"\n", with: "")
-            .replacingOccurrences(of: "SET giQuality \"0\"\n", with: "")
-            .replacingOccurrences(of: "SET shadowRt \"0\"\n", with: "")
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(classicEndurance, "classic_era"), .endurance)
-        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor(classicEndurance, "forever"), .custom)
+        // Empty Forever Config.wtf must still detect as Custom (never mistaken for Balanced or High).
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor("", "forever"), .custom)
+        XCTAssertEqual(sp_config_detect_preset_in_text_for_flavor("SET portal \"us\"\n", "forever"), .custom)
     }
 
     func testRawUTF8BOMPreservedOnDiskAndSkipsNoOpRewrite() throws {
@@ -1131,10 +1103,9 @@ final class ConfigPresetsTests: XCTestCase {
         try writeRaw(highConfig.path, text: """
         SET graphicsQuality "7"
         SET graphicsParticleDensity "3"
+        SET graphicsSpellDensity "2"
         SET graphicsSSAO "2"
-        SET graphicsDepthEffects "1"
-        SET graphicsComputeEffects "1"
-        SET volumeFogLevel "1"
+        SET graphicsOutlineMode "2"
         SET graphicsGroundClutter "5"
         SET MSAAQuality "1"
         SET maxFPS "0"

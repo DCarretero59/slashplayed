@@ -321,15 +321,16 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   view's own reached it. Nothing logs the text or its length.
 - **Look highlights (visionOS) and strip capture.** visionOS never tells an app where the user is
   looking, so the game gets no hover from gaze. The `SPHover` addon (and `SPKeyboard` on iPhone and
-  iPad) draws a 3-pixel strip of colored blocks along the bottom of the screen. By default, `sphover.m`
-  reads those rows through a scissored tile-memory Metal framebuffer-fetch render pass (`[[color(0)]]`
-  with `colorWriteMask = None`, touching only the bottom tile row) so `CAMetalLayer.framebufferOnly`
-  stays `YES` and preserves Apple Silicon TBDR lossless framebuffer compression, falling back
-  automatically to blit readback (`framebufferOnly = NO`) if the client cleared `framebufferOnly`, if
-  `SP_HOVER_BLIT=1` is set, or if pipeline creation or GPU execution fails. A thin opaque black cover
-  view hides the strip along the bottom of `sp_game_rect` while keeping `contentsRect` at `(0, 0, 1, 1)`
-  so WindowServer preserves 1:1 pixel-exact output and direct scanout without resampling the whole
-  framebuffer. Addons don't run on the login and character screens, so those get no highlights.
+  iPad) draws a 3-pixel strip of colored blocks along the bottom of the screen. `sphover.m` selects its
+  capture path per drawable texture (`sphover_policy.h`): when the client's drawable is already readable
+  (`framebufferOnly == NO`, as WoW Forever sets before its first present), it uses the 3-row blit copy
+  (~23 KB) without opening an extra render pass; when a client keeps `framebufferOnly == YES`, it reads
+  the bottom rows through a scissored tile-memory Metal framebuffer-fetch render pass (`[[color(0)]]`
+  with `colorWriteMask = None`), falling back automatically to blit readback if `SP_HOVER_BLIT=1` is
+  set or if pipeline creation or GPU execution fails. A thin opaque black cover view hides the strip
+  along the bottom of `sp_game_rect` while keeping `contentsRect` at `(0, 0, 1, 1)` so WindowServer
+  preserves 1:1 pixel-exact output and direct scanout without resampling the whole framebuffer. Addons
+  don't run on the login and character screens, so those get no highlights.
 - **Skipping a cinematic by touch.** The game's movie frame leaves a movie only on a key (Escape,
   Space, or Enter opens its skip dialog, whose Yes and No are clickable). The `SPMovie` addon, on
   every device, has the frame take clicks and opens that dialog on one, so a tap does what Escape

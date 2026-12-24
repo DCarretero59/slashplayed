@@ -32,22 +32,22 @@ NSArray<NSString *> *sp_config_graphics_cvars(void) {
             @"graphicsQuality",
             @"RenderScale",
             @"ResampleQuality",
+            @"ResampleSharpness",
+            @"textureFilteringMode",
             @"graphicsShadowQuality",
-            @"shadowBlendCascades",
             @"shadowRt",
+            @"graphicsLightMode",
+            @"giQuality",
             @"graphicsLiquidDetail",
+            @"graphicsPBRLiquidDetail",
             @"graphicsParticleDensity",
             @"graphicsSpellDensity",
             @"graphicsSSAO",
             @"graphicsDepthEffects",
             @"graphicsComputeEffects",
-            @"volumeFogLevel",
-            @"giQuality",
             @"graphicsOutlineMode",
             @"graphicsProjectedTextures",
             @"graphicsViewDistance",
-            @"farclip",
-            @"horizonClip",
             @"graphicsEnvironmentDetail",
             @"graphicsGroundClutter",
             @"MSAAQuality",
@@ -100,8 +100,9 @@ static NSString *_Nullable canonical_cvar_name(NSString *raw) {
     return byLower[raw.lowercaseString];
 }
 
-// Classic-engine flavors (Classic Era, TBC Anniversary, MoP Classic) do not register
-// graphicsViewDistance, giQuality, or shadowRt and strip them when saving Config.wtf.
+// Forever-only CVars (giQuality, graphicsLightMode, graphicsPBRLiquidDetail) are not registered
+// by Retail or Classic-engine builds and are stripped on exit; Classic-engine flavors additionally
+// strip graphicsViewDistance and shadowRt.
 static BOOL is_classic_flavor(NSString *_Nullable flavor) {
     if (![flavor isKindOfClass:NSString.class]) return NO;
     return [flavor isEqualToString:@"classic_era"] ||
@@ -109,14 +110,19 @@ static BOOL is_classic_flavor(NSString *_Nullable flavor) {
            [flavor isEqualToString:@"classic"];
 }
 
-static BOOL is_classic_stripped_cvar(NSString *key) {
-    return [key isEqualToString:@"graphicsViewDistance"] ||
-           [key isEqualToString:@"giQuality"] ||
-           [key isEqualToString:@"shadowRt"];
+static BOOL is_forever_only_cvar(NSString *key) {
+    return [key isEqualToString:@"giQuality"] ||
+           [key isEqualToString:@"graphicsLightMode"] ||
+           [key isEqualToString:@"graphicsPBRLiquidDetail"];
 }
 
-// Forever uses its own compiled-in CVar defaults (GamePadEnable=1, graphicsQuality=5,
-// graphicsParticleDensity=3, graphicsViewDistance/EnvironmentDetail/GroundClutter=5).
+static BOOL is_classic_stripped_cvar(NSString *key) {
+    return [key isEqualToString:@"graphicsViewDistance"] ||
+           [key isEqualToString:@"shadowRt"] ||
+           is_forever_only_cvar(key);
+}
+
+// Forever uses its own compiled-in CVar defaults (verified against Forever build 71139 CVars.lua).
 static BOOL is_forever_flavor(NSString *_Nullable flavor) {
     return [flavor isKindOfClass:NSString.class] && [flavor isEqualToString:@"forever"];
 }
@@ -154,39 +160,44 @@ SPGraphicsPreset sp_graphics_preset_from_slug(NSString *slug) {
 }
 
 NSDictionary<NSString *, NSString *> *sp_config_preset_cvars(SPGraphicsPreset preset) {
-    // Verified against Blizzard's Graphics.lua, GraphicsOverrides.lua, and CVars.lua across
-    // Classic Era, MoP Classic, Retail, and Forever. Writing graphicsQuality alone in Config.wtf
-    // does NOT cascade to sub-CVars on launch, so each preset explicitly sets both tier CVars and
-    // high-wattage engine CVars (volumetric fog, GI, SSAO, depth/compute effects, shadow cascades,
-    // ray-traced shadows, clip distances, FSR 1.0 upscaling, frame latency, and maxFPS).
+    // Verified against Blizzard's Graphics.lua and CVars.lua across Classic Era, MoP Classic,
+    // Retail, and Forever (build 71139 / 1.60.1.71619). Key hardware-proven invariants:
+    // - GxMaxFrameLatency is ALWAYS "3" (triple buffering): "2" + vsync "1" hard-locks 60 Hz
+    //   iOS displays to 30.0 fps whenever pipelined frame time crosses 16.67 ms.
+    // - useMaxFPS is "0" so an in-engine 60 fps cap never fights 60 Hz VSync (120 Hz iPads can
+    //   use Slashplayed's Settings > Display > Frame Rate cap).
+    // - giQuality is NEVER "0": "0" disables indirect bounce lighting and crushes Silvermoon
+    //   shadows to black; Forever's Secondary Lighting cost is tuned via graphicsLightMode instead.
+    // - Menu-tier CVars (graphicsViewDistance, graphicsComputeEffects, graphicsShadowQuality) are
+    //   preferred over raw farclip/horizonClip/volumeFogLevel/shadowBlendCascades overrides.
     switch (preset) {
         case SPGraphicsPresetBattery:
             return @{
                 @"graphicsQuality": @"2",
-                @"RenderScale": @"0.5",
+                @"RenderScale": @"0.65",
                 @"ResampleQuality": @"3",
-                @"graphicsShadowQuality": @"0",
-                @"shadowBlendCascades": @"0",
+                @"ResampleSharpness": @"0.0",
+                @"textureFilteringMode": @"3",
+                @"graphicsShadowQuality": @"1",
                 @"shadowRt": @"0",
+                @"graphicsLightMode": @"0",
+                @"giQuality": @"1",
                 @"graphicsLiquidDetail": @"0",
+                @"graphicsPBRLiquidDetail": @"0",
                 @"graphicsParticleDensity": @"1",
                 @"graphicsSpellDensity": @"0",
                 @"graphicsSSAO": @"0",
                 @"graphicsDepthEffects": @"0",
                 @"graphicsComputeEffects": @"0",
-                @"volumeFogLevel": @"0",
-                @"giQuality": @"0",
                 @"graphicsOutlineMode": @"0",
                 @"graphicsProjectedTextures": @"1",
-                @"graphicsViewDistance": @"1",
-                @"farclip": @"1500",
-                @"horizonClip": @"2000",
-                @"graphicsEnvironmentDetail": @"1",
+                @"graphicsViewDistance": @"2",
+                @"graphicsEnvironmentDetail": @"2",
                 @"graphicsGroundClutter": @"1",
                 @"MSAAQuality": @"0",
-                @"ffxAntiAliasingMode": @"0",
-                @"GxMaxFrameLatency": @"2",
-                @"useMaxFPS": @"1",
+                @"ffxAntiAliasingMode": @"1",
+                @"GxMaxFrameLatency": @"3",
+                @"useMaxFPS": @"0",
                 @"maxFPS": @"60",
                 @"useMaxFPSBk": @"1",
                 @"maxFPSBk": @"8",
@@ -194,30 +205,30 @@ NSDictionary<NSString *, NSString *> *sp_config_preset_cvars(SPGraphicsPreset pr
         case SPGraphicsPresetEndurance:
             return @{
                 @"graphicsQuality": @"3",
-                @"RenderScale": @"0.55",
+                @"RenderScale": @"0.8",
                 @"ResampleQuality": @"3",
-                @"graphicsShadowQuality": @"1",
-                @"shadowBlendCascades": @"0",
+                @"ResampleSharpness": @"0.0",
+                @"textureFilteringMode": @"4",
+                @"graphicsShadowQuality": @"2",
                 @"shadowRt": @"0",
+                @"graphicsLightMode": @"0",
+                @"giQuality": @"1",
                 @"graphicsLiquidDetail": @"1",
+                @"graphicsPBRLiquidDetail": @"0",
                 @"graphicsParticleDensity": @"2",
                 @"graphicsSpellDensity": @"1",
-                @"graphicsSSAO": @"0",
+                @"graphicsSSAO": @"1",
                 @"graphicsDepthEffects": @"0",
-                @"graphicsComputeEffects": @"0",
-                @"volumeFogLevel": @"0",
-                @"giQuality": @"0",
-                @"graphicsOutlineMode": @"0",
+                @"graphicsComputeEffects": @"1",
+                @"graphicsOutlineMode": @"1",
                 @"graphicsProjectedTextures": @"1",
-                @"graphicsViewDistance": @"3",
-                @"farclip": @"2500",
-                @"horizonClip": @"3000",
-                @"graphicsEnvironmentDetail": @"3",
-                @"graphicsGroundClutter": @"2",
+                @"graphicsViewDistance": @"4",
+                @"graphicsEnvironmentDetail": @"4",
+                @"graphicsGroundClutter": @"3",
                 @"MSAAQuality": @"0",
-                @"ffxAntiAliasingMode": @"1",
-                @"GxMaxFrameLatency": @"2",
-                @"useMaxFPS": @"1",
+                @"ffxAntiAliasingMode": @"4",
+                @"GxMaxFrameLatency": @"3",
+                @"useMaxFPS": @"0",
                 @"maxFPS": @"60",
                 @"useMaxFPSBk": @"1",
                 @"maxFPSBk": @"8",
@@ -225,30 +236,30 @@ NSDictionary<NSString *, NSString *> *sp_config_preset_cvars(SPGraphicsPreset pr
         case SPGraphicsPresetBalanced:
             return @{
                 @"graphicsQuality": @"5",
-                @"RenderScale": @"0.75",
+                @"RenderScale": @"1.0",
                 @"ResampleQuality": @"3",
-                @"graphicsShadowQuality": @"1",
-                @"shadowBlendCascades": @"0",
+                @"ResampleSharpness": @"0.2",
+                @"textureFilteringMode": @"4",
+                @"graphicsShadowQuality": @"2",
                 @"shadowRt": @"0",
-                @"graphicsLiquidDetail": @"1",
-                @"graphicsParticleDensity": @"2",
-                @"graphicsSpellDensity": @"2",
-                @"graphicsSSAO": @"1",
-                @"graphicsDepthEffects": @"0",
-                @"graphicsComputeEffects": @"0",
-                @"volumeFogLevel": @"0",
+                @"graphicsLightMode": @"1",
                 @"giQuality": @"1",
+                @"graphicsLiquidDetail": @"1",
+                @"graphicsPBRLiquidDetail": @"0",
+                @"graphicsParticleDensity": @"2",
+                @"graphicsSpellDensity": @"1",
+                @"graphicsSSAO": @"1",
+                @"graphicsDepthEffects": @"1",
+                @"graphicsComputeEffects": @"1",
                 @"graphicsOutlineMode": @"1",
                 @"graphicsProjectedTextures": @"1",
                 @"graphicsViewDistance": @"4",
-                @"farclip": @"3500",
-                @"horizonClip": @"4000",
                 @"graphicsEnvironmentDetail": @"4",
                 @"graphicsGroundClutter": @"3",
                 @"MSAAQuality": @"0",
-                @"ffxAntiAliasingMode": @"1",
-                @"GxMaxFrameLatency": @"2",
-                @"useMaxFPS": @"1",
+                @"ffxAntiAliasingMode": @"4",
+                @"GxMaxFrameLatency": @"3",
+                @"useMaxFPS": @"0",
                 @"maxFPS": @"60",
                 @"useMaxFPSBk": @"1",
                 @"maxFPSBk": @"15",
@@ -258,26 +269,26 @@ NSDictionary<NSString *, NSString *> *sp_config_preset_cvars(SPGraphicsPreset pr
                 @"graphicsQuality": @"7",
                 @"RenderScale": @"1.0",
                 @"ResampleQuality": @"3",
+                @"ResampleSharpness": @"0.2",
+                @"textureFilteringMode": @"5",
                 @"graphicsShadowQuality": @"3",
-                @"shadowBlendCascades": @"1",
                 @"shadowRt": @"0",
-                @"graphicsLiquidDetail": @"2",
-                @"graphicsParticleDensity": @"3",
-                @"graphicsSpellDensity": @"4",
-                @"graphicsSSAO": @"2",
-                @"graphicsDepthEffects": @"1",
-                @"graphicsComputeEffects": @"1",
-                @"volumeFogLevel": @"1",
+                @"graphicsLightMode": @"2",
                 @"giQuality": @"2",
+                @"graphicsLiquidDetail": @"2",
+                @"graphicsPBRLiquidDetail": @"1",
+                @"graphicsParticleDensity": @"3",
+                @"graphicsSpellDensity": @"2",
+                @"graphicsSSAO": @"2",
+                @"graphicsDepthEffects": @"2",
+                @"graphicsComputeEffects": @"2",
                 @"graphicsOutlineMode": @"2",
                 @"graphicsProjectedTextures": @"1",
                 @"graphicsViewDistance": @"6",
-                @"farclip": @"5000",
-                @"horizonClip": @"5000",
                 @"graphicsEnvironmentDetail": @"6",
                 @"graphicsGroundClutter": @"5",
                 @"MSAAQuality": @"1",
-                @"ffxAntiAliasingMode": @"0",
+                @"ffxAntiAliasingMode": @"4",
                 @"GxMaxFrameLatency": @"3",
                 @"useMaxFPS": @"0",
                 @"maxFPS": @"0",
@@ -290,10 +301,10 @@ NSDictionary<NSString *, NSString *> *sp_config_preset_cvars(SPGraphicsPreset pr
     }
 }
 
-// WoW's compiled-in CVar defaults per flavor (Blizzard CVars.lua across live, forever, classic_era,
-// and classic). WoW drops a CVar line from Config.wtf on exit when its value equals the client's
-// default, so detection treats a missing line as matching ONLY when the preset's expected value
-// equals that flavor's default (and all non-default CVars of the preset are explicitly present).
+// WoW's compiled-in CVar defaults per flavor (Blizzard CVars.lua across live, forever build 71139,
+// classic_era, and classic). WoW drops a CVar line from Config.wtf on exit when its value equals the
+// client's default, so detection treats a missing line as matching ONLY when the preset's expected
+// value equals that flavor's default (and all non-default CVars of the preset are explicitly present).
 static NSDictionary<NSString *, NSString *> *wow_cvar_defaults_for_flavor(NSString *_Nullable flavor) {
     if (is_forever_flavor(flavor)) {
         static NSDictionary<NSString *, NSString *> *foreverDefaults;
@@ -303,29 +314,29 @@ static NSDictionary<NSString *, NSString *> *wow_cvar_defaults_for_flavor(NSStri
                 @"graphicsQuality": @"5",
                 @"RenderScale": @"1.0",
                 @"ResampleQuality": @"3",
+                @"ResampleSharpness": @"0.2",
+                @"textureFilteringMode": @"5",
                 @"graphicsShadowQuality": @"3",
-                @"shadowBlendCascades": @"1",
                 @"shadowRt": @"0",
+                @"graphicsLightMode": @"2",
+                @"giQuality": @"1",
                 @"graphicsLiquidDetail": @"2",
+                @"graphicsPBRLiquidDetail": @"1",
                 @"graphicsParticleDensity": @"3",
-                @"graphicsSpellDensity": @"4",
+                @"graphicsSpellDensity": @"1",
                 @"graphicsSSAO": @"3",
-                @"graphicsDepthEffects": @"2",
+                @"graphicsDepthEffects": @"3",
                 @"graphicsComputeEffects": @"2",
-                @"volumeFogLevel": @"2",
-                @"giQuality": @"2",
-                @"graphicsOutlineMode": @"2",
+                @"graphicsOutlineMode": @"1",
                 @"graphicsProjectedTextures": @"1",
                 @"graphicsViewDistance": @"5",
-                @"farclip": @"5000",
-                @"horizonClip": @"5000",
                 @"graphicsEnvironmentDetail": @"5",
                 @"graphicsGroundClutter": @"5",
                 @"MSAAQuality": @"0",
-                @"ffxAntiAliasingMode": @"0",
+                @"ffxAntiAliasingMode": @"4",
                 @"GxMaxFrameLatency": @"3",
                 @"useMaxFPS": @"0",
-                @"maxFPS": @"100",
+                @"maxFPS": @"120",
                 @"useMaxFPSBk": @"1",
                 @"maxFPSBk": @"30",
             };
@@ -339,25 +350,26 @@ static NSDictionary<NSString *, NSString *> *wow_cvar_defaults_for_flavor(NSStri
             @"graphicsQuality": @"6",
             @"RenderScale": @"1.0",
             @"ResampleQuality": @"3",
+            @"ResampleSharpness": @"0.2",
+            @"textureFilteringMode": @"5",
             @"graphicsShadowQuality": @"3",
-            @"shadowBlendCascades": @"1",
             @"shadowRt": @"0",
+            @"graphicsLightMode": @"2",
+            @"giQuality": @"1",
             @"graphicsLiquidDetail": @"2",
-            @"graphicsSpellDensity": @"4",
+            @"graphicsPBRLiquidDetail": @"1",
+            @"graphicsParticleDensity": @"4",
+            @"graphicsSpellDensity": @"1",
             @"graphicsSSAO": @"3",
             @"graphicsDepthEffects": @"2",
             @"graphicsComputeEffects": @"2",
-            @"volumeFogLevel": @"2",
-            @"giQuality": @"2",
-            @"graphicsOutlineMode": @"2",
+            @"graphicsOutlineMode": @"1",
             @"graphicsProjectedTextures": @"1",
             @"graphicsViewDistance": @"6",
-            @"farclip": @"5000",
-            @"horizonClip": @"5000",
             @"graphicsEnvironmentDetail": @"6",
             @"graphicsGroundClutter": @"6",
             @"MSAAQuality": @"0",
-            @"ffxAntiAliasingMode": @"0",
+            @"ffxAntiAliasingMode": @"4",
             @"GxMaxFrameLatency": @"3",
             @"useMaxFPS": @"0",
             @"maxFPS": @"100",
@@ -601,15 +613,18 @@ static BOOL managed_matches_preset(NSDictionary<NSString *, NSString *> *managed
     if (!expected.count) return NO;
     NSDictionary<NSString *, NSString *> *defaults = wow_cvar_defaults_for_flavor(flavor);
     BOOL classic = is_classic_flavor(flavor);
+    BOOL forever = is_forever_flavor(flavor);
     NSUInteger explicitMatches = 0;
 
     for (NSString *key in sp_config_graphics_cvars()) {
         NSString *want = expected[key];
         NSString *have = managed[key];
         if (!have) {
-            // Classic-engine flavors do not register graphicsViewDistance, giQuality, or shadowRt
-            // and drop them on save.
+            // Classic-engine flavors strip graphicsViewDistance, shadowRt, and Forever-only CVars;
+            // Retail/generic builds strip Forever-only CVars (giQuality, graphicsLightMode,
+            // graphicsPBRLiquidDetail) on save.
             if (classic && is_classic_stripped_cvar(key)) continue;
+            if (!forever && is_forever_only_cvar(key)) continue;
             // WoW omits CVars whose value equals the client's compiled-in default on save.
             NSString *defVal = defaults[key];
             if (defVal && decimal_strings_equal(want, defVal)) continue;

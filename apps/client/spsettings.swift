@@ -888,8 +888,8 @@ struct SettingsView: View {
                 }
                 LabeledContent("Fast Loading") {
                     Picker("Fast Loading", selection: Binding(get: { g.fastLoadingMode }, set: { settings.setFastLoadingMode(g.flavor, $0) })) {
-                        Text("Auto (Cellular)").tag("auto")
                         Text("Always On").tag("on")
+                        Text("Auto (Cellular)").tag("auto")
                         Text("Off").tag("off")
                     }
                     .pickerStyle(.menu)
@@ -918,7 +918,7 @@ struct SettingsView: View {
             + " A change applies the next time the game starts."
             + " WoW Account is the one this game signs in to when your Battle.net account has several, by the name the game’s account list shows, such as WoW1. Leave it empty to choose in the game."
         if g.installed {
-            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling, shadows, lighting, fog, SSAO, clip distance, particles, anti-aliasing, and frame-rate cap in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sustained 60 fps with low heat, while Display > Frame Rate and Thermal Saver can still cap lower live). Fast Loading defers non-critical asset preloading on loading screens (worldPreloadNonCritical 0) — Auto (Cellular) turns it on automatically when launching on cellular or Personal Hotspot and restores full preloading on Wi-Fi. Prefer IPv6 lets the client use native IPv6 on cellular carriers (useIPv6 1); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
+            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling and sharpening, 8x anisotropic filtering, Secondary Lighting, GI, shadows, SSAO, compute/depth effects, triple buffering, and CMAA2 anti-aliasing in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sharp, sustained 60 fps with low heat; Balanced uses 100% native render scale with trimmed heavy effects). Fast Loading defers non-critical asset preloading on loading screens (worldPreloadNonCritical 0) — Always On (recommended) speeds up zoning and trims ~1.5 GB of peak RAM so switching apps stays under iOS’s background memory limit; Auto (Cellular) turns it on only on cellular or Personal Hotspot. Prefer IPv6 lets the client use native IPv6 on cellular carriers (useIPv6 1); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
         }
         return text
     }

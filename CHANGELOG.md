@@ -35,15 +35,14 @@ All notable changes to Slashplayed are documented here. The format is based on
   device gets hot (20 fps if critical) and steps back up once it cools.
 - Each installed game in Slashplayed's Settings on the device now has a **Gamepad Mode** toggle, a
   **Graphics Preset** picker (**Battery / Handheld**, **Cool 60 (Endurance)**, **Balanced**, and **High**,
-  or **Custom** when customized), and two independent cellular network controls — **Fast Loading**
-  (**Auto (Cellular)** by default, automatically deferring non-critical world preloading when launching
-  on cellular or Personal Hotspot and restoring full preloading on Wi-Fi, plus **Always On** and **Off**)
-  and **Prefer IPv6** (prefers native IPv6 on carrier networks when available) — that safely update
-  `WTF/Config.wtf` (including high-wattage settings such as volumetric fog, global illumination, SSAO,
-  depth and compute effects, shadow cascade blending, clip distances, FSR 1.0 upscaling, and in-engine
-  frame-rate caps) while leaving your other settings untouched, so you no longer have to hand-edit
-  `Config.wtf` in Files. Changes apply the next time the game starts and can still be adjusted in the
-  game.
+  or **Custom** when customized), and two independent cellular/memory network controls — **Fast Loading**
+  (**Always On** by default to defer non-critical world preloading, speed up zoning, and trim peak RAM
+  below iOS's background memory limit, plus **Auto (Cellular)** and **Off**) and **Prefer IPv6** (prefers
+  native IPv6 on carrier networks when available) — that safely update `WTF/Config.wtf` (including
+  Secondary Lighting, Global Illumination, shadows, SSAO, compute and depth effects, 8x anisotropic
+  filtering, FSR 1.0 upscaling and sharpening, CMAA2 anti-aliasing, and triple buffering) while leaving
+  your other settings untouched, so you no longer have to hand-edit `Config.wtf` in Files. Changes apply
+  the next time the game starts and can still be adjusted in the game.
 - On iPhone and iPad, **Settings > Touch** adds a **Touch Response** picker (**Standard**,
   **Responsive**, or **Instant**) so you can cut up to 50 ms of single-finger tap and drag delay
   (resolving immediately on drag in Responsive or synchronously in Instant) while keeping two- and
@@ -109,14 +108,15 @@ All notable changes to Slashplayed are documented here. The format is based on
   non-blocking parallel IPv6/IPv4 probing with instant **Start Anyway** cancellation; and touch input
   fixes a restricted-mask UIKit event starvation path and prevents second-finger mouselook drags from
   falsely opening the two-finger edit menu.
-- Reduced Metal, audio, and CPU overhead for longer, cooler 60 fps sessions on iPhone and iPad:
+- Reduced Metal, audio, memory, and CPU overhead for longer, cooler 60 fps sessions on iPhone and iPad:
   removed the always-on 500 Hz audio diagnostic polling thread and real-time sample-rate conversion
-  (matching hardware 48 kHz audio and pausing audio output in the background); kept
-  `CAMetalLayer.framebufferOnly` enabled via a bottom-row tile-memory strip read with automatic blit
-  fallback and replaced the full-frame vertical `contentsRect` crop with a thin bottom cover view for
-  pixel-exact 1:1 UI and direct scanout; moved foreground Metal GPU gating onto a lock-free atomic fast
-  path with unbiased GPU timing sampling; cached iPhone scene geometry and eliminated per-event input,
-  cursor, idle tracing, TLS `-9803` log spam, and `SPKeyboard` / `SPHover` addon polling overhead.
+  (configuring 48 kHz audio and 1024-frame IO buffers before RemoteIO initializes and pausing audio in
+  the background); selected per-drawable 3-row blit vs. tile-memory strip reads in `sphover` and
+  replaced the full-frame vertical `contentsRect` crop with a thin bottom cover view for pixel-exact 1:1
+  UI and direct scanout; moved foreground Metal GPU gating onto a lock-free atomic fast path with early
+  completed-buffer and malloc pressure relief on scene deactivation and memory warnings; cached iPhone
+  scene geometry; and eliminated per-event input, cursor, idle tracing, TLS `-9803` log spam, and
+  unnecessary `SPKeyboard` / `SPHover` addon polling overhead.
 
 - Sign-in details and temporary Battle.net token files are no longer left behind on the device or Mac if
   the game crashes, quits early, or fails to start, and staged credentials stay out of logs and diagnostics
