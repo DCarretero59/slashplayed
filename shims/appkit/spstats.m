@@ -192,6 +192,8 @@ static void sp_stats_start(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
             if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
+            if ([name isEqual:UIApplicationDidReceiveMemoryWarningNotification])
+                sp_memory_pressure_relief("memory warning");
             sp_stats_say([NSString stringWithFormat:@"lifecycle: %@ | %@%@", what, sp_stats_state(),
                          [thermal containsObject:name] ? @"" : sp_stats_scenes()].UTF8String);
         }];

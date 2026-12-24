@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <objc/message.h>
 #include <pthread.h>
 #include <string.h>
@@ -82,6 +83,19 @@ static void sp_scene_connect_late(void);
 static void sp_gpu_enter_background(void);  // spgpu.m
 static void sp_gpu_enter_foreground(void);  // spgpu.m
 static BOOL sp_gpu_is_paused(void);  // spgpu.m
+static NSUInteger sp_gpu_release_completed(void);  // spgpu.m
+
+// Lightweight memory pressure relief safe to call on sceneWillResignActive: and memory warnings
+// without pausing GPU submissions or blocking the main run loop: releases completed command buffers
+// and asks libmalloc to return empty magazines before iOS enforces the tighter background ceiling.
+static void sp_memory_pressure_relief(const char *why) {
+    NSUInteger freed = sp_gpu_release_completed();
+    size_t relieved = malloc_zone_pressure_relief(NULL, 0);
+    if (freed || relieved >= (1024u * 1024u)) {
+        sp_stub_log([NSString stringWithFormat:@"memory: relief (%s): released %lu completed CBs, %zu KB malloc",
+                     why, (unsigned long)freed, relieved >> 10].UTF8String);
+    }
+}
 
 @interface SPSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @end
@@ -111,6 +125,14 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
     sp_stub_log([NSString stringWithFormat:@"background task ended (%s)", why].UTF8String);
     [app endBackgroundTask:sp_bg_task];
     sp_bg_task_running = NO;
+}
+// Reclaim completed GPU command buffers and empty malloc magazines right as the scene resigns
+// active — before iOS drops the process from the foreground to the tighter background Jetsam limit —
+// while keeping the full Metal pause/drain in sceneDidEnterBackground: so temporary interruptions
+// (Control Center, paste prompts) never stall the main loop.
+- (void)sceneWillResignActive:(UIScene *)scene {
+    (void)scene;
+    sp_memory_pressure_relief("scene will resign active");
 }
 // The scene delegate gets these: a scene-based app's delegate isn't sent applicationDidEnterBackground:.
 - (void)sceneDidEnterBackground:(UIScene *)scene {

@@ -39,6 +39,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)installHooks;
 + (void)enterBackground;
 + (void)enterForeground;
++ (NSUInteger)releaseCompleted;
 + (BOOL)isPaused;
 + (uint64_t)recordedCommitCount;
 + (uint64_t)sampledCompletedHandlerCount;

@@ -31,7 +31,7 @@ enum {
 #define SP_GPU_ONE_OPEN         (1ULL << SP_GPU_OPEN_SHIFT)
 #define SP_GPU_OPEN_FIELD_MASK  (SP_GPU_OPEN_MASK << SP_GPU_OPEN_SHIFT)
 
-#define SP_GPU_RING_SIZE 256u
+#define SP_GPU_RING_SIZE 64u
 
 static inline int sp_gpu_word_state(uint64_t w) {
     return (int)(w & SP_GPU_STATE_MASK);

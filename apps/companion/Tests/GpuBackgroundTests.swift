@@ -223,4 +223,76 @@ final class GpuBackgroundTests: XCTestCase {
         XCTAssertEqual(SPGpuBackgroundHarness.recordedCommitCount(), 64)
         XCTAssertEqual(SPGpuBackgroundHarness.sampledCompletedHandlerCount(), 4)
     }
+
+    /// Ring wrap while a command buffer is inside orig(commit) must never lose track of a still-live
+    /// buffer during subsequent background drain.
+    func testPreCommitRingWrapNeverDropsLiveBuffer() {
+        SPGpuBackgroundHarness.reset(withDrainEnqueueMs: 20, drainCommitMs: 100, waitCompletedMs: 500)
+
+        let slowEntered = DispatchSemaphore(value: 0)
+        let allowSlowFinish = DispatchSemaphore(value: 0)
+        let slowDone = DispatchSemaphore(value: 0)
+        let slow = SPTestGpuCommandBuffer(label: "slow-live")
+        slow.blockWaitUntilCompleted = true
+        slow.onOrigCommit = { _ in
+            slowEntered.signal()
+            allowSlowFinish.wait()
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            SPGpuBackgroundHarness.setSimulateMainThreadForCurrentThread(false)
+            slow.commit()
+            slowDone.signal()
+        }
+
+        XCTAssertEqual(slowEntered.wait(timeout: .now() + 2.0), .success)
+        // Wrap the entire 64-slot ring twice while `slow` is still inside orig(commit).
+        SPGpuBackgroundHarness.setSimulateMainThreadForCurrentThread(false)
+        for i in 0..<140 {
+            let filler = SPTestGpuCommandBuffer(label: "fill-\(i)")
+            filler.commit()
+            filler.finishGpuExecution()
+        }
+        allowSlowFinish.signal()
+        XCTAssertEqual(slowDone.wait(timeout: .now() + 2.0), .success)
+
+        // Background drain must still find and wait on `slow`.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.03) {
+            slow.finishGpuExecution()
+        }
+        SPGpuBackgroundHarness.setSimulateMainThreadForCurrentThread(true)
+        SPGpuBackgroundHarness.enterBackground()
+        XCTAssertEqual(slow.waitCalls, 1, "Live buffer must still be drained after concurrent ring wraps")
+        SPGpuBackgroundHarness.enterForeground()
+    }
+
+    /// releaseCompleted drops completed command buffers (for early resign-active / memory-warning relief)
+    /// while preserving in-flight buffers for background drain.
+    func testReleaseCompletedFreesFinishedBuffersWhileKeepingInFlight() {
+        SPGpuBackgroundHarness.reset(withDrainEnqueueMs: 20, drainCommitMs: 50, waitCompletedMs: 500)
+
+        weak var weakDone: SPTestGpuCommandBuffer?
+        let live = SPTestGpuCommandBuffer(label: "still-live")
+        live.blockWaitUntilCompleted = true
+
+        autoreleasepool {
+            let done = SPTestGpuCommandBuffer(label: "finished")
+            weakDone = done
+            done.commit()
+            done.finishGpuExecution()
+            live.commit()
+        }
+
+        let freed = SPGpuBackgroundHarness.releaseCompleted()
+        XCTAssertEqual(freed, 1)
+        XCTAssertNil(weakDone, "Completed command buffer should be deallocated after releaseCompleted")
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.02) {
+            live.finishGpuExecution()
+        }
+        SPGpuBackgroundHarness.setSimulateMainThreadForCurrentThread(true)
+        SPGpuBackgroundHarness.enterBackground()
+        XCTAssertEqual(live.waitCalls, 1, "In-flight buffer must remain tracked after releaseCompleted")
+        SPGpuBackgroundHarness.enterForeground()
+    }
 }

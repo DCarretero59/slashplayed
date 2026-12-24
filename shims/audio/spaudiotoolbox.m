@@ -108,19 +108,38 @@ static void sp_audio_session(void) {
         SP_LOGF(5, "AVAudioSession setCategory Playback: %d %s", ok, err.description.UTF8String ?: "");
         double target_rate = sp_audio_client_rate();
         uint32_t target_frames = sp_audio_preferred_buffer_frames();
+        double req_dur = (double)target_frames / target_rate;
         err = nil;
-        ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
+        BOOL rate_ok = ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
             session, sel_getUid("setPreferredSampleRate:error:"), target_rate, &err);
+        if (!rate_ok || err)
+            SP_LOGF(5, "AVAudioSession setPreferredSampleRate(%.0f): %d %s", target_rate, rate_ok, err.description.UTF8String ?: "");
         err = nil;
-        ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
-            session, sel_getUid("setPreferredIOBufferDuration:error:"), (double)target_frames / target_rate, &err);
+        BOOL dur_ok = ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
+            session, sel_getUid("setPreferredIOBufferDuration:error:"), req_dur, &err);
+        if (!dur_ok || err)
+            SP_LOGF(5, "AVAudioSession setPreferredIOBufferDuration(%.4f): %d %s", req_dur, dur_ok, err.description.UTF8String ?: "");
         err = nil;
         ok = ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(session, sel_getUid("setActive:error:"), YES, &err);
         SP_LOGF(5, "AVAudioSession setActive: %d %s", ok, err.description.UTF8String ?: "");
         double rate = ((double (*)(id, SEL))objc_msgSend)(session, sel_getUid("sampleRate"));
         double buffer = ((double (*)(id, SEL))objc_msgSend)(session, sel_getUid("IOBufferDuration"));
+        // If iOS negotiated a shorter buffer than requested (e.g. 0.0100 s instead of 1024 / 48000 = 0.0213 s),
+        // retry once against the active hardware sample rate after activation.
+        if (rate > 0) {
+            double desired = (double)target_frames / rate;
+            if (fabs(buffer - desired) > 0.002) {
+                err = nil;
+                BOOL retry_ok = ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
+                    session, sel_getUid("setPreferredIOBufferDuration:error:"), desired, &err);
+                buffer = ((double (*)(id, SEL))objc_msgSend)(session, sel_getUid("IOBufferDuration"));
+                SP_LOGF(5, "AVAudioSession retry IOBufferDuration(%.4f -> %.4f): %d %s",
+                        desired, buffer, retry_ok, err.description.UTF8String ?: "");
+            }
+        }
         long channels = ((long (*)(id, SEL))objc_msgSend)(session, sel_getUid("outputNumberOfChannels"));
-        SP_LOGF(5, "AVAudioSession: %.0f Hz, IO buffer %.4f s, %ld output channels", rate, buffer, channels);
+        SP_LOGF(5, "AVAudioSession: %.0f Hz, IO buffer %.4f s (req %.4f s / %u frames), %ld output channels",
+                rate, buffer, req_dur, target_frames, channels);
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserverForName:@"AVAudioSessionInterruptionNotification" object:nil queue:nil
                     usingBlock:^(NSNotification *note) {
@@ -192,9 +211,11 @@ void *sp_AudioComponentFindNext(void *after, const SPComponentDesc *d) {
 SPStatus sp_AudioComponentInstanceNew(void *comp, void **out) __asm__("_AudioComponentInstanceNew");
 SPStatus sp_AudioComponentInstanceNew(void *comp, void **out) {
     SP_REAL(SPInstNew, AudioComponentInstanceNew);
+    // Activate and configure AVAudioSession BEFORE instantiating RemoteIO so the unit initializes
+    // with the negotiated hardware sample rate and IO buffer duration from the start.
+    if (comp && comp == sp_rio_component) sp_audio_session();
     SPStatus st = real ? real(comp, out) : -1;
     if (st == 0 && out && comp && comp == sp_rio_component) {
-        sp_audio_session();
         for (int i = 0; i < SP_MAX_RIO_UNITS; i++) {
             void *expected = NULL;
             if (atomic_compare_exchange_strong(&sp_rio_units[i], &expected, *out)) break;

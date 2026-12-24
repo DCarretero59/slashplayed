@@ -161,6 +161,10 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
     sp_gpu_enter_foreground();
 }
 
++ (NSUInteger)releaseCompleted {
+    return sp_gpu_release_completed();
+}
+
 + (BOOL)isPaused {
     return sp_gpu_is_paused();
 }

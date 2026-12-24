@@ -110,7 +110,7 @@ static void sp_gpu_park_worker(void) {
 static void sp_gpu_retire_evicted(void *old_ptr) {
     id<MTLCommandBuffer> old = (__bridge_transfer id<MTLCommandBuffer>)old_ptr;
     MTLCommandBufferStatus st = old.status;
-    if (st == MTLCommandBufferStatusCommitted || st == MTLCommandBufferStatusScheduled) {
+    if (st != MTLCommandBufferStatusCompleted && st != MTLCommandBufferStatusError) {
         pthread_mutex_lock(&sp_gpu_lock);
         if (!sp_gpu_overflow) sp_gpu_overflow = [NSMutableArray new];
         // Prune already-completed entries if the overflow list ever grows past 64.
@@ -118,7 +118,7 @@ static void sp_gpu_retire_evicted(void *old_ptr) {
             NSMutableArray<id<MTLCommandBuffer>> *live = [NSMutableArray arrayWithCapacity:sp_gpu_overflow.count];
             for (id<MTLCommandBuffer> item in sp_gpu_overflow) {
                 MTLCommandBufferStatus ist = item.status;
-                if (ist == MTLCommandBufferStatusCommitted || ist == MTLCommandBufferStatusScheduled)
+                if (ist != MTLCommandBufferStatusCompleted && ist != MTLCommandBufferStatusError)
                     [live addObject:item];
             }
             sp_gpu_overflow = live;
@@ -126,6 +126,43 @@ static void sp_gpu_retire_evicted(void *old_ptr) {
         [sp_gpu_overflow addObject:old];
         pthread_mutex_unlock(&sp_gpu_lock);
     }
+}
+
+// Releases already-completed/errored command buffers retained in the ring and overflow list without
+// pausing GPU submissions. Called on sceneWillResignActive: and memory warnings so completed Metal
+// command-buffer storage can be reclaimed before iOS enforces the tighter background Jetsam limit.
+static NSUInteger sp_gpu_release_completed(void) {
+    if (!atomic_load_explicit(&sp_gpu_hooked, memory_order_acquire)) return 0;
+    NSUInteger freed = 0;
+    for (uint32_t i = 0; i < SP_GPU_RING_SIZE; i++) {
+        void *p = atomic_exchange_explicit(&sp_gpu_ring[i], NULL, memory_order_acq_rel);
+        if (!p) continue;
+        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)p;
+        MTLCommandBufferStatus st = cb.status;
+        if (st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError) {
+            freed++;
+            continue;
+        }
+        // Still live on the GPU: try to place back into the empty slot, else keep in overflow.
+        void *expected = NULL;
+        void *retained = (__bridge_retained void *)cb;
+        if (!atomic_compare_exchange_strong_explicit(&sp_gpu_ring[i], &expected, retained,
+                                                     memory_order_acq_rel, memory_order_relaxed)) {
+            sp_gpu_retire_evicted(retained);
+        }
+    }
+    pthread_mutex_lock(&sp_gpu_lock);
+    if (sp_gpu_overflow.count > 0) {
+        NSMutableArray<id<MTLCommandBuffer>> *live = [NSMutableArray arrayWithCapacity:sp_gpu_overflow.count];
+        for (id<MTLCommandBuffer> item in sp_gpu_overflow) {
+            MTLCommandBufferStatus ist = item.status;
+            if (ist == MTLCommandBufferStatusCompleted || ist == MTLCommandBufferStatusError) freed++;
+            else [live addObject:item];
+        }
+        sp_gpu_overflow = live.count ? live : nil;
+    }
+    pthread_mutex_unlock(&sp_gpu_lock);
+    return freed;
 }
 
 static dispatch_queue_t sp_gpu_drain_queue(void) {
@@ -199,13 +236,19 @@ static void sp_gpu_commit(id<MTLCommandBuffer> cb, SEL _cmd) {
         }
     }
 
-    uint32_t slot = atomic_fetch_add_explicit(&sp_gpu_ring_head, 1, memory_order_relaxed) & (SP_GPU_RING_SIZE - 1);
-    void *old = atomic_exchange_explicit(&sp_gpu_ring[slot], (__bridge_retained void *)cb, memory_order_acq_rel);
-    if (old) sp_gpu_retire_evicted(old);
-
     if (entry_state == SP_GPU_ACTIVE) sp_stats_record_commit(cb);
     sp_gpu_void_fn orig = (sp_gpu_void_fn)atomic_load_explicit(&sp_gpu_commit_orig_imp, memory_order_acquire);
     if (orig) orig(cb, _cmd);
+
+    // Publish into the retained ring AFTER orig(commit) returns and BEFORE decrementing in_commit
+    // so an evicted slot always sees Committed/Scheduled/Completed (never pre-commit NotEnqueued),
+    // and enter_background waits for in_commit == 0 before snapshotting the ring.
+    MTLCommandBufferStatus post_st = cb.status;
+    if (post_st != MTLCommandBufferStatusCompleted && post_st != MTLCommandBufferStatusError) {
+        uint32_t slot = atomic_fetch_add_explicit(&sp_gpu_ring_head, 1, memory_order_relaxed) & (SP_GPU_RING_SIZE - 1);
+        void *old = atomic_exchange_explicit(&sp_gpu_ring[slot], (__bridge_retained void *)cb, memory_order_acq_rel);
+        if (old) sp_gpu_retire_evicted(old);
+    }
 
     uint64_t prev = atomic_fetch_sub_explicit(&sp_gpu_gate, SP_GPU_ONE_COMMIT, memory_order_release);
     if (sp_gpu_word_state(prev) != SP_GPU_ACTIVE && sp_gpu_word_in_commit(prev) == 1)
