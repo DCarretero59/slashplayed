@@ -44,6 +44,7 @@
 #import <NetworkExtension/NetworkExtension.h>
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -882,4 +883,65 @@ void sp_net_wait(void (^pump)(double), NSString *region) {
     for (double until = now() + 5; !gone && now() < until;) pump(0.05);
     if (!gone) net_say(@"the internet screen didn't go away");
     [root.view becomeFirstResponder];
+}
+
+// Continuous process-wide network path monitor: tracks whether the active route uses cellular or a
+// metered hotspot (nw_interface_type_cellular or non-wired nw_path_is_expensive) vs regular Wi-Fi/wired,
+// and pushes every transition live into libspSystem's sp_net_set_path_state() so bulk download rLEDBAT
+// switches on/off mid-session and steady Wi-Fi uses zero polling wakeups.
+static _Atomic int sp_path_cellular = -1;  // -1 unknown, 0 Wi-Fi/wired, 1 cellular/hotspot
+static _Atomic uint32_t sp_path_gen;
+static dispatch_semaphore_t sp_path_ready_sem;
+static nw_path_monitor_t sp_path_monitor;
+
+void sp_net_monitor_start(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sp_path_ready_sem = dispatch_semaphore_create(0);
+        void (*push_state)(int, uint32_t) = (void (*)(int, uint32_t))dlsym(RTLD_DEFAULT, "sp_net_set_path_state");
+        dispatch_queue_t q = dispatch_queue_create("sp.net.path",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        sp_path_monitor = nw_path_monitor_create();
+        nw_path_monitor_set_queue(sp_path_monitor, q);
+        __block BOOL signalled = NO;
+        __block int lastLogged = -2;
+        nw_path_monitor_set_update_handler(sp_path_monitor, ^(nw_path_t path) {
+            nw_path_status_t st = nw_path_get_status(path);
+            int prev = atomic_load_explicit(&sp_path_cellular, memory_order_acquire);
+            int next = prev;
+            if (st == nw_path_status_satisfied) {
+                bool wired = nw_path_uses_interface_type(path, nw_interface_type_wired);
+                bool cell = nw_path_uses_interface_type(path, nw_interface_type_cellular) ||
+                            (nw_path_is_expensive(path) && !wired);
+                next = cell ? 1 : 0;
+            }
+            // Keep previous cellular classification during brief unsatisfied fades so a 1-bar dip
+            // never un-throttles bulk traffic, while still incrementing path_gen to wake handoff checks.
+            atomic_store_explicit(&sp_path_cellular, next, memory_order_release);
+            uint32_t gen = atomic_fetch_add_explicit(&sp_path_gen, 1, memory_order_acq_rel) + 1;
+            if (push_state) push_state(next, gen);
+            int logState = (st == nw_path_status_satisfied) ? next : -1;
+            if (logState != lastLogged) {
+                lastLogged = logState;
+                net_say(logState == 1 ? @"path: cellular/metered (auto bulk QoS on)"
+                      : logState == 0 ? @"path: wifi/wired (auto bulk QoS off)"
+                                      : @"path: unsatisfied");
+            }
+            if (!signalled) {
+                signalled = YES;
+                dispatch_semaphore_signal(sp_path_ready_sem);
+            }
+        });
+        nw_path_monitor_start(sp_path_monitor);
+    });
+}
+
+BOOL sp_net_is_cellular_now(void) {
+    sp_net_monitor_start();
+    if (atomic_load_explicit(&sp_path_cellular, memory_order_acquire) < 0 && sp_path_ready_sem) {
+        // Initial nw_path_monitor snapshot arrives in <2 ms; bound wait so UI never stalls.
+        dispatch_semaphore_wait(sp_path_ready_sem, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC));
+        dispatch_semaphore_signal(sp_path_ready_sem);
+    }
+    return atomic_load_explicit(&sp_path_cellular, memory_order_acquire) == 1;
 }

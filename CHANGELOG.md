@@ -35,13 +35,15 @@ All notable changes to Slashplayed are documented here. The format is based on
   device gets hot (20 fps if critical) and steps back up once it cools.
 - Each installed game in Slashplayed's Settings on the device now has a **Gamepad Mode** toggle, a
   **Graphics Preset** picker (**Battery / Handheld**, **Cool 60 (Endurance)**, **Balanced**, and **High**,
-  or **Custom** when customized), and two independent cellular network toggles — **Fast Loading
-  (Cellular)** (skips non-critical world preloading during loading screens) and **Prefer IPv6** (prefers
-  native IPv6 on carrier networks when available) — that safely update `WTF/Config.wtf` (including
-  high-wattage settings such as volumetric fog, global illumination, SSAO, depth and compute effects,
-  shadow cascade blending, clip distances, FSR 1.0 upscaling, and in-engine frame-rate caps) while
-  leaving your other settings untouched, so you no longer have to hand-edit `Config.wtf` in Files.
-  Changes apply the next time the game starts and can still be adjusted in the game.
+  or **Custom** when customized), and two independent cellular network controls — **Fast Loading**
+  (**Auto (Cellular)** by default, automatically deferring non-critical world preloading when launching
+  on cellular or Personal Hotspot and restoring full preloading on Wi-Fi, plus **Always On** and **Off**)
+  and **Prefer IPv6** (prefers native IPv6 on carrier networks when available) — that safely update
+  `WTF/Config.wtf` (including high-wattage settings such as volumetric fog, global illumination, SSAO,
+  depth and compute effects, shadow cascade blending, clip distances, FSR 1.0 upscaling, and in-engine
+  frame-rate caps) while leaving your other settings untouched, so you no longer have to hand-edit
+  `Config.wtf` in Files. Changes apply the next time the game starts and can still be adjusted in the
+  game.
 - On iPhone and iPad, **Settings > Touch** adds a **Touch Response** picker (**Standard**,
   **Responsive**, or **Instant**) so you can cut up to 50 ms of single-finger tap and drag delay
   (resolving immediately on drag in Responsive or synchronously in Instant) while keeping two- and
@@ -97,15 +99,16 @@ All notable changes to Slashplayed are documented here. The format is based on
   entering the background, parks worker GPU submissions while backgrounded, and resumes cleanly in
   the foreground.
 - Improved cellular gameplay resilience and local touch responsiveness: in-game bulk downloads are
-  automatically demoted to background receive-side LEDBAT traffic whenever active game sockets are
-  sending (preventing downloads from starving gameplay on 1-bar cellular); interactive sockets enable
-  low-latency delivery and cellular-safe keepalives; Wi-Fi-to-cellular network switches detect lost
-  source addresses after an 8-second grace period so stalled connections reconnect in ~8–10 seconds
-  instead of hanging for minutes; background automatic addon updates stay off cellular and Low Data Mode
-  and cancel immediately when you tap Play; launch connectivity checks now use non-blocking parallel
-  IPv6/IPv4 probing with instant **Start Anyway** cancellation; and touch input fixes a restricted-mask
-  UIKit event starvation path and prevents second-finger mouselook drags from falsely opening the
-  two-finger edit menu.
+  automatically demoted to background receive-side LEDBAT traffic while on cellular or Personal Hotspot
+  (preventing downloads from starving gameplay on 1-bar cellular) and automatically restored to normal
+  full-speed priority live when returning to Wi-Fi, with zero background polling wakeups on steady Wi-Fi;
+  interactive sockets enable low-latency delivery and cellular-safe keepalives; Wi-Fi-to-cellular network
+  switches detect lost source addresses after an 8-second grace period so stalled connections reconnect
+  in ~8–10 seconds instead of hanging for minutes; background automatic addon updates stay off cellular
+  and Low Data Mode and cancel immediately when you tap Play; launch connectivity checks now use
+  non-blocking parallel IPv6/IPv4 probing with instant **Start Anyway** cancellation; and touch input
+  fixes a restricted-mask UIKit event starvation path and prevents second-finger mouselook drags from
+  falsely opening the two-finger edit menu.
 - Reduced Metal, audio, and CPU overhead for longer, cooler 60 fps sessions on iPhone and iPad:
   removed the always-on 500 Hz audio diagnostic polling thread and real-time sample-rate conversion
   (matching hardware 48 kHz audio and pausing audio output in the background); kept

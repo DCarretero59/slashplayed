@@ -157,7 +157,7 @@ struct Snapshot {
         let account: String?  // its WoW account (sp_game_account), nil for none: the game asks
         let gamepadMode: Bool  // WTF/Config.wtf GamePadEnable (spconfig.m), read without writing
         let graphicsPreset: SPGraphicsPreset  // WTF/Config.wtf graphics preset match (spconfig.m)
-        let fastLoading: Bool  // WTF/Config.wtf worldPreloadNonCritical == "0" (spconfig.m)
+        let fastLoadingMode: String  // "auto" (cellular), "on", or "off" (sp_game_fast_loading_mode)
         let preferIPv6: Bool   // WTF/Config.wtf useIPv6 == "1" (spconfig.m)
         let configReadProblem: String?  // non-nil if WTF/Config.wtf couldn't be read (e.g. symlink)
         var picked: Bool { regionSource == "picked" }
@@ -285,7 +285,7 @@ final class Settings: ObservableObject {
                          installed: installed, region: region["Region"] ?? "us",
                          regionSource: region["Source"] ?? "device", fallback: region["Default"] ?? "us", mac: region["Mac"] != nil,
                          account: sp_game_account(flavor), gamepadMode: gamepad.boolValue,
-                         graphicsPreset: preset, fastLoading: fastLoading.boolValue,
+                         graphicsPreset: preset, fastLoadingMode: sp_game_fast_loading_mode(flavor, fastLoading.boolValue),
                          preferIPv6: ipv6.boolValue, configReadProblem: configProblem)
         }
         s.version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
@@ -372,9 +372,9 @@ final class Settings: ObservableObject {
         reload()
     }
 
-    // Per-game WTF/Config.wtf Fast Loading (Cellular) toggle (SET worldPreloadNonCritical "0" / "2").
-    func setFastLoading(_ flavor: String, _ enabled: Bool) {
-        configErrorByFlavor[flavor] = sp_game_set_fast_loading(flavor, enabled)
+    // Per-game Fast Loading mode ("auto" on cellular/hotspot, "on", or "off").
+    func setFastLoadingMode(_ flavor: String, _ mode: String) {
+        configErrorByFlavor[flavor] = sp_game_set_fast_loading_mode(flavor, mode)
         reload()
     }
 
@@ -886,8 +886,16 @@ struct SettingsView: View {
                     .labelsHidden()  // LabeledContent's is the label
                     .disabled(configUnavailable)
                 }
-                Toggle("Fast Loading (Cellular)", isOn: Binding(get: { g.fastLoading }, set: { settings.setFastLoading(g.flavor, $0) }))
+                LabeledContent("Fast Loading") {
+                    Picker("Fast Loading", selection: Binding(get: { g.fastLoadingMode }, set: { settings.setFastLoadingMode(g.flavor, $0) })) {
+                        Text("Auto (Cellular)").tag("auto")
+                        Text("Always On").tag("on")
+                        Text("Off").tag("off")
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                     .disabled(configUnavailable)
+                }
                 Toggle("Prefer IPv6", isOn: Binding(get: { g.preferIPv6 }, set: { settings.setPreferIPv6(g.flavor, $0) }))
                     .disabled(configUnavailable)
                 if let problem = settings.configErrorByFlavor[g.flavor] ?? g.configReadProblem {
@@ -910,7 +918,7 @@ struct SettingsView: View {
             + " A change applies the next time the game starts."
             + " WoW Account is the one this game signs in to when your Battle.net account has several, by the name the game’s account list shows, such as WoW1. Leave it empty to choose in the game."
         if g.installed {
-            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling, shadows, lighting, fog, SSAO, clip distance, particles, anti-aliasing, and frame-rate cap in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sustained 60 fps with low heat, while Display > Frame Rate and Thermal Saver can still cap lower live). Fast Loading (Cellular) defers non-critical asset preloading on loading screens (worldPreloadNonCritical 0), and Prefer IPv6 lets the client use native IPv6 on cellular carriers (useIPv6 1); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
+            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling, shadows, lighting, fog, SSAO, clip distance, particles, anti-aliasing, and frame-rate cap in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sustained 60 fps with low heat, while Display > Frame Rate and Thermal Saver can still cap lower live). Fast Loading defers non-critical asset preloading on loading screens (worldPreloadNonCritical 0) — Auto (Cellular) turns it on automatically when launching on cellular or Personal Hotspot and restores full preloading on Wi-Fi. Prefer IPv6 lets the client use native IPv6 on cellular carriers (useIPv6 1); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
         }
         return text
     }

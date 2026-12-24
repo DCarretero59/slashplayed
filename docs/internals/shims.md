@@ -108,20 +108,26 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   launch with fresh ones, which come only from Play with My Mac's Battle.net, writes no file and keeps
   the saved sign-in for the next launch. **Forget My Sign-In** in the start screen's Settings forgets the
   saved sign-in at the tap. The client's own typed login form doesn't work (see `docs/research.md`).
-- **Cellular socket QoS and handoff recovery (`spsystem.c`, `spnet_tune.h`).** Non-loopback TCP sockets
-  are tuned inside `connect()` before handing off to the kernel (preserving `errno`, letting any later
-  client `setsockopt` win, and disableable with `SP_NET_TUNE=0`): non-bulk sockets get `TCP_NODELAY`,
-  and non-HTTP/HTTPS game sockets also receive `NET_SERVICE_TYPE_RD` plus cellular-safe TCP keepalives
-  (60 s idle, 15 s interval, 8 probes = 180 s drop tolerance, keeping carrier CGNAT/NAT64 mappings warm
-  without dropping live 1-bar sessions during transient stalls). Bulk download sockets on ports 80/443
-  — identified either via optional `$SP_NET_BULK_HOSTS` (with dual-tag protection in `getaddrinfo` so
-  shared auth IPs are never demoted) or behaviorally once `TCP_CONNECTION_INFO.tcpi_rxbytes` reaches
-  1 MiB — are demoted to `NET_SERVICE_TYPE_BK`, engaging XNU's receive-side LEDBAT (`<= 40 ms` target
-  downlink queueing delay whenever foreground game traffic is active, reverting to full line rate when
-  idle). A Utility-QoS watchdog polls `getifaddrs()` every 2 s and, if a tracked game socket's bound
-  local source address disappears for more than an 8 s grace period (absorbing brief Wi-Fi flaps), calls
-  `shutdown(fd, SHUT_RDWR)` under the socket-table lock so a Wi-Fi-to-cellular switch reconnects in
-  ~8–10 s instead of stalling in XNU's multi-minute address-wait state. The loopback Agent stand-in
+- **Cellular socket QoS and handoff recovery (`spsystem.c`, `spnet_tune.h`, `spvpn.m`).** Non-loopback
+  TCP sockets are tuned inside `connect()` before handing off to the kernel (preserving `errno`, letting
+  any later client `setsockopt` win, and disableable with `SP_NET_TUNE=0`): non-bulk sockets get
+  `TCP_NODELAY`, and non-HTTP/HTTPS game sockets also receive `NET_SERVICE_TYPE_RD` plus cellular-safe
+  TCP keepalives (60 s idle, 15 s interval, 8 probes = 180 s drop tolerance, keeping carrier CGNAT/NAT64
+  mappings warm without dropping live 1-bar sessions during transient stalls). The launcher runs a
+  process-wide `nw_path_monitor_t` (`sp_net_monitor_start` in `spvpn.m`) that pushes live Wi-Fi/wired
+  vs. cellular/metered-hotspot state into `libspSystem` (`sp_net_set_path_state`). Bulk download sockets
+  on ports 80/443 — identified either via optional `$SP_NET_BULK_HOSTS` (with dual-tag protection in
+  `getaddrinfo` so shared auth IPs are never demoted) or behaviorally once
+  `TCP_CONNECTION_INFO.tcpi_rxbytes` reaches 1 MiB — are automatically demoted to `NET_SERVICE_TYPE_BK`
+  while on cellular or Personal Hotspot (engaging XNU's receive-side LEDBAT with `<= 40 ms` target
+  downlink queueing delay whenever foreground game traffic is active) and promoted back to
+  `NET_SERVICE_TYPE_BE` live mid-session when returning to Wi-Fi (`SP_NET_CELLULAR_ONLY=0` forces
+  rLEDBAT on Wi-Fi too for benchmarking). On steady Wi-Fi with local socket addresses captured, the
+  Utility-QoS watcher sleeps indefinitely on a condition variable with zero wakeups or `getifaddrs()`
+  calls; on path transitions or cellular, it watches `getifaddrs()` and, if a tracked game socket's
+  bound local source address disappears for more than an 8 s grace period (absorbing brief Wi-Fi flaps),
+  calls `shutdown(fd, SHUT_RDWR)` under the socket-table lock so a Wi-Fi-to-cellular switch reconnects
+  in ~8–10 s instead of stalling in XNU's multi-minute address-wait state. The loopback Agent stand-in
   thread runs at Background QoS with `SO_NOSIGPIPE`.
 
 ## The event loop coroutine

@@ -58,6 +58,8 @@ static void say(NSString *s) {
 void sp_launch_say(NSString *s) { say(s); }  // spjit.m, sppair.m, and spvpn.m log through it
 NSString *sp_jit_attach(void (^pump)(double));  // spjit.m
 void sp_net_wait(void (^pump)(double), NSString *region);  // spvpn.m
+void sp_net_monitor_start(void);  // spvpn.m
+BOOL sp_net_is_cellular_now(void);  // spvpn.m
 NSArray<NSDictionary *> *sp_jit_profiles(NSArray<NSData *> *install, void (^pump)(double), NSString **problem);  // spjit.m
 NSString *sp_apple_token_import(void);  // spapple.m
 NSString *sp_apple_token_describe(void);  // spapple.m
@@ -717,6 +719,7 @@ NSString *sp_game_reset(NSString *flavor) {
         if ([NSFileManager.defaultManager removeItemAtPath:mark error:&error]) [deleted addObject:mark.lastPathComponent];
         else [failed addObject:[NSString stringWithFormat:@"%@ (%@)", mark.lastPathComponent, error.localizedDescription]];
     }
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"sp_fast_loading_mode_" stringByAppendingString:flavor]];
     if (failed.count) return [NSString stringWithFormat:@"reset %@: couldn't delete %@", flavor, [failed componentsJoinedByString:@", "]];
     return [NSString stringWithFormat:@"reset %@ (Settings): deleted %@; WTF/Account kept", flavor,
                                       deleted.count ? [deleted componentsJoinedByString:@" and "] : @"nothing (already the defaults)"];
@@ -785,15 +788,54 @@ NSString *sp_game_network_read(NSString *flavor, BOOL *fastLoading, BOOL *ipv6) 
     return nil;
 }
 
-NSString *sp_game_set_fast_loading(NSString *flavor, BOOL enabled) {
+static NSString *fast_loading_mode_key(NSString *flavor) {
+    return [@"sp_fast_loading_mode_" stringByAppendingString:flavor];
+}
+
+// Per-game Fast Loading mode: "auto" (default: enabled on cellular/hotspot, restored on Wi-Fi),
+// "on" (always on), or "off" (always off). If no mode was saved yet but Config.wtf already sets
+// worldPreloadNonCritical "0", respect that as "on".
+NSString *sp_game_fast_loading_mode(NSString *flavor, BOOL configFastLoading) {
+    if (!flavor_entry(flavor)) return @"auto";
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:fast_loading_mode_key(flavor)];
+    if ([saved isEqualToString:@"auto"] || [saved isEqualToString:@"on"] || [saved isEqualToString:@"off"])
+        return saved;
+    return configFastLoading ? @"on" : @"auto";
+}
+
+NSString *sp_game_set_fast_loading_mode(NSString *flavor, NSString *mode) {
     if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *norm = ([mode isEqualToString:@"on"] || [mode isEqualToString:@"off"]) ? mode : @"auto";
+    BOOL enabled = [norm isEqualToString:@"on"] ? YES
+                 : [norm isEqualToString:@"off"] ? NO
+                 : sp_net_is_cellular_now();
     NSString *problem = nil;
     if (sp_config_set_fast_loading_in_root(home_path(@"Documents"), flavor, enabled, &problem)) {
-        say([NSString stringWithFormat:@"fast loading %@ (Settings): %@", flavor, enabled ? @"on" : @"off"]);
+        [NSUserDefaults.standardUserDefaults setObject:norm forKey:fast_loading_mode_key(flavor)];
+        say([NSString stringWithFormat:@"fast loading %@ (Settings): %@ (config %@)",
+                                       flavor, norm, enabled ? @"on" : @"off"]);
         return nil;
     }
     say([NSString stringWithFormat:@"fast loading %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
     return config_user_error(problem ?: @"", YES);
+}
+
+// Runs right before WoW starts (after sp_net_wait finishes and any Airplane Mode / VPN toggle settles)
+// so Auto (Cellular) writes worldPreloadNonCritical "0" on cellular/hotspot and restores "2" on Wi-Fi
+// only when Config.wtf's current state differs.
+static void apply_auto_fast_loading(NSString *flavor) {
+    BOOL curFast = NO, curIPv6 = NO;
+    NSString *problem = nil;
+    if (!sp_config_read_network_state_in_root(home_path(@"Documents"), flavor, &curFast, &curIPv6, &problem)) return;
+    if (![sp_game_fast_loading_mode(flavor, curFast) isEqualToString:@"auto"]) return;
+    BOOL want = sp_net_is_cellular_now();
+    if (curFast == want) return;
+    if (sp_config_set_fast_loading_in_root(home_path(@"Documents"), flavor, want, &problem)) {
+        say([NSString stringWithFormat:@"fast loading %@ (auto): %@ (%@)",
+                                       flavor, want ? @"on" : @"off", want ? @"cellular" : @"wifi"]);
+    } else {
+        say([NSString stringWithFormat:@"fast loading %@ (auto): failed (%@)", flavor, problem ?: @"unknown"]);
+    }
 }
 
 NSString *sp_game_set_ipv6(NSString *flavor, BOOL enabled) {
@@ -876,6 +918,7 @@ int main(int argc, char **argv) {
     // and only the client is bound to it.
     NSString *sys = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libspSystem.dylib"];
     if (!dlopen(sys.fileSystemRepresentation, RTLD_NOW)) say([NSString stringWithFormat:@"no console log: %s", dlerror()]);
+    sp_net_monitor_start();
     delete_listed();
     write_free_space();
     forget_identity();
@@ -1123,6 +1166,7 @@ int main(int argc, char **argv) {
     __block BOOL wroteLogin = NO;
     int status = sp_guest_main(library, argc, argv, ^{
         sp_net_wait(pump, region);
+        apply_auto_fast_loading(flavor);
         if (login) wroteLogin = sp_login_write(flavor, login);
     }, &problem);
     // A load that failed before the wait never wrote the sign-in: its bytes are zeroed here instead. If

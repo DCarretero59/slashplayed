@@ -14,7 +14,8 @@
 #define SP_NET_MAX_SOCKETS       128
 #define SP_NET_HOST_CACHE        64
 #define SP_NET_BULK_RX_THRESHOLD (1024ULL * 1024ULL)  // 1 MiB received on port 80/443 -> bulk/rLEDBAT
-#define SP_NET_HANDOFF_GRACE_NS  (8ULL * 1000000000ULL)  // 8 s grace so brief Wi-Fi flaps survive
+#define SP_NET_HANDOFF_GRACE_NS  (8ULL * 1000000000ULL)   // 8 s grace so brief Wi-Fi flaps survive
+#define SP_NET_HANDOFF_WINDOW_NS (12ULL * 1000000000ULL)  // 12 s watch window after a path transition
 
 // Cellular-safe TCP keepalive parameters: 60 s idle probes keep carrier CGNAT/NAT64 mappings
 // alive while tolerating up to 180 s (60 + 15 * 8) of 1-bar cellular blackout without dropping.
@@ -32,7 +33,8 @@ typedef struct {
     int fd;              // -1 when slot is unused
     uint16_t remote_port;
     uint8_t family;      // AF_INET or AF_INET6
-    uint8_t is_bulk;     // 0 = interactive/unknown, 1 = bulk (NET_SERVICE_TYPE_BK)
+    uint8_t is_bulk;     // 0 = interactive/unknown, 1 = classified bulk download
+    uint8_t bulk_applied;// 1 when NET_SERVICE_TYPE_BK is currently active on this socket
     uint8_t has_local;   // 1 once non-wildcard local source address was captured
     uint8_t shutdown_sent;
     uint8_t local_addr[16];
@@ -171,6 +173,38 @@ static inline bool sp_net_check_addr_loss(sp_net_sock_entry *e,
         return true;
     }
     return false;
+}
+
+// Darwin cellular baseband interfaces are named pdp_ip0, pdp_ip1, etc.
+static inline bool sp_net_iface_is_cellular(const char *ifname) {
+    return ifname && strncmp(ifname, "pdp_ip", 6) == 0;
+}
+
+// Decides whether bulk downloads should run under NET_SERVICE_TYPE_BK (rLEDBAT).
+// - force_always (SP_NET_CELLULAR_ONLY=0): throttle on both Wi-Fi and cellular.
+// - path_cellular >= 0 (live nw_path_monitor): throttle on cellular/hotspot (1), full speed on Wi-Fi (0).
+// - path_cellular < 0 (standalone CLI run without monitor): fall back to active pdp_ip* interface check.
+static inline bool sp_net_should_throttle_bulk(int path_cellular, bool force_always, bool iface_cellular) {
+    if (force_always) return true;
+    if (path_cellular >= 0) return path_cellular != 0;
+    return iface_cellular;
+}
+
+// Computes the next condvar wait duration for sp_net_watch (-1 = sleep indefinitely until signaled,
+// 0 = scan immediately, >0 = timed wait in ms). Steady Wi-Fi with local addresses captured returns -1
+// so background polling uses zero wakeups and zero getifaddrs() syscalls.
+static inline int sp_net_watch_next_wait_ms(int sock_count,
+                                            int path_cellular,
+                                            bool force_always,
+                                            bool need_local,
+                                            bool any_missing,
+                                            bool in_handoff_window,
+                                            bool path_dirty) {
+    if (path_dirty) return 0;
+    if (sock_count <= 0) return -1;
+    if (need_local || any_missing || in_handoff_window) return 2000;
+    if (path_cellular == 0 && !force_always) return -1;
+    return 2000;
 }
 
 #endif

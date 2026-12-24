@@ -998,12 +998,17 @@ static const char *sa_str(const struct sockaddr *sa, char *buf, size_t len) {
 // errno, and never logs hostnames or IP addresses (scrub line).
 #if !TARGET_OS_OSX
 static pthread_mutex_t sp_net_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sp_net_cond = PTHREAD_COND_INITIALIZER;
 static sp_net_addr_tag sp_net_hosts[SP_NET_HOST_CACHE];
 static uint32_t sp_net_host_cursor;
 static sp_net_sock_entry sp_net_socks[SP_NET_MAX_SOCKETS];
 static int sp_net_sock_count;
 static _Atomic uint8_t sp_net_tracked_fd[1024];  // fast lock-free filter for sp_close()
 static _Atomic int sp_net_watch_started;
+// Live network path state pushed from the launcher's nw_path_monitor (spvpn.m):
+// -1 = unknown/standalone, 0 = Wi-Fi/wired, 1 = cellular/hotspot.
+static _Atomic int sp_net_path_cellular = -1;
+static _Atomic uint32_t sp_net_path_gen;
 
 static bool sp_net_tuning_enabled(void) {
     static _Atomic int cached = -1;
@@ -1013,6 +1018,32 @@ static bool sp_net_tuning_enabled(void) {
     v = (env && strcmp(env, "0") == 0) ? 0 : 1;
     atomic_store_explicit(&cached, v, memory_order_relaxed);
     return v != 0;
+}
+
+// Default: auto-switch bulk rLEDBAT on cellular/hotspot only and leave Wi-Fi bulk at full speed.
+// Set SP_NET_CELLULAR_ONLY=0 to force rLEDBAT bulk throttling on Wi-Fi too (e.g. for lab A/B tests).
+static bool sp_net_force_always_bulk(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char *env = getenv("SP_NET_CELLULAR_ONLY");
+    v = (env && strcmp(env, "0") == 0) ? 1 : 0;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v != 0;
+}
+
+// Exported to the launcher's continuous nw_path_monitor (spvpn.m): pushes live cellular/Wi-Fi state
+// and wakes sp_net_watch immediately so bulk sockets promote/demote live and handoff checks start at once.
+__attribute__((visibility("default")))
+void sp_net_set_path_state(int on_cellular, uint32_t path_gen) {
+    int norm = on_cellular < 0 ? -1 : (on_cellular ? 1 : 0);
+    atomic_store_explicit(&sp_net_path_cellular, norm, memory_order_release);
+    atomic_store_explicit(&sp_net_path_gen, path_gen, memory_order_release);
+    if (atomic_load_explicit(&sp_net_watch_started, memory_order_acquire)) {
+        pthread_mutex_lock(&sp_net_lock);
+        pthread_cond_signal(&sp_net_cond);
+        pthread_mutex_unlock(&sp_net_lock);
+    }
 }
 
 static const char *sp_net_bulk_hosts_env(void) {
@@ -1054,12 +1085,43 @@ static bool sp_net_addr_in_ifaddrs(uint8_t family, const uint8_t addr[16], const
     return false;
 }
 
+// Fallback cellular detection when running standalone without the launcher's nw_path_monitor:
+// true when a non-loopback cellular baseband interface (pdp_ip*) is up and no en* Wi-Fi/wired IP is up.
+static bool sp_net_ifaddrs_is_cellular_only(const struct ifaddrs *ifa) {
+    bool has_cell = false, has_en = false;
+    for (const struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || !p->ifa_name || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (p->ifa_addr->sa_family != AF_INET && p->ifa_addr->sa_family != AF_INET6) continue;
+        if (sp_net_iface_is_cellular(p->ifa_name)) has_cell = true;
+        else if (strncmp(p->ifa_name, "en", 2) == 0) has_en = true;
+    }
+    return has_cell && !has_en;
+}
+
 static bool sp_net_socks_init;
 
 static void sp_net_init_table_locked(void) {
     if (sp_net_socks_init) return;
     for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) sp_net_socks[i].fd = -1;
     sp_net_socks_init = true;
+}
+
+static void sp_net_wait_cond_locked(int wait_ms) {
+    if (wait_ms == 0) return;
+    if (wait_ms < 0) {
+        pthread_cond_wait(&sp_net_cond, &sp_net_lock);
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += wait_ms / 1000;
+    ts.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&sp_net_cond, &sp_net_lock, &ts);
 }
 
 static void *sp_net_watch(void *unused) {
@@ -1070,20 +1132,50 @@ static void *sp_net_watch(void *unused) {
     int (*real_gsn)(int, struct sockaddr *, socklen_t *) = real("getsockname");
     int (*real_sh)(int, int) = real("shutdown");
 
-    for (;;) {
-        int active = 0;
-        pthread_mutex_lock(&sp_net_lock);
-        active = sp_net_sock_count;
-        pthread_mutex_unlock(&sp_net_lock);
-        if (active == 0) {
-            sleep(4);
-            continue;
-        }
-        sleep(2);
+    uint32_t seen_gen = atomic_load_explicit(&sp_net_path_gen, memory_order_acquire);
+    uint64_t handoff_until_ns = 0;
+    bool force_always = sp_net_force_always_bulk();
 
-        struct ifaddrs *ifa = NULL;
-        bool have_ifa = (getifaddrs(&ifa) == 0);
+    for (;;) {
+        uint64_t pre_ns = sp_net_now_ns();
+        int cur_cell = atomic_load_explicit(&sp_net_path_cellular, memory_order_acquire);
+        uint32_t cur_gen = atomic_load_explicit(&sp_net_path_gen, memory_order_acquire);
+        bool path_dirty = (cur_gen != seen_gen);
+
+        pthread_mutex_lock(&sp_net_lock);
+        sp_net_init_table_locked();
+        bool need_local = false, any_missing = false, any_has_local = false;
+        for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+            const sp_net_sock_entry *e = &sp_net_socks[i];
+            if (e->fd < 0) continue;
+            if (!e->is_bulk && !e->has_local) need_local = true;
+            if (!e->is_bulk && e->has_local && !e->shutdown_sent) any_has_local = true;
+            if (e->missing_since_ns != 0 && !e->shutdown_sent) any_missing = true;
+        }
+        bool in_handoff = (handoff_until_ns > pre_ns);
+        int wait_ms = sp_net_watch_next_wait_ms(sp_net_sock_count, cur_cell, force_always,
+                                                need_local, any_missing, in_handoff, path_dirty);
+        if (wait_ms != 0) sp_net_wait_cond_locked(wait_ms);
+        int active_after = sp_net_sock_count;
+        pthread_mutex_unlock(&sp_net_lock);
+
         uint64_t now_ns = sp_net_now_ns();
+        cur_cell = atomic_load_explicit(&sp_net_path_cellular, memory_order_acquire);
+        cur_gen = atomic_load_explicit(&sp_net_path_gen, memory_order_acquire);
+        if (cur_gen != seen_gen) {
+            seen_gen = cur_gen;
+            handoff_until_ns = now_ns + SP_NET_HANDOFF_WINDOW_NS;
+            in_handoff = true;
+        } else {
+            in_handoff = (handoff_until_ns > now_ns);
+        }
+        if (active_after == 0) continue;
+
+        bool need_ifa = (cur_cell < 0) || (any_has_local && (in_handoff || any_missing || cur_cell != 0));
+        struct ifaddrs *ifa = NULL;
+        bool have_ifa = need_ifa && (getifaddrs(&ifa) == 0);
+        bool iface_cell = (cur_cell < 0 && have_ifa) ? sp_net_ifaddrs_is_cellular_only(ifa) : false;
+        bool throttle_bulk = sp_net_should_throttle_bulk(cur_cell, force_always, iface_cell);
 
         pthread_mutex_lock(&sp_net_lock);
         sp_net_init_table_locked();
@@ -1106,21 +1198,39 @@ static void *sp_net_watch(void *unused) {
                 }
             }
 
-            // Behavioral bulk-download classification: if a port 80/443 stream has received
-            // >= 1 MiB, move it to NET_SERVICE_TYPE_BK so XNU's receive-side LEDBAT shrinks its
-            // advertised receive window whenever interactive game traffic is active (<=40 ms target).
+            // Live cellular <-> Wi-Fi bulk download QoS switching:
+            // - On cellular (or SP_NET_CELLULAR_ONLY=0): classify port 80/443 streams >= 1 MiB as bulk
+            //   and apply NET_SERVICE_TYPE_BK so XNU's receive-side LEDBAT caps queueing to <= 40 ms
+            //   whenever interactive game traffic is active.
+            // - On Wi-Fi: promote any previously demoted bulk socket back to NET_SERVICE_TYPE_BE live.
 #if defined(TCP_CONNECTION_INFO) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_BK)
-            if (!e->is_bulk && (e->remote_port == 80 || e->remote_port == 443) && real_gso && real_sso) {
-                struct tcp_connection_info info;
-                socklen_t ilen = sizeof info;
-                if (real_gso(e->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &ilen) == 0 &&
-                    info.tcpi_rxbytes >= SP_NET_BULK_RX_THRESHOLD) {
+            if (throttle_bulk) {
+                if (!e->is_bulk && (e->remote_port == 80 || e->remote_port == 443) && real_gso) {
+                    struct tcp_connection_info info;
+                    socklen_t ilen = sizeof info;
+                    if (real_gso(e->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &ilen) == 0 &&
+                        info.tcpi_rxbytes >= SP_NET_BULK_RX_THRESHOLD) {
+                        e->is_bulk = 1;
+                    }
+                }
+                if (e->is_bulk && !e->bulk_applied && real_sso) {
                     int bk = NET_SERVICE_TYPE_BK;
                     if (real_sso(e->fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &bk, sizeof bk) == 0) {
-                        e->is_bulk = 1;
-                        vlog("net: demoted bulk stream (port %u, rx %llu KB) to background QoS\n",
-                             (unsigned)e->remote_port, (unsigned long long)(info.tcpi_rxbytes >> 10));
+                        e->bulk_applied = 1;
+                        vlog("net: demoted bulk stream (port %u) to background QoS (%s)\n",
+                             (unsigned)e->remote_port, force_always ? "forced" : "cellular");
                     }
+                }
+            } else if (e->is_bulk && e->bulk_applied && real_sso) {
+#ifdef NET_SERVICE_TYPE_BE
+                int be = NET_SERVICE_TYPE_BE;
+#else
+                int be = 0;
+#endif
+                if (real_sso(e->fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &be, sizeof be) == 0) {
+                    e->bulk_applied = 0;
+                    vlog("net: restored bulk stream (port %u) to normal QoS (wifi)\n",
+                         (unsigned)e->remote_port);
                 }
             }
 #endif
@@ -1173,6 +1283,9 @@ static void sp_net_tune_and_track(int fd, const struct sockaddr *sa) {
     }
 
     sp_net_ensure_watch();
+    int cur_cell = atomic_load_explicit(&sp_net_path_cellular, memory_order_acquire);
+    bool throttle_now = sp_net_should_throttle_bulk(cur_cell, sp_net_force_always_bulk(), false);
+
     pthread_mutex_lock(&sp_net_lock);
     sp_net_init_table_locked();
     // Avoid re-tuning if the client polls connect() repeatedly on a non-blocking socket.
@@ -1187,6 +1300,7 @@ static void sp_net_tune_and_track(int fd, const struct sockaddr *sa) {
         return;
     }
     bool is_bulk = sp_net_tag_is_bulk(sp_net_hosts, fam, bytes);
+    bool apply_bk = is_bulk && throttle_now;
     if (free_slot >= 0) {
         sp_net_sock_entry *e = &sp_net_socks[free_slot];
         memset(e, 0, sizeof *e);
@@ -1194,16 +1308,20 @@ static void sp_net_tune_and_track(int fd, const struct sockaddr *sa) {
         e->remote_port = port;
         e->family = fam;
         e->is_bulk = is_bulk ? 1 : 0;
+        e->bulk_applied = apply_bk ? 1 : 0;
         sp_net_sock_count++;
         if (fd < 1024) atomic_store_explicit(&sp_net_tracked_fd[fd], 1, memory_order_release);
+        pthread_cond_signal(&sp_net_cond);
     }
     pthread_mutex_unlock(&sp_net_lock);
 
     if (is_bulk) {
+        if (apply_bk) {
 #if defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_BK)
-        int bk = NET_SERVICE_TYPE_BK;
-        real_sso(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &bk, sizeof bk);
+            int bk = NET_SERVICE_TYPE_BK;
+            real_sso(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &bk, sizeof bk);
 #endif
+        }
     } else {
         int on = 1;
         real_sso(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);

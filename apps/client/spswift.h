@@ -30,7 +30,8 @@ NSString *_Nullable sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraph
 NSString *_Nullable sp_game_set_gamepad(NSString *flavor, BOOL enabled);
 NSString *_Nullable sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset);
 NSString *_Nullable sp_game_network_read(NSString *flavor, BOOL *fastLoading, BOOL *ipv6);
-NSString *_Nullable sp_game_set_fast_loading(NSString *flavor, BOOL enabled);
+NSString *sp_game_fast_loading_mode(NSString *flavor, BOOL configFastLoading);
+NSString *_Nullable sp_game_set_fast_loading_mode(NSString *flavor, NSString *mode);
 NSString *_Nullable sp_game_set_ipv6(NSString *flavor, BOOL enabled);
 // The game's region and languages (spcdn.h's sp_game_region: Region, Text, Speech, Source, Default, Mac).
 NSDictionary<NSString *, NSString *> *sp_game_region_now(NSString *flavor);
