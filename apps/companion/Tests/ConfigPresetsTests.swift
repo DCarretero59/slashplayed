@@ -354,16 +354,24 @@ final class ConfigPresetsTests: XCTestCase {
     }
 
     func testPresetDetectionHandlesWoWFloatAndDefaultOmissionQuirks() throws {
-        // WoW often rewrites RenderScale with 6 decimals ("0.750000") and MSAAQuality with ",0" ("0,0", "1,0"),
-        // and omits default RenderScale ("1") or MSAAQuality ("0") when saving Config.wtf.
+        // WoW often rewrites RenderScale with 6 decimals ("1.000000", "0.800000") and MSAAQuality
+        // with ",0" ("0,0", "1,0"), and omits default RenderScale ("1") or MSAAQuality ("0") on save.
         var problem: NSString?
         let balancedText = try XCTUnwrap(sp_config_apply_updates("", sp_config_preset_cvars(.balanced), sp_config_graphics_cvars(), &problem))
         XCTAssertNil(problem)
 
         let wowFormattedBalanced = balancedText
-            .replacingOccurrences(of: "SET RenderScale \"0.75\"", with: "SET RenderScale \"0.750000\"")
+            .replacingOccurrences(of: "SET RenderScale \"1.0\"", with: "SET RenderScale \"1.000000\"")
             .replacingOccurrences(of: "SET MSAAQuality \"0\"", with: "SET MSAAQuality \"0,0\"")
         XCTAssertEqual(sp_config_detect_preset_in_text(wowFormattedBalanced), .balanced)
+
+        // Fractional RenderScale ("0.8" -> "0.800000") on Cool 60 (Endurance) also matches.
+        let enduranceText = try XCTUnwrap(sp_config_apply_updates("", sp_config_preset_cvars(.endurance), sp_config_graphics_cvars(), &problem))
+        XCTAssertNil(problem)
+        let wowFormattedEndurance = enduranceText
+            .replacingOccurrences(of: "SET RenderScale \"0.8\"", with: "SET RenderScale \"0.800000\"")
+            .replacingOccurrences(of: "SET MSAAQuality \"0\"", with: "SET MSAAQuality \"0,0\"")
+        XCTAssertEqual(sp_config_detect_preset_in_text(wowFormattedEndurance), .endurance)
 
         // Omitting default MSAAQuality ("0") on Balanced still matches Balanced.
         let omittedMSAABalanced = balancedText.replacingOccurrences(of: "SET MSAAQuality \"0\"\n", with: "")
@@ -384,7 +392,7 @@ final class ConfigPresetsTests: XCTestCase {
         let badMSAA = highText.replacingOccurrences(of: "SET MSAAQuality \"1\"", with: "SET MSAAQuality \"1,1\"")
         XCTAssertEqual(sp_config_detect_preset_in_text(badMSAA), .custom)
 
-        let badRender = balancedText.replacingOccurrences(of: "SET RenderScale \"0.75\"", with: "SET RenderScale \"0.75abc\"")
+        let badRender = balancedText.replacingOccurrences(of: "SET RenderScale \"1.0\"", with: "SET RenderScale \"1.0abc\"")
         XCTAssertEqual(sp_config_detect_preset_in_text(badRender), .custom)
 
         // Explicitly empty RenderScale "" is NOT treated as absent default 1.0.
