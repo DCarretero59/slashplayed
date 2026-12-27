@@ -120,7 +120,12 @@ enum Signing {
     /// and a scratch domain does the same (CFPreferencesAppSynchronize sees a `defaults write`, not the
     /// file replaced). cfprefsd, which a new process asks, has the file's current contents. About 20 ms.
     /// The values hold the account's Apple ID: they're only parsed, never logged.
-    static func preferences(_ domain: String) -> [String: Any] {
+    static func preferences(_ domain: String) -> [String: Any] { readPreferences(domain) }
+
+    /// How preferences reads a domain (a var for the tests, which mustn't read this Mac's accounts).
+    static var readPreferences: (String) -> [String: Any] = exportedPreferences
+
+    private static func exportedPreferences(_ domain: String) -> [String: Any] {
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
         p.arguments = ["export", domain, "-"]

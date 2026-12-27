@@ -86,10 +86,11 @@ final class BlizzardCDNTests: XCTestCase {
 
     /// Puts a build of product `product` on `cdn`: its executable loose, or (`loose` false) in the second
     /// of two archives. The encoding file's pages are one stored chunk, as Retail's are.
+    /// `client` is its arm64 slice (nil: filler). PlayTests serves its games' clients from one too.
     @discardableResult
-    private func addBuild(_ cdn: FakeCDN, seed: UInt32, loose: Bool = true) -> Build {
+    func addBuild(_ cdn: FakeCDN, seed: UInt32, loose: Bool = true, client: Data? = nil) -> Build {
         func put(_ kind: String, _ key: String, _ data: Data) { cdn["cdn.test/tpr/wow/" + BlizzardCDN.path(kind, key)] = data }
-        let arm64 = filler(50_000, seed: seed), exe = universal(arm64: arm64, x86: filler(300_000, seed: seed + 1))
+        let arm64 = client ?? filler(50_000, seed: seed), exe = universal(arm64: arm64, x86: filler(300_000, seed: seed + 1))
         let exeContentKey = md5(exe)
         let exeBlob = blte(stride(from: 0, to: exe.count, by: 8192).enumerated().map { i, at in
             (i % 2 == 0 ? "Z" : "N", Data(exe[at..<min(at + 8192, exe.count)]))

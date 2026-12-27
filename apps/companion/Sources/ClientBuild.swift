@@ -18,15 +18,15 @@ import Security
 /// the folder the install made (installNeed), since a device's app may have been deleted or come from
 /// another Mac.
 enum ClientBuild {
-    private static func buildComplete(_ device: Device) -> URL { Paths.clientDir(device).appending(path: "build-complete") }
-    private static func buildIDFile(_ device: Device) -> URL { Paths.clientDir(device).appending(path: "build-id") }
+    static func buildComplete(_ device: Device) -> URL { Paths.clientDir(device).appending(path: "build-complete") }
+    static func buildIDFile(_ device: Device) -> URL { Paths.clientDir(device).appending(path: "build-id") }
     /// What builds before the install record left beside a build not yet installed; deleted at the next build.
     private static func legacyNeedsInstall(_ device: Device) -> URL { Paths.clientDir(device).appending(path: "needs-install") }
     /// In build-complete: a digest of everything the build takes from this app's bundle
     /// (the platform's launcher, JIT helper, shims, and icon, the Info.plist and entitlements templates, and
     /// the addons). A companion with different ones, after an update or in development, rebuilds the device
     /// app instead of leaving the old launcher and shims on it. A build from before the digest has none.
-    private static func resourcesMark(_ device: Device) -> String {
+    static func resourcesMark(_ device: Device) -> String {
         if let mark = resourceMarks.value[device.platform] { return mark }
         var hash = SHA256()
         // The addons too: the device app carries them, and its launcher puts them in each game's folder, so a
@@ -204,7 +204,9 @@ enum ClientBuild {
     }
 
     /// Blizzard's patch service and CDN, for each game's client (downloads cached in Paths.cdn).
-    static var cdn: BlizzardCDN { BlizzardCDN(cache: Paths.cdn) }
+    static var cdn: BlizzardCDN { BlizzardCDN(cache: Paths.cdn, fetch: fetch) }
+    /// How it's asked (a var for the tests, which serve their own).
+    static var fetch = BlizzardCDN.session
 
     /// What `check` found: each game's current build on Blizzard's patch service, the build the Mac copies
     /// (clientCopy), and the games it couldn't check.
@@ -386,11 +388,16 @@ enum ClientBuild {
             DispatchQueue.main.async { onLine(line) }
         }
         do {
-            try await assembleAndSign(device, beforeSigning: beforeSigning, log: log)
+            try await assembler(device, beforeSigning, log)
         } catch {
             log("failed: \(error.localizedDescription)")
             throw error
         }
+    }
+
+    /// What build runs: assembleAndSign (a var for the tests, which have no team to sign with).
+    static var assembler: (Device, () async throws -> Void, @escaping (String) -> Void) async throws -> Void = {
+        try await assembleAndSign($0, beforeSigning: $1, log: $2)
     }
 
     private static func assembleAndSign(_ device: Device, beforeSigning: () async throws -> Void,

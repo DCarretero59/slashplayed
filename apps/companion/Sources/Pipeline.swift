@@ -154,7 +154,8 @@ final class Pipeline {
     /// GameFiles.size by games and install date.
     private var sizeCache: [String: Int64] = [:]
 
-    init() {
+    /// `watching` false (the tests): nothing asks for the devices between actions (watchDevice).
+    init(watching: Bool = true) {
         // A devicectl call that's tried again after a dropped connection says so here, wherever it ran.
         Device.log = { line in Task { @MainActor in Pipeline.shared.appendLog(line) } }
         let last = UserDefaults.standard.string(forKey: Self.lastDeviceKey)
@@ -220,7 +221,7 @@ final class Pipeline {
         GameInstall.shared.onChange = { [weak self] in self?.installChanged() }
         GameInstall.refresh()
         refreshGamesSize()
-        Task { await watchDevice() }
+        if watching { Task { await watchDevice() } }
     }
 
     // MARK: Games
