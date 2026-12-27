@@ -311,6 +311,13 @@ The client loads every library through `-[MTLDevice newLibraryWithData:error:]`,
 hooks that one method: for a `MTLB` container with the flag set and a version below 2.6, it clears
 the bit in a **copy** and calls the original. Nothing on disk changes.
 
+A hook over one of Metal's `new...` methods must say `NS_RETURNS_RETAINED`, and so must the pointer to its
+original. The caller of such a method owns what it returns, but ARC autoreleases what a C function returns,
+and that extra reference lasts until an autorelease pool drains: on a thread without one, never. This hook
+and the BC ones below left it out once, so each library and BC texture made on such a thread stayed for good.
+The companion's `MetalOwnershipTests` checks, on stand-ins for Metal's objects, that what each hook returns
+goes with its caller's last reference.
+
 ### BC textures on the A15 and A16
 
 Every Mac GPU samples the BC ("DXT") texture formats, so the client creates BC textures without
@@ -334,6 +341,10 @@ uploads on the CPU (`spbcdecode.c`):
   kept until the command buffer completes: the client's command buffers don't retain what they use, and
   freeing it sooner makes the GPU fail the command buffer ("Invalid Resource"), which the client takes
   for a lost device. A large commit's copies are filled side by side, and a tall one is split across cores too.
+  A command buffer's copies share its buffers, each twice the last up to 4 MB: a Metal buffer per mip cost more
+  than decoding a small texture. None passes from one command buffer to another, so there's nothing to hand
+  back, lock between threads, or free when memory runs low, and no bytes the GPU may still be reading are
+  written again.
 - **Decoding.** `spbcdecode.c` is written in NEON: a block's palette is computed once, and a table lookup
   turns a row or two of indices into texels at a time. The shims build at `-O1`, where a `memcpy` whose size
   isn't known at compile time is a call; one per texel made it several times slower.
