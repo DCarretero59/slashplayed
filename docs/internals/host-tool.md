@@ -114,6 +114,13 @@ device can't renew its own profiles:
    Nothing else: the device installs and updates games with no credential on it. The token is only for
    the app's own profiles.
 
+**The window's frames** (`src/gui`). egui draws only when asked: by input, by the run (`front.rs`'s
+`Gui::with` asks at once for every report and question), or by an animation. The spinner is ours
+(`gui/mod.rs`'s `spinner`), because egui's asks for the next frame at once, for as long as a wait lasts. On an
+M4 Mac that took about 5% of a core, and half a core or more with the display off, when nothing holds the rate
+back (thousands of frames a second). Ours asks for ten a second, about 1% either way, and never delays the
+others.
+
 **Pairing only** (`flow::pair`: `slashplayed-cli --pair-again`, and the window's **Pair Only**, offered at
 the sign-in when the app is installed) is step 2, then step 7's record and image for the installed app,
 which installation_proxy finds as the user app whose executable is `slashplayed` (or `--bundle-id`'s). No

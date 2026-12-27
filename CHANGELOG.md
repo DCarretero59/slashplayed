@@ -36,6 +36,8 @@ All notable changes to Slashplayed are documented here. The format is based on
   It goes on where the download stopped, and tries again for a while before it shows an error.
 - If the Windows and Linux companion can't download the developer disk image, your device still gets what it
   needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in.
+- The Windows and Linux companion's window uses less of the processor while it installs or waits for your
+  device, which can take minutes.
 
 ## [1.15.1] - 2026-12-26
 
