@@ -179,13 +179,17 @@ static void sp_bc_replace(id<MTLTexture> tex, MTLRegion r, const void *bytes, NS
         orig(dst, dbpr, r.size.depth > 1 ? dbpi : 0);
     free(dst);
 }
+static void (*sp_bc_replace_slice_orig)(id, SEL, MTLRegion, NSUInteger, NSUInteger, const void *, NSUInteger, NSUInteger);
 static void (*sp_bc_replace_region_orig)(id, SEL, MTLRegion, NSUInteger, const void *, NSUInteger);
 static void sp_bc_replace_region(id self, SEL _cmd, MTLRegion r, NSUInteger level, const void *bytes, NSUInteger bpr) {
+    if (!sp_bc_of(self)) return sp_bc_replace_region_orig(self, _cmd, r, level, bytes, bpr);
+    // Metal's own version of this calls the slice one, which is hooked too and would decode the texels
+    // again as if they were blocks: so the texels go to that one's original.
     sp_bc_replace(self, r, bytes, bpr, 0, ^(const void *b, NSUInteger p, NSUInteger i) {
-        sp_bc_replace_region_orig(self, _cmd, r, level, b, p);
+        sp_bc_replace_slice_orig(self, @selector(replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:),
+                                 r, level, 0, b, p, i);
     });
 }
-static void (*sp_bc_replace_slice_orig)(id, SEL, MTLRegion, NSUInteger, NSUInteger, const void *, NSUInteger, NSUInteger);
 static void sp_bc_replace_slice(id self, SEL _cmd, MTLRegion r, NSUInteger level, NSUInteger slice, const void *bytes,
                                 NSUInteger bpr, NSUInteger bpi) {
     sp_bc_replace(self, r, bytes, bpr, bpi, ^(const void *b, NSUInteger p, NSUInteger i) {

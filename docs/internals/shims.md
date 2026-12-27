@@ -327,7 +327,9 @@ uploads on the CPU (`spbcdecode.c`):
 - **Creation.** The device's and heaps' `newTextureWithDescriptor:` (and heap sizing) get a copy of the
   descriptor in the stored format; views in a BC format get the matching stored format. The client still
   believes it has a BC texture, and its uploads come with BC sizes.
-- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. A blit copy from a buffer copies from a new buffer of decoded texels instead, which is filled when the command buffer is
+- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. Metal's version without a slice
+  calls the one with it, and both are hooked, so the decoded texels go to the latter's original: the former's
+  would have them decoded twice. A blit copy from a buffer copies from a new buffer of decoded texels instead, which is filled when the command buffer is
   committed (from the client's buffer as it is then, in case it's written after the copy is encoded) and
   kept until the command buffer completes: the client's command buffers don't retain what they use, and
   freeing it sooner makes the GPU fail the command buffer ("Invalid Resource"), which the client takes

@@ -1,15 +1,15 @@
 // BC textures on GPUs without them (shims/metal/spbc.m, the Metal shim's), on the Mac and without a GPU. The
 // decoder (spbcdecode.c) against a plain one written from the format's definition: every format, any size,
 // strides wider than a row, and nothing written outside the region. And the shim's uploads, on stand-ins for
-// Metal's objects: all of a commit's are decoded before it's committed. Made-up blocks, no game's texture.
+// Metal's objects: decoded once, and all of a commit's before it's committed. Made-up blocks, no game's texture.
 #import <Metal/Metal.h>
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
 static void sp_stub_log(const char *what) { NSLog(@"%s", what); }  // libspMetal.m's, which includes spbc.m
+#pragma clang diagnostic ignored "-Wcomma"  // a, b, c on one line, as spbc.m writes them
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"  // what only the client's hooks use
-#pragma clang diagnostic ignored "-Wcomma"
 #include "../../../shims/metal/spbc.m"
 #pragma clang diagnostic pop
 
@@ -19,7 +19,7 @@ static void ref_color(const uint8_t *b, int four, int t, uint8_t out[4]) {
     int c[2] = {b[0] | b[1] << 8, b[2] | b[3] << 8}, e[2][3];
     for (int i = 0; i < 2; i++) {
         int r = c[i] >> 11, g = c[i] >> 5 & 63, bl = c[i] & 31;
-        e[i][0] = r << 3 | r >> 2, e[i][1] = g << 2 | g >> 4, e[i][2] = bl << 3 | bl >> 2;
+        e[i][0] = r << 3 | r >> 2; e[i][1] = g << 2 | g >> 4; e[i][2] = bl << 3 | bl >> 2;
     }
     int idx = b[4 + t / 4] >> (2 * (t % 4)) & 3;
     BOOL thirds = four || c[0] > c[1];
@@ -48,7 +48,7 @@ static void ref_texel(unsigned bc, int pack16, const uint8_t *b, int t, uint8_t 
         if (!pack16) return;
         int v = (out[2] * 31 + 127) / 255 | (out[1] * 31 + 127) / 255 << 5 | (out[0] * 31 + 127) / 255 << 10 |
                 (out[3] >= 128) << 15;
-        out[0] = (uint8_t)v, out[1] = (uint8_t)(v >> 8);
+        out[0] = (uint8_t)v; out[1] = (uint8_t)(v >> 8);
     } else if (bc <= 135) {
         ref_color(b + 8, 1, t, out);
         out[3] = bc <= 133 ? (uint8_t)((b[t / 2] >> (4 * (t % 2)) & 15) * 17) : ref_channel(b, 0, t);
@@ -65,6 +65,23 @@ static const struct { unsigned bc; int pack16; size_t block, texel; } formats[] 
 enum { nformats = sizeof formats / sizeof *formats };
 
 // ---- stand-ins for Metal's objects
+
+@interface BCFakeTexture : NSObject {
+@public
+    NSMutableArray<NSData *> *uploads;
+}
+@property MTLPixelFormat pixelFormat;
+@end
+@implementation BCFakeTexture
+// As Metal's does, the region version calls the slice one.
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr {
+    [(id<MTLTexture>)self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:bpr bytesPerImage:0];
+}
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
+          bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
+    [uploads addObject:[NSData dataWithBytes:bytes length:bpr * r.size.height]];
+}
+@end
 
 @interface BCFakeBuffer : NSObject
 @property NSMutableData *data;
@@ -94,7 +111,7 @@ enum { nformats = sizeof formats / sizeof *formats };
 
 - (void)setUp { _seed = 88172645463325252ull; }
 - (uint64_t)random {  // the same blocks every run
-    _seed ^= _seed << 13, _seed ^= _seed >> 7, _seed ^= _seed << 17;
+    _seed ^= _seed << 13; _seed ^= _seed >> 7; _seed ^= _seed << 17;
     return _seed >> 11;
 }
 
@@ -174,6 +191,35 @@ enum { nformats = sizeof formats / sizeof *formats };
                 }
             }
     XCTAssertEqual(wrong, 0);
+}
+
+/// One upload is decoded once, whichever of the texture's two methods it comes through, though Metal's
+/// region method calls its slice one and both are hooked. A texture that isn't BC goes through untouched.
+- (void)testUploadIsDecodedOnce {
+    Class c = BCFakeTexture.class;
+    SP_BC_HOOK(c, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", sp_bc_replace_region);
+    SP_BC_HOOK(c, "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", sp_bc_replace_slice);
+    uint8_t blocks[4 * 8], want[8 * 7 * 2];  // 8x7 of BC1
+    for (size_t i = 0; i < sizeof blocks; i++) blocks[i] = (uint8_t)self.random;
+    sp_bc_decode_region(130, 1, blocks, 16, 0, want, 16, 0, 8, 7, 1);
+    MTLRegion r = MTLRegionMake2D(0, 0, 8, 7);
+    for (int bc = 0; bc < 2; bc++) {
+        BCFakeTexture *fake = [BCFakeTexture new];
+        fake->uploads = [NSMutableArray array];
+        fake.pixelFormat = MTLPixelFormatBGR5A1Unorm;
+        if (bc) {
+            SPBCTexture *info = [SPBCTexture new];
+            info->bc = MTLPixelFormatBC1_RGBA;
+            objc_setAssociatedObject(fake, sp_bc_key, info, OBJC_ASSOCIATION_RETAIN);
+        }
+        id<MTLTexture> tex = (id<MTLTexture>)fake;
+        const void *bytes = bc ? blocks : want;
+        NSUInteger bpr = 16;  // a row of 2 blocks, or of 8 texels
+        [tex replaceRegion:r mipmapLevel:0 withBytes:bytes bytesPerRow:bpr];
+        [tex replaceRegion:r mipmapLevel:0 slice:0 withBytes:bytes bytesPerRow:bpr bytesPerImage:0];
+        NSData *texels = [NSData dataWithBytes:want length:sizeof want];
+        XCTAssertEqualObjects(fake->uploads, (@[ texels, texels ]), @"BC %d", bc);
+    }
 }
 
 /// Every copy a command buffer holds is decoded before the original commit runs, from the client's buffer
