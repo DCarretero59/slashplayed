@@ -380,4 +380,8 @@ folders, requirements); only those folders are ever updated or removed, never SP
 SPKeyboard, and a folder added by hand only when the person taps Update on a catalog addon that has it.
 Every operation runs on one serial queue. The start screen starts a check in the background (at most every
 3 hours: the catalog, GitHub links' latest releases, and with Update Automatically on, the updates),
-and once a game is picked `sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on.
+and once a game is picked `sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on. It
+stops the rest too: the download under way is canceled, nothing more is fetched or unpacked, and the 3 hours
+don't start until a check has got to its end, so what's left is done at the next start. An addon's file is
+downloaded to a temporary file and mapped, and each file in it is let go once it's written, so updating many
+addons, or a big one, takes a few MB of memory rather than the size of everything unpacked.

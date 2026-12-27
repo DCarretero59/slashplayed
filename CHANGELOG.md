@@ -23,6 +23,10 @@ All notable changes to Slashplayed are documented here. The format is based on
   stopped instead of starting over, and it no longer gives up after three drops.
 - On a slow connection (below about 0.6 Mbit/s), your device can now finish downloading a game's new version.
   It used to stop after 10 minutes and start over.
+- Updating many addons at once, or a very big one, no longer takes hundreds of MB of memory on your device.
+- Starting a game while its addons are updating now stops the downloads, instead of letting them run on into
+  the game. The updates left are picked up the next time you open Slashplayed, where before they could wait up
+  to 3 hours.
 
 ## [1.15.1] - 2026-12-26
 

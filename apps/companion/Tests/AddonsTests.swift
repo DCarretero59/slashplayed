@@ -238,6 +238,73 @@ final class AddonsTests: XCTestCase {
         XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [], [])
     }
 
+    /// Once a game is picked (sp_addons_hold), an update downloads nothing, one whose download was under way
+    /// isn't unpacked, and either way the game's folder and record stay as they were, so it's offered again.
+    func testHeldUpdateIsOfferedAgain() throws {
+        defer { sp_addons_unhold() }
+        let server = Server()
+        let v1 = Self.zip(["Grid2/Grid2.toc": Self.toc("Grid2", version: "1")])
+        let v2 = Self.zip(["Grid2/Grid2.toc": Self.toc("Grid2", version: "2")])
+        server.files["https://example.com/grid2-1.0.zip"] = v1
+        server.files["https://example.com/grid2-2.0.zip"] = v2
+        let old = catalog([entry("grid2", "1.0", v1, folders: ["Grid2"])]), new = catalog([entry("grid2", "2.0", v2, folders: ["Grid2"])])
+        let update = (sp_addons_offered(new as? [AnyHashable: Any], "retail") as! [[String: Any]])[0]
+        XCTAssertNotNil(install((sp_addons_offered(old as? [AnyHashable: Any], "retail") as! [[String: Any]])[0], old, server).0)
+        let toc = text("Grid2/Grid2.toc"), recorded = try Data(contentsOf: record)
+        func unchanged(_ label: String) {
+            XCTAssertEqual(text("Grid2/Grid2.toc"), toc, label)
+            XCTAssertEqual(try? Data(contentsOf: record), recorded, label)
+            XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [], [], label)
+            XCTAssertEqual(list(new)[0]["update"] as? Bool, true, label)
+        }
+
+        // Picked during the download: what came isn't unpacked.
+        var problem: NSString?
+        let during: SPFetch = { url, range, why in sp_addons_hold(); return server.fetch(url, range, why) }
+        XCTAssertNil(sp_addons_install(update, "retail", new as? [AnyHashable: Any], game.path, record.path, staging.path, during, &problem))
+        XCTAssertEqual(problem, "Grid2 wasn’t installed: a game started.")
+        unchanged("during")
+
+        // Picked before it: nothing is fetched.
+        server.fetched = []
+        XCTAssertEqual(install(update, new, server).1, "Grid2 wasn’t installed: a game started.")
+        XCTAssertEqual(server.fetched, [])
+        unchanged("before")
+
+        sp_addons_unhold()
+        XCTAssertNotNil(install(update, new, server).0)
+        XCTAssertNil(list(new)[0]["update"])
+    }
+
+    /// Each file's bytes are let go once it's written: a big addon's whole unpacked size never sits in memory.
+    /// And what's wrong with a damaged file is still there to read once its memory is gone.
+    func testUnpackingLetsGoOfEachFile() throws {
+        let file = String(repeating: "local x = 1\n", count: 350_000)  // 4 MB
+        let z = try deflated(Dictionary(uniqueKeysWithValues: (0..<32).map { ("Big/f\($0).lua", file) }))
+        func footprint() -> Int {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+            let r = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+            }
+            XCTAssertEqual(r, KERN_SUCCESS)
+            return Int(info.phys_footprint) >> 20
+        }
+        autoreleasepool {
+            var problem: NSString?
+            let before = footprint()
+            XCTAssertTrue(sp_zip_unpack(z, [["name": "Big", "path": "Big/"]], root.appending(path: "big").path, &problem), "\(problem ?? "")")
+            XCTAssertLessThan(footprint() - before, 64, "MB still held after unpacking 128 MB")
+        }
+        XCTAssertEqual(try String(contentsOf: root.appending(path: "big/Big/f31.lua"), encoding: .utf8), file)
+
+        var damaged = Self.zip([("Big/a.lua", Data("good".utf8), mode: nil), ("Big/b.lua", Data("damaged".utf8), mode: nil)])
+        damaged[damaged.range(of: Data("damaged".utf8))!.lowerBound] = 0
+        var problem: NSString?
+        XCTAssertFalse(sp_zip_unpack(damaged, [["name": "Big", "path": "Big/"]], root.appending(path: "bad").path, &problem))
+        XCTAssertEqual(problem, "the zip is damaged at Big/b.lua")
+    }
+
     /// Folders added by hand that a catalog addon installs are listed as it, with an update when their TOC's
     /// version isn't the catalog's; other folders are each their own, with prefixed ones under them.
     func testHandAddedFolders() throws {
