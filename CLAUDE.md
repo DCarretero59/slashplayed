@@ -68,7 +68,8 @@ the owner asks for it.
   screen with made-up data, `SP_GUI_SHOT=<png>` saves it, `SP_GUI_KIT` names a kit for a dev build) and
   `slashplayed-cli` (`src/main.rs`). `src/flow.rs` (one install's steps and questions, behind a `Frontend` (each
   program's prompts or screens) and a `Backend` (`live.rs`: the device and Apple)), `kit.rs` (the device kit, the unsigned app
-  `scripts/release/device-kit.sh` makes at release), `device.rs` (usbmuxd, trust, Developer Mode, install,
+  `scripts/release/device-kit.sh` makes at release), `download.rs` (the kit's and the disk image's downloads:
+  resuming, and trying again), `device.rs` (usbmuxd, trust, Developer Mode, install,
   house_arrest, the RemotePairing record), `account.rs` (the Apple ID sign-in, memory only), `provision.rs`
   (device, App IDs, capabilities, certificate, profiles), `keystore.rs` (the signing key, in the OS's
   credential store), `sign.rs` with `zsign/` (spzsign, its own crate: zsign and OpenSSL compiled in), `ddi.rs` (the pinned

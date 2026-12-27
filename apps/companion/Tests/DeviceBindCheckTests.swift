@@ -96,6 +96,57 @@ final class DeviceBindCheckTests: XCTestCase {
         }
     }
 
+    /// A thin image of nothing but load commands and bind opcodes: `libraries` (install names), and each
+    /// stream's binds as (library ordinal, symbol).
+    private func image(libraries: [String], bind: [(Int, String)], lazy: [(Int, String)]) -> Data {
+        func u32(_ values: Int...) -> Data { values.reduce(into: Data()) { d, v in withUnsafeBytes(of: UInt32(v).littleEndian) { d.append(contentsOf: $0) } } }
+        func opcodes(_ binds: [(Int, String)], lazy: Bool) -> Data {
+            var d = Data()
+            for (ordinal, symbol) in binds {
+                d.append(UInt8(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM) | UInt8(ordinal))
+                d.append(UInt8(BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM))
+                d.append(Data(symbol.utf8) + [0])
+                d.append(UInt8(BIND_OPCODE_DO_BIND))
+                if lazy { d.append(UInt8(BIND_OPCODE_DONE)) }
+            }
+            return d
+        }
+        var commands = Data()
+        for name in libraries {
+            var path = Data(name.utf8) + [0]
+            path.append(Data(count: (8 - path.count % 8) % 8))
+            commands.append(u32(Int(LC_LOAD_DYLIB), 24 + path.count, 24, 0, 0, 0) + path)
+        }
+        let first = opcodes(bind, lazy: false), second = opcodes(lazy, lazy: true)
+        let at = 32 + commands.count + 48
+        commands.append(u32(0x8000_0022 /* LC_DYLD_INFO_ONLY */, 48, 0, 0, at, first.count, 0, 0, at + first.count, second.count, 0, 0))
+        return u32(0xfeed_facf, 0x0100_000c, 0, 2, libraries.count + 1, commands.count, 0, 0) + commands + first + second
+    }
+
+    /// Each import once, where it's first bound: a repeat in the same stream or another is dropped, and the
+    /// same symbol from another library isn't a repeat.
+    func testImportsAreListedOnceInOrder() throws {
+        let a = "/usr/lib/libA.dylib", b = "/usr/lib/libB.dylib"
+        let data = image(libraries: [a, b],
+                         bind: [(1, "_z"), (2, "_z"), (1, "_a"), (1, "_z"), (2, "_a"), (2, "_z")],
+                         lazy: [(1, "_a"), (2, "_m"), (1, "_m"), (2, "_m"), (1, "_b")])
+        var problem: NSString?
+        let pairs = try XCTUnwrap(sp_bind_imports(data, &problem), problem as String? ?? "")
+        XCTAssertEqual(pairs, [[a, "_z"], [b, "_z"], [a, "_a"], [b, "_a"], [b, "_m"], [a, "_m"], [a, "_b"]])
+    }
+
+    /// The time grows with the imports, not with their square. 20,000 (a client has about 1,100), each bound
+    /// twice, take well under a second; when each was compared with all before it, far more than the limit.
+    func testManyImportsTakeNoLonger() throws {
+        let names = (0..<20_000).map { ($0 % 2 + 1, "_symbol\($0)") }
+        let data = image(libraries: ["/usr/lib/libA.dylib", "/usr/lib/libB.dylib"], bind: names, lazy: names)
+        var problem: NSString?
+        let start = Date()
+        let pairs = try XCTUnwrap(sp_bind_imports(data, &problem), problem as String? ?? "")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+        XCTAssertEqual(pairs.map { $0[1] }, names.map { $0.1 })
+    }
+
     func testUnresolvedAreBindChecks() async throws {
         for (image, manifest, expected) in [(Self.opcodes, Self.manifest, [String]()), (Self.chained, Self.chainedManifest, []),
                                             (Self.patched, Self.manifest, ["AppKit _NSApplicationLoad"])] {

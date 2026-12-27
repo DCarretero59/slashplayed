@@ -1,6 +1,6 @@
 // The device kit: the device app, unsigned, as the release built it (scripts/release/device-kit.sh, from what
 // apps/companion/bundle-resources.sh stages: the launcher, the JIT helper, the loopback tunnel, the shims, the icon, the licenses,
-// the font, the addons, flavors.plist, the root CAs), one per platform. Nothing in it is Blizzard's: there are
+// the font, the addons, flavors.plist, the root CAs), for iPad and iPhone. Nothing in it is Blizzard's: there are
 // no game images, and the device installs games itself (sppatch.m). Its Info.plists are filled in for the
 // platform and version already; only the bundle ID is left, as @BUNDLE_ID@, and the entitlements are the
 // templates (@TEAM@, @BUNDLE_ID@). This file fills those in, as the Mac's ClientAssembly does
@@ -12,11 +12,12 @@
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use rootcause::prelude::*;
 use sha2::{Digest, Sha256};
+
+use crate::download::{Downloads, Size};
 
 /// The release the kit comes from: the tag this build was made for (SP_RELEASE_TAG at build time, which
 /// the release workflow sets), else v<version>.
@@ -40,37 +41,8 @@ pub const NETWORK_EXTENSION: &str = "com.apple.developer.networking.networkexten
 /// Extensions, so its app has no tunnel of its own (remove_tunnel).
 pub const FREE_TEAM_DROPPED: &[&str] = &["com.apple.developer.kernel.extended-virtual-addressing", NETWORK_EXTENSION];
 
-/// How long a connection may take to open, and how long a download may go without a byte before it's
-/// given up on (the read timeout resets on every read, so a slow but moving download of the tens-of-MB kit
-/// never trips it, where a total timeout would on a slow link).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const STALL_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The one HTTP client for every download (the kit, ddi.rs's disk image): bare `reqwest::get` has no
-/// timeout at all, so a stalled connection hung the run forever. TLS is rustls with the ring provider
-/// lib.rs's init installs as the process default (reqwest is built with rustls-no-provider), so this is only
-/// called after that, never from a unit test.
-pub fn http_client() -> Result<reqwest::Client, Report> {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(STALL_TIMEOUT)
-        .build()
-        .map_err(|e| report!("couldn't set up HTTPS: {e}"))
-}
-
-/// A download error in words, saying plainly when it was one of http_client's timeouts: reqwest's own
-/// Display for one ("error sending request for url (…)") doesn't.
-pub fn http_error(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        format!(
-            "it timed out (no connection in {} s, or no data for {} s)",
-            CONNECT_TIMEOUT.as_secs(),
-            STALL_TIMEOUT.as_secs()
-        )
-    } else {
-        e.to_string()
-    }
-}
+/// The most a kit may weigh: 25 MB in 2026, held in memory while it comes.
+const MAX_BYTES: usize = 256 << 20;
 
 pub fn pinned_sha256() -> Option<&'static str> {
     option_env!("SP_KIT_SHA256")
@@ -88,21 +60,20 @@ pub async fn fetch(path: Option<&Path>) -> Result<(Vec<u8>, String), Report> {
     };
     let tag = release_tag();
     let url = format!("https://github.com/{REPO}/releases/download/{tag}/{ASSET}");
-    let bytes = http_client()?
-        .get(&url)
-        .send()
+    Ok((download(&mut Downloads::new(), &url, want).await?, format!("{tag}'s {ASSET}")))
+}
+
+/// The kit at `url`, checked whole against `want`: another file there is an error, never another try.
+async fn download(downloads: &mut Downloads, url: &str, want: &str) -> Result<Vec<u8>, Report> {
+    let bytes = downloads
+        .get(url, Size::AtMost(MAX_BYTES))
         .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| report!("couldn't download the device kit from {url}: {}", http_error(&e)))?
-        .bytes()
-        .await
-        .map_err(|e| report!("the device kit's download from {url} broke off: {}", http_error(&e)))?
-        .to_vec();
+        .map_err(|e| report!("couldn't download the device kit from {url}: {e}"))?;
     let got = hex::encode(Sha256::digest(&bytes));
     if got != want {
         bail!("the device kit from {url} isn't the one this build was made with (SHA-256 {got}, not {want})");
     }
-    Ok((bytes, format!("{tag}'s {ASSET}")))
+    Ok(bytes)
 }
 
 /// What extract leaves: the unsigned app and its entitlements templates.
@@ -363,7 +334,8 @@ mod tests {
         assert_eq!(helper_id("a.slashplayed"), "a.slashplayed.helper");
     }
 
-    /// A kit as device-kit.sh writes one, made here (no Blizzard bytes: empty stand-ins).
+    /// A kit as device-kit.sh writes one, with the Vision Pro app it also held up to 1.15.1 (--kit takes an old
+    /// one). Made here (no Blizzard bytes: empty stand-ins).
     fn fake_kit() -> Vec<u8> {
         use zip::write::SimpleFileOptions;
         let mut out = std::io::Cursor::new(Vec::new());
@@ -422,6 +394,30 @@ mod tests {
         assert!(z.by_name("Payload/Slashplayed.app/PlugIns/SPTunnel.appex/SPTunnel").is_err());
         assert_eq!(mode(&mut z, "Payload/Slashplayed.app/Frameworks/libspAppKit.dylib"), 0o755);
         assert_eq!(mode(&mut z, "Payload/Slashplayed.app/flavors.plist"), 0o644);
+    }
+
+    /// The pin is over the whole file, however many pieces it came in, and a kit that isn't the one is refused
+    /// without asking for it again.
+    #[tokio::test]
+    async fn only_the_pinned_kit_is_taken() {
+        use crate::download::tests::{Reply, Server, quick};
+        let kit = fake_kit();
+        let sha = hex::encode(Sha256::digest(&kit));
+        let server = Server::start(vec![Reply::file(&kit).cut_at(kit.len() / 2), Reply::file(&kit)]).await;
+        assert_eq!(download(&mut quick(), &server.url, &sha).await.unwrap(), kit);
+        assert_eq!(server.requests().len(), 2);
+
+        let mut other = kit.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let server = Server::start(vec![Reply::file(&other), Reply::file(&kit)]).await;
+        let e = download(&mut quick(), &server.url, &sha).await.unwrap_err().to_string();
+        assert!(e.contains("isn't the one this build was made with"), "{e}");
+        assert_eq!(server.requests().len(), 1, "it asked for another after the wrong one");
+
+        // One that can't be had: one sentence, with where and why.
+        let server = Server::start(vec![Reply::status("404 Not Found", "")]).await;
+        let e = crate::secret::safe_error(&download(&mut quick(), &server.url, &sha).await.unwrap_err());
+        assert_eq!(e, format!("couldn't download the device kit from {}: the server answered HTTP 404 Not Found", server.url));
     }
 
     #[test]
