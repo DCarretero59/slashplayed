@@ -30,6 +30,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Checking addons you added from GitHub is faster when you have several, and no longer runs into GitHub's hourly
   limit just by looking for updates. If GitHub does refuse, Settings now says so and when to try again, instead
   of leaving updates out without a word.
+- On Vision Pro, the highlights on what you look at no longer stop following a very busy screen, one with
+  hundreds of buttons that keep moving or changing.
 
 ## [1.15.1] - 2026-12-26
 
