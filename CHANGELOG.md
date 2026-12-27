@@ -10,6 +10,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 - When you play right after Slashplayed installs a game or checks a new patch on your device, the game now
   starts with more memory free. The download used to keep up to about 200 MB of it until you closed the game.
+- When the network drops while your device downloads a game's new version, the download goes on from where it
+  stopped instead of starting over, and it no longer gives up after three drops.
+- On a slow connection (below about 0.6 Mbit/s), your device can now finish downloading a game's new version.
+  It used to stop after 10 minutes and start over.
 
 ## [1.15.1] - 2026-12-26
 
