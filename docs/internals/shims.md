@@ -341,17 +341,27 @@ uploads on the CPU (`spbcdecode.c`):
 - **Creation.** The device's and heaps' `newTextureWithDescriptor:` (and heap sizing) get a copy of the
   descriptor in the stored format; views in a BC format get the matching stored format. The client still
   believes it has a BC texture, and its uploads come with BC sizes.
-- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. A blit copy from a buffer
-  copies from a new buffer of decoded texels instead, which is filled when the command buffer is
+- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. Metal's version without a slice
+  calls the one with it, and both are hooked, so the decoded texels go to the latter's original: the former's
+  would have them decoded twice. A blit copy from a buffer copies from a new buffer of decoded texels instead, which is filled when the command buffer is
   committed (from the client's buffer as it is then, in case it's written after the copy is encoded) and
   kept until the command buffer completes: the client's command buffers don't retain what they use, and
   freeing it sooner makes the GPU fail the command buffer ("Invalid Resource"), which the client takes
-  for a lost device.
+  for a lost device. A large commit's copies are filled side by side, and a tall one is split across cores too.
+  A command buffer's copies share its buffers, each twice the last up to 4 MB: a Metal buffer per mip cost more
+  than decoding a small texture. None passes from one command buffer to another, so there's nothing to hand
+  back, lock between threads, or free when memory runs low, and no bytes the GPU may still be reading are
+  written again.
+- **Decoding.** `spbcdecode.c` is written in NEON: a block's palette is computed once, and a table lookup
+  turns a row or two of indices into texels at a time. The shims build at `-O1`, where a `memcpy` whose size
+  isn't known at compile time is a call; one per texel made it several times slower.
 - **Not covered.** Reading a BC texture back (`getBytes:`, a blit copy to a buffer) would need a BC
   encoder; it's logged as unsupported and skipped. BC6H and BC7 are created uncompressed but not decoded.
   Neither has been seen in the games.
 - **Checked.** The decoder against the Mac GPU's own decode of random blocks (within 2/255 per channel,
   inside D3D's tolerance for BC interpolation), and the 16-bit packing against Metal's reading of it.
+  The companion's `BCDecodeTests` compares the decoder with a plain one of its own (every format, every
+  palette, sizes that cut a block, and padded rows), and checks the uploads on stand-ins for Metal's objects.
   The log says once that the fallback is on (`bc:`), each BC format's first texture, and every 1000th
   texture the live totals, uncompressed and as BC.
 - **Measured** on an iPhone 13 Pro (A15, 6 GB, a limit of about 4.09 GB with increased-memory-limit;
