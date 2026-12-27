@@ -12,6 +12,8 @@ All notable changes to Slashplayed are documented here. The format is based on
   to 4 seconds later.
 - On an iPhone or iPad with an A15 or A16 chip, the processor spends less time preparing
   each texture the game loads.
+- Setup with the Windows and Linux companion starts sooner: the app it downloads first is about half the
+  size, now that it leaves out the Vision Pro version, which that companion can't install.
 
 ### Fixed
 

@@ -1,6 +1,6 @@
 // The device kit: the device app, unsigned, as the release built it (scripts/release/device-kit.sh, from what
 // apps/companion/bundle-resources.sh stages: the launcher, the JIT helper, the loopback tunnel, the shims, the icon, the licenses,
-// the font, the addons, flavors.plist, the root CAs), one per platform. Nothing in it is Blizzard's: there are
+// the font, the addons, flavors.plist, the root CAs), for iPad and iPhone. Nothing in it is Blizzard's: there are
 // no game images, and the device installs games itself (sppatch.m). Its Info.plists are filled in for the
 // platform and version already; only the bundle ID is left, as @BUNDLE_ID@, and the entitlements are the
 // templates (@TEAM@, @BUNDLE_ID@). This file fills those in, as the Mac's ClientAssembly does
@@ -334,7 +334,8 @@ mod tests {
         assert_eq!(helper_id("a.slashplayed"), "a.slashplayed.helper");
     }
 
-    /// A kit as device-kit.sh writes one, made here (no Blizzard bytes: empty stand-ins).
+    /// A kit as device-kit.sh writes one, with the Vision Pro app it also held up to 1.15.1 (--kit takes an old
+    /// one). Made here (no Blizzard bytes: empty stand-ins).
     fn fake_kit() -> Vec<u8> {
         use zip::write::SimpleFileOptions;
         let mut out = std::io::Cursor::new(Vec::new());

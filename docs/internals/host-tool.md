@@ -12,7 +12,7 @@ One run, of the window or of `slashplayed-cli [install]`, which also signs the a
 device can't renew its own profiles:
 
 1. **The device kit** (`src/kit.rs`): the device app, unsigned and, like every build of it, with no game
-   in it, one per platform, which `scripts/release/device-kit.sh` assembles at release from what
+   in it, for iPad and iPhone only, which `scripts/release/device-kit.sh` assembles at release from what
    `bundle-resources.sh` stages, as `ClientAssembly.assemble` does. Only the bundle ID is left to fill in
    (`@BUNDLE_ID@` in the two Info.plists), plus the entitlements templates. A release build has the kit's
    SHA-256 compiled in (`build.rs`, `SP_KIT_SHA256`) and downloads it from its own GitHub Release;
