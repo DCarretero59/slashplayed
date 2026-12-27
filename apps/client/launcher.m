@@ -710,6 +710,8 @@ int main(int argc, char **argv) {
         }
         [order addObject:e[@"id"]];
     }
+    NSString *parts = sp_slice_parts_clear(home_path(@"Library/spslice"));
+    if (parts) say([@"update: " stringByAppendingString:parts]);
     for (NSString *f in order) {
         NSString *retired = sp_slice_retire(home_path(@"Library/spgames"), f, flavor_entry(f)[@"product"] ?: f);
         if (retired) say([@"update: " stringByAppendingString:retired]);

@@ -152,10 +152,11 @@ targets:
       - Sources/UpdateGate.swift
       - Sources/USBLink.swift
       # The launcher's CDN client and bind check (Foundation only), tested against BlizzardCDN and BindCheck,
-      # and its addon manager.
+      # its addon manager, and the VPN wait's connects.
       - ../client/spaddons.m
       - ../client/spbind.m
       - ../client/spcdn.m
+      - ../client/spconnect.m
       # spguest's own check of a client file, which spcdn.m's sp_slice_problem runs (the loader itself, and
       # its thread-local trampoline it links, are guesttest's to run).
       - ../client/spguest.c
