@@ -1104,42 +1104,26 @@ final class Pipeline {
         if asked && pass == 1 { _ = try await readInstall(for: .files, fix: copyFix) }
         // The copy's progress says when the cable holds it back (showCopy): read the link as it starts.
         refreshUSBLink()
-        if pass == 1, let pid = try? await device.clientPID() {
-            set(.files, .active, title: "Stopping the client running on the \(device.noun)…")
-            await device.kill(pid: pid)
+        if pass == 1 { try await stopClient() }
+        // Planned before any wait for Battle.net, which most Plays don't need: only a plan that goes by the
+        // Mac's Data/ (or that failed, maybe on a half-written one) has to have it untouched for quietPeriod.
+        // Asked after the plan, so a write while it was made counts too. What the wait lets finish changes the
+        // plan, so it's made again, and looked at the same way.
+        var planned = try await planGameFiles(flavors, copy: asked)
+        while asked, (try? planned.get())?.usesMacData ?? true, GameFiles.recentWrite() != nil {
+            while let write = GameFiles.recentWrite() {
+                set(.files, .active, title: "Waiting for Battle.net to finish updating…",
+                    detail: "\(write.path) changed \(Int(-write.date.timeIntervalSinceNow)) s ago. Game files are copied once the install has been untouched for \(Int(GameFiles.quietPeriod / 60)) minutes.")
+                try await Task.sleep(for: GameFiles.quietPoll)
+            }
+            // Minutes on, a client may run again.
             listed = nil
-            try await Task.sleep(for: .seconds(2))
+            try await stopClient()
+            planned = try await planGameFiles(flavors, copy: asked)
         }
-        while asked, let write = GameFiles.recentWrite() {
-            set(.files, .active, title: "Waiting for Battle.net to finish updating…",
-                detail: "\(write.path) changed \(Int(-write.date.timeIntervalSinceNow)) s ago. Game files are copied once the install has been untouched for 2 minutes.")
-            try await Task.sleep(for: .seconds(5))
-        }
-        set(.files, .active, title: "Checking game files…",
-            detail: asked ? "Comparing the \(device.noun)'s files with the Mac's." : "Getting the game's build files from Blizzard.")
         let plan: GameFiles.Plan
         do {
-            // The rows and configs of the builds the device's clients are (onDevice), for the games whose
-            // client is Blizzard's current build (the check's, the one copyGameClients copies); any other
-            // game's row on the device is left as it is, so its client and its game data's build agree.
-            var builds: [GameFiles.Build] = [], clients: [String: String] = [:]
-            // A game whose client on the device is newer keeps its own (aheadProducts).
-            for f in device.flavors {
-                guard let client = onDevice[f] else { continue }
-                clients[f.product] = client.buildKey
-                if let version = latest[f], client.isBuild(version), !aheadProducts.contains(f.product) {
-                    builds.append(try await GameFiles.build(f, version: version))
-                }
-            }
-            // Asked only when the device's last copy stopped and copying is off: finishing it needs the install.
-            let finishFix = "The last copy of game files to the \(device.noun) stopped before it finished, and finishing it reads the install. Press Play again once the drive answers."
-            plan = try await GameFiles.plan(flavors, on: device, library: library(), copy: asked, builds: builds,
-                                            clients: clients, ahead: aheadProducts,
-                                            macInstall: { try await self.readInstall(for: .files, fix: finishFix).hasBuildInfo })
-        } catch let e as CancellationError {
-            throw e
-        } catch let e as StepFailure {
-            throw e
+            plan = try planned.get()
         } catch {
             throw StepFailure(.files, error.localizedDescription)
         }
@@ -1290,6 +1274,47 @@ final class Pipeline {
             detail: "\(SetupStatus.count(copies.count, "file")) in \(Self.duration(copyTime)) (\(Self.bytes(Int64(rate)))/s)" +
                 (deletingDetail.map { "\n" + $0 } ?? ""))
         await refreshFreeSpace()
+    }
+
+    /// Stops a client running on the device, before the files step writes what it reads.
+    private func stopClient() async throws {
+        guard let pid = try? await device.clientPID() else { return }
+        set(.files, .active, title: "Stopping the client running on the \(device.noun)…")
+        await device.kill(pid: pid)
+        listed = nil
+        try await Task.sleep(for: .seconds(2))
+    }
+
+    /// The files step's plan (GameFiles.plan), or why it couldn't be made. Throws only what ends the step
+    /// whatever Battle.net is doing: a cancel, or an install that doesn't answer.
+    private func planGameFiles(_ flavors: [Flavor], copy asked: Bool) async throws -> Result<GameFiles.Plan, Error> {
+        set(.files, .active, title: "Checking game files…",
+            detail: asked ? "Comparing the \(device.noun)'s files with the Mac's." : "Getting the game's build files from Blizzard.")
+        do {
+            // The rows and configs of the builds the device's clients are (onDevice), for the games whose
+            // client is Blizzard's current build (the check's, the one copyGameClients copies); any other
+            // game's row on the device is left as it is, so its client and its game data's build agree.
+            var builds: [GameFiles.Build] = [], clients: [String: String] = [:]
+            // A game whose client on the device is newer keeps its own (aheadProducts).
+            for f in device.flavors {
+                guard let client = onDevice[f] else { continue }
+                clients[f.product] = client.buildKey
+                if let version = latest[f], client.isBuild(version), !aheadProducts.contains(f.product) {
+                    builds.append(try await GameFiles.build(f, version: version))
+                }
+            }
+            // Asked only when the device's last copy stopped and copying is off: finishing it needs the install.
+            let finishFix = "The last copy of game files to the \(device.noun) stopped before it finished, and finishing it reads the install. Press Play again once the drive answers."
+            return .success(try await GameFiles.plan(flavors, on: device, library: library(), copy: asked, builds: builds,
+                                                      clients: clients, ahead: aheadProducts,
+                                                      macInstall: { try await self.readInstall(for: .files, fix: finishFix).hasBuildInfo }))
+        } catch let e as CancellationError {
+            throw e
+        } catch let e as StepFailure {
+            throw e
+        } catch {
+            return .failure(error)
+        }
     }
 
     /// Stops a sync whose copies need more than the device has free (Device.freeSpaceNow; for the headset,

@@ -44,6 +44,8 @@ class PlayHarness: XCTestCase {
         restore.append { (Device.xcrun, Device.retryWait, Device.dropWait, Device.log) = (xcrun, retryWait, dropWait, log) }
         Device.xcrun = fake.path
         (Device.retryWait, Device.dropWait) = (.milliseconds(1), .milliseconds(1))
+        let (quietPeriod, quietPoll) = (GameFiles.quietPeriod, GameFiles.quietPoll)
+        restore.append { (GameFiles.quietPeriod, GameFiles.quietPoll) = (quietPeriod, quietPoll) }
         let (resources, library) = (Paths.resources, Paths.userLibrary)
         restore.append { (Paths.resources, Paths.userLibrary) = (resources, library) }
         Paths.resources = root.appending(path: "resources")
@@ -166,7 +168,8 @@ class PlayHarness: XCTestCase {
             try write(game.clientExecutable(in: mac), data: Data("client".utf8))
             try write(mac.appending(path: "\(game.folder)/Logs/a.log"), data: Data("log".utf8), age: 3600)
         }
-        try write("mac/Data/" + GameFiles.configPath(build.buildConfig), "mac config", age: 90_000)
+        let config = try XCTUnwrap(cdn["cdn.test/tpr/wow/" + BlizzardCDN.path("config", build.buildConfig)])
+        try write(mac.appending(path: "Data/" + GameFiles.configPath(build.buildConfig)), data: config, age: 90_000)
         try write("mac/Data/indices/\(String(repeating: "a", count: 32)).index", "cdn index")
         for name in ["data/data.000", "data/data.001", "data/0000000005.idx", "ecache/0000000005.idx"] {
             try write("mac/Data/" + name, "build \(n) \(name)", age: n == 1 ? 90_000 : 86_400)
@@ -261,5 +264,18 @@ class PlayHarness: XCTestCase {
         let failed = pipeline.steps.first { $0.state == .failed }
         return Played(calls: launch.map { Array(calls[..<$0]) } ?? calls, launched: launch != nil,
                       failure: failed.map { "\($0.title): \($0.detail ?? "")" }, seconds: Date().timeIntervalSince(start))
+    }
+
+    /// A first Play: a device with nothing left to do.
+    func settle() async throws {
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+    }
+
+    /// What a Play wrote to the device.
+    func sent(_ played: Played) throws -> [String] {
+        XCTAssertNil(played.failure)
+        return played.calls.filter { $0.hasPrefix("copy to ") }.map { String($0.dropFirst("copy to ".count)) }
     }
 }

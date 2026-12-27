@@ -89,8 +89,10 @@ enum GameFiles {
         return c.destination.hasPrefix(prefix) && !namedByContent(String(c.destination.dropFirst(prefix.count)))
     }
 
-    /// How long the install must go untouched before syncing, so a running Battle.net update finishes first.
-    static let quietPeriod: TimeInterval = 120
+    /// How long the install must go untouched before anything of its Data/ is synced (Plan.usesMacData), so a
+    /// running Battle.net update finishes first. (A var for the tests, as is how often a waiting sync looks again.)
+    static var quietPeriod: TimeInterval = 120
+    static var quietPoll: Duration = .seconds(5)
 
     /// The most recently changed file in Data/ and .build.info, and when, if it changed within the quiet period.
     static func recentWrite() -> (path: String, date: Date)? {
@@ -132,6 +134,11 @@ enum GameFiles {
         var markDone: Copy?
 
         var deletions: [String] { staleIndexes + unusedArchives }
+
+        /// Whether the sync goes by what's in the Mac's Data/: it copies a file from there, or the row
+        /// that names its build, or deletes or calls finished what it does because of what's there. Only then does Battle.net have to be done with it
+        /// (quietPeriod); the rest of a plan is Blizzard's or generated.
+        var usesMacData = false
 
         /// Whether the delete list is sent: there's something to delete, or the device still has an earlier
         /// list, which has to be replaced so a file the Mac has again is never deleted. The launcher takes
@@ -326,6 +333,8 @@ enum GameFiles {
                         storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
                         // Also when nothing of the store is left to copy: a copy stopped after its last file.
                         markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil)
+        plan.usesMacData = !plan.deletions.isEmpty || plan.markDone != nil
+            || sorted.contains { $0.source.path.hasPrefix(data.path + "/") || copyStore && $0.destination == "Documents/.build.info" }
         plan.sendsDeletions = !plan.deletions.isEmpty || (onDevice[deleteList]?.size ?? 0) > 0
         return plan
     }
