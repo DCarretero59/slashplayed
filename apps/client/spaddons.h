@@ -54,6 +54,24 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
 NSDictionary *_Nullable sp_addons_github(NSString *link, NSString *flavor, NSDictionary *_Nullable catalog, SPFetch fetch,
                                          NSString *_Nullable *_Nonnull problem);
 
+// GitHub's answers: `fetch`'s, each kept, so an operation asks for each once however many games and steps want it.
+// Once the API refuses one (sp_github_refused), it isn't asked anything more. Safe to call on several threads if
+// `fetch` is.
+SPFetch sp_github_remember(SPFetch fetch);
+
+// What to tell the person when `response` is the API refusing more requests for now (60 an hour from one
+// address), with when to try again if it says; nil when it isn't. And whether a problem is that.
+NSString *_Nullable sp_github_refusal(NSHTTPURLResponse *response);
+BOOL sp_github_refused(NSString *_Nullable problem);
+
+// Where a request is redirected (its Location), without following it; nil and *problem when it isn't.
+typedef NSString *_Nullable (^SPRedirect)(NSURL *url, NSString *_Nullable *_Nonnull problem);
+
+// The tag of `repo`'s latest release, from where github.com/<repo>/releases/latest redirects, which isn't one of
+// the API's 60 requests. nil and *problem when it can't tell: SPCDNNotFound for a repository with no latest
+// release (pre-releases only, say), else anything that isn't a release page on github.com.
+NSString *_Nullable sp_github_latest_tag(NSString *repo, SPRedirect redirect, NSString *_Nullable *_Nonnull problem);
+
 // Installs or updates `entry` (an sp_addons_offered or sp_addons_github one): downloads its file, checks its
 // size and SHA-256 (a GitHub file without one is checked against the game's Interface range instead), unpacks
 // it into `staging`, swaps each folder into place, deletes the folders its last version had and this one
@@ -66,9 +84,12 @@ NSString *_Nullable sp_addons_install(NSDictionary *entry, NSString *flavor, NSD
 NSString *_Nullable sp_addons_remove(NSString *ident, NSString *game, NSString *record, NSString *staging,
                                      NSString *_Nullable *_Nonnull problem);
 
-// Stores the latest release of each GitHub-linked addon in `record` as its "latest" (fetching each repo's latest
-// release), for sp_addons_list's update. A line for the log.
-NSString *sp_addons_check_github(NSString *record, NSString *flavor, SPFetch fetch);
+// Stores the latest release of each GitHub-linked addon in `records` (each flavor's record) as its "latest", for
+// sp_addons_list's update. Several repositories at once, each once for every game; the API (through `fetch`, an
+// sp_github_remember one) only for one whose latest tag isn't the one known. A line for the log, and *refused, for
+// the person, when the API refused.
+NSString *sp_addons_check_github(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect, SPFetch fetch,
+                                 NSString *_Nullable *_Nullable refused);
 
 // ---- the device's: each game's paths in the app's container, the catalog kept in Library/, and one serial
 // queue for everything below (a download and its swap never interleave with another's), each `done` on the
@@ -80,8 +101,8 @@ NSDictionary *_Nullable sp_addons_cached_catalog(void);
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor);
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
-// Downloads the catalog and checks the game's GitHub links (sp_addons_check_github).
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem));
+// Downloads the catalog and checks the game's GitHub links (sp_addons_check_github, and its refusal).
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable refused));
 // `action` on `argument`: "install" a catalog id, "update" a row's id, "remove" a recorded id, "link" a GitHub
 // link, or "update-all".
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *_Nullable problem));
@@ -93,9 +114,12 @@ void sp_addons_set_auto(BOOL on);
 // logged, never on the screen.
 void sp_addons_background(NSArray<NSString *> *flavors);
 
-// After this, nothing is swapped into any game's AddOns (an install's files are left in staging, and it fails):
-// the launcher calls it once a game is picked, since the game reads its AddOns from then on, in this process.
-// Waits for a swap already under way.
+// After this, nothing is swapped into any game's AddOns, and nothing more is downloaded or unpacked for one (an
+// install fails, leaving the game and its record as they were; a download under way is canceled): the launcher
+// calls it once a game is picked, since the game reads its AddOns from then on, in this process. Waits for a
+// swap already under way.
 void sp_addons_hold(void);
+// Undoes it, for the companion's tests: the launcher never does.
+void sp_addons_unhold(void);
 
 NS_ASSUME_NONNULL_END

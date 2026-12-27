@@ -7,8 +7,8 @@
 //   3. the Apple ID sign-in, held in memory only, and the team (account.rs);
 //   4. the device, App IDs, capabilities, certificate, and profiles (provision.rs);
 //   5. the app signed with zsign (sign.rs) and installed over USB;
-//   6. the RemotePairing record and the developer disk image (ddi.rs) into its container, for the JIT helper,
-//      and the Apple token, for the app to renew its own profiles (apps/client/spapple.m);
+//   6. the RemotePairing record into its container, for the JIT helper; the Apple token, for the app to renew its
+//      own profiles (apps/client/spapple.m); and the developer disk image (ddi.rs), the helper's too;
 //   and when Developer Mode was off, the steps to turn it on, last: the app has to be installed for them.
 //
 // --pair-again is step 2 and the record and image only, for the app already installed: no kit and no Apple ID

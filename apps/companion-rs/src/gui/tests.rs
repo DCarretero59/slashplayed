@@ -301,3 +301,21 @@ fn every_drill_state_opens() {
         assert_eq!(h.query_by_label("Pair Only").is_some(), *state == "sign-in-installed", "{state}: Pair Only");
     }
 }
+
+/// A screen that waits, spinner and all, isn't drawn as fast as it can be (SPIN says what that cost). One with no
+/// spinner asks for no frame at all.
+#[test]
+fn a_waiting_screen_draws_a_few_times_a_second() {
+    use eframe::egui::{ViewportId, accesskit::Role};
+    for (state, spins) in [("unlock", true), ("developer-mode", true), ("installing", true), ("busy", true), ("sign-in", false), ("done", false)] {
+        let starter: front::Starter = std::sync::Arc::new(|_, _| panic!("a drill starts no run"));
+        let mut h = Harness::builder().with_size(SIZE).build_eframe(move |cc| App::new(&cc.egui_ctx, starter, Some(state)));
+        // Past the opening animations.
+        h.run_steps(60);
+        // "installing" has its progress bar too.
+        let turning = h.query_all_by_role(Role::ProgressIndicator).count() - usize::from(state == "installing");
+        assert_eq!(turning, usize::from(spins), "{state}: the spinner");
+        let next = h.output().viewport_output[&ViewportId::ROOT].repaint_delay;
+        assert_eq!(next, if spins { super::SPIN } else { Duration::MAX }, "{state}: the next frame");
+    }
+}

@@ -10,7 +10,8 @@
 --   strip frame, FRAME_BYTES bytes: 'V' 'W' seq chunk count payload[PAYLOAD_BYTES] fletcher16 (hi, lo)
 --   message (the chunks' payloads in order): rect count (2 bytes), then per rect x, y, w, h as 12-bit
 --   fractions of the screen (origin bottom left), packed into 6 bytes.
--- A message repeats, one chunk per frame, until the rects change; seq then moves on.
+-- A message repeats, one chunk per frame, until the rects change; seq then moves on, once every chunk
+-- has been shown: a changing UI would otherwise start a new message before the shim ever got a whole one.
 
 local N_BLOCKS = 320
 local FRAME_BYTES = 120  -- N_BLOCKS * 3 / 8
@@ -120,6 +121,7 @@ end
 -- ---- sending
 
 local message, seq, chunks, chunkIndex = nil, 0, {}, 0
+local waiting, shownAll = nil, true  -- the newest message, while the one before it still has chunks to show
 
 local function fletcher16(bytes, n)
     local s1, s2 = 0, 0
@@ -142,7 +144,7 @@ local function buildChunks(msg)
         bytes[FRAME_BYTES - 1], bytes[FRAME_BYTES] = fletcher16(bytes, FRAME_BYTES - 2)
         chunks[c] = bytes
     end
-    chunkIndex = 0
+    chunkIndex, shownAll = 0, false
 end
 
 local function showChunk(bytes)
@@ -166,15 +168,20 @@ strip:SetScript("OnUpdate", function(self, elapsed)
         sinceScan = 0
         layout()
         local ok, msg = pcall(scan)
-        if ok and msg ~= message then
-            message = msg
+        if ok then waiting = msg end
+    end
+    if waiting and shownAll then
+        if waiting ~= message then
+            message = waiting
             seq = (seq + 1) % 256
-            buildChunks(msg)
+            buildChunks(message)
         end
+        waiting = nil
     end
     if #chunks > 1 or chunkIndex == 0 then
         chunkIndex = chunkIndex % #chunks + 1
         showChunk(chunks[chunkIndex])
+        shownAll = shownAll or chunkIndex == #chunks
     end
 end)
 

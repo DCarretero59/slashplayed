@@ -16,7 +16,8 @@ device can't renew its own profiles:
    `bundle-resources.sh` stages, as `ClientAssembly.assemble` does. Only the bundle ID is left to fill in
    (`@BUNDLE_ID@` in the two Info.plists), plus the entitlements templates. A release build has the kit's
    SHA-256 compiled in (`build.rs`, `SP_KIT_SHA256`) and downloads it from its own GitHub Release;
-   `--kit` names a local one. The kit comes first, so a bad download doesn't cost a sign-in.
+   `--kit` names a local one. The kit comes first, so a bad download doesn't cost a sign-in. How it and the
+   disk image are downloaded: **Downloads**, below.
 2. **The device** (`src/device.rs`), over USB through usbmuxd: Apple's driver on Windows (Apple Devices or
    iTunes), the `usbmuxd` service on Linux, macOS's own on a Mac. If this computer isn't trusted, the tool
    pairs (lockdown `Pair`; the person taps Trust) and saves the record with usbmuxd, as Finder or iTunes
@@ -101,15 +102,24 @@ device can't renew its own profiles:
    Windows build is the same, through installation_proxy. That updates in place and keeps the container.
 7. **Into the container** (house_arrest, AFC):
    - The RemotePairing record (`Library/sppairing.plist`, as `Pairing.send`), when the app has none.
-   - The developer disk image (below).
    - The Apple token as `Library/spappletoken.json`, every run: the `xcode.auth` app token from this
      sign-in, its adsid, and the anisette server, machine identity, and client identity it was made on
      (`account::device_token`). The launcher imports it into its keychain (`spapple.m`) and gets the app's
      renewed profiles from Apple with it. Not with `--server-client-info`, whose client identity the
-     device doesn't claim.
+     device doesn't claim. It goes before the image, whose download can fail: the token ends with the run, so
+     an image that failed first cost the sign-in's token too, and the app couldn't renew its profiles. Now
+     pairing only (below) brings a missing image, with no new sign-in.
+   - The developer disk image (below), last.
 
    Nothing else: the device installs and updates games with no credential on it. The token is only for
    the app's own profiles.
+
+**The window's frames** (`src/gui`). egui draws only when asked: by input, by the run (`front.rs`'s
+`Gui::with` asks at once for every report and question), or by an animation. The spinner is ours
+(`gui/mod.rs`'s `spinner`), because egui's asks for the next frame at once, for as long as a wait lasts. On an
+M4 Mac that took about 5% of a core, and half a core or more with the display off, when nothing holds the rate
+back (thousands of frames a second). Ours asks for ten a second, about 1% either way, and never delays the
+others.
 
 **Pairing only** (`flow::pair`: `slashplayed-cli --pair-again`, and the window's **Pair Only**, offered at
 the sign-in when the app is installed) is step 2, then step 7's record and image for the installed app,
@@ -153,6 +163,20 @@ is the only way such a slot comes back without a paid team's developer site.
   Slashplayed until it runs again). So without a store it asks first: the window shows the certificates
   with Revoke and Cancel, and `slashplayed-cli` stops at the limit and revokes only with
   `--revoke-oldest`. With a store it revokes without asking, at most once per computer.
+
+**Downloads** (`src/download.rs`: the kit's and the disk image's, one helper).
+- **What's tried again:** a connection that failed, dropped, or went 60 s without a byte, and HTTP 5xx, 408,
+  and 429. The mirror answered 503 (`Backend.max_conn reached`) on 4 of 4 cold runs on 2026-12-27 (one
+  network), and the next tries got through. Any other answer ends the download.
+- **From where it stopped:** with `Range`, and `If-Range` when the server gave a strong ETag. A 200 replaces
+  what was there. A 416, a `Content-Range` that isn't the byte asked for, or another ETag or length starts the
+  file over, without ranges from then on, so two files never mix.
+- **When it stops:** after 10 tries in a row that each brought under 64 KB, 40 in all, or 90 s since the last
+  that brought more. The waits are 0.5 s doubling to 4 s, half of each random, or Retry-After up to 30 s; a
+  longer Retry-After ends it at once. So a server that only says 503 takes about 20 s to fail, and a dead
+  link about two minutes. A slow download that keeps moving is never stopped.
+- **What it doesn't decide:** whether the file is the right one. The kit's and the image's SHA-256 pins are
+  checked over the whole file afterwards, and a mismatch ends the run: the file isn't downloaded again.
 
 **The developer disk image** (`src/ddi.rs`). With no Xcode on the host, the
 iOS cryptex comes from the `doronz88/DeveloperDiskImage` mirror at run time, from a pinned commit, each

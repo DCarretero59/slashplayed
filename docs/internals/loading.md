@@ -99,9 +99,14 @@ scene first (see [iPad](shims.md#ipad)), and if the helper can't do its part, th
 reason on the scene and doesn't load the client: no pairing record, no image to mount. The VPN off
 isn't one of those: before pairing and each status request, the launcher tries a TCP connect to
 `10.7.0.1:49152`, and when that fails it turns on its own VPN when the app has one (a paid team's:
-[below](#slashplayeds-own-loopback-vpn)), and otherwise shows a screen and waits (`spvpn.m`). The connect, tried every
-second off the main thread, is what ends the wait, whichever app's VPN made it go through: Slashplayed
-doesn't require LocalDevVPN (issue #171: Apple took it off the App Store in December 2026). When
+[below](#slashplayeds-own-loopback-vpn)), and otherwise shows a screen and waits (`spvpn.m`). The connect, tried again
+and again off the main thread, is what ends the wait, whichever app's VPN made it go through. While the VPN is
+off, a connect gets no answer, and one begun then may get none once it's on, so the tries overlap
+(`spconnect.m`): a new one every 0.25 s for the first 30 s, one a second up to 2 minutes, then one at a time (3 s
+each, 1 s between), so a screen left open costs no more than that. Back from the background, where iOS suspended
+the app, the wait starts over at the quick rate. On the Mac, against a port that starts answering at a random
+moment, a connect goes through a median 0.12 s after that (0.24 at most), where one at a time from the start
+took 2.47 s (3.96 at most). Slashplayed doesn't require LocalDevVPN (issue #171: Apple took it off the App Store in December 2026). When
 LocalDevVPN is installed (`canOpenURL`, with `localdevvpn` in the app's `LSApplicationQueriesSchemes`),
 the screen opens `localdevvpn://enable?scheme=slashplayed`, once by itself and again from its button:
 LocalDevVPN turns its VPN on and opens `slashplayed://` (the app's one URL type), back to the app.
