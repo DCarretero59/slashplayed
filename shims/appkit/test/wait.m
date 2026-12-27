@@ -9,6 +9,9 @@
 #import <UIKit/UIKit.h>
 #include <stdatomic.h>
 
+// Catalyst loads AppKit on the Mac. Keep our stubs and their categories off its classes.
+#define NSApplication SPWaitTestApplication
+#define NSAlert SPWaitTestAlert
 @interface NSApplication : NSObject
 @end
 @implementation NSApplication
@@ -26,6 +29,8 @@ static int toy_main(int argc, char **argv, NSString *principal, NSString *delega
 #define UIApplicationMain toy_main
 #include "../spuikit.m"
 #undef UIApplicationMain
+#undef NSApplication
+#undef NSAlert
 static void sp_stats_start(void) {}
 static void sp_loading_attach(void) {}
 static void sp_window_scene_connected(void) {}
