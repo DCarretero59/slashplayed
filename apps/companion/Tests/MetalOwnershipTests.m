@@ -10,6 +10,7 @@
 // spbc.m's classes, renamed: another test may include it too, and a bundle has one class of a name.
 #define SPBCTexture SPOwnershipBCTexture
 #define SPBCPending SPOwnershipBCPending
+#define SPBCCopies SPOwnershipBCCopies
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcomma"            // a, b, c on one line, as spbc.m writes them
 #pragma clang diagnostic ignored "-Wunused-function"  // what only the client's calls use

@@ -219,19 +219,57 @@ static void sp_bc_get_slice(id self, SEL _cmd, void *bytes, NSUInteger bpr, NSUI
 @interface SPBCPending : NSObject {
 @public
     id<MTLBuffer> src, dst;
-    NSUInteger offset, bpr, bpi, dbpr, dbpi;
+    NSUInteger offset, bpr, bpi, dstOffset, dbpr, dbpi;
     MTLSize size;
     MTLPixelFormat bc, stored;
 }
 @end
 @implementation SPBCPending
 @end
+
+// One command buffer's copies, and the buffer the next one's texels go in, after those of the copies before it:
+// a buffer per copy, a mip each, cost more than decoding a small texture. Nothing passes from one command buffer
+// to another, so no bytes are used twice, and Metal's buffers go when the GPU is done with this command buffer's
+// copies, or with a command buffer that's never committed.
+@interface SPBCCopies : NSObject {
+@public
+    NSMutableArray<SPBCPending *> *pending;
+    id<MTLBuffer> chunk;
+    NSUInteger used, next;  // of chunk, in bytes, and the next one's length
+}
+@end
+@implementation SPBCCopies
+- (instancetype)init {
+    if ((self = [super init])) pending = [NSMutableArray new], next = 64 << 10;
+    return self;
+}
+@end
 static const void *sp_bc_cb_key = &sp_bc_cb_key, *sp_bc_pending_key = &sp_bc_pending_key;
 
 static void sp_bc_fill(SPBCPending *p) {
     const uint8_t *src = p->src.contents;
     if (!src) return sp_bc_unsupported("a blit copy from a private buffer");
-    sp_bc_decode(p->bc, p->stored, src + p->offset, p->bpr, p->bpi, p->dst.contents, p->dbpr, p->dbpi, p->size);
+    sp_bc_decode(p->bc, p->stored, src + p->offset, p->bpr, p->bpi, (uint8_t *)p->dst.contents + p->dstOffset, p->dbpr,
+                 p->dbpi, p->size);
+}
+
+// Room for p's texels among its command buffer's (c is locked): in the current chunk, or in a new one, each twice
+// the last up to 4 MB, so what a command buffer leaves unused stays in proportion to what it uses. A copy larger
+// than the new chunk would be gets a buffer of its own.
+static void sp_bc_place(SPBCCopies *c, SPBCPending *p, id<MTLDevice> dev, NSUInteger length) {
+    NSUInteger at = (c->used + 255) & ~255ul;  // more than any texel, and no cache line in two copies
+    if (!c->chunk || at + length > c->chunk.length) {
+        BOOL own = length > c->next;
+        id<MTLBuffer> b = [dev newBufferWithLength:own ? length : c->next options:MTLResourceStorageModeShared];
+        if (c->next < 4 << 20) c->next *= 2;
+        if (own) {
+            p->dst = b;
+            return;
+        }
+        c->chunk = b, at = 0;
+    }
+    p->dst = c->chunk, p->dstOffset = at;
+    c->used = at + length;
 }
 
 // The buffer to copy from instead, and the bytes per row and image to copy with; nil when the
@@ -245,23 +283,28 @@ NS_RETURNS_RETAINED static SPBCPending *sp_bc_blit(id encoder, id<MTLBuffer> src
     p->stored = tex.pixelFormat;
     p->dbpr = size.width * sp_bc_stored_size(p->stored);
     p->dbpi = p->dbpr * size.height;
-    p->dst = [tex.device newBufferWithLength:MAX(p->dbpi * size.depth, 16) options:MTLResourceStorageModeShared];
+    NSUInteger length = MAX(p->dbpi * size.depth, 16);
     id cb = objc_getAssociatedObject(encoder, sp_bc_cb_key);
-    NSMutableArray *pending = cb ? objc_getAssociatedObject(cb, sp_bc_pending_key) : nil;
-    if (!pending) {  // no command buffer known: decode now, and keep the buffer a while for the GPU
+    SPBCCopies *copies = cb ? objc_getAssociatedObject(cb, sp_bc_pending_key) : nil;
+    if (!copies) {  // no command buffer known: decode now, and keep the buffer a while for the GPU
+        p->dst = [tex.device newBufferWithLength:length options:MTLResourceStorageModeShared];
         sp_bc_fill(p);
         id<MTLBuffer> keep = p->dst;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ (void)keep; });
         return p;
     }
-    @synchronized (pending) { [pending addObject:p]; }
+    @synchronized (copies) {
+        sp_bc_place(copies, p, tex.device, length);
+        [copies->pending addObject:p];
+    }
     return p;
 }
 static void (*sp_bc_copy_orig)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
 static void sp_bc_copy(id self, SEL _cmd, id src, NSUInteger offset, NSUInteger bpr, NSUInteger bpi, MTLSize size,
                        id tex, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
     SPBCPending *p = sp_bc_blit(self, src, offset, bpr, bpi, size, tex);
-    if (p) sp_bc_copy_orig(self, _cmd, p->dst, 0, p->dbpr, size.depth > 1 ? p->dbpi : 0, size, tex, slice, level, origin);
+    if (p) sp_bc_copy_orig(self, _cmd, p->dst, p->dstOffset, p->dbpr, size.depth > 1 ? p->dbpi : 0, size, tex, slice,
+                            level, origin);
     else sp_bc_copy_orig(self, _cmd, src, offset, bpr, bpi, size, tex, slice, level, origin);
 }
 static void (*sp_bc_copy_opt_orig)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger,
@@ -269,8 +312,8 @@ static void (*sp_bc_copy_opt_orig)(id, SEL, id, NSUInteger, NSUInteger, NSUInteg
 static void sp_bc_copy_opt(id self, SEL _cmd, id src, NSUInteger offset, NSUInteger bpr, NSUInteger bpi, MTLSize size,
                            id tex, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
     SPBCPending *p = sp_bc_blit(self, src, offset, bpr, bpi, size, tex);
-    if (p) sp_bc_copy_opt_orig(self, _cmd, p->dst, 0, p->dbpr, size.depth > 1 ? p->dbpi : 0, size, tex, slice, level,
-                               origin, options);
+    if (p) sp_bc_copy_opt_orig(self, _cmd, p->dst, p->dstOffset, p->dbpr, size.depth > 1 ? p->dbpi : 0, size, tex, slice,
+                               level, origin, options);
     else sp_bc_copy_opt_orig(self, _cmd, src, offset, bpr, bpi, size, tex, slice, level, origin, options);
 }
 static void (*sp_bc_read_orig)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger);
@@ -292,7 +335,7 @@ static id sp_bc_encoder(id cb, id encoder) {
     if (!encoder) return encoder;
     objc_setAssociatedObject(encoder, sp_bc_cb_key, cb, OBJC_ASSOCIATION_ASSIGN);  // the buffer outlives it
     if (!objc_getAssociatedObject(cb, sp_bc_pending_key))
-        objc_setAssociatedObject(cb, sp_bc_pending_key, [NSMutableArray array], OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(cb, sp_bc_pending_key, [SPBCCopies new], OBJC_ASSOCIATION_RETAIN);
     return encoder;
 }
 static id (*sp_bc_blit_encoder_orig)(id, SEL);
@@ -303,10 +346,14 @@ static id sp_bc_blit_encoder_desc(id self, SEL _cmd, id desc) {
 }
 static void (*sp_bc_commit_orig)(id, SEL);
 static void sp_bc_commit(id self, SEL _cmd) {
-    NSMutableArray *pending = objc_getAssociatedObject(self, sp_bc_pending_key);
-    if (pending) {
-        NSArray *todo;
-        @synchronized (pending) { todo = [pending copy]; [pending removeAllObjects]; }
+    SPBCCopies *copies = objc_getAssociatedObject(self, sp_bc_pending_key);
+    if (copies) {
+        NSArray<SPBCPending *> *todo;
+        @synchronized (copies) {  // the client may keep the command buffer: its copies' buffers go with todo
+            todo = [copies->pending copy];
+            [copies->pending removeAllObjects];
+            copies->chunk = nil;
+        }
         // A large batch side by side, as it's mostly mips too small for sp_bc_decode to split. In a small one
         // waking the other cores costs more than the decoding (they broke even near 128K texels on an M4).
         size_t texels = 0;

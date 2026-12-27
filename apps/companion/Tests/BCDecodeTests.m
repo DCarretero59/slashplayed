@@ -1,7 +1,8 @@
 // BC textures on GPUs without them (shims/metal/spbc.m, the Metal shim's), on the Mac and without a GPU. The
 // decoder (spbcdecode.c) against a plain one written from the format's definition: every format, any size,
 // strides wider than a row, and nothing written outside the region. And the shim's uploads, on stand-ins for
-// Metal's objects: decoded once, and all of a commit's before it's committed. Made-up blocks, no game's texture.
+// Metal's objects: decoded once, and all of a commit's before it's committed, into buffers that no other copy's
+// texels share and that go when the GPU is done. Made-up blocks, no game's texture.
 #import <Metal/Metal.h>
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
@@ -71,6 +72,7 @@ enum { nformats = sizeof formats / sizeof *formats };
     NSMutableArray<NSData *> *uploads;
 }
 @property MTLPixelFormat pixelFormat;
+@property id device;
 @end
 @implementation BCFakeTexture
 // As Metal's does, the region version calls the slice one.
@@ -83,23 +85,77 @@ enum { nformats = sizeof formats / sizeof *formats };
 }
 @end
 
+static _Atomic int buffers;  // alive
+static _Atomic uint64_t bufferBytes;  // allocated, ever
+
 @interface BCFakeBuffer : NSObject
-@property NSMutableData *data;
+@property (nonatomic) NSMutableData *data;
+@property (readonly) NSUInteger length;
 @end
-@implementation BCFakeBuffer
-- (void *)contents { return self.data.mutableBytes; }
+@implementation BCFakeBuffer {
+    void *_contents;  // asked for once: -mutableBytes isn't for several threads, and Metal's contents is
+}
+- (void)setData:(NSMutableData *)data { _data = data, _contents = data.mutableBytes; }
+- (instancetype)init { buffers++; return [super init]; }
+- (void)dealloc { buffers--; }
+- (void *)contents { return _contents; }
+- (NSUInteger)length { return self.data.length; }
+@end
+
+@interface BCFakeDevice : NSObject
+@end
+@implementation BCFakeDevice
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    BCFakeBuffer *b = [BCFakeBuffer new];
+    b.data = [NSMutableData dataWithLength:length];
+    bufferBytes += length;
+    return b;
+}
+@end
+
+// What the GPU was told to copy. It doesn't retain the buffer, as the client's command buffers don't.
+typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, length, copy; } GPUCopy;
+
+@interface BCFakeEncoder : NSObject {
+@public
+    NSMutableData *copies;
+}
+@end
+@implementation BCFakeEncoder
+- (void)copyFromBuffer:(id)b sourceOffset:(NSUInteger)offset sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
+            sourceSize:(MTLSize)size toTexture:(id)t destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+     destinationOrigin:(MTLOrigin)origin {
+    GPUCopy c = {b, offset, bpr * size.height, slice};
+    @synchronized (copies) { [copies appendBytes:&c length:sizeof c]; }
+}
 @end
 
 @interface BCFakeCommandBuffer : NSObject {
 @public
     NSArray<SPBCPending *> *fills;
     NSMutableArray<NSData *> *atCommit;
-    NSUInteger handlers;
+    NSMutableArray<MTLCommandBufferHandler> *handlers;
+    NSMutableData *copies;
 }
+@property MTLCommandBufferStatus status;
 @end
 @implementation BCFakeCommandBuffer
-- (void)addCompletedHandler:(MTLCommandBufferHandler)handler { handlers++; }
+- (instancetype)init {
+    if ((self = [super init])) handlers = [NSMutableArray new], copies = [NSMutableData new];
+    return self;
+}
+- (id)blitCommandEncoder {
+    BCFakeEncoder *e = [BCFakeEncoder new];
+    e->copies = copies;
+    return e;
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)handler { [handlers addObject:handler]; }
 - (void)commit { for (SPBCPending *p in fills) [atCommit addObject:[((BCFakeBuffer *)p->dst).data copy]]; }
+- (void)finish:(MTLCommandBufferStatus)status {  // as Metal does, whether the GPU ran it or refused to
+    self.status = status;
+    for (MTLCommandBufferHandler h in handlers) h((id<MTLCommandBuffer>)self);
+    [handlers removeAllObjects];
+}
 @end
 
 @interface BCDecodeTests : XCTestCase
@@ -247,7 +303,9 @@ enum { nformats = sizeof formats / sizeof *formats };
     }
     BCFakeCommandBuffer *cb = [BCFakeCommandBuffer new];
     cb->fills = [pending copy], cb->atCommit = [NSMutableArray array];
-    objc_setAssociatedObject(cb, sp_bc_pending_key, pending, OBJC_ASSOCIATION_RETAIN);
+    SPBCCopies *held = [SPBCCopies new];
+    held->pending = pending;
+    objc_setAssociatedObject(cb, sp_bc_pending_key, held, OBJC_ASSOCIATION_RETAIN);
     uint8_t *blocks = src.data.mutableBytes;
     for (size_t i = 0; i < src.data.length; i++) blocks[i] = (uint8_t)self.random;
     for (SPBCPending *p in cb->fills) {
@@ -257,8 +315,158 @@ enum { nformats = sizeof formats / sizeof *formats };
     }
     [(id<MTLCommandBuffer>)cb commit];
     XCTAssertEqualObjects(cb->atCommit, want);
-    XCTAssertEqual(cb->handlers, 1u);
+    XCTAssertEqual(cb->handlers.count, 1u);
     XCTAssertEqual(pending.count, 0u);
+}
+
+// ---- where the copies' texels go: the blit hooks from end to end, with BC3 of 1 to 128 texels across
+
+static BCFakeBuffer *source(uint64_t seed) {
+    BCFakeBuffer *b = [BCFakeBuffer new];
+    b.data = [NSMutableData dataWithLength:32 * 32 * 16 + 4096];
+    uint8_t *p = b.data.mutableBytes;
+    for (size_t i = 0; i < b.data.length; i++) p[i] = (uint8_t)((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+    return b;
+}
+
+static id<MTLTexture> bc3Texture(void) {
+    BCFakeTexture *t = [BCFakeTexture new];
+    t.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    t.device = [BCFakeDevice new];
+    SPBCTexture *info = [SPBCTexture new];
+    info->bc = MTLPixelFormatBC3_RGBA;
+    objc_setAssociatedObject(t, sp_bc_key, info, OBJC_ASSOCIATION_RETAIN);
+    return (id<MTLTexture>)t;
+}
+
+static MTLSize sizeOfCopy(NSUInteger i) { return MTLSizeMake(1 << i * 5 % 8, 1 << i * 3 % 8, 1); }
+
+// Copy i, the slice standing for i so the stand-in encoder can record which it was.
+static void encode(id<MTLBlitCommandEncoder> e, BCFakeBuffer *src, id<MTLTexture> tex, NSUInteger i) {
+    MTLSize size = sizeOfCopy(i);
+    [e copyFromBuffer:(id<MTLBuffer>)src sourceOffset:i % 256 * 16 sourceBytesPerRow:(size.width + 3) / 4 * 16
+        sourceBytesPerImage:0 sourceSize:size toTexture:tex destinationSlice:i destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+}
+
+// How many of cb's copies the GPU would read the wrong texels for, now.
+static NSUInteger wrongCopies(BCFakeCommandBuffer *cb, BCFakeBuffer *src) {
+    NSUInteger wrong = 0;
+    const GPUCopy *c = cb->copies.bytes;
+    for (NSUInteger n = 0; n < cb->copies.length / sizeof *c; n++) {
+        MTLSize s = sizeOfCopy(c[n].copy);
+        uint8_t want[128 * 128 * 4];
+        sp_bc_decode_region(134, 0, (uint8_t *)src.contents + c[n].copy % 256 * 16, (s.width + 3) / 4 * 16, 0, want,
+                            s.width * 4, 0, s.width, s.height, 1);
+        wrong += c[n].offset + c[n].length > c[n].from.length ||
+                 memcmp((uint8_t *)c[n].from.contents + c[n].offset, want, s.width * s.height * 4);
+    }
+    return wrong;
+}
+
+- (void)hookBlits {
+    SP_BC_HOOK(BCFakeCommandBuffer.class, "commit", sp_bc_commit);
+    SP_BC_HOOK(BCFakeCommandBuffer.class, "blitCommandEncoder", sp_bc_blit_encoder);
+    SP_BC_HOOK(BCFakeEncoder.class, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:"
+                                    "toTexture:destinationSlice:destinationLevel:destinationOrigin:", sp_bc_copy);
+}
+
+/// Copies share a command buffer's buffers but none of their bytes, texels land where the GPU was told to read
+/// them, and the buffers together are never much larger than the texels.
+- (void)testCopiesShareBuffersButNoBytes {
+    [self hookBlits];
+    int before = buffers;
+    for (NSUInteger copies = 1; copies <= 2000; copies = copies * 3 + 1) @autoreleasepool {
+        BCFakeBuffer *src = source(copies);
+        id<MTLTexture> tex = bc3Texture();
+        uint64_t bytes = bufferBytes, used = 0;
+        BCFakeCommandBuffer *cb = [BCFakeCommandBuffer new];
+        id<MTLBlitCommandEncoder> e = [(id<MTLCommandBuffer>)cb blitCommandEncoder];
+        for (NSUInteger i = 0; i < copies; i++) encode(e, src, tex, i);
+        memset(src.contents, 0x5a, 1000);  // written after the copy was encoded, as the client may
+        [(id<MTLCommandBuffer>)cb commit];
+        XCTAssertEqual(cb->copies.length / sizeof(GPUCopy), copies);
+        XCTAssertEqual(wrongCopies(cb, src), 0u);
+        const GPUCopy *c = cb->copies.bytes;
+        NSMutableDictionary<NSNumber *, NSMutableIndexSet *> *taken = [NSMutableDictionary dictionary];
+        for (NSUInteger n = 0; n < copies; n++) {
+            NSNumber *key = @((uintptr_t)c[n].from);
+            NSMutableIndexSet *in = taken[key] ?: (taken[key] = [NSMutableIndexSet indexSet]);
+            NSRange r = NSMakeRange(c[n].offset, c[n].length);
+            XCTAssertFalse([in intersectsIndexesInRange:r]);
+            [in addIndexesInRange:r];
+            used += (c[n].length + 255) & ~255ul;
+        }
+        XCTAssertLessThanOrEqual(bufferBytes - bytes, 3 * used + (64 << 10));
+        [cb finish:MTLCommandBufferStatusCompleted];
+        XCTAssertEqual(buffers, before + 1, @"%lu copies: only the client's own buffer is left", (unsigned long)copies);
+    }
+}
+
+/// Each command buffer's buffers live until the GPU is done with it, whatever order they finish in and whether
+/// it ran or failed, and no longer, though the client still holds it. One never committed takes its own with it.
+- (void)testBuffersLiveAsLongAsTheirCommandBuffer {
+    [self hookBlits];
+    @autoreleasepool {
+        BCFakeBuffer *src = source(7);
+        id<MTLTexture> tex = bc3Texture();
+        int before = buffers, held[5];
+        NSMutableArray<BCFakeCommandBuffer *> *cbs = [NSMutableArray array];
+        for (NSUInteger k = 0; k < 5; k++) @autoreleasepool {
+            int was = buffers;
+            [cbs addObject:[BCFakeCommandBuffer new]];
+            id<MTLBlitCommandEncoder> e = [(id<MTLCommandBuffer>)cbs[k] blitCommandEncoder];
+            for (NSUInteger i = 0; i < 100; i++) encode(e, src, tex, i);
+            held[k] = buffers - was;
+            XCTAssertGreaterThan(held[k], 0);
+        }
+        int left = held[0] + held[1] + held[2] + held[3] + held[4];
+        const int commits[] = {3, 0, 4, 1};  // and 2 never is
+        for (int i = 0; i < 4; i++) @autoreleasepool { [(id<MTLCommandBuffer>)cbs[commits[i]] commit]; }
+        XCTAssertEqual(buffers, before + left, @"committed, but the GPU has yet to read them");
+        const int finishes[] = {1, 4, 3, 0};
+        for (int i = 0; i < 4; i++) {
+            for (int j = i; j < 4; j++) XCTAssertEqual(wrongCopies(cbs[finishes[j]], src), 0u);
+            @autoreleasepool { [cbs[finishes[i]] finish:i % 2 ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted]; }
+            left -= held[finishes[i]];
+            XCTAssertEqual(buffers, before + left);
+        }
+        @autoreleasepool { [cbs removeAllObjects]; }
+        XCTAssertEqual(buffers, before, @"the one never committed");
+    }
+}
+
+/// Command buffers encoded, committed, and finished on several threads at once, and one shared by them all.
+- (void)testSeveralThreads {
+    [self hookBlits];
+    BCFakeBuffer *src = source(9);
+    id<MTLTexture> tex = bc3Texture();
+    int before = buffers;
+    _Atomic NSUInteger wrong = 0;
+    _Atomic NSUInteger *wrongp = &wrong;
+    @autoreleasepool {
+        BCFakeCommandBuffer *shared = [BCFakeCommandBuffer new];
+        id<MTLBlitCommandEncoder> all = [(id<MTLCommandBuffer>)shared blitCommandEncoder];
+        dispatch_apply(8, DISPATCH_APPLY_AUTO, ^(size_t t) {
+            for (NSUInteger k = 0; k < 6; k++) @autoreleasepool {
+                BCFakeCommandBuffer *cb = [BCFakeCommandBuffer new];
+                id<MTLBlitCommandEncoder> e = [(id<MTLCommandBuffer>)cb blitCommandEncoder];
+                for (NSUInteger i = 0; i < 60; i++) {
+                    encode(e, src, tex, i + k + t);
+                    encode(all, src, tex, i * 8 + t);
+                }
+                [(id<MTLCommandBuffer>)cb commit];
+                *wrongp += wrongCopies(cb, src);
+                [cb finish:MTLCommandBufferStatusCompleted];
+            }
+        });
+        [(id<MTLCommandBuffer>)shared commit];
+        XCTAssertEqual(shared->copies.length / sizeof(GPUCopy), 8u * 6 * 60);
+        wrong += wrongCopies(shared, src);
+        [shared finish:MTLCommandBufferStatusCompleted];
+    }
+    XCTAssertEqual(wrong, 0u);
+    XCTAssertEqual(buffers, before);
 }
 
 /// BC6H and BC7 aren't decoded: the texture stays as it was.

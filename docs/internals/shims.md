@@ -341,6 +341,10 @@ uploads on the CPU (`spbcdecode.c`):
   kept until the command buffer completes: the client's command buffers don't retain what they use, and
   freeing it sooner makes the GPU fail the command buffer ("Invalid Resource"), which the client takes
   for a lost device. A large commit's copies are filled side by side, and a tall one is split across cores too.
+  A command buffer's copies share its buffers, each twice the last up to 4 MB: a Metal buffer per mip cost more
+  than decoding a small texture. None passes from one command buffer to another, so there's nothing to hand
+  back, lock between threads, or free when memory runs low, and no bytes the GPU may still be reading are
+  written again.
 - **Decoding.** `spbcdecode.c` is written in NEON: a block's palette is computed once, and a table lookup
   turns a row or two of indices into texels at a time. The shims build at `-O1`, where a `memcpy` whose size
   isn't known at compile time is a call; one per texel made it several times slower.
