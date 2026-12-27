@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Setup with the Windows and Linux companion starts sooner: the app it downloads first is about half the
+  size, now that it leaves out the Vision Pro version, which that companion can't install.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed
