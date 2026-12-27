@@ -369,3 +369,9 @@ SPKeyboard, and a folder added by hand only when the person taps Update on a cat
 Every operation runs on one serial queue. The start screen starts a check in the background (at most every
 3 hours: the catalog, GitHub links' latest releases, and with Update Automatically on, the updates),
 and once a game is picked `sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on.
+GitHub's API answers 60 requests an hour from one address without a key, so a link's latest tag comes from
+where `github.com/<owner>/<repo>/releases/latest` redirects (`sp_github_latest_tag`, which reads the redirect
+without following it and stays on github.com), six repositories at once and each once for every game. The API
+is asked only about a tag that isn't the one recorded, since its answer says whether the release has a file for
+the game, or when the redirect can't tell; one operation asks it for each repository once. When it refuses,
+Settings says so and when to try again.

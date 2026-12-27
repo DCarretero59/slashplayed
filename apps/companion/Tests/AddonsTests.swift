@@ -312,10 +312,124 @@ final class AddonsTests: XCTestCase {
 
         // The latest release, recorded for the list's update.
         server.files[api] = try JSONSerialization.data(withJSONObject: ["tag_name": "v10", "assets": [asset("kui.zip", retail)]])
-        XCTAssertEqual(sp_addons_check_github(record.path, "retail", server.fetch), "kesava/kui v10")
+        XCTAssertEqual(sp_addons_check_github(["retail": record.path], { _, _ in "https://github.com/kesava/kui/releases/tag/v10" },
+                                              server.fetch, nil), "retail kesava/kui v10")
         let row = list(cat).first { $0["id"] as? String == "github:kesava/kui" }
         XCTAssertEqual(row?["update"] as? Bool, true)
         XCTAssertEqual(row?["latest"] as? String, "v10")
+    }
+
+    /// The latest release's tag from where github.com redirects, for each answer it gives, and nothing learned
+    /// from (or asked of) anywhere else.
+    func testLatestTagFromRedirect() {
+        let start = "https://github.com/a/b/releases/latest"
+        func tag(_ answers: [String: String]) -> (String?, String?, [String]) {
+            var asked: [String] = [], problem: NSString?
+            let t = sp_github_latest_tag("a/b", { url, why in
+                asked.append(url.absoluteString)
+                if let to = answers[url.absoluteString] { return to }
+                why.pointee = "HTTP 429"
+                return nil
+            }, &problem)
+            return (t, problem as String?, asked)
+        }
+        for (to, want) in [("https://github.com/a/b/releases/tag/v1.2", "v1.2"), ("/a/b/releases/tag/v1.2", "v1.2"),
+                           ("https://github.com/a/b/releases/tag/@scope/cli@3.2.0", "@scope/cli@3.2.0"),
+                           ("https://github.com/a/b/releases/tag/release%2F1.0%2Bb%20c", "release/1.0+b c")] {
+            XCTAssertEqual(tag([start: to]).0, want, to)
+        }
+        // Renamed: the new name's own redirect, still on github.com; one that never ends is given up on.
+        let renamed = tag([start: "https://github.com/c/d/releases/latest", "https://github.com/c/d/releases/latest": "https://github.com/c/d/releases/tag/2"])
+        XCTAssertEqual(renamed.0, "2")
+        XCTAssertEqual(renamed.2.count, 2)
+        XCTAssertNil(tag([start: start]).0)
+        // No release, or pre-releases only: the list of releases.
+        XCTAssertEqual(tag([start: "https://github.com/a/b/releases"]).1, SPCDNNotFound)
+        XCTAssertEqual(tag([:]).1, "HTTP 429")
+        for to in ["https://github.com/login?return_to=https%3A%2F%2Fgithub.com%2Fa%2Fb%2Freleases%2Ftag%2Fv1", "https://evil.example/a/b/releases/tag/v1",
+                   "http://github.com/a/b/releases/tag/v1", "https://github.com.evil.example/a/b/releases/latest", "https://github.com/a/b/releases/tag/",
+                   "https://github.com:444/a/b/releases/tag/v1", "https://x@evil.example/a/b/releases/latest"] {
+            let t = tag([start: to])
+            XCTAssertNil(t.0, to)
+            XCTAssertEqual(t.1, "an unexpected redirect", to)
+            XCTAssertEqual(t.2, [start], to)
+        }
+    }
+
+    /// Checking GitHub links: the API is asked only about a release that isn't the one known, and once for every
+    /// game; when the redirect can't tell, the API is asked as before; and a refusal is passed on, asks nothing
+    /// more, and leaves what's recorded alone.
+    func testCheckGitHubAsksTheAPIOnlyForNews() throws {
+        let classic = root.appending(path: "Library/spaddons-classic.json")
+        let records = ["retail": record.path, "classic": classic.path]
+        func write(_ url: URL, _ links: [(String, String, String?)]) throws {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: ["addons": links.map { repo, version, latest in
+                ["id": "github:\(repo.lowercased())", "repo": repo, "source": "github", "version": version, "folders": ["X"]]
+                    .merging(latest.map { ["latest": $0] } ?? [:]) { a, _ in a } as [String: Any]
+            }]).write(to: url)
+        }
+        func latest(_ url: URL) throws -> [String?] {
+            let d = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: [[String: Any]]]
+            return d["addons"]!.map { $0["latest"] as? String }
+        }
+        func api(_ repo: String) -> String { "https://api.github.com/repos/\(repo)/releases/latest" }
+        let release = try JSONSerialization.data(withJSONObject: ["tag_name": "2", "assets": [["name": "x.zip", "size": 1, "browser_download_url": "https://dl.example/x.zip"]]])
+        let none = try JSONSerialization.data(withJSONObject: ["tag_name": "2", "assets": []])
+        let server = Server(), lock = NSLock()
+        server.files = [api("o/new"): release, api("O/New"): release, api("o/odd"): release, api("o/nofile"): none]
+        var answer: String?  // what the API says instead, if anything
+        let fetch: SPFetch = { url, range, problem in
+            lock.withLock {
+                guard let answer else { return server.fetch(url, range, problem) }
+                server.fetched.append(url.absoluteString)
+                problem.pointee = answer as NSString
+                return nil
+            }
+        }
+        let tags = ["same": "1", "known": "2", "new": "2", "nofile": "2"]
+        let redirect: SPRedirect = { url, problem in
+            if let t = tags[url.pathComponents[2].lowercased()] { return "https://github.com/o/\(url.pathComponents[2])/releases/tag/\(t)" }
+            problem.pointee = (url.pathComponents[2] == "offline" ? "NSURLErrorDomain -1009" : "HTTP 429") as NSString
+            return nil
+        }
+        let links: [(String, String, String?)] = [("o/same", "1", nil), ("o/known", "1", "2"), ("o/new", "1", "1"), ("o/odd", "1", nil),
+                                                  ("o/nofile", "1", "1"), ("o/offline", "1", "1")]
+        try write(record, links)
+        try write(classic, [("O/New", "1", nil)])
+        var refused: NSString?
+        let remembered = sp_github_remember(fetch)
+        let line = sp_addons_check_github(records, redirect, remembered, &refused)
+        XCTAssertNil(refused)
+        XCTAssertEqual(server.fetched.sorted().map { $0.lowercased() }, [api("o/new"), api("o/nofile"), api("o/odd")], line)
+        XCTAssertEqual(try latest(record), ["1", "2", "2", "2", "1", "1"])
+        XCTAssertEqual(try latest(classic), ["2"])
+        // The update after it, from the same answers.
+        var problem: NSString?
+        XCTAssertEqual(sp_addons_github("o/odd", "retail", nil, remembered, &problem)?["version"] as? String, "2")
+        XCTAssertEqual(server.fetched.count, 3)
+
+        // Refused: told to the person, the API left alone after (but for those already asked), the record unchanged.
+        let headers = ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "\(Int(Date.now.timeIntervalSince1970) + 1200)"]
+        func response(_ status: Int, _ headers: [String: String]) -> HTTPURLResponse {
+            HTTPURLResponse(url: URL(string: api("o/r"))!, statusCode: status, httpVersion: nil, headerFields: headers)!
+        }
+        let said = try XCTUnwrap(sp_github_refusal(response(403, headers)))
+        XCTAssertTrue(sp_github_refused(said))
+        XCTAssertTrue(said.contains("Try again after "), said)
+        for r in [response(429, [:]), response(403, ["Retry-After": "60"]), response(403, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1"])] {
+            XCTAssertTrue(sp_github_refused(sp_github_refusal(r)))
+        }
+        XCTAssertNil(sp_github_refusal(response(403, ["X-RateLimit-Remaining": "12"])))  // one repository's
+        XCTAssertNil(sp_github_refusal(response(500, [:])))
+        try write(record, (0..<40).map { ("o/r\($0)", "1", "1") })
+        let before = try Data(contentsOf: record)
+        answer = said
+        server.fetched = []
+        _ = sp_addons_check_github(["retail": record.path], redirect, sp_github_remember(fetch), &refused)
+        XCTAssertEqual(refused as String?, said)
+        XCTAssertLessThanOrEqual(server.fetched.count, 6)
+        XCTAssertEqual(try Data(contentsOf: record), before)
     }
 
     /// The catalog's schema: a newer one says so rather than being misread.

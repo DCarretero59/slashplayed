@@ -516,6 +516,69 @@ static NSString *github_repo(NSString *link) {
     return [NSString stringWithFormat:@"%@/%@", owner, name];
 }
 
+// GitHub answers 60 API requests an hour from one address without a key (a household, or a carrier's many
+// phones, shares one), then refuses them with 403 or 429.
+static NSString *const refused_text = @"GitHub answers only so many checks an hour from one network, and this one’s are used up.";
+
+BOOL sp_github_refused(NSString *problem) { return [problem hasPrefix:refused_text]; }
+
+NSString *sp_github_refusal(NSHTTPURLResponse *response) {
+    NSString *after = [response valueForHTTPHeaderField:@"Retry-After"], *reset = [response valueForHTTPHeaderField:@"X-RateLimit-Reset"];
+    BOOL spent = [[response valueForHTTPHeaderField:@"X-RateLimit-Remaining"] isEqual:@"0"];
+    // A 403 alone may be one repository's (taken down, or private), which says nothing about the others.
+    if (response.statusCode != 429 && !(response.statusCode == 403 && (after || spent))) return nil;
+    NSTimeInterval wait = after.doubleValue > 0 ? after.doubleValue : spent ? reset.doubleValue - NSDate.date.timeIntervalSince1970 : 0;
+    if (wait <= 0 || wait > 24 * 3600) return [refused_text stringByAppendingString:@" Try again later."];
+    // The minute after, since the time shown has no seconds.
+    NSString *when = [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSinceNow:wait + 60]
+                                                    dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle];
+    return [refused_text stringByAppendingFormat:@" Try again after %@.", when];
+}
+
+SPFetch sp_github_remember(SPFetch fetch) {
+    NSMutableDictionary<NSURL *, id> *answers = [NSMutableDictionary dictionary];  // the bytes, or why there are none
+    __block NSString *refused = nil;
+    return ^NSData *(NSURL *url, NSRange range, NSString **problem) {
+        BOOL api = [url.host isEqual:@"api.github.com"];
+        @synchronized (answers) {
+            id known = answers[url] ?: (api ? refused : nil);
+            if ([known isKindOfClass:NSString.class]) *problem = known;
+            if (known) return [known isKindOfClass:NSData.class] ? known : nil;
+        }
+        NSString *why = nil;
+        NSData *data = fetch(url, range, &why);
+        @synchronized (answers) {
+            // Not a dropped connection: the next one to ask may get through.
+            if (data || [why hasPrefix:@"HTTP "]) answers[url] = data ?: why;
+            if (api && sp_github_refused(why)) refused = why;
+        }
+        if (!data) *problem = why;
+        return data;
+    };
+}
+
+NSString *sp_github_latest_tag(NSString *repo, SPRedirect redirect, NSString **problem) {
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/latest", repo]];
+    for (int hop = 0; hop < 3; hop++) {  // a renamed repository's goes to its new name's first
+        NSString *to = redirect(url, problem);
+        if (!to) return nil;
+        NSURLComponents *next = [NSURLComponents componentsWithURL:[NSURL URLWithString:to relativeToURL:url] ?: url resolvingAgainstBaseURL:YES];
+        NSArray<NSString *> *path = [next.percentEncodedPath componentsSeparatedByString:@"/"];  // "", owner, name, "releases", …
+        if (![next.scheme isEqual:@"https"] || ![next.host isEqual:@"github.com"] || next.port || path.count < 4 ||
+            ![path[3] isEqual:@"releases"])
+            break;  // off GitHub, or a sign-in page
+        if (path.count == 4) { *problem = SPCDNNotFound; return nil; }  // the list: there's no latest release
+        if (path.count == 5 && [path[4] isEqual:@"latest"]) { url = next.URL; continue; }
+        if (path.count < 6 || ![path[4] isEqual:@"tag"]) break;
+        // A tag may have slashes of its own.
+        NSString *tag = [[path subarrayWithRange:NSMakeRange(5, path.count - 5)] componentsJoinedByString:@"/"].stringByRemovingPercentEncoding;
+        if (tag.length) return tag;
+        break;
+    }
+    *problem = @"an unexpected redirect";
+    return nil;
+}
+
 static id fetch_json(SPFetch fetch, NSString *url, NSString **problem) {
     NSString *why = nil;
     NSData *d = fetch([NSURL URLWithString:url], NSMakeRange(0, 0), &why);
@@ -550,6 +613,7 @@ NSDictionary *sp_addons_github(NSString *link, NSString *flavor, NSDictionary *c
     }
     NSString *why = nil;
     NSDictionary *release = fetch_json(fetch, [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", repo], &why);
+    if (sp_github_refused(why)) { *problem = why; return nil; }
     if (![release isKindOfClass:NSDictionary.class] || ![release[@"assets"] isKindOfClass:NSArray.class]) {
         *problem = [why isEqual:SPCDNNotFound] ? [NSString stringWithFormat:@"%@ has no release on GitHub.", repo]
                                                : [NSString stringWithFormat:@"GitHub didn’t answer for %@ (%@).", repo, why ?: @"no release"];
@@ -598,20 +662,56 @@ NSDictionary *sp_addons_github(NSString *link, NSString *flavor, NSDictionary *c
              @"file": file};
 }
 
-NSString *sp_addons_check_github(NSString *record, NSString *flavor, SPFetch fetch) {
-    NSMutableArray<NSMutableDictionary *> *addons = record_read(record);
-    NSMutableArray *lines = [NSMutableArray array];
-    BOOL changed = NO;
-    for (NSMutableDictionary *a in addons) {
-        if (![a[@"source"] isEqual:@"github"] || ![a[@"repo"] isKindOfClass:NSString.class]) continue;
-        NSString *why = nil;
-        NSDictionary *e = sp_addons_github(a[@"repo"], flavor, nil, fetch, &why);
-        if (!e) { [lines addObject:[NSString stringWithFormat:@"%@: %@", a[@"repo"], why]]; continue; }
-        [lines addObject:[NSString stringWithFormat:@"%@ %@", a[@"repo"], e[@"version"]]];
-        if (![a[@"latest"] isEqual:e[@"version"]]) { a[@"latest"] = e[@"version"]; changed = YES; }
+// How many repositories are asked about at once.
+static const long github_at_once = 6;
+
+NSString *sp_addons_check_github(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect, SPFetch fetch, NSString **refused) {
+    // Each game's record, and each repository's links in them, so one that several games have is asked about once.
+    NSMutableDictionary<NSString *, NSMutableArray<NSMutableDictionary *> *> *games = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSArray *> *> *links = [NSMutableDictionary dictionary];  // [flavor, addon]
+    for (NSString *flavor in records) {
+        games[flavor] = record_read(records[flavor]);
+        for (NSMutableDictionary *a in games[flavor]) {
+            if (![a[@"source"] isEqual:@"github"] || ![a[@"repo"] isKindOfClass:NSString.class]) continue;
+            NSString *repo = [a[@"repo"] lowercaseString];
+            links[repo] = links[repo] ?: [NSMutableArray array];
+            [links[repo] addObject:@[flavor, a]];
+        }
     }
-    if (changed) record_write(record, addons);
-    return lines.count ? [lines componentsJoinedByString:@", "] : @"no GitHub links";
+    NSArray<NSString *> *repos = [links.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableSet<NSString *> *changed = [NSMutableSet set];  // flavors
+    __block NSString *no = nil;
+    dispatch_queue_t queue = dispatch_queue_create("slashplayed.addons.github", DISPATCH_QUEUE_CONCURRENT);
+    dispatch_semaphore_t room = dispatch_semaphore_create(github_at_once);
+    dispatch_group_t group = dispatch_group_create();
+    for (NSString *key in repos) {
+        dispatch_semaphore_wait(room, DISPATCH_TIME_FOREVER);
+        dispatch_group_async(group, queue, ^{
+            NSString *unsaid = nil;
+            NSString *repo = links[key][0][1][@"repo"];
+            NSString *tag = sp_github_latest_tag(repo, redirect, &unsaid);
+            for (NSArray *link in links[key]) {
+                NSString *flavor = link[0], *why = nil, *latest = nil;
+                NSMutableDictionary *a = link[1];
+                // The release already known to have a file for the game: nothing to ask the API. Any other answer
+                // but no connection is the API's to settle, which says whether a new release has one.
+                if (tag && [tag isEqual:a[@"latest"] ?: a[@"version"]]) latest = tag;
+                else if ([unsaid hasPrefix:NSURLErrorDomain]) why = [NSString stringWithFormat:@"GitHub didn’t answer (%@)", unsaid];
+                else latest = sp_addons_github(repo, flavor, nil, fetch, &why)[@"version"];
+                @synchronized (lines) {
+                    [lines addObject:[NSString stringWithFormat:@"%@ %@%@ %@", flavor, repo, latest ? @"" : @":", latest ?: why]];
+                    if (sp_github_refused(why)) no = why;
+                    if (latest && ![a[@"latest"] isEqual:latest]) { a[@"latest"] = latest; [changed addObject:flavor]; }
+                }
+            }
+            dispatch_semaphore_signal(room);
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    for (NSString *flavor in changed) record_write(records[flavor], games[flavor]);
+    if (refused) *refused = no;
+    return lines.count ? [[lines sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "] : @"no GitHub links";
 }
 
 // ---- installs and removals
@@ -802,6 +902,72 @@ static SPFetch session(void) {
     return sp_cdn_session(^(double s) { usleep((useconds_t)(s * 1e6)); }, 30, nil);
 }
 
+// Stops every redirect, for github_redirect to read.
+@interface SPStay : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation SPStay
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
+}
+@end
+
+// GitHub's answer to one request, waited for (off the main thread, several at once): *data, or nil and *problem.
+static NSHTTPURLResponse *github_ask(NSURLSession *session, NSURLRequest *request, NSData **data, NSString **problem) {
+    __block NSData *body = nil;
+    __block NSURLResponse *response = nil;
+    __block NSError *error = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [[session dataTaskWithRequest:request completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        body = d; response = r; error = e;
+        dispatch_semaphore_signal(done);
+    }] resume];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (error || ![response isKindOfClass:NSHTTPURLResponse.class]) {
+        *problem = [NSString stringWithFormat:@"%@ %ld", error.domain, (long)error.code];
+        return nil;
+    }
+    if (data) *data = body;
+    return (NSHTTPURLResponse *)response;
+}
+
+static NSURLSessionConfiguration *github_config(void) {
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.timeoutIntervalForRequest = 30;
+    config.waitsForConnectivity = NO;
+    return config;
+}
+
+// Where github.com sends a request, not followed.
+static SPRedirect github_redirect(void) {
+    static NSURLSession *session;  // one for the app: a session keeps its delegate until it's invalidated
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ session = [NSURLSession sessionWithConfiguration:github_config() delegate:[SPStay new] delegateQueue:nil]; });
+    return ^NSString *(NSURL *url, NSString **problem) {
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+        request.HTTPMethod = @"HEAD";
+        NSString *why = nil;
+        NSHTTPURLResponse *r = github_ask(session, request, NULL, &why);
+        NSString *to = r.statusCode >= 300 && r.statusCode < 400 ? [r valueForHTTPHeaderField:@"Location"] : nil;
+        if (!to) *problem = r ? [NSString stringWithFormat:@"HTTP %ld", (long)r.statusCode] : why;
+        return to;
+    };
+}
+
+// The API's answers and releases' release.json, remembered for one operation, with a refusal told from other failures.
+static SPFetch github_fetch(void) {
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:github_config()];
+    return sp_github_remember(^NSData *(NSURL *url, NSRange range, NSString **problem) {
+        NSData *data = nil;
+        NSString *why = nil;
+        NSHTTPURLResponse *r = github_ask(session, [NSURLRequest requestWithURL:url], &data, &why);
+        if (r.statusCode == 200) return data;
+        *problem = !r ? why : r.statusCode == 404 ? SPCDNNotFound
+                 : sp_github_refusal(r) ?: [NSString stringWithFormat:@"HTTP %ld", (long)r.statusCode];
+        return nil;
+    });
+}
+
 NSDictionary *sp_addons_cached_catalog(void) {
     NSString *problem = nil;
     return sp_addons_catalog([NSData dataWithContentsOfFile:catalog_path()], &problem);
@@ -839,18 +1005,17 @@ void sp_addons_set_auto(BOOL on) {
     say([@"update automatically: " stringByAppendingString:on ? @"on" : @"off"]);
 }
 
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *problem)) {
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *problem, NSString *refused)) {
     dispatch_async(addons_queue(), ^{
-        SPFetch fetch = session();
-        NSString *problem = nil;
-        refresh_catalog(fetch, &problem);
-        say([NSString stringWithFormat:@"%@ github: %@", flavor, sp_addons_check_github(record_path(flavor), flavor, fetch)]);
-        dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
+        NSString *problem = nil, *refused = nil;
+        refresh_catalog(session(), &problem);
+        say([@"github: " stringByAppendingString:sp_addons_check_github(@{flavor: record_path(flavor)}, github_redirect(), github_fetch(), &refused)]);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(problem, refused); });
     });
 }
 
 // Each row that has an update, as what to install: the catalog's entry, or the GitHub link's latest release.
-static NSArray<NSDictionary *> *updates(NSString *flavor, NSDictionary *catalog, SPFetch fetch, NSArray<NSString *> *only,
+static NSArray<NSDictionary *> *updates(NSString *flavor, NSDictionary *catalog, SPFetch github, NSArray<NSString *> *only,
                                         BOOL recorded, NSMutableArray<NSString *> *problems) {
     NSMutableArray *out = [NSMutableArray array];
     NSArray *offered = sp_addons_offered(catalog, flavor);
@@ -859,19 +1024,20 @@ static NSArray<NSDictionary *> *updates(NSString *flavor, NSDictionary *catalog,
         if (recorded && row[@"catalog"]) continue;  // hand-added folders update only on a tap
         NSString *why = nil;
         NSDictionary *e = nil;
-        if ([row[@"source"] isEqual:@"github"]) e = sp_addons_github(row[@"repo"], flavor, catalog, fetch, &why);
+        if ([row[@"source"] isEqual:@"github"]) e = sp_addons_github(row[@"repo"], flavor, catalog, github, &why);
         else
             for (NSDictionary *o in offered)
                 if ([o[@"id"] isEqual:row[@"catalog"] ?: row[@"id"]]) e = o;
-        if (e) [out addObject:e];
-        else [problems addObject:why ?: [NSString stringWithFormat:@"%@ isn’t in the catalog any more.", row[@"name"]]];
+        if (e) { [out addObject:e]; continue; }
+        why = why ?: [NSString stringWithFormat:@"%@ isn’t in the catalog any more.", row[@"name"]];
+        if (![problems containsObject:why]) [problems addObject:why];  // a refusal is every link's
     }
     return out;
 }
 
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *problem)) {
     dispatch_async(addons_queue(), ^{
-        SPFetch fetch = session();
+        SPFetch fetch = session(), github = github_fetch();
         NSString *problem = nil;
         NSDictionary *catalog = sp_addons_cached_catalog();
         NSMutableArray<NSString *> *problems = [NSMutableArray array];
@@ -880,7 +1046,7 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
             NSString *line = sp_addons_remove(argument, game_path(flavor), record_path(flavor), staging_path(), &problem);
             say([NSString stringWithFormat:@"%@: %@", flavor, line ?: problem]);
         } else if ([action isEqual:@"link"]) {
-            NSDictionary *e = sp_addons_github(argument, flavor, catalog, fetch, &problem);
+            NSDictionary *e = sp_addons_github(argument, flavor, catalog, github, &problem);
             if (e) [install addObject:e];
             else say([NSString stringWithFormat:@"%@: link: %@", flavor, problem]);
         } else if ([action isEqual:@"install"]) {
@@ -888,7 +1054,7 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
                 if ([o[@"id"] isEqual:argument]) [install addObject:o];
             if (!install.count) problem = @"That addon isn’t in the catalog for this game.";
         } else if ([action isEqual:@"update"] || [action isEqual:@"update-all"]) {
-            [install addObjectsFromArray:updates(flavor, catalog, fetch, [action isEqual:@"update"] ? @[argument] : nil, NO, problems)];
+            [install addObjectsFromArray:updates(flavor, catalog, github, [action isEqual:@"update"] ? @[argument] : nil, NO, problems)];
         }
         for (NSDictionary *e in install) {
             NSString *why = nil;
@@ -915,17 +1081,19 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
     BOOL automatic = sp_addons_auto();
     dispatch_async(addons_queue(), ^{
         [NSFileManager.defaultManager removeItemAtPath:staging_path() error:nil];  // what a killed install left
-        SPFetch fetch = session();
+        SPFetch fetch = session(), github = github_fetch();
         NSString *problem = nil;
         NSDictionary *catalog = refresh_catalog(fetch, &problem);
         if (!catalog) { say([@"check: " stringByAppendingString:problem]); return; }
         [defaults setObject:NSDate.date forKey:@"sp_addons_checked"];
         say([NSString stringWithFormat:@"check: catalog of %@, %lu addons; %lu games with addons Slashplayed installed",
                                        catalog[@"generated"], (unsigned long)[catalog[@"addons"] count], (unsigned long)games.count]);
+        NSMutableDictionary<NSString *, NSString *> *records = [NSMutableDictionary dictionary];
+        for (NSString *flavor in games) records[flavor] = record_path(flavor);
+        say([@"github: " stringByAppendingString:sp_addons_check_github(records, github_redirect(), github, NULL)]);
         for (NSString *flavor in games) {
-            say([NSString stringWithFormat:@"%@ github: %@", flavor, sp_addons_check_github(record_path(flavor), flavor, fetch)]);
             NSMutableArray *problems = [NSMutableArray array];
-            NSArray *pending = updates(flavor, catalog, fetch, nil, YES, problems);
+            NSArray *pending = updates(flavor, catalog, github, nil, YES, problems);
             say([NSString stringWithFormat:@"%@: %lu with updates%@", flavor, (unsigned long)pending.count,
                                            pending.count && !automatic ? @" (updating automatically is off)" : @""]);
             if (!automatic) continue;

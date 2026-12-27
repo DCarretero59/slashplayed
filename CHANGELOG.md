@@ -6,6 +6,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Checking addons you added from GitHub is faster when you have several, and no longer runs into GitHub's hourly
+  limit just by looking for updates. If GitHub does refuse, Settings now says so and when to try again, instead
+  of leaving updates out without a word.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed
