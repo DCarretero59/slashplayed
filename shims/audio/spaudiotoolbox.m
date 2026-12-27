@@ -287,10 +287,23 @@ SPStatus sp_AudioUnitGetProperty(void *unit, uint32_t prop, uint32_t scope, uint
 
 // ---- the client's render callbacks, wrapped to log the output's health every ~30 s (callback rate,
 // CPU time, peak level), and, from a watcher thread, the audio thread's stack (frame-pointer walk,
-// image + offset per frame) whenever a callback runs past 12 ms. A 10 ms callback normally takes ~0.06 ms.
+// image + offset per frame) when a callback runs past 12 ms. A 10 ms callback normally takes ~0.06 ms.
+//
+// Only a stack taken while the callback runs says anything, so the watcher has to poll; every 2 ms it woke
+// the CPU ~400 times a second for the whole session. So it polls that often only for the first 10 s and for
+// 10 s after a callback that ran long, and every 100 ms otherwise: a callback that never returns is still
+// caught, and so is output that keeps overrunning (what the watcher is for), from the first 100 ms on. A lone
+// overrun shorter than 100 ms after a quiet spell usually leaves no stack, only its time in the ~30 s line
+// (while that's still logged: the first 100).
+//
+// The audio thread's part is one atomic store, only after a long callback: it's real-time, so it never wakes
+// the watcher itself, which finds the time at its next poll.
+
+enum { SP_SLOW_CALLBACK_MS = 12, SP_WATCH_CLOSELY_S = 10, SP_WATCH_US = 2000, SP_WATCH_IDLE_US = 100000 };
 
 static _Atomic thread_act_t sp_audio_thread;
 static _Atomic uint64_t sp_callback_entered;  // mach time, 0 when not in a callback
+static _Atomic uint64_t sp_callback_slow;     // mach time the last long callback returned (or the first began)
 
 static void sp_log_audio_stack(double ms) {
     thread_act_t thread = sp_audio_thread;
@@ -331,11 +344,13 @@ static void *sp_callback_watch(void *arg) {
     mach_timebase_info(&tb);
     uint64_t sampled = 0;
     for (int samples = 0; samples < 6;) {
-        usleep(2000);
+        uint64_t slow = sp_callback_slow;  // read before the clock, so the difference can't be negative
+        double since = (mach_absolute_time() - slow) * tb.numer / tb.denom / 1e9;
+        usleep(since < SP_WATCH_CLOSELY_S ? SP_WATCH_US : SP_WATCH_IDLE_US);
         uint64_t entered = sp_callback_entered;
         if (!entered || entered == sampled) continue;
         double ms = (mach_absolute_time() - entered) * tb.numer / tb.denom / 1e6;
-        if (ms < 12) continue;
+        if (ms < SP_SLOW_CALLBACK_MS) continue;
         sampled = entered;
         samples++;
         sp_log_audio_stack(ms);
@@ -352,11 +367,14 @@ static SPStatus sp_watched_render(void *refCon, uint32_t *flags, const void *ts,
     SPRenderCallback *cb = refCon;
     static long k;  // callbacks so far (one IO thread calls this)
     static uint64_t last_log, worst, cpu_ns;
+    static _Atomic uint64_t slow_ticks;
     static float peak;
     static mach_timebase_info_data_t tb;
     if (k == 0) {
         mach_timebase_info(&tb);
+        slow_ticks = SP_SLOW_CALLBACK_MS * 1000000ull * tb.denom / tb.numer;
         sp_audio_thread = mach_thread_self();
+        sp_callback_slow = mach_absolute_time();
         pthread_t watcher;
         pthread_create(&watcher, NULL, sp_callback_watch, NULL);
     }
@@ -367,6 +385,7 @@ static SPStatus sp_watched_render(void *refCon, uint32_t *flags, const void *ts,
     uint64_t t1 = mach_absolute_time();
     cpu_ns += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0;
     if (t1 - t0 > worst) worst = t1 - t0;
+    if (t1 - t0 > slow_ticks) sp_callback_slow = t1;
     const struct { uint32_t n, pad, channels, bytes; const float *data; } *list = buffers;  // float32, as set
     if (st == 0 && list && list->n && list->data)
         for (uint32_t i = 0; i < list->bytes / sizeof(float); i++) peak = fmaxf(peak, fabsf(list->data[i]));
