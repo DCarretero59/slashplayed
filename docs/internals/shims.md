@@ -281,6 +281,13 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   per 10 ms callback, the overrunning real-time IO thread garbled **all** audio on the headset (other
   apps' too), and the client eventually died. The shim reports AUHAL's format for RemoteIO units;
   callbacks now take ~0.08 ms.
+- **Overrunning callbacks.** The shim wraps the client's render callback. It logs the callbacks' rate, CPU
+  time, and slowest one about every 30 s, and a watcher thread logs the audio thread's stack, up to six
+  times, when a callback runs past 12 ms, which is how the sample-rate bug showed. The watcher has to poll:
+  every 2 ms for the first 10 s and for 10 s after a long callback, and every 100 ms otherwise, since the
+  faster rate wakes the CPU ~400 times a second. So a hang or continuous overruns still leave stacks, but a
+  lone overrun shorter than 100 ms after a quiet spell usually doesn't. `shims/audio/test/watcher.m` tests it
+  on the Mac (`AudioWatcherTests`).
 - **Interruptions.** When the app goes to the background the system interrupts the session and
   RemoteIO stops. Nothing in the client restarts it, so the shim reactivates the session and restarts
   the units the client had started.
