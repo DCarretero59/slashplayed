@@ -6,8 +6,17 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- When a game waits for you to turn on your loopback VPN, it now goes on as soon as the VPN is on, instead of up
+  to 4 seconds later.
+- On an iPhone or iPad with an A15 or A16 chip, the processor spends less time preparing
+  each texture the game loads.
+
 ### Fixed
 
+- On an iPhone or iPad with an A15 or A16 chip, textures the game is done with can no longer be left in
+  memory. Slashplayed could keep one for good, depending on how the game had made it.
 - When you play right after Slashplayed installs a game or checks a new patch on your device, the game now
   starts with more memory free. The download used to keep up to about 200 MB of it until you closed the game.
 - When the network drops while your device downloads a game's new version, the download goes on from where it
