@@ -165,4 +165,5 @@ schema … for Table StartupFiles", the iPhone). Old indexes are listed in `Libr
 the store was copied, and only ones older than the device's `.build.info` (which carries a date no later
 than the last copy): an index the device's client wrote is never deleted. `devicectl device copy` skips a
 file whose size and modification time both match the destination's, so a `.build.info` the companion
-writes is dated a second after the device's (or the Mac's, when the store goes), never the same.
+writes is dated one to two seconds after the device's (or the Mac's, when the store goes), on a whole second:
+a second after a date with a fraction can read back as just under one, which counts as the same date.

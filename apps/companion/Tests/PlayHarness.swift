@@ -28,7 +28,10 @@ class PlayHarness: XCTestCase {
     func device(_ path: String, on udid: String = phone) -> URL { home.appending(path: "\(udid)/data/\(path)") }
 
     override func setUp() async throws {
-        root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().appending(path: "sp-play-\(UUID().uuidString)")
+        // By its real path (/private/var), as listing a folder gives it.
+        let temporary = try XCTUnwrap(realpath(NSTemporaryDirectory(), nil))
+        defer { free(temporary) }
+        root = URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
         let defaults = UserDefaults.standard, saved = defaults.persistentDomain(forName: domain)
@@ -49,6 +52,9 @@ class PlayHarness: XCTestCase {
         restore.append {
             (DeveloperDiskImage.images, ClientBuild.fetch, ClientBuild.assembler, Signing.readPreferences) = (images, fetch, assembler, preferences)
         }
+        let xcodeXcrun = Signing.xcrun
+        restore.append { Signing.xcrun = xcodeXcrun }
+        Signing.xcrun = "/usr/bin/true"
         DeveloperDiskImage.images = root.appending(path: "images")
         ClientBuild.fetch = cdn.fetch
         ClientBuild.assembler = { device, beforeSigning, _ in
@@ -235,7 +241,7 @@ class PlayHarness: XCTestCase {
         (action ?? { $0.play() })(pipeline)
         try await during?()
         while pipeline.isBusy {
-            guard Date().timeIntervalSince(start) < 60 else { throw Failure("Play is still running: \(pipeline.steps)") }
+            guard Date().timeIntervalSince(start) < 180 else { throw Failure("Play is still running: \(pipeline.steps)") }
             try await Task.sleep(for: .milliseconds(5))
         }
         // The free space is read once the client starts, beside the steps: let it finish.

@@ -274,14 +274,17 @@ enum GameFiles {
             consider(url, prefix + relative, sizeOnly: byContent)
         }
         if let merged, merged.text != deviceText {
-            // Dated a second after the device's (or after the Mac's, when the store is copied), so it never
+            // Dated one to two seconds after the device's (or after the Mac's, when the store is copied), so it never
             // has the device's file's size and date: devicectl skips a copy whose source matches the
             // destination in both (a same-size version swap was left unsent). And no later than that, so
             // the indexes the device's client writes stay newer than it (written, above).
             let url = try staging("build-\(device.udid).info")
             try merged.text.write(to: url, atomically: true, encoding: .utf8)
             let base = deviceDate.map { max($0, copyStore ? mac!.date : $0) } ?? (copyStore ? mac!.date : Date())
-            try FileManager.default.setAttributes([.modificationDate: base.addingTimeInterval(1)], ofItemAtPath: url.path)
+            // Whole seconds: a second after a date with a fraction could read back as 0.9999999 s after it, which
+            // whyCopy takes as the same date, and the device kept its old row.
+            let date = Date(timeIntervalSince1970: base.timeIntervalSince1970.rounded(.up) + 1)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
             consider(url, "Documents/.build.info")
         }
         for flavor in current {

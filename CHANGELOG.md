@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- After a game patch, **Play** in the Mac companion sometimes left the game's old version details
+  (`.build.info`) on the device, though it had sent the new game. It now always replaces them.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed
