@@ -48,7 +48,7 @@ body:
     attributes:
       label: Companion version
       description: The release you downloaded, or `slashplayed-cli --version` in the same folder. Copy Details also ends with it.
-      placeholder: 1.15.0
+      placeholder: 1.15.1
     validations:
       required: true
   - type: input
