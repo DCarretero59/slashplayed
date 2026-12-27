@@ -163,6 +163,13 @@ leave installed games out: after its agent's record of the installs is reset, th
 `.build.info` with its own row alone. Nothing else in
 the install says such a game's region or language, so it gets `Flavor`'s defaults (`us`, US English).
 
+Battle.net writes the store as it updates, so a sync that goes by it waits until the install's `Data/`
+and `.build.info` have been untouched for 2 minutes (`GameFiles.quietPeriod`). It plans first and looks
+after: a plan that copies a file from the Mac's `Data/` or its `.build.info` row, deletes one for what's
+there, or calls an unfinished copy done (`Plan.usesMacData`), or that couldn't be made, waits if
+anything changed in that time, while it was being made included, then stops a client started meanwhile
+and plans again. Any other Play goes on at once, such as one whose store is left as it is.
+
 No order of the store's files leaves it readable if a copy stops partway: over a store the device's
 client streamed, the copy replaces the client's archives before it sends the indexes that point into
 them, and in between the client's own indexes, still the newest, point into the Mac's bytes. Every game

@@ -10,6 +10,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 - **Play** in the Mac companion gets to the game sooner when your device is already up to date: it asks the
   device about half as many questions first.
+- With **Copy Game Files from This Mac** on, **Play** no longer waits up to 2 minutes for Battle.net to finish
+  updating when there's nothing of its game data to copy to your device.
 
 ### Fixed
 

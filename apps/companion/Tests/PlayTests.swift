@@ -275,19 +275,4 @@ final class PlayTests: PlayHarness {
             XCTAssertEqual(try files(), right, "\(text) at \(whole.calls[n - 1])")
         }
     }
-
-    // MARK: Helpers
-
-    /// A first Play: a device with nothing left to do.
-    private func settle() async throws {
-        let played = try await play()
-        XCTAssertNil(played.failure)
-        XCTAssertTrue(played.launched)
-    }
-
-    /// What a Play wrote to the device.
-    private func sent(_ played: Played) throws -> [String] {
-        XCTAssertNil(played.failure)
-        return played.calls.filter { $0.hasPrefix("copy to ") }.map { String($0.dropFirst("copy to ".count)) }
-    }
 }
