@@ -820,9 +820,9 @@ static dispatch_queue_t addons_queue(void) {
     return q;
 }
 
-// A fetch for the queue: URLSession, waiting by sleeping (it runs off the main thread).
+// A fetch for the queue: URLSession, with no pump, since it runs off the main thread.
 static SPFetch session(void) {
-    return sp_cdn_session(^(double s) { usleep((useconds_t)(s * 1e6)); }, 30, nil);
+    return sp_cdn_session(nil, 30, nil);
 }
 
 // A fetch for the addons' own files, for the queue: to a temporary file that's then mapped, so a zip of tens
