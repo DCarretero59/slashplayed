@@ -6,6 +6,7 @@
 #include <libkern/OSCacheControl.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -384,11 +385,45 @@ static struct {
     size_t size, align;
     uintptr_t vars, vars_size;
     pthread_key_t key;
+    int key_error;
     pthread_once_t once;
-} tls;
+} tls = {.once = PTHREAD_ONCE_INIT};
 
 static void tls_free(void *p) { free(p); }
-static void tls_init_key(void) { pthread_key_create(&tls.key, tls_free); }
+static void tls_init_key(void) { tls.key_error = pthread_key_create(&tls.key, tls_free); }
+
+// The accessor (spguest_tlv.S) reads the thread's storage pointer the way dyld's own does: straight from the
+// thread's array of pthread values, at the key, with no call. spguest_tlv_slot is the key once the link has seen
+// that such a read agrees with pthread_getspecific, and 0 until then or when it doesn't: every access then
+// takes the slow path, spguest_tlv_address, which assumes nothing about the array. 0 is never our key: slot
+// 0 is the thread itself, and pthread_key_create's keys start at 256.
+extern _Atomic uint64_t spguest_tlv_slot;
+_Atomic uint64_t spguest_tlv_slot;
+// This thread's slot for a key: the accessor's own register and mask, so a check of it is a check of them.
+extern uintptr_t spguest_tlv_slot_address(uint64_t key);
+
+// The array's length, _INTERNAL_POSIX_THREAD_KEYS_END in libpthread's src/types_internal.h. A larger key could
+// only come from a libpthread that keeps some values elsewhere.
+#define TLS_SLOTS 768
+
+// Read through the kernel, so an address that isn't what we think is an answer, not a crash.
+static bool tls_slot_holds(pthread_key_t key, const void *want) {
+    void *got = NULL;
+    vm_size_t n = 0;
+    return !vm_read_overwrite(mach_task_self(), spguest_tlv_slot_address(key), sizeof got, (vm_address_t)&got, &n) &&
+           n == sizeof got && got == want;
+}
+
+// Whether a direct read of `key` sees what pthread_setspecific stores: a pointer, and then its absence.
+static bool tls_slot_agrees(pthread_key_t key) {
+    if (!key || key >= TLS_SLOTS) return false;
+    static char probe;
+    void *was = pthread_getspecific(key);
+    bool ok = !pthread_setspecific(key, &probe) && tls_slot_holds(key, &probe);
+    ok = !pthread_setspecific(key, NULL) && ok && tls_slot_holds(key, NULL);
+    pthread_setspecific(key, was);
+    return ok;
+}
 
 void *spguest_tlv_address(const uint64_t d[3]);
 void *spguest_tlv_address(const uint64_t d[3]) {
@@ -701,7 +736,14 @@ bool spguest_link(SPGuest *g, char *error, size_t es) {
         tls.align = g->tls_align;
         tls.tmpl = malloc(tls.size);
         memcpy(tls.tmpl, at(g, g->tls_addr), tls.size);
-        glog(g, "TLS template %zu bytes, %llu descriptors", tls.size, (unsigned long long)(g->tls_vars_size / 24));
+        // The key is made here, before any of the guest's code, as dyld makes an image's: the guest's own keys
+        // come after it, so at a thread's exit their destructors run in the order they do under dyld.
+        pthread_once(&tls.once, tls_init_key);
+        if (tls.key_error) return fail(error, es, "no pthread key for its thread-locals: %s", strerror(tls.key_error));
+        bool direct = tls_slot_agrees(tls.key);
+        atomic_store_explicit(&spguest_tlv_slot, direct ? tls.key : 0, memory_order_release);
+        glog(g, "TLS template %zu bytes, %llu descriptors, key %lu, %s", tls.size, (unsigned long long)(g->tls_vars_size / 24),
+             (unsigned long)tls.key, direct ? "read directly" : "read through pthread_getspecific (a direct read disagrees)");
     }
 
     // Segment protections: __TEXT executable, the rest as the image asks.

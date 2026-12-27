@@ -309,7 +309,20 @@ is: no load-command rewrite, no retype, no signature. dyld never sees it. spgues
   `__tlv_bootstrap`;
 - runs its initializers and calls `main`.
 
-Those three hooks are private. The launcher checks for them before the start screen
+**Thread-locals.** Each access to one of the client's thread-locals calls its descriptor's accessor, which
+is spguest's (`spguest_tlv.S`). It's dyld's own fast path: the thread's array of pthread values is at
+`TPIDRRO_EL0` less its low three bits, and the entry at the loader's key is the thread's storage. dyld's published
+source has one version of it for macOS, iOS, and visionOS, and libdyld and `pthread_getspecific` in iOS
+27.0 and 27.3.1 read the same register; no visionOS libdyld has been looked at. That layout isn't API, so
+the link first stores a value under the key with `pthread_setspecific` and reads the entry back through the kernel (a
+wrong address is an error there, not a crash). When the two disagree, or the key is past the array, every
+access goes the slow way, through `pthread_getspecific`, and the load's log says which it is. A thread's first
+access always does, and allocates its storage. The accessor changes no register but `x0`, `x16`, and `x17`, as
+the ABI has it. The key is made at link, before the client's constructors, as dyld makes an image's, so at a
+thread's exit the client's own keys are destroyed in the order they are on the Mac. How often the client reads
+thread-locals during play hasn't been measured, so what the fast path is worth in a frame isn't known.
+
+The three Objective-C and unwinder hooks are private. The launcher checks for them before the start screen
 (`sp_guest_hooks_problem`), so a new OS that took one away says so before anything is downloaded. Before
 the sign-in it checks the client's file with spguest's own parse of its header and load commands
 (`spguest_check_file`, through `sp_guest_preflight`), so a file the device can't load (one with chained
@@ -339,5 +352,5 @@ through spguest costs nothing measurable against dyld, at startup or in play
 (`research/guestloadtest/README.md`, "The dyld baseline"). Its test is the guest toy in
 `apps/client/guesttest/`, a program of our own built like the client: CI runs its checks on the macOS
 runner (`SP_GUEST_REFS=none apps/client/guesttest/build.sh mac`), which also shows the private hooks still
-work there; the device runs are manual. The system's crash reports don't symbolicate the client, since
+work there, and tests the thread-local accessor by itself (`tlv.c`); the device runs are manual. The system's crash reports don't symbolicate the client, since
 dyld doesn't list it; the shims' own crash and stall stacks name it.

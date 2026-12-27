@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <libkern/OSCacheControl.h>
+#include "tlvregs.h"
 
 extern "C" const struct mach_header_64 _mh_execute_header;
 extern "C" __attribute__((visibility("default"), used)) int sp_toy_exported(void) { return 4242; }
@@ -67,6 +68,46 @@ static void *tl_thread(void *arg) {
     tl_data += (int)(intptr_t)arg; tl_bss = (int)(intptr_t)arg * 2; tl_dtor.v += 1;
     return (void *)(intptr_t)(tl_data * 1000 + tl_bss * 10 + tl_dtor.v);
 }
+
+// The same accessor, called with every register set (tlvregs.h). The descriptor's address comes from the
+// linker, as in compiled code.
+extern "C" { __attribute__((used)) thread_local int sp_toy_tlv = 31; }
+static const void *tl_descriptor(void) {
+    const void *d;
+    __asm__("adrp %0, _sp_toy_tlv@TLVPPAGE\n ldr %0, [%0, _sp_toy_tlv@TLVPPAGEOFF]" : "=r"(d));
+    return d;
+}
+static void *tl_registers(void *) {  // a new thread: the first access allocates, the second doesn't
+    for (int i = 0; i < 2; i++) {
+        const char *which;
+        int *p = (int *)sp_tlv_checked(tl_descriptor(), 0, &which);
+        if (which) say("     access %d changed %s\n", i + 1, which);
+        if (!p || *p != 31 || p != &sp_toy_tlv) return (void *)1;
+    }
+    return NULL;
+}
+
+// Many threads whose first access is at the same moment.
+enum { TL_STORM = 32 };
+static std::atomic<int> tl_ready, tl_bad;
+static void *tl_storm(void *arg) {
+    int me = (int)(intptr_t)arg;
+    tl_ready++;
+    while (tl_ready < TL_STORM) sched_yield();
+    if (tl_data != 5 || tl_bss != 0) tl_bad++;
+    tl_data = me;
+    for (int i = 0; i < 2000; i++) { tl_bss++; if (tl_data != me || tl_bss != i + 1) { tl_bad++; break; } }
+    return NULL;
+}
+
+// A pthread key of the guest's, made in a constructor. Its destructor runs at the thread's exit after the
+// thread-locals are freed, as under dyld, which makes an image's key before its constructors run: it finds
+// their initial values again.
+static pthread_key_t tl_key;
+static std::atomic<int> tl_late;
+static void tl_last(void *) { tl_late = tl_data; tl_data = 6; }
+__attribute__((constructor)) static void tl_make_key(void) { pthread_key_create(&tl_key, tl_last); }
+static void *tl_leaves(void *) { tl_data = 60; pthread_setspecific(tl_key, "x"); return NULL; }
 
 // 3. Exceptions through guest frames, and into libc++abi.
 static void thrower(int n) { if (n == 0) throw std::runtime_error("boom"); thrower(n - 1); }
@@ -147,6 +188,20 @@ int main(int argc, char **argv) {
         check(ok && tl_data == 50, "thread-locals are per thread and start from the template");
         usleep(100000);
         check(dtors == 3, "thread-local destructors ran at thread exit");
+        void *changed;
+        pthread_create(&th[0], NULL, tl_registers, NULL);
+        pthread_join(th[0], &changed);
+        check(!changed, "a thread-local access changes no register but x0, x16, and x17");
+        for (int round = 0; round < 10; round++) {
+            pthread_t storm[TL_STORM];
+            tl_ready = 0;
+            for (int i = 0; i < TL_STORM; i++) pthread_create(&storm[i], NULL, tl_storm, (void *)(intptr_t)i);
+            for (int i = 0; i < TL_STORM; i++) pthread_join(storm[i], NULL);
+        }
+        check(tl_bad == 0, "32 threads whose first access is at once, 10 times");
+        pthread_create(&th[0], NULL, tl_leaves, NULL);
+        pthread_join(th[0], NULL);
+        check(tl_late == 5, "a key's destructor at thread exit finds the initial values, as the native run does");
 
         // 5. Weak and lazy binds.
         check(sp_missing_weak == NULL, "missing weak import is NULL");
