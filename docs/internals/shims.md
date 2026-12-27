@@ -321,7 +321,10 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   view's own reached it. Nothing logs the text or its length.
 - **Look highlights (visionOS) and strip capture.** visionOS never tells an app where the user is
   looking, so the game gets no hover from gaze. The `SPHover` addon (and `SPKeyboard` on iPhone and
-  iPad) draws a 3-pixel strip of colored blocks along the bottom of the screen. `sphover.m` selects its
+  iPad) draws a 3-pixel strip of colored blocks along the bottom of the screen. `SPKeyboard` gives each
+  run of same-colored blocks one stretched texture, about 14 with no box focused rather than one for each
+  of the 320 blocks; the runs meet edge to edge and never overlap, so the pixels are the same, in a fade
+  too. (`addon/test/spkeyboard.lua` compares them pixel by pixel.) `sphover.m` selects its
   capture path per drawable texture (`sphover_policy.h`): when the client's drawable is already readable
   (`framebufferOnly == NO`, as WoW Forever sets before its first present), it uses the 3-row blit copy
   (~23 KB) without opening an extra render pass; when a client keeps `framebufferOnly == YES`, it reads

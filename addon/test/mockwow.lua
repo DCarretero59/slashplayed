@@ -56,6 +56,8 @@ function Frame:CreateTexture()
     local t = { color = { 0, 0, 0 }, x = 0, w = 0, h = 0 }
     function t:SetColorTexture(r, g, b) self.color = { r, g, b } end
     function t:ClearAllPoints() self.x = 0 end
+    function t:Show() self.hidden = false end
+    function t:Hide() self.hidden = true end
     function t:SetPoint(_, _, _, x) self.x = x or 0 end
     function t:SetSize(w, h) self.w = w or 0; self.h = h or 0 end
     self.textures[#self.textures + 1] = t
@@ -142,7 +144,7 @@ local function sampleStrip(s)
         local cx = (i - 0.5) * SCREEN_W / n
         local hit = nil
         for _, t in ipairs(s.textures) do
-            if t.w > 0 and t.h > 0 and cx >= t.x and cx < t.x + t.w then
+            if not t.hidden and t.w > 0 and t.h > 0 and cx >= t.x and cx < t.x + t.w then
                 hit = t
                 break
             end
