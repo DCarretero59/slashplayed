@@ -6,6 +6,13 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Updating many addons at once, or a very big one, no longer takes hundreds of MB of memory on your device.
+- Starting a game while its addons are updating now stops the downloads, instead of letting them run on into
+  the game. The updates left are picked up the next time you open Slashplayed, where before they could wait up
+  to 3 hours.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed
