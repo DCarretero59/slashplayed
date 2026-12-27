@@ -12,6 +12,29 @@ extern const double SPConnectSeconds;
 // 0 when a TCP connect to `a` goes through within SPConnectSeconds, else the errno (ETIMEDOUT past that).
 int sp_connect(const struct sockaddr *a, socklen_t size);
 
+typedef NS_ENUM(NSInteger, SPMeanwhile) {
+    SPMeanwhileNothing,  // nothing under way: the connect has its SPConnectSeconds
+    SPMeanwhileStarted,  // something under way that may make a connect go through: no limit until it's done
+    SPMeanwhileDone,     // it's done: a new connect says more than this one
+};
+
+// One connect as sp_connect's, on this thread, with `meanwhile` called every 20 ms, `pump` waiting between, once
+// it's gone `alone` seconds with no answer. 0 whenever it goes through, whatever's under way. Its errno when it
+// fails with nothing started; one that fails after that ends nothing. ETIMEDOUT at SPMeanwhileDone.
+int sp_connect_meanwhile(struct sockaddr_in a, double alone, void (^pump)(double), SPMeanwhile (^meanwhile)(void));
+
+// What's known of the device's VPNs, for sp_vpn_may_start.
+typedef struct {
+    BOOL off;       // Slashplayed's own is set up, and disconnected
+    BOOL chosen;    // it's the one chosen in Settings > VPN (its configuration is enabled)
+    BOOL others;    // another VPN is on
+    BOOL mine;      // the person chose their own (Keep Mine, Use Another VPN)
+    BOOL declined;  // they didn't allow Slashplayed's
+} SPVPNs;
+
+// Whether Slashplayed's own VPN may be started before the first connect has failed.
+BOOL sp_vpn_may_start(SPVPNs v);
+
 typedef NS_ENUM(NSInteger, SPHeard) {
     SPHeardGoOn,       // keep trying
     SPHeardStartOver,  // the address changed: drop the tries under way and start with a new one now

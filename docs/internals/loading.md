@@ -155,6 +155,15 @@ Apple; a free Personal Team is refused it ("Personal development teams … do no
 Extensions capability"), so a free team's app has neither the extension nor the entitlement
 ([The Mac companion](companion.md#entitlements-and-free-teams)) and waits for another loopback VPN as above.
 
+When the VPN is off, the first connect gets no answer, which takes its 3 s to say. So once it has gone 0.25 s
+without one (through a VPN that's on it takes milliseconds), the launcher looks at the VPNs and starts its own
+beside the pending connect (`first_connect`), but only when its configuration is there, disconnected, and the
+enabled one, no other VPN is on, and the person has neither chosen their own nor declined (`sp_vpn_may_start`). The
+enabled one: iOS keeps one app's VPN configuration enabled at a time, so another app's that's still connecting, which
+shows on no interface yet, means Slashplayed's isn't enabled. This start never enables or adds the configuration, so
+it can't turn another off that way or bring up iOS's prompt. A connect that goes through meanwhile wins. In any other
+state, or when that start fails, the connect's failure is waited for and the rest goes as below.
+
 It never replaces another VPN by itself. When the connect fails, `spvpn.m` first reads its own
 configuration's status and which VPNs are connected (`sp_vpn_others`, since an app can't list another app's VPN
 configurations: each `utun`, `ipsec`, `ppp`, `tap`, or `tun` interface that's up with an IPv4 address, its

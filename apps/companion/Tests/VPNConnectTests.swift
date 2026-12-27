@@ -127,6 +127,60 @@ final class VPNConnectTests: XCTestCase {
         XCTAssertEqual(Self.sockets(), before)
     }
 
+    // ---- the first connect, and Slashplayed's own VPN started beside it
+
+    /// Of every state the VPNs can be in, one lets Slashplayed's start before the connect has failed: set up, off,
+    /// the one chosen in Settings, no other on, and nothing the person said against it.
+    func testOnlyOneStateStartsIt() {
+        for bits in 0..<32 {
+            let b = (0..<5).map { ObjCBool(bits >> $0 & 1 == 1) }
+            let v = SPVPNs(off: b[0], chosen: b[1], others: b[2], mine: b[3], declined: b[4])
+            XCTAssertEqual(sp_vpn_may_start(v), bits == 0b00011, "\(v)")
+        }
+    }
+
+    static func meanwhile(_ port: Port, _ each: @escaping (Double) -> SPMeanwhile) -> (err: Int32, seconds: Double, calls: Int) {
+        let t = now()
+        var calls = 0
+        let err = sp_connect_meanwhile(port.address, 0.25, { usleep(useconds_t($0 * 1e6)) }, { calls += 1; return now() - t > 10 ? .done : each(now() - t) })
+        return (err, now() - t, calls)
+    }
+
+    /// With an answer, a refusal included, nothing else is even looked at.
+    func testAnAnswerComesFirst() {
+        for (port, err) in [(Port(.answers), 0), (Port(.refuses), ECONNREFUSED)] {
+            let r = Self.meanwhile(port) { _ in .started }
+            XCTAssertEqual(r.err, err)
+            XCTAssertEqual(r.calls, 0)
+            XCTAssertLessThan(r.seconds, 0.25)
+        }
+    }
+
+    func testNothingStartedHasTheWholeConnect() {
+        let r = Self.meanwhile(Port(.silent)) { _ in .nothing }
+        XCTAssertEqual(r.err, ETIMEDOUT)
+        XCTAssertEqual(r.seconds, SPConnectSeconds, accuracy: 0.5)
+    }
+
+    /// Something started that takes longer than a connect is given, and then is done.
+    func testStartedIsWaitedFor() {
+        let before = Self.sockets(), port = Port(.silent), held = Self.sockets()
+        let r = Self.meanwhile(port) { $0 < 3.5 ? .started : .done }
+        XCTAssertEqual(r.err, ETIMEDOUT)
+        XCTAssertEqual(r.seconds, 3.5, accuracy: 0.4)
+        XCTAssertEqual(Self.sockets(), held)
+        XCTAssertGreaterThan(held, before)
+    }
+
+    /// The connect goes through while something is starting: that ends it, whatever became of the start.
+    func testAConnectThatGoesThroughWins() {
+        let port = Port(.silent)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) { port.wake() }
+        let r = Self.meanwhile(port) { _ in .started }
+        XCTAssertEqual(r.err, 0)
+        XCTAssertLessThan(r.seconds, 5)
+    }
+
     func testItSlowsDown() {
         XCTAssertEqual(sp_connect_step(0), 0.25)
         XCTAssertEqual(sp_connect_step(29), 0.25)

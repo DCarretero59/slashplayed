@@ -18,8 +18,9 @@
 // can't have Network Extensions, so its app has none). iOS runs one VPN at a time, so starting it turns off
 // whatever VPN the person had on (Mullvad, Tailscale, WireGuard, LocalDevVPN), and it stays off after the game.
 // So the wait turns Slashplayed's on by itself (NETunnelProviderManager, tunnel_on below, with no screen when it
-// comes up) only when no other VPN is connected (other_vpn). With another on, its screen asks first: Use
-// Slashplayed's VPN, or Keep Mine. Keep Mine, and Use Another VPN after the person didn't allow Slashplayed's,
+// comes up) only when no other VPN is connected (sp_vpn_others), and without waiting for the first connect to
+// time out when its configuration is the one enabled, too (first_connect). With another on, its screen asks
+// first: Use Slashplayed's VPN, or Keep Mine. Keep Mine, and Use Another VPN after the person didn't allow it,
 // are remembered (mine_key), and from then on the wait is the any-loopback one below, LocalDevVPN's open
 // included, with a way back. Don't Allow on iOS's prompt is remembered too (declined_key): later launches show
 // the screen rather than ask again by themselves. The first time, iOS asks the person to allow the
@@ -364,8 +365,8 @@ static BOOL tunnel_asking;
 // enabled again when another VPN was chosen in Settings since), then started. Started again when it says it's
 // on, since the wait only gets here when nothing answers through it: on the iPhone a tunnel left on for hours
 // still said connected but turned nothing around, and a stop and start fixed it (2026-12-13). `done` gets nil
-// once it's connected, else what went wrong, for the screen's status line.
-static void tunnel_on(void (^done)(NSString *problem)) {
+// once it's connected, else what went wrong, for the screen's status line. `again` as tunnel_start's.
+static void tunnel_on(BOOL again, void (^done)(NSString *problem)) {
     [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> *all, NSError *e) {
         if (e) {
             say([@"couldn't read the VPN configurations: " stringByAppendingString:error_text(e)]);
@@ -376,11 +377,11 @@ static void tunnel_on(void (^done)(NSString *problem)) {
             if ([((NETunnelProviderProtocol *)m.protocolConfiguration).providerBundleIdentifier isEqual:tunnel_id()]) found = m;
         void (^start)(NETunnelProviderManager *) = ^(NETunnelProviderManager *m) {
             NEVPNStatus s = m.connection.status;
-            if (s == NEVPNStatusDisconnected || s == NEVPNStatusInvalid) return tunnel_start(m, YES, done);
+            if (s == NEVPNStatusDisconnected || s == NEVPNStatusInvalid) return tunnel_start(m, again, done);
             say([NSString stringWithFormat:@"Slashplayed's VPN is %@, but nothing answers through it: starting it again", status_name(s)]);
             [m.connection stopVPNTunnel];
             when_status(m, ^BOOL(NEVPNStatus s) { return s == NEVPNStatusDisconnected || s == NEVPNStatusInvalid; }, now() + 5,
-                        ^(BOOL stopped) { tunnel_start(m, YES, done); });
+                        ^(BOOL stopped) { tunnel_start(m, again, done); });
         };
         if (found.enabled) return start(found);
         NETunnelProviderManager *m = found ?: [NETunnelProviderManager new];
@@ -415,29 +416,91 @@ static void tunnel_on(void (^done)(NSString *problem)) {
     }];
 }
 
-// Slashplayed's own configuration's status, NEVPNStatusInvalid without one, waited for with `pump` (well under a
-// second: it's read from the device's preferences).
+// Slashplayed's own configuration, nil without one (well under a second: it's read from the device's preferences).
+static void own_manager(void (^then)(NETunnelProviderManager *m)) {
+    [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> *all, NSError *e) {
+        NETunnelProviderManager *found = nil;
+        for (NETunnelProviderManager *m in all)
+            if ([((NETunnelProviderProtocol *)m.protocolConfiguration).providerBundleIdentifier isEqual:tunnel_id()]) found = m;
+        then(found);
+    }];
+}
+
+// Its status, NEVPNStatusInvalid without one, waited for with `pump`.
 static NEVPNStatus own_status(void (^pump)(double)) {
     __block NEVPNStatus st = NEVPNStatusInvalid;
     __block BOOL done = NO;
-    [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> *all, NSError *e) {
-        for (NETunnelProviderManager *m in all)
-            if ([((NETunnelProviderProtocol *)m.protocolConfiguration).providerBundleIdentifier isEqual:tunnel_id()]) st = m.connection.status;
+    own_manager(^(NETunnelProviderManager *m) {
+        if (m) st = m.connection.status;
         done = YES;
-    }];
+    });
     for (double end = now() + 5; !done && now() < end;) pump(0.02);
     return st;
 }
 
 // ---- the wait
 
+// How a start before the first connect failed went.
+typedef NS_ENUM(NSInteger, SPEarly) { EARLY_NONE, EARLY_FAILED, EARLY_UP };
+
+// The first connect in an app with its own tunnel: its errno, 0 when it goes through. With the VPN off nothing
+// answers, and that takes 3 s to say; Slashplayed's own is usually what's off (after a restart, say), and
+// connects in well under one. So once the connect has gone 0.25 s without an answer (through a VPN that's on it
+// takes milliseconds), this looks at the VPNs, and starts Slashplayed's when nothing speaks against it
+// (sp_vpn_may_start). Otherwise the connect has its 3 s, and the wait goes on as it does after any failed one.
+// This only starts the configuration as it is: it never enables it, which would turn another's off, and a start
+// of one that's no longer enabled fails.
+static int first_connect(void (^*pump)(double), SPEarly *early) {
+    __block BOOL asked = NO, no = NO, starting = NO;
+    __block void (^ui)(double) = nil;
+    __block NETunnelProviderManager *own = nil;
+    __block SPEarly how = EARLY_NONE;
+    int err = sp_connect_meanwhile(likeliest(), 0.25, ^(double s) { (*pump)(s); }, ^{
+        if (starting) return SPMeanwhileStarted;
+        if (how != EARLY_NONE) return SPMeanwhileDone;
+        if (!asked) {
+            asked = YES;
+            own_manager(^(NETunnelProviderManager *m) { own = m; });
+        }
+        if (no || !own) return SPMeanwhileNothing;
+        SPVPNs v = {.off = own.connection.status == NEVPNStatusDisconnected, .chosen = own.enabled,
+                    .others = sp_vpn_others().count > 0, .mine = pref(mine_key), .declined = pref(declined_key)};
+        if (!sp_vpn_may_start(v)) {
+            no = YES;
+            return SPMeanwhileNothing;
+        }
+        // As the wait below: UIKit up for the launch watchdog, since a start can take its 10 s. On the headset
+        // that takes a while itself, so the connect and the VPNs are looked at once more after it.
+        if (!ui) {
+            ui = sp_launch_uikit();
+            if (ui && sp_scene_root()) *pump = ui;
+            else no = YES;
+            return SPMeanwhileNothing;
+        }
+        say(@"no answer yet, Slashplayed's VPN is off, and no other is on: starting it");
+        starting = YES;
+        // Once: the wait below starts it the second time, after looking at the VPNs again.
+        tunnel_start(own, NO, ^(NSString *problem) {
+            starting = NO;
+            how = problem ? EARLY_FAILED : EARLY_UP;
+        });
+        return SPMeanwhileStarted;
+    });
+    if (!err && starting) say(@"a connect went through before Slashplayed's VPN said it's connected");
+    *early = how;
+    return err;
+}
+
 // Returns nil once a connect through the VPN works, right away when it's on. Else it shows the screen
 // and waits, as long as it takes (the person can always leave the app), with *pump then UIKit's. A
 // problem, for the person, only when there's no screen to wait on.
 NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
-    int err = sp_vpn_errno();
+    double began = now();
+    BOOL hasOwn = has_tunnel();
+    SPEarly early = EARLY_NONE;
+    int err = hasOwn ? first_connect(pump, &early) : sp_vpn_errno();
     if (!err) return nil;
-    say([NSString stringWithFormat:@"%@: errno %d (%s)", sp_vpn_endpoints().firstObject, err, strerror(err)]);
+    if (early != EARLY_UP) say([NSString stringWithFormat:@"%@: errno %d (%s)", sp_vpn_endpoints().firstObject, err, strerror(err)]);
     // On, but refused: maybe RemotePairing listens on another port.
     if (err == ECONNREFUSED && search(*pump) && !sp_vpn_errno()) return nil;
     // It waits on the person: UIKit has to be up for the launch watchdog (on iOS it already is).
@@ -450,25 +513,26 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
     *pump = ui;
     // Slashplayed's own tunnel, in a paid team's app: which way the wait goes (the header). By itself only when no
     // other VPN is on and the person hasn't said no; not when refused, since a VPN is on then and only Wi-Fi helps.
-    BOOL hasOwn = has_tunnel();
     __block NSInteger mode = MODE_ANY;
     __block BOOL busy = NO;
     __block NSString *problem = nil;
+    __block BOOL again = early == EARLY_NONE;  // the start that failed already was the first of the two
     __block __weak UIViewController *weakScreen = nil;
     void (^own_on)(void) = ^{
         if (busy) return;
         busy = YES;
         problem = nil;
         if (weakScreen) sp_screen_status(weakScreen, @"Turning on Slashplayed's VPN…");
-        tunnel_on(^(NSString *p) {
+        tunnel_on(again, ^(NSString *p) {
             busy = NO;
             problem = p;
             if (weakScreen) sp_screen_status(weakScreen, p ?: @"");
         });
+        again = YES;
     };
     if (hasOwn) {
         NEVPNStatus st = own_status(*pump);
-        BOOL ownUp = st == NEVPNStatusConnected || st == NEVPNStatusConnecting || st == NEVPNStatusReasserting;
+        BOOL ownUp = early == EARLY_UP || st == NEVPNStatusConnected || st == NEVPNStatusConnecting || st == NEVPNStatusReasserting;
         // Slashplayed's own shows among them while it's up, so they're only looked at when it isn't.
         NSArray<NSString *> *others = ownUp ? @[] : sp_vpn_others();
         say([NSString stringWithFormat:@"Slashplayed's VPN is %@; other VPNs on: %@%@%@", status_name(st),
@@ -501,8 +565,8 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
             err = e;
         }
         if (mode == MODE_OWN && err != ECONNREFUSED && (ownUp || !pref(declined_key))) {
-            double t = now();
-            own_on();
+            double t = early == EARLY_UP ? began : now();
+            if (early != EARLY_UP) own_on();
             // Up to two starts of 10 s each (tunnel_start's retry), plus the stop between them.
             while (busy && !tunnel_asking && now() - t < 30) (*pump)(0.05);
             if (!busy && !problem && !(err = sp_vpn_errno())) {
