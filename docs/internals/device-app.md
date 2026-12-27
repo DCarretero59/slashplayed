@@ -267,7 +267,7 @@ What the device holds for it, all in the app's container:
 | A game's client | `Library/spgames/wow-<flavor>`, its stamp `spbuild-<flavor>`, its `.build.info` row `spbuildinfo-<flavor>`, and `spsource-<flavor>` | the companion's copy (`mac`), Update (`updated`), or an install (`installed`) | a newer build's replaces it, or it isn't a client spguest can load |
 | A newer build's slice | `Library/spslice/<flavor>.arm64`, `spbuild-<flavor>` | the patch check | Update takes it, or the client catches up with it |
 | A region picked on the device | `Library/sppickedregion-<flavor>` | Settings' Region only | Settings' Follow Mac or Automatic (it outlives the client, so an install again keeps it) |
-| The Mac's region for a game | `Library/spmacregion-<flavor>` | the companion, at every Play | the next Play's replaces it |
+| The Mac's region for a game | `Library/spmacregion-<flavor>` | the companion, at a Play that finds the device's is another | the next such Play's replaces it |
 | The locales a build ships | `Library/spgames/spshipped-<flavor>` | an install or Update | the next install or Update's replaces it |
 | The build's row and configs | `Documents/.build.info`, `Documents/Data/config/` | Update's configs, and the launcher's row before a load whose row isn't the client's build | a later build's are written |
 
@@ -309,7 +309,7 @@ Settings' **Region**, whoever installed it. In order:
   nothing deletes it but Settings' first choice, so a Mac's Play, an Update on either side, and an install
   again leave it. It's the only region the device saves.
 - **The Mac's** (`Library/spmacregion-<flavor>`: the Mac install's row's Branch and Tags, which the
-  companion sends at every Play, from its snapshot of the install). Its own file, since the device rewrites
+  companion sends, from its snapshot of the install, at a Play that finds the device's isn't it). Its own file, since the device rewrites
   the game data's row; before an older companion sent it, the game data's `.build.info` row stands in for
   a client the Mac copied. Settings' first choice reads **Follow Mac (Europe)**.
 - **The device's region**, worked out at every start and never saved (`sp_region_for_country`: the

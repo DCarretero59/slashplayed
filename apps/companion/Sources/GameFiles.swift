@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Brings the game files in the device app's Documents/ up to date with the Mac install, laid out as
@@ -132,6 +133,11 @@ enum GameFiles {
 
         var deletions: [String] { staleIndexes + unusedArchives }
 
+        /// Whether the delete list is sent: there's something to delete, or the device still has an earlier
+        /// list, which has to be replaced so a file the Mac has again is never deleted. The launcher takes
+        /// no list and an empty one the same, so neither is worth a copy.
+        var sendsDeletions = false
+
         /// The space the copies take beyond the files they replace.
         var copyGrowth: Int64 { copies.reduce(0) { $0 + max($1.size - $1.replacing, 0) } }
     }
@@ -189,13 +195,14 @@ enum GameFiles {
     /// when there's a game install on the Mac and nothing keeps the store (Plan.unfinished otherwise).
     /// `macInstall` says whether there's one (Pipeline: a time-limited read, GameInstall), asked only then
     /// (readsInstall): without `copy` and an unfinished copy, nothing here touches the Mac's install.
-    static func plan(_ flavors: [Flavor], on device: Device, copy asked: Bool, builds: [Build],
+    /// `library` is the device's Library, listed by the caller since the last write to it (Pipeline.library).
+    static func plan(_ flavors: [Flavor], on device: Device, library: Device.Files, copy asked: Bool, builds: [Build],
                      clients: [String: String], ahead: [String] = [],
                      macInstall: () async throws -> Bool) async throws -> Plan {
-        let onDevice = try await device.files(in: "Documents", recursive: true)
-            .reduce(into: [:]) { $0["Documents/" + $1.key] = $1.value }
-        let library = try await device.files(in: "Library", recursive: false)
-        let unfinished = copyUnfinished(markerSize: library[(copyMarker as NSString).lastPathComponent]?.size)
+        var onDevice = try await device.files(in: "Documents", recursive: true)
+            .reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value }
+        for (path, info) in library { onDevice["Library/" + path] = info }
+        let unfinished = copyUnfinished(markerSize: onDevice[copyMarker]?.size)
         let copy = copies(asked: asked, unfinished: unfinished,
                           macInstall: readsInstall(asked: asked, unfinished: unfinished) ? try await macInstall() : false)
         let finishing = copy && !asked
@@ -290,12 +297,16 @@ enum GameFiles {
         for flavor in current {
             try planFlavor(flavor, onDevice: onDevice, consider: { consider($0, $1, sizeOnly: $2) })
         }
-        // The Mac's region for each game (macRegion), every Play: the launcher follows it unless a region was picked on
-        // the device. Only from a read of the install (GameInstall's snapshot): without one, what the device has stays.
+        // The Mac's region for each game (macRegion), when the device's isn't it: the launcher follows it unless a
+        // region was picked on the device. "us" and "eu" files are the same size, so the date says which one the
+        // device has (contentDate). Only from a read of the install (GameInstall's snapshot): without one, what the
+        // device has stays.
         if let rows = GameInstall.known?.rows {
             for flavor in flavors {
                 let url = try staging("spmacregion-\(flavor.rawValue)")
-                try macRegion(flavor.product, row: rows[flavor.product]).write(to: url, atomically: true, encoding: .utf8)
+                let text = macRegion(flavor.product, row: rows[flavor.product])
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.modificationDate: contentDate(text)], ofItemAtPath: url.path)
                 consider(url, "Library/" + macRegionFile(flavor))
             }
         }
@@ -303,18 +314,20 @@ enum GameFiles {
             let url = try staging("spcopying-\(device.udid)-\(text.dropLast()).txt")
             try text.write(to: url, atomically: true, encoding: .utf8)
             return Copy(source: url, destination: copyMarker, size: Int64(text.utf8.count),
-                        replacing: library[(copyMarker as NSString).lastPathComponent]?.size ?? 0)
+                        replacing: onDevice[copyMarker]?.size ?? 0)
         }
         let sorted = try ordered(copies, marker: { try marker(copyMarkerCopying) })
         let stale = copyStore ? staleIndexes(onDevice: onDevice, data: data, before: min(mac!.date, deviceDate ?? .distantPast)) : []
         let keptArchives = archives != nil && !device.missingFlavors.isEmpty
         let unused = keptArchives ? [] : archives.map { unusedArchives(onDevice: onDevice, using: $0, data: data) } ?? []
         let bytes = { (paths: [String]) in paths.reduce(Int64(0)) { $0 + (onDevice[$1]?.size ?? 0) } }
-        return Plan(copies: sorted, staleIndexes: stale, staleIndexBytes: bytes(stale),
-                    unusedArchives: unused, unusedArchiveBytes: bytes(unused), keptArchives: keptArchives,
-                    storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
-                    // Also when nothing of the store is left to copy: a copy stopped after its last file.
-                    markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil)
+        var plan = Plan(copies: sorted, staleIndexes: stale, staleIndexBytes: bytes(stale),
+                        unusedArchives: unused, unusedArchiveBytes: bytes(unused), keptArchives: keptArchives,
+                        storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
+                        // Also when nothing of the store is left to copy: a copy stopped after its last file.
+                        markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil)
+        plan.sendsDeletions = !plan.deletions.isEmpty || (onDevice[deleteList]?.size ?? 0) > 0
+        return plan
     }
 
     /// Whether the device's copy of a file (`have`, nil when it has none) is replaced by `source`: when it's
@@ -495,12 +508,14 @@ enum GameFiles {
         return deletions
     }
 
-    /// Writes the delete list for the launcher (replacing any older one, so a file the Mac has again is
-    /// never deleted) to Library/spdelete.txt.
+    /// The paths the launcher deletes at its next start, and then the list itself.
+    static let deleteList = "Library/spdelete.txt"
+
+    /// Writes the delete list for the launcher, replacing any older one (Plan.sendsDeletions).
     static func sendDeletions(_ paths: [String], to device: Device) async throws {
         let url = try staging("spdelete.txt")
         try paths.map { $0 + "\n" }.joined().write(to: url, atomically: true, encoding: .utf8)
-        try await device.copy(url, to: "Library/spdelete.txt")
+        try await device.copy(url, to: deleteList)
     }
 
     /// The data.NNN archives the flavors' current builds use (GameStore; reads every index, a few seconds).
@@ -516,8 +531,9 @@ enum GameFiles {
 
     /// Makes sure the device has Library/spidentity, the small identity file login needs from the Mac
     /// (MacIdentity); without it login sits at "Connecting". A new device needs it once. True if it was sent.
-    static func sendIdentityIfMissing(to device: Device) async throws -> Bool {
-        if try await device.files(in: "Library", recursive: false)["spidentity"] != nil { return false }
+    /// `library` is the device's Library, as plan's.
+    static func sendIdentityIfMissing(to device: Device, library: Device.Files) async throws -> Bool {
+        if library["spidentity"] != nil { return false }
         let out = try staging("spidentity")
         try MacIdentity.contents().write(to: out)
         try await device.copy(out, to: "Library/spidentity")
@@ -557,6 +573,15 @@ enum GameFiles {
         var text = "Product!STRING:0|Branch!STRING:0|Tags!STRING:0\n"
         if let branch = row?["Branch"]?.lowercased(), !branch.isEmpty { text += "\(product)|\(branch)|\(row?["Tags"] ?? "")\n" }
         return text
+    }
+
+    /// A date made from a file's text, for a generated file whose size doesn't change with it: devicectl gives the
+    /// device's copy the Mac's date, so the same date there is the same text. One of 2^28 dates, 2 s apart (whyCopy
+    /// takes dates under a second apart as one), from 2001 to 2018, so never the date of a file an earlier companion
+    /// sent as it wrote it.
+    static func contentDate(_ text: String) -> Date {
+        let n = SHA256.hash(data: Data(text.utf8)).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        return Date(timeIntervalSince1970: TimeInterval(1_000_000_000 + n % (1 << 28) * 2))
     }
 
     /// A game's first Config.wtf on the device: the Mac install's region (its row's Branch, Flavor.region) as the

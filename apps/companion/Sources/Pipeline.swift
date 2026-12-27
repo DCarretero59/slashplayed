@@ -149,6 +149,39 @@ final class Pipeline {
     /// The build of each game's client on the device (Library/spgames), as checkDeviceUpdates read it and
     /// copyGameClients left it: the files step sends the rows and configs of these builds alone.
     private var onDevice: [Flavor: ClientAssembly.Stamp] = [:]
+    /// The device's answers this action still goes by, so each question is asked once while nothing can have
+    /// changed what it's about. An action starts with none (start), and one is good for answerAge at most.
+    /// Not among them: whether the client runs, and whether the device is locked, which are asked each time.
+    ///
+    /// `found`: the device was listed as reachable (chooseDevice). Dropped once the app is built, which can
+    /// wait on the person and Xcode.
+    private var found: Answer<String>?
+    /// All of the device's Library (library()). Dropped by whatever writes to the device's container or stops the
+    /// client there: an install, the disk image, a pairing record, a game's client, and the files step's copies.
+    private var listed: Answer<Device.Files>?
+
+    @MainActor
+    private struct Answer<T> {
+        var value: T
+        /// When it was asked for.
+        var asked: Date
+        var isGood: Bool { (0..<answerAge).contains(Date().timeIntervalSince(asked)) }
+    }
+
+    /// The longest an answer is gone by, for what the Mac can't see change: a cable pulled, or Slashplayed
+    /// opened on the device, while this Mac waits on a download, a drop, or a person. A Play with nothing to
+    /// do gets from the first question to the launch in about 5 s. (A var for the tests.)
+    static var answerAge: TimeInterval = 15
+
+    /// The device's Library, listed now unless the last listing is still good (listed).
+    private func library() async throws -> Device.Files {
+        if let listed, listed.isGood { return listed.value }
+        let asked = Date()
+        let files = try await device.files(in: "Library", recursive: true)
+        listed = Answer(value: files, asked: asked)
+        return files
+    }
+
     /// The log, and each step's outcome, for this run of the app.
     private let logFile = LogFile(Paths.logs.appending(path: "companion.txt"), t0: Date())
     /// GameFiles.size by games and install date.
@@ -573,6 +606,8 @@ final class Pipeline {
         latest = [:]
         aheadProducts = []
         onDevice = [:]
+        found = nil
+        listed = nil
         canRetryLaunch = false
         unsupportedIssue = nil
         pulledLogs = nil
@@ -677,7 +712,8 @@ final class Pipeline {
     private func sendLoginFiles(_ tokenFile: URL?) async throws {
         set(.sendLogin, .active, title: tokenFile == nil ? "Checking the login files on \(device.noun)…" : "Sending login token to \(device.noun)…")
         do {
-            if try await GameFiles.sendIdentityIfMissing(to: device) {
+            if try await GameFiles.sendIdentityIfMissing(to: device, library: library()) {
+                listed = nil
                 appendLog("[companion] sent Library/spidentity (the small identity file login needs from the Mac)")
             }
             if let tokenFile { try await device.copy(tokenFile, to: "Library/spnetbattle.plist") }
@@ -813,6 +849,7 @@ final class Pipeline {
         }
         set(.build, .active, title: "Building the app…",
             detail: "Under a minute, on this Mac. The \(device.noun) is needed only at the end, to sign the app.")
+        found = nil
         let start = Date()
         do {
             try await ClientBuild.build(device, beforeSigning: {
@@ -867,6 +904,7 @@ final class Pipeline {
         }
         appendLog("[companion] installing the app: \(why)")
         set(.install, .active, title: "Installing the app on the \(device.noun)…")
+        listed = nil
         do {
             try await ClientBuild.install(device) { [weak self] in self?.appendLog($0) }
         } catch let e as CancellationError {
@@ -891,7 +929,7 @@ final class Pipeline {
     private func checkDeviceUpdates() async throws -> [Flavor: ClientBuild.DeviceClient]? {
         let device = device
         do {
-            let clients = try await ClientBuild.deviceClients(device)
+            let clients = try await ClientBuild.deviceClients(device, library: library())
             onDevice = clients.mapValues(\.stamp)
             var ahead: [Flavor: String] = [:]
             for (flavor, client) in clients.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
@@ -978,6 +1016,7 @@ final class Pipeline {
                 let size = try await ClientBuild.copyClient(game, version: version, to: device, against: exports, log: { [weak self] in
                     self?.appendLog("[companion] \($0)")
                 }, beforeWrite: {
+                    self.listed = nil
                     guard !stopped else { return }
                     // A listing that failed can't say no client is running, so this game's copy waits for the
                     // next action rather than write over a file a running client maps; the next game asks again.
@@ -1027,6 +1066,7 @@ final class Pipeline {
         // Each failure is headed for what failed: the install itself went fine by now, and "Couldn't install
         // the client" over a pairing record that needs USB sent people looking at the wrong thing.
         do {
+            listed = nil
             if let version = try await DeveloperDiskImage.sendIfNeeded(to: device, onLine: { [weak self] in self?.appendLog("[companion] \($0)") }) {
                 appendLog("[companion] copied the developer disk image (\(version)) to \(DeveloperDiskImage.deviceDir)")
             }
@@ -1038,8 +1078,9 @@ final class Pipeline {
         do {
             // Missing, or emptied (a headset's Pair Again, or an iPad or iPhone whose launcher found it rejected).
             if device.kind != .headset,
-               (try await device.files(in: "Library", recursive: false)[(Pairing.devicePath as NSString).lastPathComponent]?.size ?? 0) == 0 {
+               (try await library()[(Pairing.devicePath as NSString).lastPathComponent]?.size ?? 0) == 0 {
                 set(.install, .active, title: "Pairing with the \(device.noun) over USB…")
+                listed = nil
                 let size = try await Pairing.send(to: device)
                 appendLog("[companion] sent \(Pairing.devicePath) (\(size) bytes)")
             }
@@ -1066,6 +1107,7 @@ final class Pipeline {
         if pass == 1, let pid = try? await device.clientPID() {
             set(.files, .active, title: "Stopping the client running on the \(device.noun)…")
             await device.kill(pid: pid)
+            listed = nil
             try await Task.sleep(for: .seconds(2))
         }
         while asked, let write = GameFiles.recentWrite() {
@@ -1091,7 +1133,8 @@ final class Pipeline {
             }
             // Asked only when the device's last copy stopped and copying is off: finishing it needs the install.
             let finishFix = "The last copy of game files to the \(device.noun) stopped before it finished, and finishing it reads the install. Press Play again once the drive answers."
-            plan = try await GameFiles.plan(flavors, on: device, copy: asked, builds: builds, clients: clients, ahead: aheadProducts,
+            plan = try await GameFiles.plan(flavors, on: device, library: library(), copy: asked, builds: builds,
+                                            clients: clients, ahead: aheadProducts,
                                             macInstall: { try await self.readInstall(for: .files, fix: finishFix).hasBuildInfo })
         } catch let e as CancellationError {
             throw e
@@ -1106,7 +1149,10 @@ final class Pipeline {
         // After the copies, so the indexes that replace the deleted ones are on the device.
         func sendDeletions() async throws {
             do {
-                try await GameFiles.sendDeletions(plan.deletions, to: device)
+                if plan.sendsDeletions {
+                    listed = nil
+                    try await GameFiles.sendDeletions(plan.deletions, to: device)
+                }
             } catch let e as CancellationError {
                 throw e
             } catch {
@@ -1166,6 +1212,7 @@ final class Pipeline {
         // Once every copy succeeded: a copy cut short before this is finished at the next sync.
         func markDone() async throws {
             guard let done = plan.markDone else { return }
+            listed = nil
             do {
                 try await device.copy(done.source, to: done.destination)
             } catch let e as CancellationError {
@@ -1180,6 +1227,7 @@ final class Pipeline {
             set(.files, .done, title: copy ? "Game files are up to date" : "The game's build files are up to date", detail: deletingDetail)
             return
         }
+        listed = nil
         let total = copies.reduce(Int64(0)) { $0 + $1.size }
         appendLog("[companion] copying \(SetupStatus.count(copies.count, "file")), \(Self.bytes(total))")
         // Why the store's files go (sizes and dates only), so a large copy can be told apart from a re-send.
@@ -1251,7 +1299,8 @@ final class Pipeline {
         let growth = plan.copyGrowth
         guard growth > 0 else { return }
         set(.files, .active, title: "Checking space on the \(device.noun)…")
-        guard let free = await device.freeSpaceNow() else {
+        // The listing the plan was just made from.
+        guard let free = await device.freeSpaceNow(library: listed?.value) else {
             appendLog("[companion] the \(device.noun)'s free space isn't known yet (the client writes it when it starts); copying \(Self.bytes(growth)) unchecked")
             return
         }
@@ -1292,6 +1341,11 @@ final class Pipeline {
 
     private func waitForDevice() async throws {
         set(.device, .active, title: "Looking for the \(device.noun)…")
+        // As start found it, when that was just now.
+        if let found, found.isGood, found.value == device.udid {
+            finishWaiting()
+            return
+        }
         while !(await device.isAvailable()) {
             deviceAvailable = false
             switch device.kind {
@@ -1304,6 +1358,10 @@ final class Pipeline {
             }
             try await Task.sleep(for: .seconds(3))
         }
+        finishWaiting()
+    }
+
+    private func finishWaiting() {
         deviceAvailable = true
         UserDefaults.standard.set(device.udid, forKey: Self.lastDeviceKey)
         set(.device, .done, title: "\(device.name) connected")
@@ -1313,6 +1371,7 @@ final class Pipeline {
     /// the Device menu's, else a reachable paired device that can run the client, the last one used if
     /// several are (else the last one used, or the first paired, to wait for).
     private func chooseDevice() async {
+        let asked = Date()
         let paired = await Device.paired()
         let teams = Signing.teams()
         if teams != self.teams { self.teams = teams }
@@ -1342,6 +1401,7 @@ final class Pipeline {
             if !isBusy { steps = Self.freshSteps(device) }
         }
         deviceAvailable = available.contains(device.udid)
+        found = deviceAvailable == true ? Answer(value: device.udid, asked: asked) : nil
         if deviceAvailable == true, changed || wasAvailable != true { await refreshFreeSpace() }
         refreshUSBLink()
     }

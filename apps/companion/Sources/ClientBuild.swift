@@ -246,10 +246,9 @@ enum ClientBuild {
 
     /// The device's clients of its games: each Library/spgames stamp beside its client, pulled with
     /// devicectl as GameFiles pulls .build.info. Empty when there are none (no Library/spgames). An empty
-    /// stamp (copyClient's, while it copies) is none.
-    static func deviceClients(_ device: Device) async throws -> [Flavor: DeviceClient] {
-        // devicectl fails on a folder that isn't there, so Library is listed whole (under a hundred files).
-        let library = try await device.files(in: "Library", recursive: true)
+    /// stamp (copyClient's, while it copies) is none. `library` is all of Library, listed by the caller
+    /// (Pipeline.library).
+    static func deviceClients(_ device: Device, library: Device.Files) async throws -> [Flavor: DeviceClient] {
         var clients: [Flavor: DeviceClient] = [:]
         for flavor in Flavor.allCases {
             let stamp = "spgames/" + ClientAssembly.Stamp.fileName(flavor.rawValue)

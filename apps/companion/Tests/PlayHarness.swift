@@ -52,6 +52,10 @@ class PlayHarness: XCTestCase {
         restore.append {
             (DeveloperDiskImage.images, ClientBuild.fetch, ClientBuild.assembler, Signing.readPreferences) = (images, fetch, assembler, preferences)
         }
+        // A busy Mac mustn't have an answer run out halfway through a test.
+        let answerAge = Pipeline.answerAge
+        restore.append { Pipeline.answerAge = answerAge }
+        Pipeline.answerAge = 3600
         let xcodeXcrun = Signing.xcrun
         restore.append { Signing.xcrun = xcodeXcrun }
         Signing.xcrun = "/usr/bin/true"

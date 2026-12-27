@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **Play** in the Mac companion gets to the game sooner when your device is already up to date: it asks the
+  device about half as many questions first.
+
 ### Fixed
 
 - After a game patch, **Play** in the Mac companion sometimes left the game's old version details

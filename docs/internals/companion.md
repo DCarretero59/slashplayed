@@ -50,6 +50,30 @@ they've chosen for the device, whether or not the game is installed on the Mac:
    client with spguest ([Loading the client](loading.md#loading-the-client-spguest)). The Mac isn't
    needed: a launch from the home screen works the same as one from the companion.
 
+### What Play asks the device
+
+Every question to the device is a `devicectl` run of its own, about 0.2 s each, one after another, so Play
+asks each one once. With nothing to do and one game that's ten: the paired devices, the app, the disk
+image's version, all of `Library/`, the client's stamp and source, the running processes, all of
+`Documents/`, `.build.info`, and the lock (each game more is two more). `PlayTests` pins the list, running
+`Pipeline` itself against a made-up device (`PlayHarness`, `fake-devicectl.py`).
+
+Two answers are used more than once, each only until something could have changed it, and never for more
+than 15 s (`Pipeline.answerAge`), so a slow download or a dropped connection in between has it asked again.
+Every action starts with neither:
+
+- **The device is reachable** (`found`), from picking it to the step that waits for it. A build in between
+  drops it.
+- **What's in `Library/`** (`listed`): the pairing record, the clients, the copy marker, the region files, the
+  delete list, the free-space file, and the identity file are all looked up in one listing. An install, the
+  disk image, a pairing record, a client's copy, stopping the client, and any copy of the files step drop
+  it before they start.
+
+Whether the client is running is asked each time, before a client's copy and before the files step. Which
+team's Slashplayed it is (the app listing) is asked only when one runs. `Library/spdelete.txt` is sent only
+when it names something or the device still holds an earlier list. `Library/spmacregion-<flavor>` is dated by
+its content (`GameFiles.contentDate`), since a `us` file and an `eu` one are the same size.
+
 ## Entitlements and free teams
 
 The entitlements are `get-task-allow` (a debugger may attach; development signing gives it),
