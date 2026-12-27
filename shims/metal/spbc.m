@@ -297,7 +297,12 @@ static void sp_bc_commit(id self, SEL _cmd) {
     if (pending) {
         NSArray *todo;
         @synchronized (pending) { todo = [pending copy]; [pending removeAllObjects]; }
-        for (SPBCPending *p in todo) sp_bc_fill(p);
+        // A large batch side by side, as it's mostly mips too small for sp_bc_decode to split. In a small one
+        // waking the other cores costs more than the decoding (they broke even near 128K texels on an M4).
+        size_t texels = 0;
+        for (SPBCPending *p in todo) texels += p->size.width * p->size.height * p->size.depth;
+        if (texels >= 1 << 18) dispatch_apply(todo.count, DISPATCH_APPLY_AUTO, ^(size_t i) { sp_bc_fill(todo[i]); });
+        else for (SPBCPending *p in todo) sp_bc_fill(p);
         // The client's command buffers don't retain what they use (commandBufferWithUnretainedReferences),
         // so the decoded buffers live until the GPU is done with them.
         if (todo.count) [self addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)todo; }];

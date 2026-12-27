@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- On an iPhone or iPad with an A15 or A16 chip, the processor spends less time preparing
+  each texture the game loads.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed
