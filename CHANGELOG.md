@@ -11,6 +11,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 - When a game waits for you to turn on your loopback VPN, it now goes on as soon as the VPN is on, instead of up
   to 4 seconds later.
 
+### Fixed
+
+- On an iPhone or iPad with an A15 or A16 chip, textures the game is done with can no longer be left in
+  memory. Slashplayed could keep one for good, depending on how the game had made it.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed

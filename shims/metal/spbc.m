@@ -86,7 +86,8 @@ static MTLTextureDescriptor *sp_bc_desc(MTLTextureDescriptor *desc) {
     return d;
 }
 
-static id sp_bc_tag(id<MTLTexture> tex, MTLPixelFormat bc) {
+// Returns its +1, as the new... methods it ends must (below).
+NS_RETURNS_RETAINED static id sp_bc_tag(id<MTLTexture> tex, MTLPixelFormat bc) {
     if (!tex || !sp_bc_is_bc(bc)) return tex;
     SPBCTexture *info = [SPBCTexture new];
     info->bc = bc;
@@ -132,21 +133,24 @@ static void sp_bc_unsupported(const char *what) {
     sp_stub_log([NSString stringWithFormat:@"bc: %s of a BC texture isn't supported, skipped", what].UTF8String);
 }
 
-// ---- texture creation (device, heap, views)
-static id (*sp_bc_dev_new_orig)(id, SEL, MTLTextureDescriptor *);
-static id sp_bc_dev_new(id self, SEL _cmd, MTLTextureDescriptor *desc) {
+// ---- texture creation (device, heap, views). Metal's new... methods return an object their caller owns, but
+// under ARC a C function returns one it autoreleases, whatever it's named, and takes what a function pointer
+// returns as autoreleased too. So each hook here, and its original, says NS_RETURNS_RETAINED: without it every
+// texture had one more reference, dropped only by an autorelease pool, and on a thread without one never.
+static id (*sp_bc_dev_new_orig)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
+NS_RETURNS_RETAINED static id sp_bc_dev_new(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     return sp_bc_tag(sp_bc_dev_new_orig(self, _cmd, sp_bc_desc(desc)), desc.pixelFormat);
 }
 static MTLSizeAndAlign (*sp_bc_dev_size_orig)(id, SEL, MTLTextureDescriptor *);
 static MTLSizeAndAlign sp_bc_dev_size(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     return sp_bc_dev_size_orig(self, _cmd, sp_bc_desc(desc));
 }
-static id (*sp_bc_heap_new_orig)(id, SEL, MTLTextureDescriptor *);
-static id sp_bc_heap_new(id self, SEL _cmd, MTLTextureDescriptor *desc) {
+static id (*sp_bc_heap_new_orig)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
+NS_RETURNS_RETAINED static id sp_bc_heap_new(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     return sp_bc_tag(sp_bc_heap_new_orig(self, _cmd, sp_bc_desc(desc)), desc.pixelFormat);
 }
-static id (*sp_bc_heap_new_at_orig)(id, SEL, MTLTextureDescriptor *, NSUInteger);
-static id sp_bc_heap_new_at(id self, SEL _cmd, MTLTextureDescriptor *desc, NSUInteger offset) {
+static id (*sp_bc_heap_new_at_orig)(id, SEL, MTLTextureDescriptor *, NSUInteger) NS_RETURNS_RETAINED;
+NS_RETURNS_RETAINED static id sp_bc_heap_new_at(id self, SEL _cmd, MTLTextureDescriptor *desc, NSUInteger offset) {
     return sp_bc_tag(sp_bc_heap_new_at_orig(self, _cmd, sp_bc_desc(desc), offset), desc.pixelFormat);
 }
 // A view in a BC format, of a fallback texture: the stored format that matches its parent's.
@@ -154,17 +158,19 @@ static MTLPixelFormat sp_bc_view_format(id<MTLTexture> tex, MTLPixelFormat f) {
     if (!sp_bc_is_bc(f) || !sp_bc_of(tex)) return f;
     return sp_bc_stored(f, tex.pixelFormat != MTLPixelFormatBGR5A1Unorm);
 }
-static id (*sp_bc_view_orig)(id, SEL, MTLPixelFormat);
-static id sp_bc_view(id self, SEL _cmd, MTLPixelFormat f) {
+static id (*sp_bc_view_orig)(id, SEL, MTLPixelFormat) NS_RETURNS_RETAINED;
+NS_RETURNS_RETAINED static id sp_bc_view(id self, SEL _cmd, MTLPixelFormat f) {
     return sp_bc_tag(sp_bc_view_orig(self, _cmd, sp_bc_view_format(self, f)), f);
 }
-static id (*sp_bc_view_range_orig)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange);
-static id sp_bc_view_range(id self, SEL _cmd, MTLPixelFormat f, MTLTextureType type, NSRange levels, NSRange slices) {
+static id (*sp_bc_view_range_orig)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange) NS_RETURNS_RETAINED;
+NS_RETURNS_RETAINED static id sp_bc_view_range(id self, SEL _cmd, MTLPixelFormat f, MTLTextureType type, NSRange levels,
+                                               NSRange slices) {
     return sp_bc_tag(sp_bc_view_range_orig(self, _cmd, sp_bc_view_format(self, f), type, levels, slices), f);
 }
-static id (*sp_bc_view_swizzle_orig)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange, MTLTextureSwizzleChannels);
-static id sp_bc_view_swizzle(id self, SEL _cmd, MTLPixelFormat f, MTLTextureType type, NSRange levels, NSRange slices,
-                             MTLTextureSwizzleChannels swizzle) {
+static id (*sp_bc_view_swizzle_orig)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange,
+                                     MTLTextureSwizzleChannels) NS_RETURNS_RETAINED;
+NS_RETURNS_RETAINED static id sp_bc_view_swizzle(id self, SEL _cmd, MTLPixelFormat f, MTLTextureType type, NSRange levels,
+                                                 NSRange slices, MTLTextureSwizzleChannels swizzle) {
     return sp_bc_tag(sp_bc_view_swizzle_orig(self, _cmd, sp_bc_view_format(self, f), type, levels, slices, swizzle), f);
 }
 
@@ -225,9 +231,9 @@ static void sp_bc_fill(SPBCPending *p) {
 }
 
 // The buffer to copy from instead, and the bytes per row and image to copy with; nil when the
-// destination isn't a fallback texture.
-static SPBCPending *sp_bc_blit(id encoder, id<MTLBuffer> src, NSUInteger offset, NSUInteger bpr, NSUInteger bpi,
-                               MTLSize size, id<MTLTexture> tex) {
+// destination isn't a fallback texture. Its caller's own, so the buffer never waits on an autorelease pool either.
+NS_RETURNS_RETAINED static SPBCPending *sp_bc_blit(id encoder, id<MTLBuffer> src, NSUInteger offset, NSUInteger bpr,
+                                                   NSUInteger bpi, MTLSize size, id<MTLTexture> tex) {
     MTLPixelFormat bc = sp_bc_of(tex);
     if (!bc) return nil;
     SPBCPending *p = [SPBCPending new];
