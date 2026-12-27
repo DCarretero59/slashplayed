@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Scrolling and animations in the start screen and its Settings are smoother: Slashplayed's own screens were
+  skipping frames. Nothing changes in the game itself.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed

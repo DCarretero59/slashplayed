@@ -117,6 +117,20 @@ So `spuikit.m` runs them as coroutines on one thread:
 The toy client pumps at ~59 fps for minutes with this. A watcher thread logs the main thread's stack
 when the client hasn't pumped for 3 s, which is how spins in stubbed methods are found.
 
+Before the client is loaded, the launcher runs its screens on the same coroutine, through
+`sp_uikit_wait(seconds)`. The thread sleeps inside UIKit's run loop there until something arrives, not
+outside it, for two reasons:
+
+- One run loop turn serves one mach port: a display link, a timer, or the pump's own wake-up. Turning
+  the loop once every 5 ms, as the wait did at first, served display links and timers late.
+- With nothing to do, the thread sleeps for the whole wait, instead of waking about 170 times a second.
+
+A timer ends the last sleep, so a wait always lasts what it was asked to, and the launcher looks at what
+it waits for between waits: something set on another thread is seen within that wait's step, 10 ms to
+0.25 s (the pairing screen's 1 to 1.5 s pauses watch for nothing). Work that never lets the run loop get
+to its sleep would still keep the thread. Called from UIKit's side, where the pump can't switch, the wait sleeps
+instead. `shims/appkit/test/wait.m` tests it on the Mac (`LauncherWaitTests` in the companion's tests).
+
 When the window closes (or the headset comes off, or another app is in front), the scene delegate
 starts a background task, so the client keeps running and answering the server until the system
 suspends it (~26 s seen). Nothing public gets a game more: after a longer stretch away the server
