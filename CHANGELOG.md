@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- On Vision Pro, the highlights on what you look at no longer stop following a very busy screen, one with
+  hundreds of buttons that keep moving or changing.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed

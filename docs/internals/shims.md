@@ -259,8 +259,10 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   3-pixel strip of colored blocks along the bottom of the screen; `sphover.m` blits those rows out of
   each drawable in the client's own command buffer, decodes them, crops the strip out of the picture
   with `contentsRect`, and places clear UIViews with a `hoverStyle` over the rects. The system draws
-  its gaze glow on those, out of process. Addons don't run on the login and character screens, so
-  those get no highlights.
+  its gaze glow on those, out of process. A big UI's rects take several frames to send, so the addon
+  finishes sending them before it starts on newer ones; otherwise a UI that never stops changing would
+  never get a whole set across. Addons don't run on the login and character screens, so those get no
+  highlights.
 - **Skipping a cinematic by touch.** The game's movie frame leaves a movie only on a key (Escape,
   Space, or Enter opens its skip dialog, whose Yes and No are clickable). The `SPMovie` addon, on
   every device, has the frame take clicks and opens that dialog on one, so a tap does what Escape
