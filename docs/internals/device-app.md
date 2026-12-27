@@ -385,3 +385,9 @@ stops the rest too: the download under way is canceled, nothing more is fetched 
 don't start until a check has got to its end, so what's left is done at the next start. An addon's file is
 downloaded to a temporary file and mapped, and each file in it is let go once it's written, so updating many
 addons, or a big one, takes a few MB of memory rather than the size of everything unpacked.
+GitHub's API answers 60 requests an hour from one address without a key, so a link's latest tag comes from
+where `github.com/<owner>/<repo>/releases/latest` redirects (`sp_github_latest_tag`, which reads the redirect
+without following it and stays on github.com), six repositories at once and each once for every game. The API
+is asked only about a tag that isn't the one recorded, since its answer says whether the release has a file for
+the game, or when the redirect can't tell; one operation asks it for each repository once. When it refuses,
+Settings says so and when to try again.

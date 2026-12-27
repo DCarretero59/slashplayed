@@ -62,6 +62,7 @@ final class Addons: ObservableObject {
     @Published var offered: [CatalogAddon] = []
     @Published var busy: Set<String> = []  // ids being worked on; "all", "link", and "catalog" for the rest
     @Published var problem: String?
+    @Published var refused: String?  // GitHub wouldn't say whether its links have updates
     @Published var ask: AddonAsk?
     @Published var linkShown = false
     @Published var link = ""
@@ -89,10 +90,11 @@ final class Addons: ObservableObject {
         }
         refreshed = true
         busy.insert("catalog")
-        sp_addons_refresh(flavor) { [weak self] problem in
+        sp_addons_refresh(flavor) { [weak self] problem, refused in
             guard let self else { return }
             busy.remove("catalog")
             reload()
+            self.refused = refused
             // Offline with a catalog kept from before: the lists say what they can, without an alert.
             if let problem, offered.isEmpty { self.problem = problem }
             runAfterRefresh()
@@ -269,6 +271,7 @@ struct AddonsView: View {
 
     private var updates: some View {
         Section {
+            if let refused = addons.refused { Text(refused).font(.subheadline).foregroundStyle(.orange) }
             if addons.rows.contains(where: \.update) {
                 BusyOr(busy: addons.busy.contains("all")) {
                     Button("Update All") { addons.updateAll() }

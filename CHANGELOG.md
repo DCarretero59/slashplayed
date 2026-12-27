@@ -27,6 +27,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Starting a game while its addons are updating now stops the downloads, instead of letting them run on into
   the game. The updates left are picked up the next time you open Slashplayed, where before they could wait up
   to 3 hours.
+- Checking addons you added from GitHub is faster when you have several, and no longer runs into GitHub's hourly
+  limit just by looking for updates. If GitHub does refuse, Settings now says so and when to try again, instead
+  of leaving updates out without a word.
 
 ## [1.15.1] - 2026-12-26
 
