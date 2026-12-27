@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- When a game waits for you to turn on your loopback VPN, it now goes on as soon as the VPN is on, instead of up
+  to 4 seconds later.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed
