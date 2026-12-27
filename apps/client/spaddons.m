@@ -264,22 +264,27 @@ BOOL sp_zip_unpack(NSData *zip, NSArray<NSDictionary *> *folders, NSString *into
             return NO;
         }
         NSUInteger files = 0;
+        // A pool per entry: each one's bytes go once they're written, or a big addon's whole unpacked size
+        // stays in memory until the caller's pool drains. What went wrong is made in that pool too, and
+        // *problem doesn't retain it, so it leaves the pool in a strong variable.
+        NSString *why = nil;
         for (SPZipEntry *e in entries) {
-            if (![e.name hasPrefix:path] || e.name.length == path.length) continue;
-            NSString *dest = [dir stringByAppendingPathComponent:[e.name substringFromIndex:path.length]];
-            if ([e.name hasSuffix:@"/"]) {
-                [fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil];
-                continue;
+            @autoreleasepool {
+                if (![e.name hasPrefix:path] || e.name.length == path.length) continue;
+                NSString *dest = [dir stringByAppendingPathComponent:[e.name substringFromIndex:path.length]];
+                if ([e.name hasSuffix:@"/"]) {
+                    [fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil];
+                    continue;
+                }
+                NSString *bad = nil;
+                NSData *data = zip_data(zip, e, &bad);
+                if (!data) { why = bad; break; }
+                [fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+                if (![data writeToFile:dest options:0 error:nil]) { why = [@"couldn't write " stringByAppendingString:e.name]; break; }
+                files++;
             }
-            NSData *data = zip_data(zip, e, problem);
-            if (!data) return NO;
-            [fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-            if (![data writeToFile:dest options:0 error:nil]) {
-                *problem = [@"couldn't write " stringByAppendingString:e.name];
-                return NO;
-            }
-            files++;
         }
+        if (why) { *problem = why; return NO; }
         if (!files) {
             *problem = [NSString stringWithFormat:@"it has nothing for %@", f[@"name"]];
             return NO;
@@ -730,6 +735,19 @@ void sp_addons_hold(void) {
     [swap_lock() unlock];
 }
 
+void sp_addons_unhold(void) {
+    [swap_lock() lock];
+    held = NO;
+    [swap_lock() unlock];
+}
+
+static BOOL is_held(void) {
+    [swap_lock() lock];
+    BOOL h = held;
+    [swap_lock() unlock];
+    return h;
+}
+
 // Moves `folder` out of AddOns into `trash` (deleted with it).
 static void retire_folder(NSString *dir, NSString *folder, NSString *trash) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -758,8 +776,13 @@ NSString *sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary 
     }
     NSNumber *size = [file[@"size"] isKindOfClass:NSNumber.class] ? file[@"size"] : nil;
     if (size.unsignedLongLongValue > max_zip) { *problem = [NSString stringWithFormat:@"%@’s file is too big to be an addon.", name]; return nil; }
+    // Once a game is picked nothing may be swapped in (below, under the lock), so nothing is downloaded or
+    // unpacked for it either: that would only take the network, memory, and CPU the game is starting with.
+    NSString *started = [NSString stringWithFormat:@"%@ wasn’t installed: a game started.", name];
+    if (is_held()) { *problem = started; return nil; }
     NSString *why = nil;
     NSData *zip = fetch(url, NSMakeRange(0, 0), &why);
+    if (is_held()) { *problem = started; return nil; }
     if (!zip) { *problem = [NSString stringWithFormat:@"%@ couldn’t be downloaded (%@).", name, why]; return nil; }
     NSString *digest = sha256(zip);
     if ((size && zip.length != size.unsignedLongLongValue) || zip.length > max_zip ||
@@ -794,7 +817,7 @@ NSString *sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary 
     [swap_lock() lock];
     if (held) {
         [swap_lock() unlock];
-        *problem = fail([NSString stringWithFormat:@"%@ wasn’t installed: a game started.", name]);
+        *problem = fail(started);
         return nil;
     }
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -897,9 +920,44 @@ static dispatch_queue_t addons_queue(void) {
     return q;
 }
 
-// A fetch for the queue: URLSession, waiting by sleeping (it runs off the main thread).
+// A fetch for the queue: URLSession, with no pump, since it runs off the main thread.
 static SPFetch session(void) {
-    return sp_cdn_session(^(double s) { usleep((useconds_t)(s * 1e6)); }, 30, nil);
+    return sp_cdn_session(nil, 30, nil);
+}
+
+// A fetch for the addons' own files, for the queue: to a temporary file that's then mapped, so a zip of tens
+// of MB is never all in memory (a data task's is, and malloc may keep the space for the game to start
+// with). The file is deleted once it's mapped, and its space freed with the data. Whole files only: it
+// ignores the range. A game picked cancels it.
+static SPFetch file_session(void) {
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.timeoutIntervalForRequest = 30;  // without data
+    config.timeoutIntervalForResource = 600;
+    config.waitsForConnectivity = NO;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    return ^NSData *(NSURL *url, NSRange range, NSString **problem) {
+        // Set on the session's queue, read here once `done` is signaled.
+        __block NSData *body = nil;
+        __block NSString *why = nil;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        NSURLSessionDownloadTask *task = [session downloadTaskWithURL:url completionHandler:^(NSURL *file, NSURLResponse *r, NSError *e) {
+            NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+            NSError *unread = nil;
+            if (e) why = [NSString stringWithFormat:@"%@ %ld", e.domain, (long)e.code];
+            else if (status == 404) why = SPCDNNotFound;
+            else if (status != 200) why = [NSString stringWithFormat:@"HTTP %ld", (long)status];
+            else if (!(body = [NSData dataWithContentsOfURL:file options:NSDataReadingMappedAlways error:&unread]))
+                why = [NSString stringWithFormat:@"%@ %ld", unread.domain, (long)unread.code];
+            // Here, since the session may leave the last one it made there. What's mapped stays readable.
+            if (file) [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+            dispatch_semaphore_signal(done);
+        }];
+        [task resume];
+        while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20)))
+            if (is_held()) [task cancel];
+        if (!body) *problem = why;
+        return body;
+    };
 }
 
 // Stops every redirect, for github_redirect to read.
@@ -1037,7 +1095,7 @@ static NSArray<NSDictionary *> *updates(NSString *flavor, NSDictionary *catalog,
 
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *problem)) {
     dispatch_async(addons_queue(), ^{
-        SPFetch fetch = session(), github = github_fetch();
+        SPFetch files = file_session(), github = github_fetch();
         NSString *problem = nil;
         NSDictionary *catalog = sp_addons_cached_catalog();
         NSMutableArray<NSString *> *problems = [NSMutableArray array];
@@ -1057,10 +1115,12 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
             [install addObjectsFromArray:updates(flavor, catalog, github, [action isEqual:@"update"] ? @[argument] : nil, NO, problems)];
         }
         for (NSDictionary *e in install) {
-            NSString *why = nil;
-            NSString *line = sp_addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, &why);
-            say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
-            if (!line) [problems addObject:why];
+            @autoreleasepool {  // each install's memory goes before the next one
+                NSString *why = nil;
+                NSString *line = sp_addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), files, &why);
+                say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+                if (!line) [problems addObject:why];
+            }
         }
         if (problems.count) problem = [problems componentsJoinedByString:@"\n\n"];
         dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
@@ -1070,6 +1130,7 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
 // The start screen's check, at most every 3 hours: the catalog, then each game's GitHub links, and with
 // "Update addons automatically" on, every addon Slashplayed installed that has a newer file. In the
 // background; it never holds up the start screen, and says nothing on the screen (offline included).
+// A game picked first stops it, and then the 3 hours don't start: the next start does what's left.
 void sp_addons_background(NSArray<NSString *> *flavors) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSDate *last = [defaults objectForKey:@"sp_addons_checked"];
@@ -1081,27 +1142,32 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
     BOOL automatic = sp_addons_auto();
     dispatch_async(addons_queue(), ^{
         [NSFileManager.defaultManager removeItemAtPath:staging_path() error:nil];  // what a killed install left
-        SPFetch fetch = session(), github = github_fetch();
+        SPFetch fetch = session(), files = file_session(), github = github_fetch();
         NSString *problem = nil;
         NSDictionary *catalog = refresh_catalog(fetch, &problem);
         if (!catalog) { say([@"check: " stringByAppendingString:problem]); return; }
-        [defaults setObject:NSDate.date forKey:@"sp_addons_checked"];
         say([NSString stringWithFormat:@"check: catalog of %@, %lu addons; %lu games with addons Slashplayed installed",
                                        catalog[@"generated"], (unsigned long)[catalog[@"addons"] count], (unsigned long)games.count]);
+        if (is_held()) { say(@"check: stopped, a game started"); return; }
         NSMutableDictionary<NSString *, NSString *> *records = [NSMutableDictionary dictionary];
         for (NSString *flavor in games) records[flavor] = record_path(flavor);
         say([@"github: " stringByAppendingString:sp_addons_check_github(records, github_redirect(), github, NULL)]);
         for (NSString *flavor in games) {
+            if (is_held()) { say(@"check: stopped, a game started"); return; }
             NSMutableArray *problems = [NSMutableArray array];
             NSArray *pending = updates(flavor, catalog, github, nil, YES, problems);
             say([NSString stringWithFormat:@"%@: %lu with updates%@", flavor, (unsigned long)pending.count,
                                            pending.count && !automatic ? @" (updating automatically is off)" : @""]);
             if (!automatic) continue;
             for (NSDictionary *e in pending) {
-                NSString *why = nil;
-                NSString *line = sp_addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, &why);
-                say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+                @autoreleasepool {  // each install's memory goes before the next one
+                    NSString *why = nil;
+                    NSString *line = sp_addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), files, &why);
+                    say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+                    if (!line && is_held()) { say(@"check: stopped, a game started"); return; }
+                }
             }
         }
+        [defaults setObject:NSDate.date forKey:@"sp_addons_checked"];
     });
 }

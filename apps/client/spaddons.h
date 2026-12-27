@@ -114,9 +114,12 @@ void sp_addons_set_auto(BOOL on);
 // logged, never on the screen.
 void sp_addons_background(NSArray<NSString *> *flavors);
 
-// After this, nothing is swapped into any game's AddOns (an install's files are left in staging, and it fails):
-// the launcher calls it once a game is picked, since the game reads its AddOns from then on, in this process.
-// Waits for a swap already under way.
+// After this, nothing is swapped into any game's AddOns, and nothing more is downloaded or unpacked for one (an
+// install fails, leaving the game and its record as they were; a download under way is canceled): the launcher
+// calls it once a game is picked, since the game reads its AddOns from then on, in this process. Waits for a
+// swap already under way.
 void sp_addons_hold(void);
+// Undoes it, for the companion's tests: the launcher never does.
+void sp_addons_unhold(void);
 
 NS_ASSUME_NONNULL_END
