@@ -200,12 +200,15 @@ NSArray<NSArray<NSString *> *> *sp_bind_imports(NSData *image, NSString **proble
     }
     {
         NSMutableArray<NSArray<NSString *> *> *out = [NSMutableArray array];
-        NSMutableSet<NSArray<NSString *> *> *seen = [NSMutableSet set];
+        // The symbols seen from each library. Not one set of the pairs: an NSArray's hash is its count, so
+        // every pair would land in one bucket and each lookup would compare it with all before it.
+        NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *seen = [NSMutableDictionary dictionary];
         void (^add)(NSString *, NSString *) = ^(NSString *lib, NSString *sym) {
-            NSArray<NSString *> *pair = @[lib, sym];
-            if ([seen containsObject:pair]) return;
-            [seen addObject:pair];
-            [out addObject:pair];
+            NSMutableSet<NSString *> *symbols = seen[lib];
+            if (!symbols) seen[lib] = symbols = [NSMutableSet set];
+            if ([symbols containsObject:sym]) return;
+            [symbols addObject:sym];
+            [out addObject:@[lib, sym]];
         };
         BOOL ok = YES;
         if (info) {

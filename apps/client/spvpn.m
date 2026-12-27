@@ -4,9 +4,9 @@
 // it's off, the launch waits for it here rather than failing with "turn it on, then open Slashplayed again":
 // opening an app that's still running only brings it back to the front, so that took a force quit.
 //
-// Any such VPN works: a connect through it, tried every second off the main thread, is what ends the wait,
-// whichever app made it (issue #171: Apple took LocalDevVPN off the App Store in December 2026, so new
-// devices can't get it). Only LocalDevVPN can be turned on from here: when it's installed (canOpenURL, with
+// Any such VPN works: a connect through it, tried again and again off the main thread (spconnect.m says how
+// often), is what ends the wait, whichever app made it (issue #171: Apple took LocalDevVPN off the App Store in
+// December 2026, so new devices can't get it). Only LocalDevVPN can be turned on from here: when it's installed (canOpenURL, with
 // localdevvpn in Info.plist's LSApplicationQueriesSchemes), the screen opens
 // localdevvpn://enable?scheme=slashplayed, once by itself and again from its button. LocalDevVPN
 // (com.jkcoxson.LocalDevVPN, its LocalDevVPNApp.swift) turns its VPN on and, a second later, opens
@@ -42,14 +42,13 @@
 #import <Foundation/Foundation.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <UIKit/UIKit.h>
+#import "spconnect.h"
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <os/lock.h>
-#include <poll.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -87,26 +86,15 @@ static void set_endpoints(NSArray<NSString *> *list) {
 
 static int port_of(NSString *endpoint) { return [endpoint substringFromIndex:@"10.7.0.1:".length].intValue; }
 
-// 0 when a TCP connect to `a` goes through within 3 s, else the errno.
-static int connect_addr(const struct sockaddr *a, socklen_t size) {
-    int fd = socket(a->sa_family, SOCK_STREAM, 0);
-    if (fd < 0) return errno;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    int r = connect(fd, a, size);
-    int err = r == 0 ? 0 : errno;
-    if (err == EINPROGRESS) {
-        struct pollfd p = {.fd = fd, .events = POLLOUT};
-        socklen_t len = sizeof err;
-        err = poll(&p, 1, 3000) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 ? err : ETIMEDOUT;
-    }
-    close(fd);
-    return err;
+static struct sockaddr_in loopback(int port) {
+    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(port)};
+    inet_pton(AF_INET, "10.7.0.1", &a.sin_addr);
+    return a;
 }
 
 static int connect_errno(int port) {
-    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(port)};
-    inet_pton(AF_INET, "10.7.0.1", &a.sin_addr);
-    return connect_addr((struct sockaddr *)&a, sizeof a);
+    struct sockaddr_in a = loopback(port);
+    return sp_connect((struct sockaddr *)&a, sizeof a);
 }
 
 void sp_wg_ensure(void);  // spwireguard.swift
@@ -114,12 +102,18 @@ BOOL sp_wg_seen(void);  // spwireguard.swift
 BOOL sp_wg_configured(void);  // spwireguard.swift
 void sp_vpn_wireguard(UIViewController *screen, BOOL on);  // spvpnscreen.swift
 
-// 0 when a TCP connect to the device's likeliest RemotePairing endpoint goes through the VPN, else the
-// errno. Not logged: the wait tries it every second. With WireGuard, the connect goes through only while a
-// reflector runs (spwg.swift), so this one's started first when the device has a WireGuard config.
-int sp_vpn_errno(void) {
+// The device's likeliest RemotePairing endpoint, to connect to through the VPN. With WireGuard, the connect
+// goes through only while a reflector runs (spwg.swift), so this one's started first when the device has a
+// WireGuard config.
+static struct sockaddr_in likeliest(void) {
     sp_wg_ensure();
-    return connect_errno(port_of(sp_vpn_endpoints().firstObject));
+    return loopback(port_of(sp_vpn_endpoints().firstObject));
+}
+
+// 0 when a TCP connect to it goes through, else the errno.
+int sp_vpn_errno(void) {
+    struct sockaddr_in a = likeliest();
+    return sp_connect((struct sockaddr *)&a, sizeof a);
 }
 
 // The endpoints from a Bonjour search for _remotepairing._tcp: each advertised port that connects through
@@ -491,8 +485,10 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
             atomic_store(&over, NO);
             double t = now();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                for (int e; !atomic_load(&over) && now() - t < 8; usleep(250000))
-                    if (!(e = sp_vpn_errno()) || e == ECONNREFUSED) { atomic_store(&late, e); break; }
+                int e = sp_connect_tries(8, ^{ return likeliest(); }, ^(int e) {
+                    return e == ECONNREFUSED ? SPHeardStop : SPHeardGoOn;
+                });
+                if (!e || e == ECONNREFUSED) atomic_store(&late, e);
                 atomic_store(&over, YES);
             });
             while (!atomic_load(&over)) (*pump)(0.05);
@@ -566,15 +562,16 @@ NSString *sp_vpn_wait(void (^*pump)(double), NSString *noun) {
         // joined, the service moved).
         // At once when a refusal comes only now (Slashplayed's VPN turned on from the screen): the wait looked
         // already when it began refused.
-        double looked = err == ECONNREFUSED ? now() : 0;
-        for (int e; (e = sp_vpn_errno()); sleep(1)) {
+        __block double looked = err == ECONNREFUSED ? now() : 0;
+        sp_connect_tries(INFINITY, ^{ return likeliest(); }, ^(int e) {
             if (e == ECONNREFUSED && now() - looked > 10) {
                 looked = now();
                 search(^(double s) { usleep((useconds_t)(s * 1e6)); });
-                continue;  // the loop's connect goes to what it found
+                return SPHeardStartOver;  // the next connect goes to what it found
             }
             atomic_store(&last, e);
-        }
+            return SPHeardGoOn;
+        });
         atomic_store(&last, 0);
     });
     double t = now(), checked = t;
@@ -639,7 +636,7 @@ static NSString *internet_problem(NSString *host) {
     int gai = getaddrinfo(host.UTF8String, "443", &hints, &info);
     if (gai) return [NSString stringWithFormat:@"resolve: %s", gai_strerror(gai)];
     int err = EHOSTUNREACH;
-    for (struct addrinfo *a = info; a && err; a = a->ai_next) err = connect_addr(a->ai_addr, a->ai_addrlen);
+    for (struct addrinfo *a = info; a && err; a = a->ai_next) err = sp_connect(a->ai_addr, a->ai_addrlen);
     freeaddrinfo(info);
     return err ? [NSString stringWithFormat:@"errno %d (%s)", err, strerror(err)] : nil;
 }

@@ -283,6 +283,13 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   per 10 ms callback, the overrunning real-time IO thread garbled **all** audio on the headset (other
   apps' too), and the client eventually died. The shim reports AUHAL's format for RemoteIO units;
   callbacks now take ~0.08 ms.
+- **Overrunning callbacks.** The shim wraps the client's render callback. It logs the callbacks' rate, CPU
+  time, and slowest one about every 30 s, and a watcher thread logs the audio thread's stack, up to six
+  times, when a callback runs past 12 ms, which is how the sample-rate bug showed. The watcher has to poll:
+  every 2 ms for the first 10 s and for 10 s after a long callback, and every 100 ms otherwise, since the
+  faster rate wakes the CPU ~400 times a second. So a hang or continuous overruns still leave stacks, but a
+  lone overrun shorter than 100 ms after a quiet spell usually doesn't. `shims/audio/test/watcher.m` tests it
+  on the Mac (`AudioWatcherTests`).
 - **Interruptions.** When the app goes to the background the system interrupts the session and
   RemoteIO stops. Nothing in the client restarts it, so the shim reactivates the session and restarts
   the units the client had started.
@@ -313,6 +320,13 @@ The client loads every library through `-[MTLDevice newLibraryWithData:error:]`,
 hooks that one method: for a `MTLB` container with the flag set and a version below 2.6, it clears
 the bit in a **copy** and calls the original. Nothing on disk changes.
 
+A hook over one of Metal's `new...` methods must say `NS_RETURNS_RETAINED`, and so must the pointer to its
+original. The caller of such a method owns what it returns, but ARC autoreleases what a C function returns,
+and that extra reference lasts until an autorelease pool drains: on a thread without one, never. This hook
+and the BC ones below left it out once, so each library and BC texture made on such a thread stayed for good.
+The companion's `MetalOwnershipTests` checks, on stand-ins for Metal's objects, that what each hook returns
+goes with its caller's last reference.
+
 ### BC textures on the A15 and A16
 
 Every Mac GPU samples the BC ("DXT") texture formats, so the client creates BC textures without
@@ -329,17 +343,27 @@ uploads on the CPU (`spbcdecode.c`):
 - **Creation.** The device's and heaps' `newTextureWithDescriptor:` (and heap sizing) get a copy of the
   descriptor in the stored format; views in a BC format get the matching stored format. The client still
   believes it has a BC texture, and its uploads come with BC sizes.
-- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. A blit copy from a buffer
-  copies from a new buffer of decoded texels instead, which is filled when the command buffer is
+- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. Metal's version without a slice
+  calls the one with it, and both are hooked, so the decoded texels go to the latter's original: the former's
+  would have them decoded twice. A blit copy from a buffer copies from a new buffer of decoded texels instead, which is filled when the command buffer is
   committed (from the client's buffer as it is then, in case it's written after the copy is encoded) and
   kept until the command buffer completes: the client's command buffers don't retain what they use, and
   freeing it sooner makes the GPU fail the command buffer ("Invalid Resource"), which the client takes
-  for a lost device.
+  for a lost device. A large commit's copies are filled side by side, and a tall one is split across cores too.
+  A command buffer's copies share its buffers, each twice the last up to 4 MB: a Metal buffer per mip cost more
+  than decoding a small texture. None passes from one command buffer to another, so there's nothing to hand
+  back, lock between threads, or free when memory runs low, and no bytes the GPU may still be reading are
+  written again.
+- **Decoding.** `spbcdecode.c` is written in NEON: a block's palette is computed once, and a table lookup
+  turns a row or two of indices into texels at a time. The shims build at `-O1`, where a `memcpy` whose size
+  isn't known at compile time is a call; one per texel made it several times slower.
 - **Not covered.** Reading a BC texture back (`getBytes:`, a blit copy to a buffer) would need a BC
   encoder; it's logged as unsupported and skipped. BC6H and BC7 are created uncompressed but not decoded.
   Neither has been seen in the games.
 - **Checked.** The decoder against the Mac GPU's own decode of random blocks (within 2/255 per channel,
   inside D3D's tolerance for BC interpolation), and the 16-bit packing against Metal's reading of it.
+  The companion's `BCDecodeTests` compares the decoder with a plain one of its own (every format, every
+  palette, sizes that cut a block, and padded rows), and checks the uploads on stand-ins for Metal's objects.
   The log says once that the fallback is on (`bc:`), each BC format's first texture, and every 1000th
   texture the live totals, uncompressed and as BC.
 - **Measured** on an iPhone 13 Pro (A15, 6 GB, a limit of about 4.09 GB with increased-memory-limit;
