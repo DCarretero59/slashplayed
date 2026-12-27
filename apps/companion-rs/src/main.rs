@@ -203,6 +203,8 @@ impl Frontend for Cli<'_> {
             Event::Say(line) => eprintln!("- {line}"),
             // The device asks for Trust itself; the command line has never said more about it.
             Event::Wait(Wait::Trust { .. }) => {}
+            // A line for the first of these and every tenth: the window's changes in place.
+            Event::Wait(Wait::AppleRefusing { n }) if n != 2 && n % 10 != 0 => {}
             Event::Wait(w) => eprintln!("{}", w.text()),
             Event::Done(done) => {
                 eprintln!();

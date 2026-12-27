@@ -9,7 +9,7 @@ use crate::flow::{DeviceInfo, Done, PairOnly, Step, Wait};
 
 pub const STATES: &[&str] = &[
     "device", "unlock", "developer-mode", "sign-in", "sign-in-installed", "sign-in-twice", "code", "team", "installing", "done", "paired", "error",
-    "cert-limit", "busy", "error-unavailable", "error-refused",
+    "cert-limit", "busy", "refusing", "error-unavailable", "error-refused", "error-unknown",
 ];
 
 fn phone(udid: &str, name: &str, class: &str, os: &str) -> DeviceInfo {
@@ -103,6 +103,11 @@ pub fn fill(app: &mut App, state: &str) {
             s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
             s.wait = Some(Wait::AppleBusy);
         }
+        "refusing" => {
+            s.step = Some(Step::SignIn);
+            s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
+            s.wait = Some(Wait::AppleRefusing { n: 7 });
+        }
         "error-unavailable" => {
             s.step = Some(Step::SignIn);
             s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
@@ -117,6 +122,14 @@ pub fn fill(app: &mut App, state: &str) {
             s.outcome = Some(Err(format!(
                 "{}: Failed to log in to Apple ID: GrandSlam error during initial login request: Auth error -29004: This action could not be completed due to possible environment mismatch.",
                 crate::account::REFUSED
+            )));
+        }
+        "error-unknown" => {
+            s.step = Some(Step::SignIn);
+            s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
+            s.outcome = Some(Err(format!(
+                "{}: Failed to log in to Apple ID: GrandSlam error during initial login request: Auth error -20970: Your account information was entered incorrectly.",
+                crate::account::UNKNOWN
             )));
         }
         "cert-limit" => {

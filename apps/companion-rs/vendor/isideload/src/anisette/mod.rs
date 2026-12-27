@@ -120,6 +120,10 @@ pub trait AnisetteProvider {
     async fn get_client_info(&self) -> Result<AnisetteClientInfo, Report>;
 
     async fn provision(&mut self, gs: &Arc<GrandSlam>, force_recheck: bool) -> Result<(), Report>;
+
+    /// Slashplayed: whether the next identities are provisioned with a serial number (remote_v3's
+    /// PROVISIONING_SERIAL), as they are until this says otherwise.
+    fn set_serial(&mut self, serial: bool);
 }
 
 #[derive(Clone)]
@@ -181,10 +185,17 @@ impl AnisetteDataGenerator {
         }
     }
 
-    /// Slashplayed: drops the identity and provisions a new one, for when Apple refuses this one.
-    pub async fn new_identity(&mut self, gs: &Arc<GrandSlam>) -> Result<(), Report> {
+    /// Slashplayed: drops the identity and provisions a new one, with its data, for when Apple refuses this one.
+    /// `serial`: with a serial number or without (set_serial).
+    pub async fn new_identity(&mut self, gs: &Arc<GrandSlam>, serial: bool) -> Result<(), Report> {
         self.data = None;
-        self.provider.write().await.provision(gs, true).await
+        {
+            let mut provider = self.provider.write().await;
+            provider.set_serial(serial);
+            provider.provision(gs, true).await?;
+        }
+        self.get_anisette_data(gs.clone()).await?;
+        Ok(())
     }
 
     pub async fn get_client_info(&self) -> Result<AnisetteClientInfo, Report> {

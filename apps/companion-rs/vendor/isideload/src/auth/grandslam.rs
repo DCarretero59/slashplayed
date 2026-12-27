@@ -36,9 +36,17 @@ const BUSY_BUDGET: Duration = Duration::from_secs(60);
 const BACKOFF_FIRST: Duration = Duration::from_millis(400);
 const BACKOFF_CAP: Duration = Duration::from_secs(4);
 
-/// Called before each wait for a busy GrandSlam (or a 429) with the wait's length, and before each new anisette
-/// identity after a refused one (AppleAccount::login) with zero, so a UI can say it's still trying.
-pub type BusyCallback = Arc<dyn Fn(Duration) + Send + Sync>;
+/// Why a sign-in is still trying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// GrandSlam is busy (or answered 429), and is about to be waited for.
+    Unavailable,
+    /// GrandSlam refused the last anisette identity, and this login is about to make its nth, the first counted.
+    NewIdentity(u32),
+}
+
+/// Hears of each wait and each new identity (Busy) as it starts, so a UI can say it's still trying.
+pub type BusyCallback = Arc<dyn Fn(Busy) + Send + Sync>;
 
 /// The status of a 502, 503, or 504 from an apple.com host in an error, if it holds one: GrandSlam (or
 /// another Apple server) unavailable, as opposed to a refusal, which GrandSlam sends as a 200 with an error code.
@@ -56,14 +64,21 @@ pub fn unavailable_status(e: &Report) -> Option<u16> {
 /// GrandSlam's "possible environment mismatch": it doesn't take the anisette identity a request came with.
 pub const ENVIRONMENT_MISMATCH: i64 = -29004;
 
+/// GrandSlam's "Your account information was entered incorrectly", at SRP init, before the password: no such
+/// Apple ID, or (since 2026-12-25) a request that doesn't name its app (AppleAccount's app_headers).
+pub const UNKNOWN_ACCOUNT: i64 = -20970;
+
+/// GrandSlam's error number in an error, if it holds one.
+pub fn grandslam_code(e: &Report) -> Option<i64> {
+    e.iter_reports().find_map(|n| match n.downcast_current_context::<SideloadError>() {
+        Some(SideloadError::AuthWithMessage(code, _)) => Some(*code),
+        _ => None,
+    })
+}
+
 /// Whether an error is GrandSlam refusing the anisette identity (ENVIRONMENT_MISMATCH).
 pub fn identity_refused(e: &Report) -> bool {
-    e.iter_reports().any(|n| {
-        matches!(
-            n.downcast_current_context::<SideloadError>(),
-            Some(SideloadError::AuthWithMessage(ENVIRONMENT_MISMATCH, _))
-        )
-    })
+    grandslam_code(e) == Some(ENVIRONMENT_MISMATCH)
 }
 
 fn is_unavailable(status: u16) -> bool {
@@ -134,17 +149,17 @@ impl GrandSlam {
             }
             *waited += wait;
         }
-        self.say_busy(wait);
+        self.say_busy(Busy::Unavailable);
         #[cfg(feature = "tokio-mt")]
         tokio::time::sleep(wait).await;
         true
     }
 
     /// Slashplayed: tells the BusyCallback, if there's one.
-    pub(crate) fn say_busy(&self, wait: Duration) {
+    pub(crate) fn say_busy(&self, why: Busy) {
         let callback = self.on_busy.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(callback) = callback {
-            callback(wait);
+            callback(why);
         }
     }
 

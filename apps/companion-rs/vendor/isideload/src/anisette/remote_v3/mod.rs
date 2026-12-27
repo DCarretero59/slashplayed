@@ -22,7 +22,7 @@ use crate::anisette::{
     AnisetteDataResponse,
     remote_v3::{state::AnisetteState, websocket::WsMessage},
 };
-use crate::auth::grandslam::{GrandSlam, unavailable_status};
+use crate::auth::grandslam::{GrandSlam, GrandSlamErrorChecker, grandslam_code, unavailable_status};
 use crate::util::plist::PlistDataExtract;
 use crate::util::storage::{SideloadingStorage, new_storage};
 
@@ -37,6 +37,11 @@ const CURRENT_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
 // Slashplayed: how long the anisette server may take over one HTTP request, or provisioning's next word.
 #[cfg(any(feature = "tokio-mt", not(feature = "wasm")))]
 const SERVER_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+// Slashplayed: the serial number a new identity is provisioned with (issue #200). With it GrandSlam took 38 of 38
+// at sign-in, and without it 5 of 38, alternating on three servers (2026-12-27); sent only at sign-in, it changes
+// nothing. A placeholder, the one isideload 1.0.1 and Sidelight 1.4.3 send too, so Apple could stop taking it:
+// see set_serial and get_state for when it's left out.
+const PROVISIONING_SERIAL: &str = "C02000000000";
 
 pub struct RemoteV3AnisetteProvider {
     pub state: Option<AnisetteState>,
@@ -46,6 +51,8 @@ pub struct RemoteV3AnisetteProvider {
     client: reqwest_middleware::ClientWithMiddleware,
     websocket_proxy: Option<String>,
     client_info_override: Option<AnisetteClientInfo>,
+    // Slashplayed: whether new identities are provisioned with PROVISIONING_SERIAL.
+    serial: bool,
 }
 
 impl RemoteV3AnisetteProvider {
@@ -68,6 +75,7 @@ impl RemoteV3AnisetteProvider {
             client: Self::build_reqwest_client(None)?,
             websocket_proxy: None,
             client_info_override: None,
+            serial: true,
         })
     }
 
@@ -178,6 +186,10 @@ impl AnisetteProvider for RemoteV3AnisetteProvider {
         self.get_state(gs, force_reset).await?;
         Ok(())
     }
+
+    fn set_serial(&mut self, serial: bool) {
+        self.serial = serial;
+    }
 }
 
 impl RemoteV3AnisetteProvider {
@@ -268,10 +280,16 @@ impl RemoteV3AnisetteProvider {
             // and a new start), as finishMachineProvisioning is never resent. At most PROVISION_RUNS, since each
             // finished run registers a machine with Apple, and each wait comes out of the sign-in's budget.
             let mut runs = 0;
+            let mut serial = self.serial;
             loop {
                 runs += 1;
-                match Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref()).await {
+                match Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref(), serial).await {
                     Ok(()) => break,
+                    // An error number may be Apple no longer taking the serial.
+                    Err(e) if serial && grandslam_code(&e).is_some() => {
+                        warn!("GrandSlam refused the provisioning, starting it over without a serial number");
+                        serial = false;
+                    }
                     Err(e)
                         if runs < PROVISION_RUNS
                             && unavailable_status(&e).is_some()
@@ -292,7 +310,7 @@ impl RemoteV3AnisetteProvider {
         Ok(state)
     }
 
-    async fn provisioning_headers(state: &AnisetteState) -> Result<HeaderMap, Report> {
+    async fn provisioning_headers(state: &AnisetteState, serial: bool) -> Result<HeaderMap, Report> {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Apple-I-MD-LU",
@@ -314,6 +332,9 @@ impl RemoteV3AnisetteProvider {
             "X-Mme-Device-Id",
             HeaderValue::from_str(&state.get_device_id())?,
         );
+        if serial {
+            headers.insert("X-Apple-I-SRL-NO", HeaderValue::from_static(PROVISIONING_SERIAL));
+        }
 
         Ok(headers)
     }
@@ -322,6 +343,7 @@ impl RemoteV3AnisetteProvider {
         gs: &Arc<GrandSlam>,
         url: &str,
         proxy_url: Option<&str>,
+        serial: bool,
     ) -> Result<(), Report> {
         let start_provisioning = gs.get_url("midStartProvisioning")?;
         let end_provisioning = gs.get_url("midFinishProvisioning")?;
@@ -389,12 +411,14 @@ impl RemoteV3AnisetteProvider {
                         .plist_request(
                             &start_provisioning,
                             &body,
-                            Some(Self::provisioning_headers(state).await?),
+                            Some(Self::provisioning_headers(state, serial).await?),
                             None,
                             true,
                         )
                         .await
-                        .context("Failed to send start provisioning request")?;
+                        .context("Failed to send start provisioning request")?
+                        .check_grandslam_error()
+                        .context("GrandSlam error during start provisioning")?;
 
                     let spim = response
                         .get_str("spim")
@@ -422,12 +446,14 @@ impl RemoteV3AnisetteProvider {
                         .plist_request(
                             &end_provisioning,
                             &body,
-                            Some(Self::provisioning_headers(state).await?),
+                            Some(Self::provisioning_headers(state, serial).await?),
                             None,
                             false,
                         )
                         .await
-                        .context("Failed to send end provisioning request")?;
+                        .context("Failed to send end provisioning request")?
+                        .check_grandslam_error()
+                        .context("GrandSlam error during end provisioning")?;
 
                     ws.send_text(
                         serde_json::json!({

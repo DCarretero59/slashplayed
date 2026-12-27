@@ -6,6 +6,18 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Signing in to Apple works again, in the Windows and Linux companion and with **Sign In to Apple…** on your
+  device. Since December 25, Apple refused every sign-in from 1.15.0 and earlier with error -20970, "Your
+  account information was entered incorrectly", even when your Apple ID and password were right. You don't
+  need to change your password. If you see that error now, check your Apple ID for a typo.
+  ([#200](https://github.com/paulstraw/slashplayed/issues/200))
+- Signing in to Apple should now rarely be turned away with error -29004, which Apple had started giving most
+  sign-ins from Slashplayed. If it still happens, Slashplayed keeps trying for up to 3 minutes instead of giving
+  up after six tries, and shows which try it's on.
+  ([#200](https://github.com/paulstraw/slashplayed/issues/200))
+
 ## [1.15.0] - 2026-12-24
 
 ### Added

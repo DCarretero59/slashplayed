@@ -181,8 +181,9 @@ and keeps claiming that. The login runs as a task in `spapple`; its 2FA callback
 (`login_answer`) brings the code, a text to one of Apple's trusted numbers, or the Apple devices, so the
 screen (`spapplescreen.swift`) can ask between calls. While isideload waits out a busy GrandSlam (its
 502/503/504 retries, [the host tool](host-tool.md)'s), or makes a new device identity after Apple refused
-one (-29004, six in all, also the host tool's), a call's reply is the `busy` step: the screen says "Apple's
-server isn't taking the sign-in yet, retrying…", and `spapple.m` waits again with `login_wait`, whose two
+one (-29004, also the host tool's: rare with the serial number they're made with, 60 or 3 minutes at most), a call's reply is
+the `busy` step: the screen says "Apple's server isn't taking the sign-in yet, retrying…", or, with the new
+identity's number (`try`), that Apple turned the last one away and which try this is, and `spapple.m` waits again with `login_wait`, whose two
 minutes start over with each; a sign-in that still fails says it was Apple's side, not the password. At the end `spapple` mints the `xcode.auth` token,
 checks with `listTeams` that the Apple ID is on the team that signed the app (a token for another team
 renews nothing), and hands the token to `spapple.m`, which keeps it as a pushed one. The password is

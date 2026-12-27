@@ -89,9 +89,11 @@ final class AppleSignIn: ObservableObject {
             else { status = "Apple didn’t send a new code. Type the last one, or choose another way." }
             step = .code
         case "busy":
-            // isideload waiting out a busy GrandSlam, or trying a new device identity (issue #188): the spinner
-            // stays, spapple.m waits again.
-            status = "Apple’s server isn’t taking the sign-in yet, retrying…"
+            // isideload waiting out a busy GrandSlam, or trying a new device identity, its "try"th (issues #188
+            // and #200; rare while Apple takes their serial number, about a dozen once it doesn't): the spinner stays, spapple.m waits again.
+            status = (s["try"] as? Int).map {
+                "Try \($0): Apple turned the sign-in away before it checked the password. Trying again, which can take a few minutes…"
+            } ?? "Apple’s server isn’t taking the sign-in yet, retrying…"
             step = .working
         case "done":
             status = ""

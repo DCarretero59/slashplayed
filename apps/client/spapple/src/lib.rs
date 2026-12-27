@@ -20,7 +20,8 @@
 //     same way. When it's done, "step" is "done" and "token" is what the device keeps (Token's fields), after
 //     checking the Apple ID is on the team, without which the token renews nothing ("problem": "team").
 //     While isideload waits out a busy GrandSlam (it answers 502/503/504 now and then: issue #188), or makes a
-//     new device identity after a refused one (-29004), a reply's "step" is "busy", and "login_wait" waits for the next step without answering anything.
+//     new device identity after a refused one (-29004; "try" is then its number, the first counted), a reply's
+//     "step" is "busy", and "login_wait" waits for the next step without answering anything.
 //     "login_cancel" ends a sign-in that's waiting. One sign-in at a time: a new "login" ends the last.
 // Every reply has "ok"; a failed one has "error" (for the log and the person) and, when Apple answered with
 // one, "code": its developer-services or GrandSlam error number, and "message": Apple's own words for it,
@@ -52,7 +53,7 @@ use isideload::{
     },
     auth::{
         apple_account::{AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
-        grandslam::BusyCallback,
+        grandslam::{Busy, BusyCallback},
     },
     dev::{
         app_ids::AppIdsApi, developer_session::DeveloperSession, teams::TeamsApi,
@@ -322,7 +323,7 @@ impl Drop for AnswerRequest {
 /// busy, or refused the anisette identity: issue #188), or it's over (its reply).
 enum Event {
     Prompt(TwoFactorCallbackParams),
-    Busy,
+    Busy(Busy),
     Done(Value),
 }
 
@@ -424,8 +425,8 @@ async fn login_task(
         }
     };
     let busy = events.clone();
-    let on_busy: BusyCallback = Arc::new(move |_| {
-        let _ = busy.send(Event::Busy);
+    let on_busy: BusyCallback = Arc::new(move |why| {
+        let _ = busy.send(Event::Busy(why));
     });
     let reply = login(req, two_factor, on_busy).await.unwrap_or_else(|e| error_reply(&e));
     let _ = events.send(Event::Done(reply));
@@ -440,9 +441,12 @@ fn login_wait(mut login: Login) -> Result<Value, Report> {
         Ok(None) => Err(report!("the sign-in ended")),
         Ok(Some(Event::Done(reply))) => Ok(reply),
         // The screen says so, then waits again with "login_wait".
-        Ok(Some(Event::Busy)) => {
+        Ok(Some(Event::Busy(why))) => {
             *waiting() = Some(login);
-            Ok(json!({ "ok": true, "step": "busy" }))
+            Ok(match why {
+                Busy::Unavailable => json!({ "ok": true, "step": "busy" }),
+                Busy::NewIdentity(n) => json!({ "ok": true, "step": "busy", "try": n }),
+            })
         }
         Ok(Some(Event::Prompt(p))) => {
             *waiting() = Some(login);
@@ -609,7 +613,7 @@ mod tests {
         let (answers, answers_rx) = mpsc::unbounded_channel();
         let task = runtime().spawn(async move {
             for _ in 0..12 {
-                events_tx.send(Event::Busy).ok().unwrap();
+                events_tx.send(Event::Busy(Busy::Unavailable)).ok().unwrap();
                 tokio::task::yield_now().await;
             }
             events_tx.send(Event::Done(json!({ "ok": true, "step": "done" }))).ok().unwrap();

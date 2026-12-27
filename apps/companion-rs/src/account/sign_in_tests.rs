@@ -1,15 +1,16 @@
 // The sign-in against a made-up Apple and anisette server on 127.0.0.1 (Fake): the vendored isideload's real
 // requests, with GrandSlam's sent there through its proxy setting. What matters is which device identities
-// Apple sees, and how often it's sent anything made from the password (issue #188).
+// Apple sees, whether the app is named, and how often it's sent anything made from the password (issues #188
+// and #200).
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use futures_util::{SinkExt, StreamExt};
-use isideload::auth::apple_account::TwoFactorCallbackParams;
+use isideload::auth::{apple_account::TwoFactorCallbackParams, grandslam::identity_refused};
 use plist::Dictionary;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
 use tokio_tungstenite::tungstenite::Message;
@@ -21,6 +22,8 @@ use super::*;
 enum Init {
     Challenge,
     Error(i64),
+    /// The identity refused, and the anisette server failing at the next `n` it's asked to make.
+    RefusedThenFailures(usize),
 }
 
 #[derive(Default)]
@@ -31,6 +34,12 @@ struct Seen {
     completes: usize,
     /// The X-Mme-Client-Info and User-Agent of every request to Apple.
     claims: HashSet<(String, String)>,
+    /// How many of the next identities the anisette server fails to make (RefusedThenFailures).
+    failures: usize,
+    /// The serial number (X-Apple-I-SRL-NO) of each provisioning request, two for each identity made.
+    serials: Vec<String>,
+    /// Whether Apple refuses to provision with a serial number.
+    refuses_serial: bool,
 }
 
 /// Apple and the anisette server on one port. The inits get `script`'s answers in order, the last one repeated;
@@ -80,7 +89,17 @@ async fn answer(mut socket: TcpStream, script: &[Init], silent: &str, seen: Arc<
     let mut start = [0; 64];
     let n = socket.peek(&mut start).await.unwrap();
     if String::from_utf8_lossy(&start[..n]).starts_with("GET /v3/provisioning_session") {
-        return provision(socket, silent == "/v3/provisioning_session").await;
+        let fails = {
+            let mut seen = seen.lock().unwrap();
+            let fails = seen.failures > 0;
+            seen.failures -= fails as usize;
+            fails
+        };
+        // Hung up on, as a server that's down.
+        if !fails {
+            provision(socket, silent == "/v3/provisioning_session").await;
+        }
+        return;
     }
     let mut request = Vec::new();
     let (head, body) = loop {
@@ -105,7 +124,9 @@ async fn answer(mut socket: TcpStream, script: &[Init], silent: &str, seen: Arc<
         r#"{"result":"Headers","X-Apple-I-MD-M":"m","X-Apple-I-MD":"o","X-Apple-I-MD-RINFO":"1"}"#.into()
     } else {
         seen.lock().unwrap().claims.insert((header(&head, "x-mme-client-info"), header(&head, "user-agent")));
-        apple(&path, &body, script, &seen)
+        let named = header(&head, "x-apple-client-app-name") == "Slashplayed"
+            && header(&head, "x-apple-i-client-bundle-id") == "com.strawdynamics.slashplayed";
+        apple(&path, &body, named, &header(&head, "x-apple-i-srl-no"), script, &seen)
     };
     let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
     socket.write_all(reply.as_bytes()).await.unwrap();
@@ -116,7 +137,7 @@ fn header(head: &str, name: &str) -> String {
     lines.find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()).unwrap_or_default()
 }
 
-fn apple(path: &str, body: &[u8], script: &[Init], seen: &Mutex<Seen>) -> String {
+fn apple(path: &str, body: &[u8], named: bool, serial: &str, script: &[Init], seen: &Mutex<Seen>) -> String {
     let dict = |pairs: Vec<(&str, plist::Value)>| pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<Dictionary>();
     let error = |code: i64| dict(vec![("Status", dict(vec![("ec", code.into()), ("em", "No.".into())]).into())]);
     let reply = if path.contains("lookup") {
@@ -124,7 +145,17 @@ fn apple(path: &str, body: &[u8], script: &[Init], seen: &Mutex<Seen>) -> String
         let urls = urls.map(|u| (u, format!("https://gsa.apple.com/{u}").into()));
         dict(vec![("urls", dict(urls.to_vec()).into())])
     } else {
-        let response = if path.contains("midStartProvisioning") {
+        let provisioning = path.contains("Provisioning");
+        let refused = {
+            let mut seen = seen.lock().unwrap();
+            if provisioning {
+                seen.serials.push(serial.into());
+            }
+            provisioning && seen.refuses_serial && !serial.is_empty()
+        };
+        let response = if refused {
+            error(-1)
+        } else if path.contains("midStartProvisioning") {
             dict(vec![("spim", "spim".into())])
         } else if path.contains("midFinishProvisioning") {
             dict(vec![("ptm", "ptm".into()), ("tk", "tk".into())])
@@ -132,11 +163,18 @@ fn apple(path: &str, body: &[u8], script: &[Init], seen: &Mutex<Seen>) -> String
             let request: Dictionary = plist::from_bytes(body).unwrap();
             let request = request["Request"].as_dictionary().unwrap();
             let mut seen = seen.lock().unwrap();
-            if request["o"].as_string() == Some("init") {
+            // As Apple has answered an SRP exchange that names no app since 2026-12-25, whatever the account.
+            if !named {
+                error(-20970)
+            } else if request["o"].as_string() == Some("init") {
                 let device = request["cpd"].as_dictionary().unwrap()["X-Mme-Device-Id"].as_string().unwrap();
                 seen.inits.push(device.to_string());
                 match script[(seen.inits.len() - 1).min(script.len() - 1)] {
                     Init::Error(code) => error(code),
+                    Init::RefusedThenFailures(n) => {
+                        seen.failures = n;
+                        error(-29004)
+                    }
                     // Any B will do, as no "complete" is ever accepted.
                     Init::Challenge => dict(vec![
                         ("s", plist::Value::Data(vec![1; 16])),
@@ -161,6 +199,8 @@ fn apple(path: &str, body: &[u8], script: &[Init], seen: &Mutex<Seen>) -> String
 /// Holds a connection open. From here nothing is left to happen but the client's own timer, which paused time
 /// runs at once.
 async fn say_nothing() {
+    // Time for the client to read a WebSocket's handshake: paused before that, the timer run is its connect's.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     tokio::time::pause();
     std::future::pending().await
 }
@@ -189,18 +229,17 @@ async fn provision(socket: TcpStream, silent: bool) {
 async fn a_refused_identity_is_replaced() {
     let fake = Fake::start(&[Init::Error(-29004), Init::Error(-29004), Init::Challenge], "").await;
     let (mut account, storage) = fake.account().await.unwrap();
-    let said = Arc::new(AtomicUsize::new(0));
-    let counter = said.clone();
-    account.grandslam_client.set_on_busy(Some(Arc::new(move |_| {
-        counter.fetch_add(1, Ordering::Relaxed);
-    })));
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let log = said.clone();
+    account.grandslam_client.set_on_busy(Some(Arc::new(move |why| log.lock().unwrap().push(why))));
     let e = log_in(&mut account).await;
     assert!(!identity_refused(&e), "{e}");
     assert!(sign_in_error(e).to_string().contains("Apple didn't accept the sign-in"));
 
     let seen = fake.seen.lock().unwrap();
     assert_eq!(seen.inits.iter().collect::<HashSet<_>>().len(), 3, "{:?}", seen.inits);
-    assert_eq!((seen.inits.len(), seen.completes, said.load(Ordering::Relaxed)), (3, 1, 2));
+    assert_eq!((seen.inits.len(), seen.completes), (3, 1));
+    assert_eq!(*said.lock().unwrap(), [Busy::NewIdentity(2), Busy::NewIdentity(3)]);
     let state: Dictionary = plist::from_bytes(&storage.retrieve_data(ANISETTE_STATE_KEY).unwrap().unwrap()).unwrap();
     assert_eq!(hex::encode(state["keychain_identifier"].as_data().unwrap()), seen.inits[2].replace('-', ""));
     // Every request claimed the server's own Mac, as GrandSlam takes it.
@@ -208,16 +247,55 @@ async fn a_refused_identity_is_replaced() {
     assert_eq!(seen.claims, HashSet::from([(claim.0.to_string(), claim.1.to_string())]));
 }
 
-/// It gives up after six identities, never having sent anything made from the password, and says what happened.
+/// It gives up after sixty identities, never having sent anything made from the password, and says what happened.
+/// The third on are made without a serial number, in case that's what Apple refuses.
 #[tokio::test]
-async fn six_refused_identities_end_the_sign_in() {
+async fn sixty_refused_identities_end_the_sign_in() {
     let fake = Fake::start(&[Init::Error(-29004)], "").await;
     let e = log_in(&mut fake.account().await.unwrap().0).await;
     let said = sign_in_error(e).to_string();
     assert!(said.contains(REFUSED), "{said}");
     let seen = fake.seen.lock().unwrap();
-    assert_eq!(seen.inits.iter().collect::<HashSet<_>>().len(), 6);
-    assert_eq!((seen.inits.len(), seen.completes), (6, 0));
+    assert_eq!(seen.inits.iter().collect::<HashSet<_>>().len(), 60);
+    assert_eq!((seen.inits.len(), seen.completes), (60, 0));
+    let serials: Vec<_> = seen.serials.chunks(2).collect();
+    assert_eq!(serials.len(), 60);
+    assert!(serials[..2].iter().all(|s| *s == ["C02000000000"; 2]), "{serials:?}");
+    assert!(serials[2..].iter().all(|s| *s == [""; 2]), "{serials:?}");
+}
+
+/// When Apple refuses to provision with the serial number, the identity is made without it, in the same try.
+#[tokio::test]
+async fn a_refused_serial_number_is_left_out() {
+    let fake = Fake::start(&[Init::Challenge], "").await;
+    fake.seen.lock().unwrap().refuses_serial = true;
+    log_in(&mut fake.account().await.unwrap().0).await;
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.serials, ["C02000000000", "", ""]);
+    assert_eq!((seen.inits.len(), seen.completes), (1, 1));
+}
+
+/// An anisette server that fails to make an identity is asked again, but not a third time in a row.
+#[tokio::test]
+async fn a_failing_anisette_server_is_asked_again() {
+    let fake = Fake::start(&[Init::RefusedThenFailures(2), Init::RefusedThenFailures(2), Init::Challenge], "").await;
+    log_in(&mut fake.account().await.unwrap().0).await;
+    let seen = |fake: &Fake| { let s = fake.seen.lock().unwrap(); (s.inits.len(), s.completes) };
+    assert_eq!(seen(&fake), (3, 1));
+
+    let fake = Fake::start(&[Init::RefusedThenFailures(3), Init::Challenge], "").await;
+    let e = log_in(&mut fake.account().await.unwrap().0).await;
+    assert!(!identity_refused(&e), "{e}");
+    assert_eq!(seen(&fake), (1, 0));
+}
+
+/// Apple's -20970 comes before the password: it's final, and the person isn't told their password is wrong.
+#[tokio::test]
+async fn an_unknown_account_does_not_blame_the_password() {
+    let fake = Fake::start(&[Init::Error(-20970)], "").await;
+    let said = sign_in_error(log_in(&mut fake.account().await.unwrap().0).await).to_string();
+    assert!(said.contains(UNKNOWN), "{said}");
+    assert_eq!(fake.seen.lock().unwrap().inits.len(), 1);
 }
 
 /// Any other refusal is final, and so is this one once Apple has accepted the password: the 2FA code was typed

@@ -33,12 +33,28 @@ device can't renew its own profiles:
    `--server-client-info`: the OS name is `Mac OS X`, since GrandSlam's login has answered 503 to a
    `<macOS;…>` one since about 2026-11-20, and the User-Agent is macOS 27.2's `akd`, since the one most
    servers name got a 503 on every request tried (44 of 44, against 0 of 74 with four others, 2026-12-24).
-   Since about 2026-12-21 GrandSlam also refuses many new device identities at SRP init with -29004
+   Since 2026-12-25 it also answers an SRP init that doesn't name the app it comes from with -20970 ("Your
+   account information was entered incorrectly"), whatever the Apple ID (issue #200), so init and "complete"
+   name Slashplayed, in `X-Apple-Client-App-Name` and `X-Apple-I-Client-Bundle-Id` (either is enough, and so is
+   `capp` in the request's `cpd`). An Apple ID with a typo gets -20970 too, so a sign-in that ends with it says to
+   check for one, and not to change the password. The token request and renewals name no app: a token saved on
+   2026-12-23 still got its profiles on the 26th from an app that named none anywhere.
+   Since about 2026-12-21 GrandSlam also refuses new device identities at SRP init with -29004
    ("possible environment mismatch"), seemingly at random, and a refused one stays refused: 21 of 55 made
-   that day, on every server tried. A model that isn't the server's was refused more often (11 of 18 new
-   identities, against 4 of 18). So a login whose identity is refused makes a new one and tries again, six
-   in all, without asking for the password again: nothing made from it has been sent by then. It doesn't
-   once Apple has accepted the password, since a new identity would need another 2FA code. An anisette
+   on the 24th, and 158 of 177 on the 26th, on every server tried and whatever Mac they then claimed. What
+   decides it is the serial number (`X-Apple-I-SRL-NO`) in the two provisioning requests, which the tool didn't
+   send: on the 27th GrandSlam took 38 of 38 identities provisioned with one and 5 of 38 without, alternating on
+   three servers, while sending it at sign-in changed nothing. The tool sends `C02000000000`, a placeholder
+   other tools (isideload 1.0.1, Sidelight 1.4.3) send too, so most logins get by on their first identity. Apple
+   could block a number everyone shares, so after two refusals in a login the next identities are made without
+   it, and so is one whose provisioning GrandSlam answers with an error number. On the
+   24th, a model that isn't the server's was refused more often (11 of 18 new
+   identities, against 4 of 18). A login whose identity is refused makes a new one and tries again, 60
+   in all and none started after 3 minutes, without asking for the password again: nothing made from it has been sent by then. It doesn't
+   once Apple has accepted the password, since a new identity would need another 2FA code. Without the
+   serial number that's about a dozen tries: some 15 s on `mac-ani.jkcoxson.com`, at about a second each, but
+   `new.ani.sidestore.io` took 13 s for each on the 26th and failed at 5 of 30, so three failures in a row end the sign-in, not one. The run
+   counts the tries (in the window as they come; `slashplayed-cli` prints the first and every tenth). An anisette
    server that takes more than 30 s over a request, or goes quiet that long while an identity is made, ends
    the sign-in. GrandSlam
    also answers 502, 503, or 504 now and then (issue #188), so the vendored isideload resends what's safe
@@ -47,8 +63,8 @@ device can't renew its own profiles:
    it; a busy provisioning from its start, at most 3), never replays the 2FA or developer-services
    requests, and waits 0.4 s doubling to 4 s with jitter (or Retry-After; 2 to 4 s before each login
    restart, for a short burst of 503s to pass), at most 60 s in all; the run
-   says "Apple's server isn't taking the sign-in yet, retrying…" once while it waits or makes a new
-   identity, and a sign-in that still fails says it was Apple's side, not the password (VENDORED.md). The password
+   says "Apple's server isn't taking the sign-in yet, retrying…" once while it waits,
+   and a sign-in that still fails says it was Apple's side, not the password (VENDORED.md). The password
    is typed, used for the one login, and zeroed. The whole login lives in memory and ends with the
    process, so each run asks again. No tracing subscriber is installed, and `DEBUG_SENSITIVE` is cleared
    at start.

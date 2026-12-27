@@ -292,9 +292,9 @@ fn every_drill_state_opens() {
             "sign-in" | "sign-in-installed" | "sign-in-twice" => "Sign in with your Apple ID",
             "code" => "Enter the code",
             "team" => "Pick a team",
-            "installing" | "cert-limit" | "busy" => "Installing",
+            "installing" | "cert-limit" | "busy" | "refusing" => "Installing",
             "done" | "paired" => "All set",
-            "error" | "error-unavailable" | "error-refused" => "Something went wrong",
+            "error" | "error-unavailable" | "error-refused" | "error-unknown" => "Something went wrong",
             other => panic!("no title for the drill state {other}"),
         };
         assert!(h.query_by_label(title).is_some(), "{state}: not the {title:?} screen");

@@ -21,7 +21,7 @@ use isideload::{
     },
     auth::{
         apple_account::{AppToken, AppleAccount},
-        grandslam::{identity_refused, unavailable_status},
+        grandslam::{Busy, ENVIRONMENT_MISMATCH, UNKNOWN_ACCOUNT, grandslam_code, unavailable_status},
     },
     dev::developer_session::DeveloperSession,
     util::storage::SideloadingStorage,
@@ -39,18 +39,31 @@ pub const DEFAULT_ANISETTE: &str = "https://mac-ani.jkcoxson.com";
 
 /// Shown (Wait::AppleBusy) from the first time in a sign-in that isideload waits out a busy GrandSlam (issue
 /// #188: it answers 502/503/504 now and then; isideload resends what's safe to and starts the rest over, for up
-/// to a minute), or makes a new device identity because Apple refused the last one (REFUSED), until the run's
-/// next line, as nothing else is said while the sign-in runs.
+/// to a minute), until the run's next line, as nothing else is said while the sign-in runs.
 pub const BUSY: &str = "Apple's server isn't taking the sign-in yet, retrying…";
+
+/// Shown (Wait::AppleRefusing) each time isideload makes a new device identity, its `n`th, because Apple refused
+/// the last one (REFUSED). Rare while Apple takes the serial number they're provisioned with, and about a dozen
+/// over seconds or minutes once it doesn't, so it counts them.
+pub fn refusing(n: u32) -> String {
+    format!(
+        "Try {n}: Apple turned the sign-in away before it checked the password. Trying again, which can take a few minutes…"
+    )
+}
 
 /// What a sign-in says first when Apple refused every anisette identity it tried (-29004; isideload's
 /// LOGIN_IDENTITIES), with no final period, as `unavailable`'s.
-pub const REFUSED: &str = "Apple refused this sign-in (error -29004). It refuses some at random from tools like this one: it isn't your password or your account. Wait a few minutes, then try again";
+pub const REFUSED: &str = "Apple refused this sign-in every time (error -29004). It does this to some sign-ins from tools like this one, before it checks the password: it isn't your password or your account. Try again. If it keeps happening, look for a newer version of Slashplayed Companion";
 
-/// Runs one step of the sign-in, showing BUSY when it first waits for GrandSlam, if it hasn't been shown yet.
+/// What a sign-in says first on Apple's -20970, whose own words blame the "account information": it comes before
+/// Apple looks at the password (issue #200).
+pub const UNKNOWN: &str = "Apple didn't recognize this Apple ID (error -20970). Check it for a typo. If it's right, your password isn't the problem, so don't change it: look for a newer version of Slashplayed Companion";
+
+/// Runs one step of the sign-in, showing each new try, and BUSY when it first waits for GrandSlam, if it hasn't
+/// been shown yet.
 async fn saying_busy<T>(
     ui: &dyn Frontend,
-    busy: &mut mpsc::UnboundedReceiver<()>,
+    busy: &mut mpsc::UnboundedReceiver<Busy>,
     said: &mut bool,
     step: impl Future<Output = T>,
 ) -> T {
@@ -58,11 +71,11 @@ async fn saying_busy<T>(
     loop {
         tokio::select! {
             out = &mut step => return out,
-            Some(()) = busy.recv() => {
-                if !std::mem::replace(said, true) {
-                    ui.report(Event::Wait(Wait::AppleBusy));
-                }
-            }
+            Some(why) = busy.recv() => match why {
+                Busy::NewIdentity(n) => ui.report(Event::Wait(Wait::AppleRefusing { n })),
+                Busy::Unavailable if !std::mem::replace(said, true) => ui.report(Event::Wait(Wait::AppleBusy)),
+                Busy::Unavailable => {}
+            },
         }
     }
 }
@@ -116,8 +129,11 @@ pub fn device_token(
 fn sign_in_error(e: Report) -> Report {
     let why = match unavailable_status(&e) {
         Some(status) => unavailable(status),
-        None if identity_refused(&e) => REFUSED.to_string(),
-        None => "Apple didn't accept the sign-in".to_string(),
+        None => match grandslam_code(&e) {
+            Some(ENVIRONMENT_MISMATCH) => REFUSED.to_string(),
+            Some(UNKNOWN_ACCOUNT) => UNKNOWN.to_string(),
+            _ => "Apple didn't accept the sign-in".to_string(),
+        },
     };
     e.context(why).into_dynamic()
 }
@@ -140,8 +156,8 @@ pub async fn sign_in(
     let identity = provider.get_client_info().await?;
     let mut account = AppleAccount::builder(apple_id).anisette_provider(provider).build().await?;
     let (busy_tx, mut busy) = mpsc::unbounded_channel();
-    account.grandslam_client.set_on_busy(Some(Arc::new(move |_| {
-        let _ = busy_tx.send(());
+    account.grandslam_client.set_on_busy(Some(Arc::new(move |why| {
+        let _ = busy_tx.send(why);
     })));
     let mut said = false;
     let password = ui.password(apple_id).await?;
