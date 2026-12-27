@@ -50,7 +50,7 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn));
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor);
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem));
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable refused));
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *_Nullable problem));
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
