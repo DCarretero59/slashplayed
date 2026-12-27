@@ -210,7 +210,9 @@ team, free ones included. The chain, all in the launcher, runs between the build
    against the key that names it; about 45 MB, 3 s on an iPhone on Wi-Fi), the sibling `/cdns` table
    giving the servers. On cellular, a hotspot, or Low Data Mode it asks first. The slice stays in
    `Library/spslice/<flavor>.arm64` with its own stamp, written once the slice is whole, so a later launch
-   for the same build doesn't fetch it again. A check that can't be made (offline, a timeout, no row) goes
+   for the same build doesn't fetch it again. The game then runs in this same process, called from a
+   `main()` whose autorelease pool never drains, so the fetch has pools of its own: without them its
+   buffers stayed in the game's footprint. A check that can't be made (offline, a timeout, no row) goes
    on without a word: the service fetch has a 3 s budget, and a refused connection fails at once.
 2. **Check it.** The device has no `dyld_info`, so `apps/client/spbind.m` reads the slice's imports from
    the Mach-O itself, from either kind of fixup info (bind opcodes, which the clients have, or chained

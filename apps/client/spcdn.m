@@ -296,7 +296,8 @@ typedef struct {
     if (!run) return nil;
     if (run.length != runLen) return [self fail:[blob.ekey stringByAppendingString:@" is cut short"]];
     NSMutableData *out = [NSMutableData data];
-    for (NSUInteger i = first; i <= last; i++) {
+    // A pool per chunk: a slice is hundreds, each three copies on its way into `out`.
+    for (NSUInteger i = first; i <= last; i++) @autoreleasepool {
         NSData *e = [run subdataWithRange:NSMakeRange(c[i].encodedStart - f->encodedStart, c[i].encodedEnd - c[i].encodedStart)];
         if (memcmp(md5(e).bytes, c[i].md5, 16))
             return [self fail:[blob.ekey stringByAppendingString:@" has a chunk that doesn't match its checksum"]];
@@ -469,7 +470,7 @@ typedef struct {
         NSArray<NSString *> *archives = [self config:cdnConfig][@"archives"];
         if (!archives) return nil;
         blob = nil;
-        for (NSString *archive in archives) {
+        for (NSString *archive in archives) @autoreleasepool {  // an index is about 0.2 MB, and there are ~1,500
             if (!is_key(archive)) continue;
             NSData *index = [self get:cdn_path(@"data", [archive stringByAppendingString:@".index"]) range:NSMakeRange(0, 0)];
             if (!index) return nil;
@@ -507,18 +508,20 @@ BOOL sp_cdn_slice(NSArray<NSURL *> *servers, NSString *buildConfig, NSString *cd
         *problem = @"the version row's keys aren't keys";
         return NO;
     }
-    NSData *slice = [cdn sliceOf:executable region:region build:buildConfig cdn:cdnConfig];
+    // The launcher calls this from main(), whose own pool never drains, and then runs the game in the same
+    // process: without this one, everything fetched and decoded here would stay for as long as the game runs.
+    // What goes back to the caller is held past the pool by `why` and `cdn`.
+    NSString *why = nil;
+    @autoreleasepool {
+        NSData *slice = [cdn sliceOf:executable region:region build:buildConfig cdn:cdnConfig];
+        NSError *e = nil;
+        if (!slice) why = cdn.problem ?: @"no slice";
+        else if (![slice writeToFile:output options:NSDataWritingAtomic error:&e])
+            why = [NSString stringWithFormat:@"couldn't write it (%@ %ld)", e.domain, (long)e.code];
+    }
     if (tags) *tags = cdn.tags;
-    if (!slice) {
-        *problem = cdn.problem ?: @"no slice";
-        return NO;
-    }
-    NSError *e = nil;
-    if (![slice writeToFile:output options:NSDataWritingAtomic error:&e]) {
-        *problem = [NSString stringWithFormat:@"couldn't write it (%@ %ld)", e.domain, (long)e.code];
-        return NO;
-    }
-    return YES;
+    if (why) *problem = why;
+    return !why;
 }
 
 SPFetch sp_cdn_session(void (^pump)(double), double timeout, void (^progress)(unsigned long long bytes)) {

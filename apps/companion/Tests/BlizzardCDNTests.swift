@@ -416,6 +416,45 @@ final class BlizzardCDNTests: XCTestCase {
         XCTAssertEqual(inArchive.slice, archived.arm64, inArchive.problem ?? "")
     }
 
+    /// Nothing fetched outlives the call. The launcher makes it from main(), whose autorelease pool never
+    /// drains, and then runs the game in the same process: whatever is only autoreleased here stays in the
+    /// game's footprint (it was 170 to 200 MB).
+    func testLauncherPortLeavesNothingInTheCallersPool() throws {
+        let cdn = FakeCDN()
+        let build = addBuild(cdn, seed: 26)
+        publish(cdn, "wow_test", build)
+        let cdns = String(decoding: try XCTUnwrap(cdn["service.test/wow_test/cdns"]), as: UTF8.self)
+        let servers = sp_cdn_servers(try XCTUnwrap(sp_table_row(cdns, "Name", "us")))
+        let fetch = Self.launcherFetch(cdn.fetch), served = Counter(), freed = Counter()
+        let counted: SPFetch = { url, range, problem in
+            guard let d = fetch(url, range, problem) else { return nil }
+            let copy = UnsafeMutableRawPointer.allocate(byteCount: max(d.count, 1), alignment: 1)
+            d.copyBytes(to: copy.assumingMemoryBound(to: UInt8.self), count: d.count)
+            served.add(d.count)
+            return Data(referencing: NSData(bytesNoCopy: copy, length: d.count) { p, n in
+                p.deallocate()
+                freed.add(n)
+            })
+        }
+        let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-pool-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: out) }
+        for gone in [false, true] {
+            if gone { cdn["cdn.test/tpr/wow/" + BlizzardCDN.path("data", build.exeKey)] = nil }
+            autoreleasepool {
+                var problem: NSString?
+                var tags: NSArray?
+                let ok = sp_cdn_slice(servers, build.buildConfig, build.cdnConfig, Self.exePath, "us", counted, out.path, &tags, &problem)
+                XCTAssertEqual(ok, !gone)
+                XCTAssertGreaterThan(served.requests, 0)
+                XCTAssertEqual(freed.requests, served.requests, "bodies still held when sp_cdn_slice returns")
+                XCTAssertEqual(freed.bytes, served.bytes)
+                // What it does give back outlives its own pool.
+                XCTAssertEqual(tags as? [String], ["OSX", "Windows", "US", "CN"])
+                XCTAssertEqual((problem as String?)?.contains("doesn't have the client"), gone ? true : nil)
+            }
+        }
+    }
+
     func testLauncherPortRefusesACorruptChunk() throws {
         let cdn = FakeCDN()
         let build = addBuild(cdn, seed: 23)

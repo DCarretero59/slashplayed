@@ -6,6 +6,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- When you play right after Slashplayed installs a game or checks a new patch on your device, the game now
+  starts with more memory free. The download used to keep up to about 200 MB of it until you closed the game.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed
