@@ -208,11 +208,21 @@ team, free ones included. The chain, all in the launcher, runs between the build
    companion does (`apps/client/spcdn.m`, the port of `BlizzardCDN.swift`: build config, install manifest,
    one encoding page, then one ranged request for the chunks covering the slice, everything checked
    against the key that names it; about 45 MB, 3 s on an iPhone on Wi-Fi), the sibling `/cdns` table
-   giving the servers. On cellular, a hotspot, or Low Data Mode it asks first. The slice stays in
+   giving the servers. On cellular, a hotspot, or Low Data Mode it asks first. The slice's chunks go to
+   disk as they arrive: each is held until it's whole, checked against its MD5, inflated, and written to
+   `<flavor>.arm64.part`, which is flushed and renamed to `<flavor>.arm64` only once every chunk is in. A
+   request that drops, brings wrong bytes, or gets less than it asked for is followed by one from the first
+   chunk not written yet, on the next server in turn; three tries in a row (or one per server) with no new
+   chunk end the download, as does a full disk at once. There's no limit on the whole download, only 20 s
+   without data and 10 minutes without a finished chunk, so a slow network takes longer instead of failing.
+   It runs off the main thread, which keeps the screen going. Going on is only within one launch: a
+   `.part` is always started new, deleted on a failure, and one a closed launch left is deleted at the next
+   start (`sp_slice_parts_clear`). The slice stays in
    `Library/spslice/<flavor>.arm64` with its own stamp, written once the slice is whole, so a later launch
    for the same build doesn't fetch it again. The game then runs in this same process, called from a
-   `main()` whose autorelease pool never drains, so the fetch has pools of its own: without them its
-   buffers stayed in the game's footprint. A check that can't be made (offline, a timeout, no row) goes
+   `main()` whose autorelease pool never drains, so what the fetch leaves is in the game's footprint:
+   hence the streaming, and a pool of its own (on a Mac, about 20 MB left, against 240 to 270 MB when the slice
+   was put together in memory with neither). A check that can't be made (offline, a timeout, no row) goes
    on without a word: the service fetch has a 3 s budget, and a refused connection fails at once.
 2. **Check it.** The device has no `dyld_info`, so `apps/client/spbind.m` reads the slice's imports from
    the Mach-O itself, from either kind of fixup info (bind opcodes, which the clients have, or chained
@@ -267,7 +277,7 @@ What the device holds for it, all in the app's container:
 | What | Where | Written by | Gone when |
 |---|---|---|---|
 | A game's client | `Library/spgames/wow-<flavor>`, its stamp `spbuild-<flavor>`, its `.build.info` row `spbuildinfo-<flavor>`, and `spsource-<flavor>` | the companion's copy (`mac`), Update (`updated`), or an install (`installed`) | a newer build's replaces it, or it isn't a client spguest can load |
-| A newer build's slice | `Library/spslice/<flavor>.arm64`, `spbuild-<flavor>` | the patch check | Update takes it, or the client catches up with it |
+| A newer build's slice | `Library/spslice/<flavor>.arm64`, `spbuild-<flavor>` (`<flavor>.arm64.part` during the download) | the patch check | Update takes it, or the client catches up with it |
 | A region picked on the device | `Library/sppickedregion-<flavor>` | Settings' Region only | Settings' Follow Mac or Automatic (it outlives the client, so an install again keeps it) |
 | The Mac's region for a game | `Library/spmacregion-<flavor>` | the companion, at every Play | the next Play's replaces it |
 | The locales a build ships | `Library/spgames/spshipped-<flavor>` | an install or Update | the next install or Update's replaces it |

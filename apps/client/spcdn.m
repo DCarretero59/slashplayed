@@ -4,7 +4,9 @@
 // client's content key for the region; the encoding file (its header, page index, and the one page that
 // can hold that key) gives its encoded key; the client is a BLTE file of independently decodable chunks,
 // loose on the CDN or in one of its archives, and the CDN honors ranges, so one ranged request fetches
-// just the chunks covering the arm64 slice (about half the universal file).
+// just the chunks covering the arm64 slice (about half the universal file). Those go to disk as they arrive
+// (SPSliceWriter), so the download is never in memory whole, and one that drops goes on from the first chunk
+// it doesn't have.
 //
 // Everything is checked against the key that names it, so the chain is as trustworthy as the version row
 // (HTTPS): a config's MD5 is its key, a chunked BLTE file's header's MD5 is its encoded key and that
@@ -14,8 +16,12 @@
 #import "spcdn.h"
 #include "spguest.h"  // spguest_check_file
 #include <CommonCrypto/CommonDigest.h>
+#include <fcntl.h>
 #include <mach-o/loader.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include <zlib.h>
 
 NSString *const SPCDNNotFound = @"HTTP 404";
@@ -81,6 +87,12 @@ static NSData *md5(NSData *d) {
     CC_MD5(d.bytes, (CC_LONG)d.length, out);
     return [NSData dataWithBytes:out length:sizeof out];
 }
+
+static BOOL md5_is(NSData *d, const uint8_t want[16]) {
+    uint8_t out[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(d.bytes, (CC_LONG)d.length, out);
+    return !memcmp(out, want, sizeof out);
+}
 #pragma clang diagnostic pop
 
 static uint64_t be(NSData *d, NSUInteger off, NSUInteger n) {
@@ -95,11 +107,12 @@ static NSString *cdn_path(NSString *kind, NSString *key) {
     return [NSString stringWithFormat:@"%@/%@/%@/%@", kind, [key substringToIndex:2], [key substringWithRange:NSMakeRange(2, 2)], key];
 }
 
-// zlib (a Z chunk). `expected` when the size is known (a chunk table gives it), else 0.
+// zlib (a Z chunk). `expected` when the size is known (a chunk table gives it), else 0. Only a first guess at
+// the buffer, and never past what zlib can make of `in` (1032 to 1), so a table can't ask for gigabytes.
 static NSData *inflate_all(NSData *in, NSUInteger expected) {
     z_stream z = {0};
     if (inflateInit(&z) != Z_OK) return nil;
-    NSMutableData *out = [NSMutableData dataWithLength:expected ?: MAX(in.length * 4, 4096)];
+    NSMutableData *out = [NSMutableData dataWithLength:MIN(expected ?: MAX(in.length * 4, 4096), in.length * 1032 + 64)];
     z.next_in = (Bytef *)in.bytes;
     z.avail_in = (uInt)in.length;
     int r;
@@ -118,6 +131,119 @@ typedef struct {
     uint64_t encodedStart, encodedEnd, decodedStart, decodedEnd;
     uint8_t md5[16];
 } chunk;
+
+// The most of an encoded chunk held in memory: the clients' are about 0.2 MB, and a whole client is 125.
+static const uint64_t max_chunk = 256u << 20;
+// The most of a BLTE header fetched before its MD5 is known: 170,000 chunks' (the clients have 400–470).
+static const NSUInteger max_header = 4u << 20;
+// Tries in a row that bring no new chunk before a slice's download gives up (or one per server, if more), and
+// how long one may go without finishing a chunk while bytes still trickle in (none at all is the session's
+// timeout): about 3 kbit/s for the clients' chunks.
+static const NSUInteger max_dry = 3;
+static const uint64_t max_chunk_seconds = 600;
+
+static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC; }
+
+// The chunks covering `slice` of a file's decoded content, in order, as they come off the network: each is held
+// until it's whole, checked against its MD5, decoded, and its part of the slice written to `fd`. `next` moves
+// only past a chunk that's written, so a request that dies leaves nothing to undo and the following one starts
+// at `next`. Used by one thread at a time (a stream's, then the one that waited for it).
+@interface SPSliceWriter : NSObject {
+@public
+    const chunk *chunks;
+    NSUInteger next, last;
+    NSRange slice;
+    int fd;
+    NSString *bad;   // this server's bytes are wrong, or too slow: another try may do
+    NSString *stop;  // no try will do: the chunk is the one asked for and can't be used, or the disk refuses it
+    uint64_t since;  // uptime_seconds, when `next` last moved or the request began
+    NSMutableData *held;  // the chunk under way, so far
+}
+@end
+
+@implementation SPSliceWriter {
+    z_stream z;
+    uint8_t window[64 * 1024];
+}
+
+- (instancetype)init {
+    if (!(self = [super init]) || inflateInit(&z) != Z_OK) return nil;
+    held = [NSMutableData data];
+    return self;
+}
+
+- (void)dealloc { inflateEnd(&z); }
+
+- (BOOL)stop:(NSString *)why {
+    stop = why;
+    return NO;
+}
+
+// `n` decoded bytes from `at` of the file: those in the slice, at their place in it.
+- (BOOL)put:(const uint8_t *)p length:(uint64_t)n at:(uint64_t)at {
+    uint64_t from = MAX(at, (uint64_t)slice.location), to = MIN(at + n, (uint64_t)NSMaxRange(slice));
+    while (from < to) {
+        ssize_t w = pwrite(fd, p + (from - at), (size_t)(to - from), (off_t)(from - slice.location));
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return [self stop:[NSString stringWithFormat:@"couldn't write it (errno %d)", w ? errno : ENOSPC]];
+        from += (uint64_t)w;
+    }
+    return YES;
+}
+
+// The whole of chunk `next`, in `held`: checked, then decoded into the file.
+- (BOOL)finish {
+    const chunk *c = &chunks[next];
+    if (!md5_is(held, c->md5)) {
+        bad = @"the client has a chunk that doesn't match its checksum";
+        return NO;
+    }
+    const uint8_t *p = held.bytes;
+    uint64_t want = c->decodedEnd - c->decodedStart, made = 0;
+    if (p[0] == 'N') {
+        made = held.length - 1;
+        if (made == want && ![self put:p + 1 length:made at:c->decodedStart]) return NO;
+    } else if (p[0] == 'Z') {
+        inflateReset(&z);
+        z.next_in = (Bytef *)p + 1;
+        z.avail_in = (uInt)held.length - 1;
+        int r = Z_OK;
+        while (r == Z_OK && made <= want) {
+            z.next_out = window;
+            z.avail_out = sizeof window;
+            r = inflate(&z, Z_NO_FLUSH);
+            uint64_t n = sizeof window - z.avail_out;
+            if ((r == Z_OK || r == Z_STREAM_END) && made + n <= want && ![self put:window length:n at:c->decodedStart + made]) return NO;
+            made += n;
+        }
+        if (r != Z_OK && r != Z_STREAM_END) return [self stop:@"a BLTE chunk of mode Z doesn't decode"];
+    } else {
+        return [self stop:[NSString stringWithFormat:@"a BLTE chunk of mode %c doesn't decode", p[0]]];
+    }
+    return made == want || [self stop:@"the client decoded to the wrong size"];
+}
+
+// The request's next bytes. NO when it needn't go on: every chunk is written, or `bad` or `stop` says why not.
+- (BOOL)take:(const uint8_t *)p length:(size_t)n {
+    while (n && next <= last) {
+        uint64_t want = chunks[next].encodedEnd - chunks[next].encodedStart;
+        size_t some = (size_t)MIN(want - held.length, (uint64_t)n);
+        [held appendBytes:p length:some];
+        p += some;
+        n -= some;
+        if (held.length < want) break;
+        if (![self finish]) return NO;
+        held.length = 0;
+        next++;
+        since = uptime_seconds();
+    }
+    if (next <= last && uptime_seconds() - since > max_chunk_seconds) {
+        bad = @"the download is too slow";
+        return NO;
+    }
+    return next <= last;
+}
+@end
 
 // A BLTE-encoded file on the CDN: loose (data/…/<ekey>) or a stretch of an archive (size from its index).
 @interface SPBlob : NSObject
@@ -140,6 +266,7 @@ typedef struct {
 @interface SPCDN : NSObject
 @property (nonatomic, copy) NSArray<NSURL *> *servers;
 @property (nonatomic, copy) SPFetch fetch;
+@property (nonatomic, copy) SPStream stream;
 @property (nonatomic, copy) NSString *problem;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *headers;
 @property (nonatomic, copy) NSArray<NSString *> *tags;  // the install manifest's tag names, once it's read
@@ -194,6 +321,7 @@ typedef struct {
     NSUInteger size = (NSUInteger)be(probe, 4, 4);
     NSData *header;
     if (!size) header = [probe subdataWithRange:NSMakeRange(0, 8)];
+    else if (size > max_header) return [self fail:[blob.ekey stringByAppendingString:@" has a header too big to be one"]];
     else {
         header = probe.length >= size ? [probe subdataWithRange:NSMakeRange(0, size)]
                                       : [self get:blob.path range:NSMakeRange(blob.offset, size)];
@@ -309,6 +437,79 @@ typedef struct {
     return [out subdataWithRange:NSMakeRange(range.location - f->decodedStart, range.length)];
 }
 
+// `slice` of a blob's decoded content, into `output`: the chunks it covers, as one ranged request, or as many as
+// it takes, each going on from the first chunk not written yet, on the next server in turn. It's written beside
+// `output` as <output>.part, always a new file, which takes `output`'s name only once every chunk has been
+// checked and it's all on disk. A failure deletes it and leaves `output` alone; one a killed launch left is
+// never read (sp_slice_parts_clear deletes it).
+- (BOOL)write:(SPBlob *)blob slice:(NSRange)slice to:(NSString *)output {
+    NSData *h = [self header:blob];
+    NSData *table = h ? [self chunks:h] : nil;
+    if (!table) {
+        // One with no chunks has nothing to go on from, or to check before its end.
+        NSData *all = h && !self.problem ? [self read:blob range:slice] : nil;
+        NSError *e = nil;
+        if (!all) return NO;
+        if (![all writeToFile:output options:NSDataWritingAtomic error:&e])
+            return [self fail:[NSString stringWithFormat:@"couldn't write it (%@ %ld)", e.domain, (long)e.code]] != nil;
+        return YES;
+    }
+    const chunk *c = table.bytes;
+    NSUInteger n = table.length / sizeof(chunk), first = 0;
+    if (!n || !slice.length || NSMaxRange(slice) > c[n - 1].decodedEnd)
+        return [self fail:[blob.ekey stringByAppendingString:@" is shorter than its build says"]] != nil;
+    while (c[first].decodedEnd <= slice.location) first++;
+    NSUInteger last = first;
+    while (c[last].decodedEnd < NSMaxRange(slice)) last++;
+    for (NSUInteger i = first; i <= last; i++) {
+        uint64_t size = c[i].encodedEnd - c[i].encodedStart;
+        if (!size) return [self fail:@"an empty BLTE chunk"] != nil;
+        if (size > max_chunk) return [self fail:@"a BLTE chunk is too big to be the client's"] != nil;
+    }
+
+    NSString *part = [output stringByAppendingString:@".part"];
+    unlink(part.fileSystemRepresentation);
+    SPSliceWriter *w = [SPSliceWriter new];
+    if (!w) return [self fail:@"zlib wouldn't start"] != nil;
+    w->fd = open(part.fileSystemRepresentation, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (w->fd < 0) return [self fail:[NSString stringWithFormat:@"couldn't write it (errno %d)", errno]] != nil;
+    w->chunks = c;
+    w->next = first;
+    w->last = last;
+    w->slice = slice;
+    NSString *why = nil;
+    NSUInteger dry = 0;
+    for (NSUInteger at = 0; w->next <= last && !w->stop && dry < MAX(max_dry, self.servers.count); at++) @autoreleasepool {
+        // The network that just dropped may need a moment (Wi-Fi giving way to cellular). A server that
+        // answered with the wrong bytes doesn't.
+        if (dry && !w->bad) sleep((unsigned)MIN(dry, max_dry));
+        NSUInteger from = w->next;
+        w->held.length = 0;
+        w->bad = nil;
+        w->since = uptime_seconds();
+        NSString *problem = nil;
+        BOOL whole = self.stream([self.servers[at % self.servers.count] URLByAppendingPathComponent:blob.path],
+                                 NSMakeRange(blob.offset + c[from].encodedStart, c[last].encodedEnd - c[from].encodedStart),
+                                 ^BOOL(const uint8_t *bytes, size_t length) { return [w take:bytes length:length]; }, &problem);
+        // A server without the file says less than what another one did wrong.
+        if (!why || whole || w->bad || ![problem isEqual:SPCDNNotFound])
+            why = w->bad ?: whole ? [blob.ekey stringByAppendingString:@" is cut short"] : problem ?: @"no answer";
+        dry = w->next > from ? 0 : dry + 1;
+    }
+    why = w->stop ?: w->next <= last ? why : nil;
+    // Every byte of the slice was in some chunk, so the size can only be right: checked all the same, before the
+    // name is taken. On disk first, so a power cut can't leave the name on a file with holes.
+    struct stat st;
+    if (!why && (fsync(w->fd) || fstat(w->fd, &st) || st.st_size != (off_t)slice.length))
+        why = [NSString stringWithFormat:@"couldn't write it (errno %d)", errno];
+    close(w->fd);
+    if (!why && rename(part.fileSystemRepresentation, output.fileSystemRepresentation))
+        why = [NSString stringWithFormat:@"couldn't put it in place (errno %d)", errno];
+    if (!why) return YES;
+    unlink(part.fileSystemRepresentation);
+    return [self fail:why] != nil;
+}
+
 // The encoded key of content key `ckey`, from the build's encoding file: its header, its content-key page
 // index, and the one page whose first key is the last at or before `ckey`.
 - (NSData *)encodedKey:(NSData *)ckey encoding:(SPBlob *)encoding {
@@ -416,6 +617,9 @@ typedef struct {
             if (!memcmp(p + q, key.bytes, keyLen)) {
                 *size = be(d, q + keyLen, sizeLen);
                 *offset = be(d, q + keyLen + sizeLen, offsetLen);
+                // An archive is 256 MB. Far past that isn't a place in one, and would overflow the sums on it.
+                if (*size > 1ull << 40 || *offset > 1ull << 40)
+                    return [self fail:@"an archive index isn't one this reads"] != nil;
                 return YES;
             }
     return NO;
@@ -440,40 +644,41 @@ typedef struct {
         if (e + entry > d.length) break;
         if (be(d, e, 4) != 0x0100000C || (be(d, e + 4, 4) & 0x00FFFFFF)) continue;
         uint64_t offset = wide ? be(d, e + 8, 8) : be(d, e + 8, 4), size = wide ? be(d, e + 16, 8) : be(d, e + 12, 4);
-        if (offset + size > fileSize) break;
+        if (!size || offset > fileSize || size > fileSize - offset) break;
         *out = NSMakeRange(offset, size);
         return YES;
     }
     return [self fail:@"the client has no arm64 slice"] != nil;
 }
 
-- (NSData *)sliceOf:(NSString *)executable region:(NSString *)region build:(NSString *)buildConfig cdn:(NSString *)cdnConfig {
+- (BOOL)sliceOf:(NSString *)executable region:(NSString *)region build:(NSString *)buildConfig cdn:(NSString *)cdnConfig
+             to:(NSString *)output {
     NSDictionary<NSString *, NSArray<NSString *> *> *config = [self config:buildConfig];
-    if (!config) return nil;
+    if (!config) return NO;
     NSArray<NSString *> *install = config[@"install"], *encoding = config[@"encoding"];
     NSInteger installSize = [config[@"install-size"].firstObject integerValue];
     if (install.count < 2 || installSize <= 0 || encoding.count < 2 || !is_key(install[1]) || !is_key(encoding[1]))
-        return [self fail:@"the build has no install manifest or encoding file"];
+        return [self fail:@"the build has no install manifest or encoding file"] != nil;
     NSData *manifest = [self read:[SPBlob loose:install[1]] range:NSMakeRange(0, (NSUInteger)installSize)];
-    if (!manifest) return nil;
-    if (![hex(md5(manifest)) isEqual:install[0]]) return [self fail:@"the build's install manifest doesn't match its key"];
+    if (!manifest) return NO;
+    if (![hex(md5(manifest)) isEqual:install[0]]) return [self fail:@"the build's install manifest doesn't match its key"] != nil;
     NSData *ckey = [self executableKey:manifest path:executable region:region];
-    if (!ckey) return nil;
+    if (!ckey) return NO;
     NSData *ekeyBytes = [self encodedKey:ckey encoding:[SPBlob loose:encoding[1]]];
-    if (!ekeyBytes) return nil;
+    if (!ekeyBytes) return NO;
     NSString *ekey = hex(ekeyBytes);
     SPBlob *blob = [SPBlob loose:ekey];
     if (![self header:blob]) {
-        if (![self.problem isEqual:SPCDNNotFound]) return nil;
+        if (![self.problem isEqual:SPCDNNotFound]) return NO;
         // Not loose: in one of the CDN's archives.
         self.problem = nil;
         NSArray<NSString *> *archives = [self config:cdnConfig][@"archives"];
-        if (!archives) return nil;
+        if (!archives) return NO;
         blob = nil;
         for (NSString *archive in archives) @autoreleasepool {  // an index is about 0.2 MB, and there are ~1,500
             if (!is_key(archive)) continue;
             NSData *index = [self get:cdn_path(@"data", [archive stringByAppendingString:@".index"]) range:NSMakeRange(0, 0)];
-            if (!index) return nil;
+            if (!index) return NO;
             uint64_t offset, size;
             if ([self archiveIndex:index find:ekeyBytes offset:&offset size:&size]) {
                 blob = [SPBlob new];
@@ -483,79 +688,160 @@ typedef struct {
                 blob.size = (int64_t)size;
                 break;
             }
-            if (self.problem) return nil;
+            if (self.problem) return NO;
         }
-        if (!blob) return [self fail:@"Blizzard's CDN doesn't have the client any more"];
+        if (!blob) return [self fail:@"Blizzard's CDN doesn't have the client any more"] != nil;
     }
     int64_t size = [self decodedSize:blob];
-    if (size < 0) return nil;
+    if (size < 0) return NO;
     NSData *head = [self read:blob range:NSMakeRange(0, (NSUInteger)MIN(4096, size))];
-    if (!head) return nil;
+    if (!head) return NO;
     NSRange slice;
-    if (![self arm64Slice:head fileSize:(uint64_t)size range:&slice]) return nil;
-    return [self read:blob range:slice];
+    if (![self arm64Slice:head fileSize:(uint64_t)size range:&slice]) return NO;
+    return [self write:blob slice:slice to:output];
 }
 @end
 
 BOOL sp_cdn_slice(NSArray<NSURL *> *servers, NSString *buildConfig, NSString *cdnConfig, NSString *executable,
-                  NSString *region, SPFetch fetch, NSString *output, NSArray<NSString *> **tags, NSString **problem) {
+                  NSString *region, SPFetch fetch, SPStream stream, NSString *output, NSArray<NSString *> **tags, NSString **problem) {
     if (tags) *tags = nil;
     SPCDN *cdn = [SPCDN new];
     cdn.servers = servers;
     cdn.fetch = fetch;
+    cdn.stream = stream;
     cdn.headers = [NSMutableDictionary dictionary];
     if (!is_key(buildConfig) || !is_key(cdnConfig)) {
         *problem = @"the version row's keys aren't keys";
         return NO;
     }
-    // The launcher calls this from main(), whose own pool never drains, and then runs the game in the same
-    // process: without this one, everything fetched and decoded here would stay for as long as the game runs.
-    // What goes back to the caller is held past the pool by `why` and `cdn`.
-    NSString *why = nil;
+    // The launcher runs the game in the same process: whatever is fetched and decoded here must be gone when
+    // this returns, not in a caller's pool that may never drain. What goes back to the caller is held past this
+    // pool by `cdn`.
+    BOOL ok;
     @autoreleasepool {
-        NSData *slice = [cdn sliceOf:executable region:region build:buildConfig cdn:cdnConfig];
-        NSError *e = nil;
-        if (!slice) why = cdn.problem ?: @"no slice";
-        else if (![slice writeToFile:output options:NSDataWritingAtomic error:&e])
-            why = [NSString stringWithFormat:@"couldn't write it (%@ %ld)", e.domain, (long)e.code];
+        ok = [cdn sliceOf:executable region:region build:buildConfig cdn:cdnConfig to:output];
     }
     if (tags) *tags = cdn.tags;
-    if (why) *problem = why;
-    return !why;
+    if (!ok) *problem = cdn.problem ?: @"no slice";
+    return ok;
+}
+
+NSString *sp_slice_parts_clear(NSString *dir) {
+    NSMutableArray<NSString *> *gone = [NSMutableArray array];
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+        if (![name hasSuffix:@".part"]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        unsigned long long size = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileSize;
+        if ([NSFileManager.defaultManager removeItemAtPath:path error:nil])
+            [gone addObject:[NSString stringWithFormat:@"%@ (%.1f MB)", name, size / 1e6]];
+    }
+    return gone.count ? [@"deleted what a stopped download left: " stringByAppendingString:[gone componentsJoinedByString:@", "]] : nil;
+}
+
+// One streamed request: its status checked before any of the body is taken, then each piece handed to `data` on
+// the session's queue (serial), until it says to stop.
+@interface SPStreamTask : NSObject <NSURLSessionDataDelegate> {
+@public
+    NSInteger expected;  // the status
+    BOOL (^data)(const uint8_t *, size_t);
+    void (^count)(unsigned long long);
+    NSString *why;
+    dispatch_semaphore_t done;  // signaled last: the rest is read after it
+}
+@end
+
+@implementation SPStreamTask
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)r
+    completionHandler:(void (^)(NSURLSessionResponseDisposition))decide {
+    NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+    if (status != expected) why = status == 404 ? SPCDNNotFound : [NSString stringWithFormat:@"HTTP %ld", (long)status];
+    decide(why ? NSURLSessionResponseCancel : NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)d {
+    if (why) return;
+    count(d.length);
+    [d enumerateByteRangesUsingBlock:^(const void *bytes, NSRange range, BOOL *stop) {
+        if (self->data(bytes, range.length)) return;
+        self->why = @"stopped";
+        *stop = YES;
+    }];
+    if (why) [task cancel];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)e {
+    if (e && !why) why = [NSString stringWithFormat:@"%@ %ld", e.domain, (long)e.code];
+    dispatch_semaphore_signal(done);
+}
+@end
+
+static NSURLRequest *ranged(NSURL *url, NSRange range) {
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    if (range.length)
+        [request setValue:[NSString stringWithFormat:@"bytes=%lu-%lu", (unsigned long)range.location,
+                                                     (unsigned long)NSMaxRange(range) - 1] forHTTPHeaderField:@"Range"];
+    return request;
+}
+
+static NSURLSessionConfiguration *session_config(double timeout) {
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.timeoutIntervalForRequest = timeout;  // without data
+    config.waitsForConnectivity = NO;
+    return config;
 }
 
 SPFetch sp_cdn_session(void (^pump)(double), double timeout, void (^progress)(unsigned long long bytes)) {
-    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    config.timeoutIntervalForRequest = timeout;  // without data
-    config.timeoutIntervalForResource = 600;  // the slice itself is ~50 MB
-    config.waitsForConnectivity = NO;
+    NSURLSessionConfiguration *config = session_config(timeout);
+    config.timeoutIntervalForResource = 600;  // a few MB at most, and all of it again if it drops
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
-    __block unsigned long long before = 0;  // the bytes of the requests already done
+    // The bytes of the requests already done, whatever became of them, so the progress never goes back.
+    __block unsigned long long before = 0;
     return ^NSData *(NSURL *url, NSRange range, NSString **problem) {
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-        if (range.length)
-            [request setValue:[NSString stringWithFormat:@"bytes=%lu-%lu", (unsigned long)range.location,
-                                                         (unsigned long)NSMaxRange(range) - 1] forHTTPHeaderField:@"Range"];
-        // Set on the session's queue, read here once `done` is.
+        // Set on the session's queue, read here once `done` is signaled.
         __block NSData *body = nil;
         __block NSString *why = nil;
-        __block atomic_bool done = false;
-        NSURLSessionDataTask *task = [session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:ranged(url, range)
+                                                completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
             NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
             if (e) why = [NSString stringWithFormat:@"%@ %ld", e.domain, (long)e.code];
             else if (status == 404) why = SPCDNNotFound;
             else if (status != (range.length ? 206 : 200)) why = [NSString stringWithFormat:@"HTTP %ld", (long)status];
             else body = data;
-            atomic_store(&done, true);
+            dispatch_semaphore_signal(done);
         }];
         [task resume];
-        while (!atomic_load(&done)) {
-            pump(0.05);
+        // The main thread has to pump. Any other sleeps until the answer, looking up only for the progress.
+        while (dispatch_semaphore_wait(done, pump ? DISPATCH_TIME_NOW : dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10))) {
+            if (pump) pump(0.05);
             if (progress) progress(before + (unsigned long long)MAX(task.countOfBytesReceived, 0));
         }
-        before += body.length;
+        before += (unsigned long long)MAX(task.countOfBytesReceived, 0);
+        if (progress) progress(before);
         if (!body) *problem = why;
         return body;
+    };
+}
+
+SPStream sp_cdn_stream(double timeout, void (^progress)(unsigned long long bytes)) {
+    __block unsigned long long received = 0;  // one request at a time, each on its session's queue
+    return ^BOOL(NSURL *url, NSRange range, BOOL (^data)(const uint8_t *, size_t), NSString **problem) {
+        SPStreamTask *t = [SPStreamTask new];
+        t->expected = range.length ? 206 : 200;
+        t->data = data;
+        t->count = ^(unsigned long long n) {
+            received += n;
+            if (progress) progress(received);
+        };
+        t->done = dispatch_semaphore_create(0);
+        // Its own session, for its delegate, and with no limit on the whole request (the default is 7 days): what
+        // it has brought is kept, so a slow network only takes longer.
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:session_config(timeout) delegate:t delegateQueue:nil];
+        [[session dataTaskWithRequest:ranged(url, range)] resume];
+        dispatch_semaphore_wait(t->done, DISPATCH_TIME_FOREVER);  // the session's timeouts end it
+        [session finishTasksAndInvalidate];  // it holds its delegate until then
+        if (t->why) *problem = t->why;
+        return !t->why;
     };
 }
 
