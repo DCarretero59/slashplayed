@@ -21,7 +21,7 @@ final class SyntheticGameStore {
         }
     }
 
-    static let forever = "wowf", retail = "wow"
+    static let forever = "wowf", retail = "wow", third = "wow_third"
     let root: URL
     var blocks: [String: [Block]] = [forever: [], retail: []]
     private(set) var encodings: [String: Block] = [:]
@@ -30,21 +30,30 @@ final class SyntheticGameStore {
     var clock = Date(timeIntervalSince1970: 1_790_000_000)
     private var rng: RNG
     private let archiveCap: Int
+    private var products: [String] { blocks.keys.sorted() }
     private var sentinels: [Block] = [], ends: [Int] = [], holes: [(archive: Int, offset: Int, size: Int)] = []
     private var versions = [Int](repeating: 0x20, count: 16), changedBuckets = Set(0..<16), changedArchives: Set<Int> = []
 
-    init(root: URL, seed: UInt64 = 1, foreverBytes: Int = 1_200_000, archiveCap: Int = 400_000) throws {
+    /// `three`: a third game too. `apart`: also three, each one's blocks in archives of its own but for the first and last.
+    init(root: URL, seed: UInt64 = 1, foreverBytes: Int = 1_200_000, archiveCap: Int = 400_000, three: Bool = false, apart: Bool = false) throws {
         self.root = root
         self.archiveCap = archiveCap
         rng = RNG(state: seed)
         try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        if three || apart { blocks[Self.third] = [] }
         var bytes = 0
         while bytes < foreverBytes {
             bytes += try add(Self.forever).size
-            _ = try add(Self.retail)
+            if !apart { _ = try add(Self.retail) }
+            if three { _ = try add(Self.third) }
         }
-        try writeEncoding(Self.forever)
-        try writeEncoding(Self.retail)
+        if apart {
+            for product in [Self.retail, Self.third] {
+                bytes = 0
+                while bytes < foreverBytes { bytes += try add(product).size }
+            }
+        }
+        for product in [Self.forever, Self.retail, Self.third] where blocks[product] != nil { try writeEncoding(product) }
         try commit()
         // Played on the Mac since every update these tests make, so nothing holds the store back (Unplayed).
         let logs = root.appending(path: "_forever_/Logs")
@@ -88,6 +97,14 @@ final class SyntheticGameStore {
             try move(at: i, product)
         }
         try commit(newBuild: false)
+    }
+
+    /// A patch that leaves none of a game's blocks in one archive.
+    func vacate(_ archive: Int, _ product: String = forever) throws {
+        for i in blocks[product]!.indices where blocks[product]![i].archive == archive { try move(at: i, product) }
+        holes.removeAll()
+        try writeEncoding(product)
+        try commit()
     }
 
     private func move(at i: Int, _ product: String) throws {
@@ -219,7 +236,7 @@ final class SyntheticGameStore {
         let fm = FileManager.default
         clock += 86_400
         var entries = [[(key: GameStore.KeyPrefix, archive: Int, offset: Int, size: UInt32)]](repeating: [], count: 16)
-        for b in wanted(Self.forever) + wanted(Self.retail) {
+        for b in products.flatMap(wanted) {
             let q = bucket(b.key)
             entries[q].append((b.prefix, b.archive, b.offset, UInt32(b.size)))
             if b.paired { entries[q].append((b.prefix, b.archive, b.offset + 30, UInt32(b.size - 30))) }
@@ -237,7 +254,7 @@ final class SyntheticGameStore {
         (changedArchives, changedBuckets) = ([], [])
         guard newBuild else { return }
         var info = "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|Version!STRING:0|Product!STRING:0\n"
-        for product in [Self.forever, Self.retail] {
+        for product in products {
             let encoding = hex(encodings[product]!.key)
             let text = "# Build Config\nbuild-uid = \(product)\nencoding = \(encoding) \(encoding)\n"
             let key = hex(Insecure.MD5.hash(data: Data(text.utf8))), url = root.appending(path: "Data/" + GameFiles.configPath(key))

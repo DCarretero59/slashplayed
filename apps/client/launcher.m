@@ -149,12 +149,20 @@ void (^sp_launch_uikit(void))(double) {
 // device's client streamed before it sends the indexes that point into them, so a store cut short in
 // between has every game quit about 3 s in as "damaged" (the iPhone, 2026-10-29); the next Play finishes
 // it. A marker saying the copy finished is deleted. nil: the game data is whole.
+// Finished, the copy may have come while the start screen was up, with a list of what the store it replaced left
+// behind: that goes now, or the game would read those indexes instead of the new ones.
 static NSString *copy_unfinished(void) {
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/spcopying.txt"];
     NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    if (!text) return nil;
     if (![text isEqual:@"copying\n"]) {
-        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        NSString *deleted = sp_delete_listed(NSHomeDirectory()), *index = sp_listed_index_left(NSHomeDirectory());
+        if (deleted) say(deleted);
+        if (index) {
+            say([NSString stringWithFormat:@"%@ is from game data that was replaced, and can't be deleted", index]);
+            return [NSString stringWithFormat:@"Old game data on this %@ couldn't be deleted, and the game would read it instead "
+                                              @"of the new.\n\nRestart this %@, then open Slashplayed again.", sp_device_noun(), sp_device_noun()];
+        }
+        if (text) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
         return nil;
     }
     say(@"the last copy of game files stopped before it finished");

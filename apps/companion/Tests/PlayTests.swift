@@ -214,7 +214,7 @@ final class PlayTests: PlayHarness {
         XCTAssertNil(played.failure)
         XCTAssertTrue(played.launched)
         XCTAssertEqual(played.calls.filter { $0.hasPrefix("copy to") },
-                       ["copy to Library/spcopying.txt", archive, other, archive, archive, "copy to Library/spcopying.txt", Self.sendsList])
+                       ["copy to Library/spcopying.txt", archive, other, archive, archive, Self.sendsList, "copy to Library/spcopying.txt"])
         XCTAssertEqual(text("Documents/Data/data/data.000"), "full")
         let right = try files()
         let nothing = try await play()

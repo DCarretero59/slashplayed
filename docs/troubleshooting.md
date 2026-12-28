@@ -169,6 +169,14 @@ knew.
 - **On**: Play first copies this Mac's game files, as Copy Game Files in the File menu always does
   (whichever way the setting is). The first copy is large; later copies send only what changed.
 
+**If a game says its data is damaged, or stopped starting after a copy**, use **Copy Everything Again…** in
+Settings > Games. It replaces every game file on the device, even ones that look right, with a store made from
+nothing. It asks first, with the size and an estimate of the time (Forever: about 51 GB, perhaps 30 minutes over the USB 2 cable).
+Your settings, addons, and sign-in stay; data a game downloaded itself goes, and it downloads that again if it
+needs it. No game can start on the device while the files are being replaced. If the copy stops, or you cancel
+it, the next Play finishes it. To call it off before any file was replaced, turn off **Copy Game Files from
+This Mac** for the device; it waits there until you turn that on again.
+
 **The cable sets the speed** of a copy to an iPad or iPhone. The cable that comes in the box is USB 2,
 about 32 MB/s: Classic Era (33 GB) took 17 minutes on an iPhone 16 Pro. An iPhone 15 Pro or later Pro
 and every M-chip iPad do up to 10 Gbit/s with a USB 3 cable, several times faster. When one of them
@@ -370,10 +378,14 @@ only what changed (1.64 GB for TBC Anniversary).
 the device isn't filled partway.
 
 - Untick a game in Settings > Games, or free space on the device.
-- **Unticked games are freed only at the next client start.** Xcode's device tools can copy files but
-  not delete them, so the companion leaves a list, and the client deletes those files when it next starts.
-  So to swap one game for another: untick the new game for now, play the remaining game once (that
-  frees the old one's files), then tick the new game and play again.
+- **Unticked games are freed only when Slashplayed is next opened on the device.** Xcode's device tools
+  can copy files but not delete them, so the companion leaves a list, and Slashplayed deletes those files
+  as it opens, before you pick a game. The companion leaves it only when the games on the device can do
+  without those files, so do what its message says: either open Slashplayed on the device and press Play in
+  the companion again, or untick the new game for now, press Play with the games that are left (that frees
+  the old one's files), then tick the new game and press Play again.
+- With only one game ticked and no room for its update, free space on the device: the game's old data
+  stays until the new data is there.
 - The free space shown is the figure in the device's Settings > General > <device> Storage (e.g. iPhone
   Storage), which counts space the device can clear (caches) as free. An iPad or iPhone the Mac can
   reach reports it as it is now; the headset, as of the client's last start. Before Slashplayed first

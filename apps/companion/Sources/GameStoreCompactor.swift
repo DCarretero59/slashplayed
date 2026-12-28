@@ -23,10 +23,11 @@ import Foundation
 /// that doesn't fit that packs everything, as a first build does.
 enum GameStoreCompactor {
     /// Minimum bytes saved before compaction is used automatically over direct archive copying.
-    static let defaultMinSavingsBytes: Int64 = 4_000_000_000
+    /// (A var for the tests.)
+    static var defaultMinSavingsBytes: Int64 = 4_000_000_000
 
     /// Maximum compacted `data.NNN` size (safely below the 30-bit CASC archive offset limit `0x4000_0000`).
-    static let defaultMaxArchiveBytes: Int = 1_073_000_000
+    static var defaultMaxArchiveBytes: Int = 1_073_000_000
 
     /// Free-space safety margin kept on the Mac volume when building the compacted cache.
     static let macFreeMarginBytes: Int64 = 5_000_000_000
@@ -170,6 +171,8 @@ enum GameStoreCompactor {
         /// The keys (hex) whose bytes didn't match them when copied, so a rebuild reads them again.
         var damaged: [String]
         var unusedBytes: Int64
+        /// When packing it began, if it was packed whole; nil when it was made on the last build.
+        var packed: Date?
     }
 
     private struct BlockPlan {
@@ -362,15 +365,17 @@ enum GameStoreCompactor {
 
     /// Returns a ready cached compacted store for `(root, products)` if its fingerprint still matches,
     /// or nil when compaction has not yet been built or the Mac install changed since.
-    static func cached(root: URL, products: [String], cacheBase: URL = Paths.compactedStore) -> Result? {
+    /// With `packedSince`, only one packed whole since then.
+    static func cached(root: URL, products: [String], cacheBase: URL = Paths.compactedStore, packedSince: Date? = nil) -> Result? {
         guard let analysis = try? analyze(root: root, products: products) else { return nil }
-        return loadValidCache(analysis: analysis, cacheBase: cacheBase)
+        return loadValidCache(analysis: analysis, cacheBase: cacheBase, packedSince: packedSince)
     }
 
     /// Prepares (or reuses a matching cached) compacted CASC v7 store for `products` under `cacheBase`.
     /// Checks `Task.checkCancellation()` regularly during the copy and publishes atomically only once
     /// every archive and `.idx` file is complete. `packAll` packs everything unless the cached build has no
-    /// unused blocks: for a device without the room they take.
+    /// unused blocks: for a device without the room they take. `packedSince` packs everything unless the cached
+    /// build was packed whole since then: for a device that's sent everything again (GameFiles.CopyJournal.again).
     static func prepare(
         root: URL,
         products: [String],
@@ -378,6 +383,7 @@ enum GameStoreCompactor {
         maxArchiveBytes: Int = defaultMaxArchiveBytes,
         minFreeMarginBytes: Int64 = macFreeMarginBytes,
         packAll: Bool = false,
+        packedSince: Date? = nil,
         disk: Disk = Disk(),
         onProgress: (@Sendable (Progress) -> Void)? = nil
     ) throws -> Result {
@@ -392,12 +398,12 @@ enum GameStoreCompactor {
                 let builder = Builder(root: root, cacheBase: cacheBase, maxArchiveBytes: maxArchiveBytes,
                                       minFreeMarginBytes: minFreeMarginBytes, disk: disk, onProgress: onProgress,
                                       indexVersions: full.versions, blocks: collected.blocks, analysis: analysis)
-                if let hit = loadValidCache(analysis: analysis, cacheBase: cacheBase), !packAll || hit.unusedBytes == 0 {
+                if let hit = loadValidCache(analysis: analysis, cacheBase: cacheBase, packedSince: packedSince), !packAll || hit.unusedBytes == 0 {
                     // The build before it is still there when the companion quit just after publishing this one.
                     try? builder.prune { $0 != analysis.cacheKey }
                     return hit
                 }
-                return try builder.build(packAll: packAll)
+                return try builder.build(packAll: packAll || packedSince != nil)
             } catch let e as CancellationError {
                 throw e
             } catch {
@@ -493,7 +499,7 @@ enum GameStoreCompactor {
         /// Writes the build next to the others and publishes it: `base`'s archives as they are and the blocks
         /// it doesn't have in new ones, or every block (`base` nil).
         private func write(on base: Base?) throws -> Result {
-            let fm = FileManager.default
+            let fm = FileManager.default, began = Date()
             let finalDir = cacheBase.appending(path: analysis.cacheKey)
             let buildDir = cacheBase.appending(path: "\(analysis.cacheKey).building-\(UUID().uuidString.prefix(8))")
             let outDataDir = buildDir.appending(path: "data")
@@ -698,7 +704,8 @@ enum GameStoreCompactor {
                 pair30Count: analysis.pair30Count,
                 files: files,
                 damaged: damaged.sorted(),
-                unusedBytes: base?.unusedBytes ?? 0
+                unusedBytes: base?.unusedBytes ?? 0,
+                packed: base == nil ? began : nil
             )
             let ready = buildDir.appending(path: "ready.json")
             try disk.willChange("write ready.json")
@@ -1497,9 +1504,10 @@ enum GameStoreCompactor {
         return "\(sortedProducts.joined(separator: "-"))-\(digest)"
     }
 
-    private static func loadValidCache(analysis: Analysis, cacheBase: URL) -> Result? {
+    private static func loadValidCache(analysis: Analysis, cacheBase: URL, packedSince: Date? = nil) -> Result? {
         let dir = cacheBase.appending(path: analysis.cacheKey)
         guard let manifest = intactManifest(dir) else { return nil }
+        if let packedSince, (manifest.packed ?? .distantPast) < packedSince { return nil }
         return Result(
             dataDir: dir.appending(path: "data"),
             archiveCount: manifest.archiveCount,

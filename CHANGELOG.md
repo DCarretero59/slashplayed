@@ -12,6 +12,10 @@ All notable changes to Slashplayed are documented here. The format is based on
   copying a subset of your Mac's installed games (enabled by default under **Settings > Games**, e.g.,
   repacking Forever alone to ~51 GB instead of ~147 GB shared with Retail) and caches the compacted store
   across devices and resumes so your device holds 100% of its game files offline without unused games.
+- **Copy Everything Again…** in the companion's **Settings > Games**, for a game that says its data is damaged
+  or stopped starting after a copy. It replaces every game file on your iPad, iPhone, or Vision Pro, even ones
+  that look right, and tells you the size and an estimate of the time before it starts. If it stops partway, the next
+  **Play** finishes it.
 - Private GitHub addon repositories now work with **Add from GitHub…** via an optional read-only **GitHub
   Access Token…** saved only in the device's keychain (sent strictly to `api.github.com` and stripped before
   asset redirects). Multi-zip GitHub releases without `release.json` also skip auxiliary `-upgrade.zip`
@@ -122,6 +126,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Preparing only some of your Mac's games to copy no longer takes up more and more of the Mac's memory as
   it goes, which could slow the whole Mac down with a large game like Forever. It's also about twice as
   fast.
+- When a game's update, or a game you just ticked, doesn't fit on your iPad, iPhone, or Vision Pro, the Mac
+  companion no longer has Slashplayed delete game data the games already there still need, which could
+  leave them unable to start until the copy fit. The same could happen if you opened Slashplayed while
+  a copy was running or after it stopped. The message about space now says what really makes room.
 - If the Mac companion's list of old game files is cut short on its way to your iPad, iPhone, or Vision Pro,
   Slashplayed can no longer delete the rest of the game's data by mistake.
 - **Copy Game Files from This Mac**, when it copies only some of your Mac's games, no longer skips a game
