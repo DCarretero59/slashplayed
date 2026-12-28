@@ -25,8 +25,11 @@
 #define SPIRead SPOwnershipIRead
 #define SPIDraw SPOwnershipIDraw
 #define SPIPass SPOwnershipIPass
-// And the depth draw's, which DepthDrawTests compiles.
+// And the depth draw's and the color draw's, which DepthDrawTests and ColorDrawTests compile.
 #define SPDDHeld SPOwnershipDDHeld
+#define SPCDHeld SPOwnershipCDHeld
+#define SPCDPass SPOwnershipCDPass
+#define SPCDCopy SPOwnershipCDCopy
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcomma"            // a, b, c on one line, as spbc.m writes them
 #pragma clang diagnostic ignored "-Wunused-function"  // what only the client's calls use
