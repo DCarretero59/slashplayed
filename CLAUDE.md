@@ -88,6 +88,7 @@ the owner asks for it.
   Lua 5.1, the game's).
 - `scripts/`: `build-idevice.sh` (idevice from source at a pinned commit, Rust pinned: `macos` for the
   companion, `ios`/`xros` for the on-device JIT helper; into `work/idevice/`, with `<platform>/licenses/`),
+  `gpudump.py` (reads the frames `SP_GPU_DUMP` has the Metal shim, `shims/metal/spgpudump.m`, write down),
   `fetch-font.sh` (Goodmountain, the start screen's and the site's face, OTF and woff2, and its license, at a
   pinned commit and checked SHA-256, into `work/fonts/`: its license forbids changing the file, so it's never
   committed), `site-preview.sh` (`site/` staged as Pages deploys it, font included, served on 127.0.0.1),

@@ -39,11 +39,15 @@ typedef id (*sp_gpu_drawable_fn)(id, SEL);
 
 static void sp_stats_record_commit(id<MTLCommandBuffer> cb);  // spframe.m
 static void sp_stats_drawable(uint64_t ns);  // spframe.m
+static void sp_aside_attach(id<MTLDevice> dev);  // spaside.m, and the next
+static BOOL sp_aside_bring_back(void);
 
 static pthread_mutex_t sp_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sp_gpu_cond = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t sp_gpu_gate = SP_GPU_ACTIVE;
 static _Atomic int sp_gpu_hooked = 0;
+// Main thread: the last pause left nothing running on the GPU, so its memory is still (spaside.m).
+static BOOL sp_gpu_drained;
 static _Atomic uint64_t sp_gpu_parked_count = 0;
 static _Atomic uint64_t sp_gpu_dropped_main_count = 0;
 
@@ -307,6 +311,9 @@ static void sp_gpu_hook_layer(CALayer *layer) {
     id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
     if (!cb) return;
     sp_gpu_hook_classes(object_getClass(cb), object_getClass(layer));
+#ifndef SP_GPU_TEST_HARNESS
+    sp_aside_attach(dev);
+#endif
 }
 
 static void sp_gpu_enter_background(void) {
@@ -400,6 +407,9 @@ static void sp_gpu_enter_background(void) {
         timed_out = dispatch_semaphore_wait(done, limit) != 0;
     }
 
+    sp_gpu_drained = !timed_out &&
+        sp_gpu_word_in_commit(atomic_load_explicit(&sp_gpu_gate, memory_order_acquire)) == 0;
+
     double elapsed_ms = (double)(sp_gpu_now_ns() - t0) / 1e6;
     sp_gpu_say([NSString stringWithFormat:@"paused for background (drained %lu in-flight buffer%s in %.1f ms%s)",
                 (unsigned long)pending.count, pending.count == 1 ? "" : "s", elapsed_ms,
@@ -408,6 +418,11 @@ static void sp_gpu_enter_background(void) {
 
 static void sp_gpu_enter_foreground(void) {
     if (!atomic_load_explicit(&sp_gpu_hooked, memory_order_acquire)) return;
+#ifndef SP_GPU_TEST_HARNESS
+    // The memory set aside comes back first. While there's no room for it the gate stays closed, and this is
+    // called again.
+    if (!sp_aside_bring_back()) return;
+#endif
     pthread_mutex_lock(&sp_gpu_lock);
     uint64_t w = atomic_load_explicit(&sp_gpu_gate, memory_order_acquire);
     int st = sp_gpu_word_state(w);

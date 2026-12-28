@@ -21,7 +21,7 @@ The hand-written families:
 | Directory | Library | What it does |
 |---|---|---|
 | `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi↔cellular handoff recovery (`spnet_tune.h`). Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
-| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats; what limits a frame is `spframe.m`, with pure-C arithmetic in `spframe.h`), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
+| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spgpu.m` (the background's GPU gate), `spaside.m` (memory set aside in the background, with pure-C policy in `spaside_policy.h`), `spstats.m` (play-session stats; what limits a frame is `spframe.m`, with pure-C arithmetic in `spframe.h`), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
@@ -168,6 +168,65 @@ connection can drop (README's known issues). `terminate:` follows AppKit's
 sequence (`applicationShouldTerminate:`, `applicationWillTerminate:`), and the client shuts down on
 its own: it answers Cancel and returns from its `main`, and the app opens again on its start screen
 (the JIT helper's [relaunch](loading.md#the-on-device-jit-helper)).
+
+### Memory in the background
+
+Some iPhones hold an app to a lower memory limit in the background. On an iPhone with an A20 Pro (iOS 27.3)
+it's 6,143 MB against 8,191 in front, and it applies from the end of the background task, at least until the
+scene is active again (up to 2 s after). Forever plays there at 5.9 to 6.3 GB, so leaving it for longer than
+the task lasts could put it over, and iOS kills an app over its limit (inferred: no such kill has been seen).
+
+`shims/appkit/spaside.m` gets it under. When the footprint on leaving is above the lower limit less 256 MB:
+
+1. The GPU gate (`spgpu.m`) pauses and drains the GPU. If the drain times out, nothing more happens.
+2. Just enough of the client's private Metal memory is copied to an unlinked file in the app's temporary
+   folder, through a 32 MB staging buffer, then marked `MTLPurgeableStateVolatile`. Volatile memory isn't in the
+   footprint, and it keeps its contents unless the system runs short and takes it.
+3. On return, before the gate opens, it's marked nonvolatile again. Metal answers `Empty` for what was taken,
+   and that is copied back from the file. Work the client's threads have waiting at the gate runs after that.
+
+- **What can go.** Textures and buffers in `MTLStorageModePrivate` that the client made (the only kind nothing
+  but the GPU can write, so a copy stays right while the gate is closed), and whole private heaps. The client
+  keeps textures in heaps, and purgeable state belongs to the heap, so all that lives in one is listed, and a
+  heap where two live resources share memory, or one can't be copied (multisampled, combined depth and stencil,
+  an acceleration structure), stays. So does an automatic heap with more than one resource, as Metal doesn't
+  give their offsets. The list holds weak references: about 0.1 us for each resource made, nothing
+  for a frame.
+- **A heap with anything unknown in it stays**, since it would come back without that, and nothing would say so.
+  In an automatic heap `usedSize` is exactly the sum of its live resources' `allocatedSize`, so any difference
+  keeps it: more is something unlisted, less is something made aliasable. In a placement heap `usedSize` is
+  always 0 and `isAliasable` always true (measured on an M4), so there the listing has to be complete by itself: every maker in the system's own
+  `MTLHeap` protocol must be hooked, and one resource that couldn't be listed keeps every heap here for the rest
+  of the run. A heap for sparse resources is never listed, as textures made elsewhere get its memory. The log
+  counts the heaps left alone ("holding more than is known").
+- **The lower limit** has no API. A launching app starts out under it, so the footprint plus
+  `os_proc_available_memory()` at the first scene events is that limit, and the same sum in front is the higher
+  one. Where the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
+  where `spbc.m` refuses to read its stand-ins back.
+- **Metal keeps memory wired for about a second** after the GPU last used it (1.1 s on an M4), and the footprint
+  falls only then. The background task gives it that second. After 3 s the log says what it came to, and if the
+  footprint didn't fall, nothing is set aside again in that run.
+- **Coming back** waits for room: memory returns only as it fits under the limit of the moment, so the gate can
+  stay closed until the higher limit is back, 5 s at most. UIKit keeps the main thread meanwhile, so the client's
+  loop, and with it input, key repeats, and resizes, is held (`shims/appkit/test/wait.m held`). What the client
+  put on the main run loop itself (timers, main-queue blocks) isn't, there or in the background: a commit from
+  one of those is dropped, and the resume line counts it as "main-thread skipped".
+- **A refill that fails** (iOS refuses GPU work until the scene is in front) is tried again every 100 ms, from
+  where it stopped and with the same staging buffer, until those 5 s are up. The log has the first failure and
+  the result: "refilled at try N", or "COULDN'T BE REFILLED". After the latter the game goes on, and what was in
+  that memory (textures, mostly) looks wrong until the client loads it again.
+- **Leaving again** during that wait marks it all volatile again. The copies are still right, and what was
+  taken but not yet refilled stays marked so.
+- **On any failure** while leaving (no disk space, a GPU error) nothing is marked. Copying stops at about 1.5 s:
+  what was copied by then still goes.
+
+Measured on an M4 Mac, about 1,950 textures (2.7 GB) under a made-up limit, 48 MB over it: 320 MB set aside in
+0.1 to 0.4 s, 260 to 290 MB under 1.6 s later; back in 0.03 to 0.13 s, with or without all of it taken. Not yet run on a
+device. `BackgroundMemoryTests` in the companion's tests runs the real source on the Mac's GPU.
+
+The peak while loading (7.3 GB for a few seconds on the same iPhone) isn't the shims': four threads uploading
+1 GB of textures peak within 10 MB of each other with the hooks and without. The gate's ring of the last 64
+command buffers holds about 15 MB of finished ones, however much is loaded, and lets them go on leaving.
 
 ## Window, screen and scene tracking
 
@@ -479,6 +538,38 @@ uploads on the CPU (`spbcdecode.c`):
   BC1, BC2, and BC3 are the only BC formats either game creates, BC1 and BC3 about half each. Retail's 4.2 to 4.4 GB in the
   world on 8 GB devices is past a 6 GB device's limit even with BC, so Retail and Forever are out of reach
   on every 6 GB device, A16 included.
+
+### What a frame asks of the GPU
+
+`SP_GPU_DUMP=<seconds>` (off by default) has `shims/metal/spgpudump.m` write two whole frames down, that often, at
+most 20 times a launch: every command buffer and encoder in the order the GPU gets them, with attachments (size,
+format, load, store, resolve), draws, dispatches (threadgroups and their size), copies (what, how large), pipeline
+changes, the textures it reads and writes by small numbers, and what became of each stored target: read, loaded,
+overwritten, freed, or unused for the 60 frames after. Each dispatch has a line with every texture and buffer its
+pipeline uses (size, format, and level as bound; read or written, which its reflection says), and each resource
+says which pass wrote it and which read it next. Pipelines have the label and function names the client gave
+them, so a log with a dump isn't for publishing; no shader or content is in it. Each encoder's GPU time
+comes from a counter sample buffer at stage boundaries, given to Metal in a copy of the client's pass descriptor
+(`SP_GPU_DUMP=60,notimes` leaves descriptors alone). It also logs, once each, what the client asks the device can
+do, with the answer.
+
+Off, it's one `getenv`, and nothing is hooked. `apps/client/run.sh` passes it on. For an ordinary install, start
+the companion with it, `open --env DEVICECTL_CHILD_SP_GPU_DUMP=60 -a "Slashplayed Companion"`, and use its Play: the
+companion's `devicectl` inherits it. Any later launch without it, from the home screen too, has it off. Then, on a
+pulled console log:
+
+```sh
+scripts/gpudump.py <spconsole.log> [--dump N] [--trace <folder of an Instruments trace's CSVs>]
+```
+
+It prints GPU ms by pass, load and store traffic, and suspects: targets stored and never read, passes split in two,
+loads of what's drawn over, usage flags that can turn compression off, copies whose source could be read
+in place. Then the costliest compute pass and the render pass before it in full (or `--pass F2B3E14`), and which
+passes after it need nothing it made. A suspect is a place to look, not a proof: the dump doesn't see blending, draws inside indirect command
+buffers, or a texture reached through a heap or an argument buffer with no `useResource`; its last line counts those.
+Metal is never called with the dump's lock held: it may ask the device a question inside, and those are hooked.
+The companion's `GpuDumpTests` draw the same frames with and without it, through every kind of pass, and
+compare the pixels.
 
 ## iPad
 

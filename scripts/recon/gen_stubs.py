@@ -230,6 +230,8 @@ static id sp_nextDrawable(id self, SEL _cmd) {
 
 // BC textures on a GPU without them (shims/metal/spbc.m, #included below).
 static void sp_bc_install(id<MTLDevice> dev);
+// SP_GPU_DUMP: what whole frames ask of the GPU (shims/metal/spgpudump.m, #included below).
+static void spd_install(id<MTLDevice> dev);
 
 static void sp_add_device_props(id dev) {
     static dispatch_once_t once;
@@ -255,6 +257,7 @@ static void sp_add_device_props(id dev) {
         for (size_t i = 0; i < sizeof props / sizeof *props; i++)
             if (![dev respondsToSelector:sel_registerName(props[i].sel)])
                 class_addMethod(c, sel_registerName(props[i].sel), props[i].imp, props[i].types);
+        spd_install(dev);
     });
 }
 
@@ -328,14 +331,14 @@ int32_t sp_UCKeyTranslate(const void *layout, uint16_t key, uint16_t action, uin
 EXTRA_INCLUDES = {
     # UIKit app and scene, sharing the main thread with the client's loop; window geometry over it;
     # bitmap/image/cursor objects for the client's cursor images; input events from UIKit; frame-rate
-    # pacing and Thermal Saver; play-session stats; the loading screen until the client's first frame;
-    # opt-in performance and thermal HUD overlay; look highlights; the clipboard; touchpad swipes as
-    # F16-F19; the on-screen keyboard.
+    # pacing and Thermal Saver; the background's GPU gate, and the memory set aside there; play-session
+    # stats; the loading screen until the client's first frame; opt-in performance and thermal HUD
+    # overlay; look highlights; the clipboard; touchpad swipes as F16-F19; the on-screen keyboard.
     "AppKit": ["shims/appkit/spuikit.m", "shims/appkit/spwindow.m", "shims/appkit/spimage.m",
                "shims/appkit/spevent.m", "shims/appkit/spthermal.m", "shims/appkit/spgpu.m",
-               "shims/appkit/spstats.m", "shims/appkit/sploading.m", "shims/appkit/sphud.m",
-               "shims/appkit/sphover.m", "shims/appkit/spclipboard.m", "shims/appkit/sptouchpad.m",
-               "shims/appkit/spkeyboard.m"],
+               "shims/appkit/spaside.m", "shims/appkit/spstats.m", "shims/appkit/sploading.m",
+               "shims/appkit/sphud.m", "shims/appkit/sphover.m", "shims/appkit/spclipboard.m",
+               "shims/appkit/sptouchpad.m", "shims/appkit/spkeyboard.m"],
     # Audio: the client's HAL and AudioUnit calls, logged on their way to the real libraries.
     "CoreAudio": ["shims/audio/spcoreaudio.m"],
     "AudioToolbox": ["shims/audio/spaudiotoolbox.m"],
@@ -353,7 +356,7 @@ EXTRA_INCLUDES = {
     "CoreFoundation": ["shims/ident/spcf.c", "shims/appkit/spnotice.m"],
     "Foundation": ["shims/ident/spfoundation.m"],
     # BC textures stored uncompressed and decoded on the CPU, on GPUs without BC (the A15 and A16).
-    "Metal": ["shims/metal/spbc.m"],
+    "Metal": ["shims/metal/spbc.m", "shims/metal/spgpudump.m"],
 }
 
 # Libraries that get a shim even though visionOS has every symbol the client imports from them, so

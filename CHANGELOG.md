@@ -125,6 +125,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- On an iPhone that allows a game less memory in the background than in front, leaving a game as large as
+  Forever for more than about half a minute could let iOS close it. Slashplayed now sets a little of the
+  game's graphics memory aside while you're away, and puts it back before the game goes on.
 - When only some of your Mac's games are copied, a few pieces of game data (four in Forever) no longer
   reach your iPad, iPhone, or Vision Pro with a wrong checksum in front. They arrive with the next game
   update.

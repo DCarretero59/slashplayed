@@ -276,6 +276,8 @@ SP_STUB_CLASS_BODY
 
 #include "../appkit/spgpu.m"
 
+#include "../appkit/spaside.m"
+
 #include "../appkit/spstats.m"
 
 #include "../appkit/sploading.m"
