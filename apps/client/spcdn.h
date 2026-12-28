@@ -186,8 +186,14 @@ NSString *sp_config_with_region(NSString *_Nullable config, NSDictionary<NSStrin
 // Deletes the files under `home` that its Library/spdelete.txt names, one container-relative path per line, then the
 // list; a line for the log, nil without a list. Only regular files in Documents/Data/, never a folder, and never a
 // last line with no newline: every line the companion writes ends in one, so that one was cut short, and what's left
-// of a path can name another (Documents/Data/data is all of the game's data).
+// of a path can name another (Documents/Data/data is all of the game's data). A file that can't be deleted stays on the
+// list, for the next start.
 NSString *_Nullable sp_delete_listed(NSString *home);
+
+// After sp_delete_listed: an index still there though it was listed, and the one of its bucket the game would read. The
+// store it was in is gone, so the game would take its data for damaged. nil: none, as always unless a delete failed. An
+// index with a newer one beside it does no harm, so it never counts.
+NSString *_Nullable sp_listed_index_left(NSString *home);
 
 // ---- The game's client in Library/spgames (launcher.m, sppatch.m)
 

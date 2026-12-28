@@ -5,7 +5,9 @@
 <udid>/pid a running client. calls.log has a line per call, ended.log one per finished call. hook-<n> is a
 shell script run before the nth call since calls.log was emptied (something changing on the device
 meanwhile). `short` is "<call> <last call> <what>": those listings succeed with files missing, `what` being
-"none" (no list at all), "empty", or how the paths left out begin. `fault` is "<first> <last> <text>": those calls fail with that text. `latency` is the least
+"none" (no list at all), "empty", or how the paths left out begin. `fault` is "<first> <last> <text>": those calls fail with that text. `strange` is
+ what's wrong with the files copied to Documents/Data/, by themselves or in a folder, which succeed all the same, or that
+"loses the delete list" sent, or its "lines" (an empty one arrives). `latency` is the least
 seconds a call takes. `folder` is what goes wrong with a folder copied to a device: "nested" (it lands in the
 destination under its own name), "lose <prefix>" and "cut <prefix>" (files so named don't arrive, or arrive a byte
 short, with no error), "stop <n> <text>" (once: the copy fails with that text after n files, the next cut short), or
@@ -111,11 +113,19 @@ def result(value):
     sys.stdout.write(value if isinstance(value, str) else text({"result": value}))
 
 
+def strange(to):
+    return read("strange").strip() if to.startswith(os.path.join(data, "Documents/Data/")) else ""
+
+
 def same(source, to):
     """As devicectl: a destination of the same size and date is left as it is."""
     if not os.path.exists(to):
         return False
     s, t = os.stat(source), os.stat(to)
+    if strange(to) == "keeps a file an empty one is sent to" and s.st_size == 0:
+        return True
+    if strange(to) == "skips the same size" and s.st_size == t.st_size:
+        return True
     return (t.st_size, int(t.st_mtime)) == (s.st_size, int(s.st_mtime))
 
 
@@ -150,6 +160,9 @@ def copy_folder(source, to):
 
 def copy(source, to):
     """The file and its dates."""
+    lost = read("strange").strip().partition("loses the delete list")
+    if lost[1] and to.endswith("/spdelete.txt") and (not lost[2] or os.stat(source).st_size):
+        return
     with open(source, "rb") as f:
         bytes_ = f.read()
     room = read("room")
@@ -164,6 +177,10 @@ def copy(source, to):
         f.write(bytes_)
     s = os.stat(source)
     os.utime(to, ns=(s.st_atime_ns, s.st_mtime_ns))
+    if strange(to) == "stops halfway":
+        os.truncate(to, s.st_size // 2)
+    if strange(to) == "gives its own date":
+        os.utime(to)
 
 
 def container():

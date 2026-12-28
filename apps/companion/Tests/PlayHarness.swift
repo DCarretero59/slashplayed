@@ -215,6 +215,23 @@ class PlayHarness: XCTestCase {
         XCTAssertTrue(games.allSatisfy { found.contains($0.flavor) }, "\(found)")
     }
 
+    /// `made` as the Mac's store, last written `age` ago, its first archive big enough (and empty) for compacting to pay.
+    func useStore(_ made: SyntheticGameStore, age: TimeInterval = 86_400) throws {
+        let data = mac.appending(path: "Data/data")
+        try FileManager.default.removeItem(at: data)
+        try FileManager.default.copyItem(at: made.data, to: data)
+        let big = try FileHandle(forWritingTo: data.appending(path: "data.000"))
+        try big.truncate(atOffset: 6_000_000_000)
+        try big.close()
+        let key = try XCTUnwrap(GameStore.installTable(mac).byProduct[Flavor.classicEra.product]?["Build Key"])
+        let config = made.root.appending(path: "Data/" + GameFiles.configPath(try XCTUnwrap(made.buildKeys[SyntheticGameStore.forever])))
+        try write(mac.appending(path: "Data/" + GameFiles.configPath(key)), data: Data(contentsOf: config), age: 90_000)
+        for name in try FileManager.default.contentsOfDirectory(atPath: data.path) {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)],
+                                                  ofItemAtPath: data.appending(path: name).path)
+        }
+    }
+
     func games(_ flavors: [Flavor], on udid: String = phone) {
         Device(name: "", udid: udid, kind: .iPhone).setFlavors(flavors)
     }
