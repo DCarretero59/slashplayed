@@ -122,7 +122,8 @@ typedef NSString *_Nullable (^SPRedirect)(NSURL *url, NSString *_Nullable *_Nonn
 
 // The tag of `repo`'s latest release, from where github.com/<repo>/releases/latest redirects, which isn't one of
 // the API's 60 requests. nil and *problem when it can't tell: SPCDNNotFound for a repository with no latest
-// release (pre-releases only, say), else anything that isn't a release page on github.com.
+// release (pre-releases only, say), else anything that isn't that repository's release page on github.com (or, once
+// renamed, its new name's).
 NSString *_Nullable sp_github_latest_tag(NSString *repo, SPRedirect redirect, NSString *_Nullable *_Nonnull problem);
 
 // Installs or updates `entry` (an sp_addons_offered or sp_addons_github one): downloads its file, checks its
@@ -165,10 +166,10 @@ NSString *sp_addons_check_github(NSString *record, NSString *flavor, SPFetch fet
 
 // Stores the latest release of each GitHub-linked addon in `records` (each flavor's record) as its "latest", for
 // sp_addons_list's update. Several repositories at once, each once for every game; the API (through `fetch`, an
-// sp_github_remember one) for new tags and for private or digest-pinned addons. A line for the log, and *refused, for
-// the person, when the API refused.
+// sp_github_remember one) for new tags and for private or digest-pinned addons. A line for the log, and *unsure, for
+// the person, when GitHub refused, or gave no answer to trust about some addon: never taken as no update.
 NSString *sp_addons_check_github_records(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect, SPFetch fetch,
-                                 NSString *_Nullable *_Nullable refused);
+                                 NSString *_Nullable *_Nullable unsure);
 
 // Resolves an action ("install", "install-batch", "update", "link", or "update-all") into pinned entry
 // dictionaries without touching AddOns/ or the record (Foundation-only, testable against an injected fetch).
@@ -192,8 +193,8 @@ NSDictionary *_Nullable sp_addons_cached_catalog(void);
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor);
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
-// Downloads the catalog and checks the game's GitHub links (sp_addons_check_github, and its refusal).
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable refused));
+// Downloads the catalog and checks the game's GitHub links (sp_addons_check_github_records, and what it was unsure of).
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable unsure));
 // Resolves an action ("install", "install-batch", "update", "link", or "update-all") into pinned entry
 // dictionaries to preview (tag, repo, repo_id, asset name, URL, size, and SHA-256) without modifying AddOns/
 // or the record.

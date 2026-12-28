@@ -484,8 +484,12 @@ reconciles any pending staging journals and stops any further swap under `swap_l
 
 The check runs up to six repository queries in parallel. It reuses release metadata across games and
 checks pinned digests even on unchanged tags. For older public links without digest pins it can confirm
-an unchanged tag with a HEAD request to github.com. Private links always use the API. When GitHub
-refuses more requests, Settings shows the limit and when to retry. Starting a game cancels background
-requests and leaves an interrupted check eligible for the next launch. The downloader maps the packed
+an unchanged tag with a HEAD request to github.com, whose redirect counts only when it's to that repository's
+own release. Private links always use the API. When GitHub refuses more requests, Settings shows the limit and
+when to retry; when it gives no answer to trust about an addon (a sign-in page, a repository gone, a
+`release.json` that can't be read), Settings names the addon rather than showing no update. Each of GitHub's
+answers gets at most 30 seconds. Starting a game cancels background requests and leaves an interrupted check
+eligible for the next launch. The 3 hours start before the updates, so one that takes the app down with it isn't
+tried again at every start. The downloader maps the packed
 zip from a temporary file. Extraction releases each file after writing it, and batch updates release
 each addon's data before processing the next.

@@ -43,6 +43,7 @@ static const NSUInteger max_path_bytes = 512;
 static const NSUInteger max_path_depth = 32;
 static const NSUInteger max_tag_pins = 64;
 static const NSInteger max_redirects = 5;
+static const NSTimeInterval github_answer_seconds = 30;
 
 // Slashplayed's own addons (sp_addons_place): never listed, installed over, or removed here.
 static BOOL ours(NSString *folder) {
@@ -663,6 +664,10 @@ static NSData *sp_addons_fetch_impl(NSURL *url, SPAddonsExpectedKind kind, NSUIn
         cfg.timeoutIntervalForRequest = 30;
         cfg.timeoutIntervalForResource = 300;
     }
+    NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
+    // GitHub's answers are a few KB: one that trickles in would hold up every addon operation queued behind it.
+    if (kind == SPAddonsExpectedKindJSONAsset || (kind == SPAddonsExpectedKindJSON && [host isEqualToString:@"api.github.com"]))
+        cfg.timeoutIntervalForResource = MIN(cfg.timeoutIntervalForResource, github_answer_seconds);
     NSString *cleanToken = githubToken.length ? validated_github_token(githubToken, NULL) : nil;
     SPAddonsFetchDelegate *delegate = [SPAddonsFetchDelegate new];
     delegate.zipFD = -1;
@@ -674,7 +679,6 @@ static NSData *sp_addons_fetch_impl(NSURL *url, SPAddonsExpectedKind kind, NSUIn
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"GET";
-    NSString *host = normalized_public_host([NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES]);
     if ([host isEqualToString:@"api.github.com"]) {
         apply_github_api_headers(request, kind, cleanToken);
     }
@@ -1718,9 +1722,10 @@ NSString *sp_github_latest_tag(NSString *repo, SPRedirect redirect, NSString **p
         if (![next.scheme isEqual:@"https"] || ![next.host isEqual:@"github.com"] || next.port || next.user || next.password || path.count < 4 ||
             ![path[3] isEqual:@"releases"])
             break;  // off GitHub, or a sign-in page
-        if (path.count == 4) { *problem = SPCDNNotFound; return nil; }  // the list: there's no latest release
+        BOOL same = [url.path.lowercaseString hasPrefix:[NSString stringWithFormat:@"/%@/%@/", path[1], path[2]].lowercaseString];
+        if (path.count == 4 && same) { *problem = SPCDNNotFound; return nil; }  // the list: there's no latest release
         if (path.count == 5 && [path[4] isEqual:@"latest"]) { url = next.URL; continue; }
-        if (path.count < 6 || ![path[4] isEqual:@"tag"]) break;
+        if (path.count < 6 || ![path[4] isEqual:@"tag"] || !same) break;  // another repository's says nothing of this one's
         // A tag may have slashes of its own.
         NSString *tag = [[path subarrayWithRange:NSMakeRange(5, path.count - 5)] componentsJoinedByString:@"/"].stringByRemovingPercentEncoding;
         if (tag.length) return tag;
@@ -2031,8 +2036,15 @@ static BOOL github_flag(id value) {
     return [value isKindOfClass:NSNumber.class] && [value boolValue];
 }
 
+// Whether `why` (addons_github_ex's) is an answer: the latest release has nothing for this game, so there's no
+// update. Any other means it isn't known whether there is one.
+static BOOL nothing_for_game(NSString *why) {
+    return [why hasSuffix:@" has no file for this game."] || [why hasSuffix:@" has no zip to install."] ||
+           [why hasSuffix:@" zips, and none says it’s for this game."];
+}
+
 static NSString *check_records(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect,
-                               SPAddonsFetch fetch, NSString **refused) {
+                               SPAddonsFetch fetch, NSString **unsure) {
     NSMutableDictionary<NSString *, NSMutableArray<NSArray *> *> *links = [NSMutableDictionary dictionary];
     NSMutableDictionary *ids = [NSMutableDictionary dictionary], *results = [NSMutableDictionary dictionary];
     [swap_lock() lock];
@@ -2054,6 +2066,7 @@ static NSString *check_records(NSDictionary<NSString *, NSString *> *records, SP
 
     NSMutableArray *lines = [NSMutableArray array];
     __block NSString *no = nil;
+    NSMutableSet<NSString *> *unsaids = [NSMutableSet set];  // the addons nothing sure was learned of
     dispatch_queue_t queue = dispatch_queue_create("slashplayed.addons.github", DISPATCH_QUEUE_CONCURRENT);
     dispatch_semaphore_t room = dispatch_semaphore_create(6);
     dispatch_group_t group = dispatch_group_create();
@@ -2094,6 +2107,7 @@ static NSString *check_records(NSDictionary<NSString *, NSString *> *records, SP
                                              : [NSString stringWithFormat:@"%@: %@", repo, why];
                     @synchronized (lines) {
                         if (sp_github_refused(why)) no = why;
+                        if (!e && !nothing_for_game(why)) [unsaids addObject:[a[@"name"] isKindOfClass:NSString.class] ? a[@"name"] : repo];
                         if (e) results[flavor][a[@"id"]] = e;
                         [lines addObject:redirect ? [NSString stringWithFormat:@"%@ %@", flavor, line] : line];
                     }
@@ -2104,13 +2118,14 @@ static NSString *check_records(NSDictionary<NSString *, NSString *> *records, SP
     }
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     for (NSString *flavor in records) merge_releases(records[flavor], ids[flavor], results[flavor]);
-    if (refused) *refused = no;
+    if (unsure) *unsure = no ?: !unsaids.count ? nil : [NSString stringWithFormat:@"Couldn’t check GitHub for updates to %@.",
+                                                        [case_sorted(unsaids) componentsJoinedByString:@", "]];
     return lines.count ? [[lines sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "] : @"no GitHub links";
 }
 
 NSString *sp_addons_check_github_records(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect,
-                                         SPFetch fetch, NSString **refused) {
-    return check_records(records, redirect, wrap_fetch(fetch), refused);
+                                         SPFetch fetch, NSString **unsure) {
+    return check_records(records, redirect, wrap_fetch(fetch), unsure);
 }
 
 NSString *sp_addons_check_github(NSString *record, NSString *flavor, SPFetch fetch) {
@@ -3467,7 +3482,8 @@ static NSHTTPURLResponse *github_ask(NSURLSession *session, NSURLRequest *reques
 
 static NSURLSessionConfiguration *github_config(void) {
     NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    config.timeoutIntervalForRequest = 30;
+    config.timeoutIntervalForRequest = 15;  // without data
+    config.timeoutIntervalForResource = github_answer_seconds;  // in all
     config.waitsForConnectivity = NO;
     return config;
 }
@@ -3547,13 +3563,13 @@ void sp_addons_set_auto(BOOL on) {
     say([@"update automatically: " stringByAppendingString:on ? @"on" : @"off"]);
 }
 
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *problem, NSString *refused)) {
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *problem, NSString *unsure)) {
     dispatch_async(addons_queue(), ^{
         SPAddonsFetch fetch = live_fetch();
-        NSString *problem = nil, *refused = nil;
+        NSString *problem = nil, *unsure = nil;
         refresh_catalog(fetch, &problem);
-        say([NSString stringWithFormat:@"%@ github: %@", flavor, check_records(@{flavor: record_path(flavor)}, github_redirect(NO), remember_json(fetch), &refused)]);
-        dispatch_async(dispatch_get_main_queue(), ^{ done(problem, refused); });
+        say([NSString stringWithFormat:@"%@ github: %@", flavor, check_records(@{flavor: record_path(flavor)}, github_redirect(NO), remember_json(fetch), &unsure)]);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(problem, unsure); });
     });
 }
 
@@ -3629,7 +3645,9 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
 // The start screen's check, at most every 3 hours: when "Update addons automatically" is on and at least
 // one game has addons Slashplayed installed, refreshes the catalog and GitHub links and updates those
 // addons. In the background; never makes network requests when automatic updates are off or no managed
-// addons are installed (Settings > Addons still refreshes on demand).
+// addons are installed (Settings > Addons still refreshes on demand). The 3 hours start before the updates, so
+// one that takes the app down with it isn't tried again at every start; a game picked meanwhile, or automatic
+// updates turned off, takes them back, and the next check does what's left.
 void sp_addons_background(NSArray<NSString *> *flavors) {
     BOOL automatic = sp_addons_auto();
     NSMutableArray *games = [NSMutableArray array];
@@ -3656,18 +3674,25 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
         if (!catalog) { say([@"check: " stringByAppendingString:problem]); return; }
         say([NSString stringWithFormat:@"check: catalog of %@, %lu addons; %lu games with addons Slashplayed installed",
                                        catalog[@"generated"], (unsigned long)[catalog[@"addons"] count], (unsigned long)games.count]);
-        if (is_held()) { say(@"check: stopped, a game started"); return; }
+        [defaults setObject:NSDate.date forKey:@"sp_addons_checked"];
+        BOOL (^stopped)(void) = ^BOOL {
+            if (!is_held() && sp_addons_auto()) return NO;
+            [defaults removeObjectForKey:@"sp_addons_checked"];
+            say(is_held() ? @"check: stopped, a game started" : @"check: stopped, automatic updates were turned off");
+            return YES;
+        };
+        if (stopped()) return;
         NSMutableDictionary<NSString *, NSString *> *records = [NSMutableDictionary dictionary];
         for (NSString *flavor in games) records[flavor] = record_path(flavor);
         say([@"github: " stringByAppendingString:check_records(records, github_redirect(YES), fetch, NULL)]);
         for (NSString *flavor in games) {
-            if (is_held() || !sp_addons_auto()) return;
+            if (stopped()) return;
             NSMutableArray *problems = [NSMutableArray array];
             NSArray *pending = updates_for(flavor, catalog, game_path(flavor), record_path(flavor), fetch, nil, YES, problems);
             for (NSString *p in problems) say([NSString stringWithFormat:@"%@: %@", flavor, p]);
             say([NSString stringWithFormat:@"%@: %lu with updates", flavor, (unsigned long)pending.count]);
             for (NSDictionary *e in pending) {
-                if (is_held() || !sp_addons_auto()) return;
+                if (stopped()) return;
                 @autoreleasepool {
                     NSString *why = nil;
                     NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch,
@@ -3676,7 +3701,7 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
                 }
             }
         }
-        if (!is_held() && sp_addons_auto()) [defaults setObject:NSDate.date forKey:@"sp_addons_checked"];
+        stopped();
     });
 }
 

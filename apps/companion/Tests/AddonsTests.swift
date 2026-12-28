@@ -433,7 +433,7 @@ final class AddonsTests: XCTestCase {
         XCTAssertEqual(tag([:]).1, "HTTP 429")
         for to in ["https://github.com/login?return_to=https%3A%2F%2Fgithub.com%2Fa%2Fb%2Freleases%2Ftag%2Fv1", "https://evil.example/a/b/releases/tag/v1",
                    "http://github.com/a/b/releases/tag/v1", "https://github.com.evil.example/a/b/releases/latest", "https://github.com/a/b/releases/tag/",
-                   "https://github.com:444/a/b/releases/tag/v1", "https://x@evil.example/a/b/releases/latest", "https://x@github.com/a/b/releases/latest"] {
+                   "https://github.com:444/a/b/releases/tag/v1", "https://github.com/c/d/releases/tag/v1", "https://github.com/c/d/releases", "https://x@evil.example/a/b/releases/latest", "https://x@github.com/a/b/releases/latest"] {
             let t = tag([start: to])
             XCTAssertNil(t.0, to)
             XCTAssertEqual(t.1, "an unexpected redirect", to)
@@ -487,7 +487,7 @@ final class AddonsTests: XCTestCase {
         var refused: NSString?
         let remembered = sp_github_remember(fetch)
         let line = sp_addons_check_github_records(records, redirect, remembered, &refused)
-        XCTAssertNil(refused)
+        XCTAssertEqual(refused, "Couldn’t check GitHub for updates to o/offline.")  // o/nofile's answer is a sure one
         XCTAssertEqual(server.fetched.sorted().map { $0.lowercased() }, [api("o/new"), api("o/nofile"), api("o/odd")], line)
         XCTAssertEqual(try latest(record), ["1", "2", "2", "2", "1", "1"])
         XCTAssertEqual(try latest(classic), ["2"])
@@ -518,6 +518,62 @@ final class AddonsTests: XCTestCase {
         XCTAssertEqual(refused as String?, said)
         XCTAssertLessThanOrEqual(server.fetched.count, 6)
         XCTAssertEqual(try Data(contentsOf: record), before)
+    }
+
+    /// What GitHub's answers can turn into (a page answering 200, another shape, a repository gone, pre-releases
+    /// only): the addon is named as unchecked, its record stays, and no zip is guessed at.
+    func testUnsureGitHubAnswers() throws {
+        let server = Server()
+        let api = "https://api.github.com/repositories/7/releases/latest", files = "https://github.com/o/x/releases/download/2/"
+        func json(_ v: Any) -> Data { try! JSONSerialization.data(withJSONObject: v) }
+        func check(pinned: Bool, web: String?) throws -> (unsure: String?, before: Data, after: Data) {
+            var addon: [String: Any] = ["id": "github:o/x", "name": "Xmog", "repo": "o/x", "repo_id": 7, "source": "github", "version": "1", "folders": ["X"]]
+            if pinned { addon["sha256"] = String(repeating: "a", count: 64) }
+            try FileManager.default.createDirectory(at: record.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let before = json(["addons": [addon]])
+            try before.write(to: record)
+            var unsure: NSString?
+            _ = sp_addons_check_github_records(["retail": record.path], { _, why in
+                if web == nil { why.pointee = "HTTP 200" }
+                return web
+            }, sp_github_remember(server.fetch), &unsure)
+            return (unsure as String?, before, try Data(contentsOf: record))
+        }
+        let page = Data("<html>Sign in to the Wi-Fi</html>".utf8)
+        let asset: [String: Any] = ["name": "x-classic.zip", "size": 1, "browser_download_url": files + "x-classic.zip"]
+        let both = json(["tag_name": "2", "assets": [asset, ["name": "release.json", "browser_download_url": files + "release.json"]]])
+        let answers: [(String, Data?, Data?)] = [
+            ("page", page, nil), ("gone or private", nil, nil), ("another shape", json(["latest": "2"]), nil), ("a list", json([1]), nil),
+            ("no tag", json(["tag_name": NSNull(), "assets": [asset]]), nil), ("no assets", json(["tag_name": "2", "assets": NSNull()]), nil),
+            ("release.json lost", both, nil), ("release.json a page", both, page), ("release.json of another shape", both, json(["releases": "x"])),
+            ("release.json nowhere", json(["tag_name": "2", "assets": [asset, ["name": "release.json", "browser_download_url": NSNull()]]]), nil),
+        ]
+        // The web's answer: none, a sign-in, another repository's release of the same tag, pre-releases only.
+        let webs: [String?] = [nil, "https://github.com/login", "https://wifi.example/login", "https://github.com/other/y/releases/tag/1", "https://github.com/o/x/releases"]
+        for (label, release, manifest) in answers {
+            server.files = [:]
+            server.files[api] = release
+            server.files[files + "release.json"] = manifest
+            for (pinned, web) in webs.map({ (false, $0) }) + [(true, "https://github.com/o/x/releases/tag/1")] {
+                server.fetched = []
+                let r = try check(pinned: pinned, web: web)
+                XCTAssertEqual(r.unsure, "Couldn’t check GitHub for updates to Xmog.", "\(label), \(web ?? "none")")
+                XCTAssertTrue(server.fetched.contains(api), label)
+                XCTAssertEqual(r.after, r.before, label)
+            }
+        }
+        // Sure answers: a tag that's no version, new; and a release with nothing for the game, which is no update.
+        let other = json(["releases": [["filename": "x-classic.zip", "nolib": false, "metadata": [["flavor": "mists"]]]]])
+        for (label, release, manifest, want) in [("odd tag", json(["tag_name": "nightly/latest build", "assets": [asset]]), nil as Data?, "nightly/latest build" as String?),
+                                                 ("no zip", json(["tag_name": "2", "assets": [Any]()]), nil, nil), ("another game's", both, other, nil),
+                                                 ("two zips", json(["tag_name": "2", "assets": [asset, ["name": "x-b.zip"]]]), nil, nil)] {
+            server.files[api] = release
+            server.files[files + "release.json"] = manifest
+            let r = try check(pinned: true, web: nil)
+            XCTAssertNil(r.unsure, label)
+            let kept = try JSONSerialization.jsonObject(with: r.after) as! [String: Any]
+            XCTAssertEqual((kept["addons"] as! [[String: Any]])[0]["latest"] as? String, want, label)
+        }
     }
 
     /// The catalog's schema: a newer one says so rather than being misread.
