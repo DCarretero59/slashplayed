@@ -18,14 +18,15 @@ final class QuietWaitTests: PlayHarness {
 
     private var waiting: Bool { pipeline.steps.contains { $0.state == .active && $0.title.hasPrefix("Waiting for Battle.net") } }
 
-    /// Plays, running `meanwhile` once it waits; whether it waited.
-    private func playWaiting(_ meanwhile: @escaping () throws -> Void = {}) async throws -> (played: Played, waited: Bool) {
+    /// Plays, running `meanwhile` once it waits (without one, a wait is a mistake that nothing would end: cancelled);
+    /// whether it waited.
+    private func playWaiting(_ meanwhile: (() throws -> Void)? = nil) async throws -> (played: Played, waited: Bool) {
         var waited = false
         let played = try await play(during: {
             while self.pipeline.isBusy, !waited {
                 if self.waiting {
                     waited = true
-                    try meanwhile()
+                    if let meanwhile { try meanwhile() } else { self.pipeline.cancel() }
                 }
                 try await Task.sleep(for: .milliseconds(2))
             }
