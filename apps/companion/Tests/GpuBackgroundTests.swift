@@ -2,7 +2,7 @@ import XCTest
 
 /// Deterministic runtime tests for production `shims/appkit/spgpu.m` (background Metal GPU gate,
 /// in-flight command-buffer drainer, already-enqueued drain safety, main-thread non-blocking
-/// guarantee, multi-threaded worker parking/resume, and 1-in-16 GPU stats sampling).
+/// guarantee, multi-threaded worker parking/resume, and the GPU stats' looks at whole frames).
 final class GpuBackgroundTests: XCTestCase {
     override func setUp() {
         super.setUp()
@@ -213,15 +213,25 @@ final class GpuBackgroundTests: XCTestCase {
         XCTAssertGreaterThan(SPGpuBackgroundHarness.recordedCommitCount(), 0)
     }
 
-    /// Sampled GPU stats attach completion handlers to 1 in 16 command buffers while counting every commit.
-    func testSampledGpuStatsStridesAtOneInSixteen() {
-        for i in 0..<64 {
-            let cb = SPTestGpuCommandBuffer(label: "sample-\(i)")
-            cb.gpuDuration = 0.002
-            cb.commit()
+    /// The commit hook counts every commit, times whole frames in a look, and adds no completion handler, so a
+    /// frame costs no callback.
+    func testStatsTimeWholeFramesWithoutHandlers() {
+        SPGpuBackgroundHarness.startLook()
+        for frame in 0..<12 {
+            // 5 ms and 5 ms side by side, of a 10 ms frame.
+            for present in [false, true] {
+                let cb = SPTestGpuCommandBuffer(label: "look-\(frame)")
+                cb.gpuStart = 1 + Double(frame) * 0.010
+                cb.gpuDuration = 0.005
+                if present { SPGpuBackgroundHarness.present(with: cb) }
+                cb.commit()
+                XCTAssertEqual(cb.completedHandlerCount, 0)
+                cb.finishGpuExecution()
+            }
         }
-        XCTAssertEqual(SPGpuBackgroundHarness.recordedCommitCount(), 64)
-        XCTAssertEqual(SPGpuBackgroundHarness.sampledCompletedHandlerCount(), 4)
+        XCTAssertEqual(SPGpuBackgroundHarness.recordedCommitCount(), 24)
+        XCTAssertEqual(SPGpuBackgroundHarness.gpuBusyShareOfLook(), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(SPGpuBackgroundHarness.gpuBusyShareOfLook(), -1, "a look is taken once")
     }
 
     /// Ring wrap while a command buffer is inside orig(commit) must never lose track of a still-live
