@@ -34,4 +34,5 @@ final class LauncherWaitTests: XCTestCase {
     func testAWaitOnABusyMainThreadEnds() throws { try check("busy") }
     func testAFlagSetOnAnotherThreadEndsTheWait() throws { try check("flag") }
     func testAFlagSetOnTheMainQueueEndsTheWait() throws { try check("queue") }
+    func testTheClientIsHeldWhileTheGPUGateIsClosed() throws { try check("held") }
 }

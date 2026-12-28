@@ -181,6 +181,7 @@ static void sp_stats_start(void) {
         NSString *what = events[name];
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
+            sp_aside_note_limit();
             BOOL warning = [name isEqual:UIApplicationDidReceiveMemoryWarningNotification];
             if (![thermal containsObject:name])
                 atomic_store_explicit(warning ? &sp_frame_warned_ns : &sp_frame_away_ns, sp_frame_now(), memory_order_relaxed);
