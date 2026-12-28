@@ -51,6 +51,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "spnet_tune.h"
+#include "spmemory.h"
 
 #define PAGE 0x4000
 
@@ -91,6 +92,46 @@ __attribute__((visibility("default"))) uintptr_t sp_client_text(void) { return t
 
 static void ensure_redirect(void);
 
+// Two "memory parts" lines at the client's start, for whether the rewrite of its own code through the alias has
+// both mappings counted in the footprint: one once it's loaded, one after the rewrite. The client's thread only
+// posts a semaphore; the figures are read and logged on a thread of their own, which then ends.
+static dispatch_semaphore_t memory_marks;
+static _Atomic bool rewrite_open;  // the client has a range of its __TEXT open for writing
+
+static void memory_mark_log(const task_vm_info_data_t *vm, const char *when) {
+    char line[320];
+    spm_text(vm, when, line, sizeof line);
+    vlog("%s\n", line);
+}
+
+static void *memory_marks_run(void *unused) {
+    (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);  // soon enough to be the start's figures
+    task_vm_info_data_t vm;
+    char when[64];
+    if (spm_read(&vm)) {
+        snprintf(when, sizeof when, "client loaded (%zu MB of code)", (size_t)text_len >> 20);
+        memory_mark_log(&vm, when);
+    }
+    // The client rewrites a range at a time, one right after the other: the figures read at the last one's end
+    // count, and it was the last when none follows for half a second. A client that rewrites nothing in a
+    // minute gets no second line.
+    bool have = false;
+    for (;;) {
+        if (!dispatch_semaphore_wait(memory_marks, dispatch_time(DISPATCH_TIME_NOW, have ? NSEC_PER_SEC / 2 : 60 * NSEC_PER_SEC)))
+            have |= spm_read(&vm);
+        else if (!atomic_load(&rewrite_open)) break;
+    }
+    if (have) memory_mark_log(&vm, "client's code rewritten");
+    return NULL;
+}
+
+static void memory_marks_start(void) {
+    if (memory_marks || !(memory_marks = dispatch_semaphore_create(0))) return;
+    pthread_t t;
+    if (!pthread_create(&t, NULL, memory_marks_run, NULL)) pthread_detach(t);
+}
+
 // The client, from the loader that maps it (apps/client/spguest.c), before its first call into a shim. Its
 // __TEXT was prepared before the loader copied it in, and `alias` is the RW alias it copied through, so
 // sp_mprotect has nothing to prepare and sp_memcpy writes there. Also initializes path/login redirection
@@ -103,6 +144,7 @@ __attribute__((visibility("default"))) void sp_set_client(const struct mach_head
     text_w = alias;
     client_name = name;
     vlog("client image %p (not dyld's), __TEXT %p+0x%lx, alias %p\n", (void *)h, (void *)text, text_len, (void *)alias);
+    memory_marks_start();
     ensure_redirect();
 }
 
@@ -151,6 +193,8 @@ static int sp_mprotect(void *addr, size_t len, int prot) {
         vlog("checksum %p+0x%zx = %016llx (first page %016llx, rest %016llx)\n", addr, len, fnv(addr, len),
              fnv(addr, PAGE), fnv((char *)addr + PAGE, len - PAGE));
     }
+    bool open = prot & PROT_WRITE;
+    if (atomic_exchange(&rewrite_open, open) && !open && memory_marks) dispatch_semaphore_signal(memory_marks);
     return 0;
 }
 

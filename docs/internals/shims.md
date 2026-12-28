@@ -731,12 +731,13 @@ presents aren't hooked, so FPS displays `-- fps` while memory and thermal state 
 
 ## What limits a frame
 
-`spstats.m` writes two lines every 30 s, always, and one for each gap over 150 ms between presents
+`spstats.m` writes three lines every 30 s, always, and one for each gap over 150 ms between presents
 (`spframe.h` has the arithmetic, `spframe.m` the collecting). The figures here are made up:
 
 ```
 [sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal
 [sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | gaps: gpu busy 9, main busy 44, main waiting 7
+[sp:AppKit] memory parts: footprint 6207 MB | graphics 2411 (compressed 3), internal 3650, compressed 140, purgeable in use 12 | not in it: external 260, reusable 9
 [sp:AppKit] gap: 237 ms, main busy | gpu 12, main cpu 221, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
 ```
 
@@ -779,6 +780,30 @@ A frame that misses 16.7 ms on a 60 Hz display is shown for 33.3, so a steady 34
 half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
+
+### What the footprint is made of
+
+The `memory parts:` line has the kernel's own accounts of the app (`task_info`; `shims/system/spmemory.h`), in MB:
+
+- **`graphics`** is what Metal and IOSurface hold for the app. `internal` is the app's anonymous memory in RAM: malloc, stacks,
+  and the client's image. `compressed` is anonymous memory the system has compressed, at its size before that. `purgeable in use` is
+  purgeable memory that isn't volatile.
+- **They overlap.** A shared Metal buffer the CPU has written is in both `graphics` and `internal`; a private one is only in
+  `graphics` (measured on an M4). So don't add them up: the footprint less `graphics` is what isn't Metal's.
+- **`external`** (pages backed by files) and `reusable` (freed, but still there) aren't in the footprint.
+
+libspSystem writes the same line twice at a game's start: `memory parts, client loaded (52 MB of code)` and
+`memory parts, client's code rewritten`. The client writes its code through an alias
+([Executable memory](loading.md#executable-memory-under-txm)), so two mappings share each page. On an M4 the kernel
+charges both to the footprint once a debugger has written the pages first, as the helper does: the test goes from 53 to 105 MB
+over the rewrite. If the second line's `internal` is higher than the first's by about the code's size, it does so on that device
+too. If it's higher by a few MB, compare the first line with what the start screen's line said: both mappings may be counted by then. That's
+accounting, not memory: the pages are there once.
+
+**No malloc figures.** `malloc_zone_statistics` would tell memory in use from memory malloc only holds on to, but it keeps
+malloc's locks while it counts. On a busy M4 with a fragmented heap (1.9 of 3.2 GB in use), a call took 7 to 11 ms, and threads
+allocating meanwhile waited 5 to 6 ms (0.4 to 1.3 with a loop of the same length in its place), a third of a frame. `task_info`
+took 6 to 8 us there, on the stats' own thread, and held up no allocation measurably (medians of 60 calls, three runs).
 
 ### What a long frame was doing
 

@@ -3,7 +3,7 @@
 // wait.m is, for Mac Catalyst with a UIApplicationMain of our own; one case per process:
 //   clang -target arm64-apple-ios26.0-macabi -isysroot "$SDK" -iframework "$SDK/System/iOSSupport/System/Library/Frameworks"
 //     -fobjc-arc -O1 -framework UIKit -framework Foundation -framework Metal shims/appkit/test/hitch.m -o hitch
-//   ./hitch <burn|wait|malloc|normal|away|caps|samples|stall|off|parse>    # exits 1 with a line on stdout on a failure
+//   ./hitch <burn|wait|malloc|normal|away|caps|samples|stall|off|parse|memory>    # exits 1 with a line on stdout on a failure
 //   SP_HITCH_STACKS=1 ./hitch cost                    # and without it: prints a frame's and the watcher's cost
 // The toy times its own gaps, so a Mac that's late with a frame can't fail a case by itself.
 #import <UIKit/UIKit.h>
@@ -51,7 +51,11 @@ static void sp_thermal_on_state_change(void) {}
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
+// "memory" has the stats' 30 s pass in 1.5.
+static double sleep_scale = 1;
+#define sleep(s) usleep((useconds_t)((s) * 1e6 * sleep_scale))
 #include "../spstats.m"
+#undef sleep
 
 // As libspMetal's: found with dlsym.
 static unsigned libraries;
@@ -311,6 +315,33 @@ static void parse(void) {
     CHECK(sphi_parse("5") == 50 && sphi_parse("1e9") == 2000, "the floor and the ceiling");
 }
 
+// spstats.m's "memory parts:" line, one with each "stats:" line: from the stats' own thread, so it comes with the main
+// thread stuck, in front and in the background alike.
+static void memory(void) {
+    for (int k = 0; k < 3; k++) {
+        if (k == 1) gate_closed = YES, note(UISceneDidEnterBackgroundNotification);
+        if (k == 2) note(UISceneWillEnterForegroundNotification), gate_closed = NO;
+        NSUInteger from = log_text().length;
+        usleep(3500000);  // not a pump, so the main thread logs nothing itself
+        NSArray<NSString *> *lines = [[log_text() substringFromIndex:from] componentsSeparatedByString:@"\n"];
+        int parts = 0, stats = 0;
+        for (NSString *l in lines) {
+            if ([l hasPrefix:@"[sp:AppKit] stats: "]) stats++;
+            if (![l hasPrefix:@"[sp:AppKit] memory parts: "]) continue;
+            parts++;
+            CHECK(number(l, @"footprint ") > 0 && number(l, @"internal ") > 0, "%s", l.UTF8String);
+            CHECK(![l containsString:@"stats: "] && ![l containsString:@"peak"], "nothing the summaries look for");
+        }
+        CHECK(parts >= 1 && abs(parts - stats) <= 1, "%s: %d lines with %d of the stats'", k == 1 ? "background" : "in front", parts, stats);
+    }
+    enum { N = 20000 };
+    task_vm_info_data_t vm;
+    char line[320];
+    uint64_t t = sp_frame_now();
+    for (int i = 0; i < N; i++) spm_read(&vm), spm_text(&vm, "", line, sizeof line);
+    fprintf(out, "one look: %.1f us\n", (sp_frame_now() - t) / 1e3 / N);
+}
+
 static uint64_t instructions(void) {
     struct rusage_info_v6 r;
     proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&r);
@@ -359,12 +390,13 @@ int main(int argc, char **argv) {
     int fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0600);
     if (fd < 0 || dup2(fd, 2) < 0) { perror("log"); return 2; }
     NSDictionary *modes = @{@"burn": @1, @"wait": @1, @"malloc": @1, @"normal": @1, @"away": @1, @"caps": @1, @"samples": @1, @"stall": @1, @"off": @0,
-                            @"parse": @0, @"cost": @2};
+                            @"parse": @0, @"memory": @0, @"cost": @2};
     NSNumber *kind = modes[mode];
     if (!kind) { fprintf(out, "usage: %s <%s>\n", argv[0], [modes.allKeys componentsJoinedByString:@"|"].UTF8String); return 2; }
     if (kind.intValue == 1) setenv("SP_HITCH_STACKS", "1", 1);
     if (kind.intValue == 0) unsetenv("SP_HITCH_STACKS");
     if ([mode isEqual:@"caps"]) sphi_per_minute = 3, sphi_per_session = 5, sphi_minute_ns = 6000000000;
+    if ([mode isEqual:@"memory"]) sleep_scale = 0.05;
     @autoreleasepool {
         sp_uikit_start();
         // A hitch before NSApp is there: not one.
@@ -386,6 +418,7 @@ int main(int argc, char **argv) {
         else if ([mode isEqual:@"stall"]) stall();
         else if ([mode isEqual:@"off"]) off();
         else if ([mode isEqual:@"parse"]) parse();
+        else if ([mode isEqual:@"memory"]) memory();
         else cost();
     }
     unlink(log_path);
