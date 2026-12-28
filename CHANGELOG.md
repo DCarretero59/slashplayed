@@ -33,7 +33,7 @@ All notable changes to Slashplayed are documented here. The format is based on
   starts with more memory free. The download used to keep up to about 200 MB of it until you closed the game.
 - When the network drops while your device downloads a game's new version, the download goes on from where it
   stopped instead of starting over, and it no longer gives up after three drops.
-- On a slow connection (below about 0.6 Mbit/s), your device can now finish downloading a game's new version.
+- On a slow connection (about 0.2 to 0.6 Mbit/s), your device can now finish downloading a game's new version.
   It used to stop after 10 minutes and start over.
 - Updating many addons at once, or a very big one, no longer takes hundreds of MB of memory on your device.
 - Starting a game while its addons are updating now stops the downloads, instead of letting them run on into
