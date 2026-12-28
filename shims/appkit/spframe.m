@@ -95,6 +95,11 @@ static _Atomic(void *) sp_frame_presenter;                     // pthread_t of t
 static struct { spf_gap gap; uint64_t at; } sp_gap_ring[SP_GAPS];
 static _Atomic uint32_t sp_gap_added, sp_gap_taken, sp_gap_missed;
 
+// The gap the hitch watcher (sphitch.m) is looking at, by the present it began with, 0 for none; and that gap's
+// figures once it's over. from is set last, and only for the one wanted, so the watcher reads a finished one.
+static _Atomic uint64_t sp_hitch_want;
+static struct { spf_gap gap; _Atomic uint64_t from; } sp_hitch_facts;
+
 // From spgpu.m's nextDrawable hook.
 static void sp_stats_drawable(uint64_t ns) {
     atomic_fetch_add_explicit(&sp_frame_drawable_ns, ns, memory_order_relaxed);
@@ -150,6 +155,10 @@ static void sp_frame_present(id<MTLCommandBuffer> cb, uint64_t now, uint64_t las
                 .warned = atomic_load_explicit(&sp_frame_warned_ns, memory_order_relaxed) >= last,
             };
             atomic_fetch_add_explicit(&sp_frame_causes[spf_why(&g)], 1, memory_order_relaxed);
+            if (atomic_load_explicit(&sp_hitch_want, memory_order_relaxed) == last) {
+                sp_hitch_facts.gap = g;
+                atomic_store_explicit(&sp_hitch_facts.from, last, memory_order_release);
+            }
             if (now - last > SPF_LONG_NS) {
                 uint32_t n = atomic_load_explicit(&sp_gap_added, memory_order_relaxed);
                 if (n - atomic_load_explicit(&sp_gap_taken, memory_order_acquire) < SP_GAPS) {
