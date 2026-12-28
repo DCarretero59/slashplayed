@@ -6,7 +6,12 @@
 shell script run before the nth call since calls.log was emptied (something changing on the device
 meanwhile). `short` is "<call> <last call> <what>": those listings succeed with files missing, `what` being
 "none" (no list at all), "empty", or how the paths left out begin. `fault` is "<first> <last> <text>": those calls fail with that text. `latency` is the least
-seconds a call takes."""
+seconds a call takes. `folder` is what goes wrong with a folder copied to a device: "nested" (it lands in the
+destination under its own name), "lose <prefix>" and "cut <prefix>" (files so named don't arrive, or arrive a byte
+short, with no error), or "stop <n> <text>" (once: the copy fails with that text after n files, the next cut short).
+
+A folder copied to a device is assumed to work as `devicectl device copy to --help` and seed.sh have it: its files
+land in the destination, beside what's there, dates kept, ones of the same size and date skipped."""
 import os, sys, time  # nothing more: json or shutil would nearly double a call's time, and there are thousands
 
 start = time.time()
@@ -34,6 +39,7 @@ def read(name, default=""):
 
 def finish(status, error=""):
     sys.stderr.write(error)
+    sys.stderr.flush()  # os._exit doesn't, and an error without its text is never a dropped connection
     sys.stdout.flush()
     time.sleep(max(0, float(read("latency") or 0) - (time.time() - start)))
     with open(os.path.join(home, "ended.log"), "a") as f:
@@ -80,6 +86,34 @@ def result(value):
     sys.stdout.write(value if isinstance(value, str) else text({"result": value}))
 
 
+def same(source, to):
+    """As devicectl: a destination of the same size and date is left as it is."""
+    if not os.path.exists(to):
+        return False
+    s, t = os.stat(source), os.stat(to)
+    return (t.st_size, int(t.st_mtime)) == (s.st_size, int(s.st_mtime))
+
+
+def copy_folder(source, to):
+    """A folder's files (no folders in it: none is sent with any)."""
+    kind, _, what = read("folder").partition(" ")
+    if kind == "nested":
+        to = os.path.join(to, os.path.basename(source))
+    os.makedirs(to, exist_ok=True)
+    left, _, error = what.partition(" ") if kind == "stop" else ("", "", "")
+    for i, name in enumerate(sorted(os.listdir(source))):
+        a, b = os.path.join(source, name), os.path.join(to, name)
+        stopped = kind == "stop" and i == int(left)
+        if stopped or kind == "cut" and name.startswith(what):
+            with open(a, "rb") as f, open(b, "wb") as g:
+                g.write(f.read()[:-1])
+        elif not (kind == "lose" and name.startswith(what)) and not same(a, b):
+            copy(a, b)
+        if stopped:
+            os.remove(os.path.join(home, "folder"))
+            finish(1, "ERROR: " + error)
+
+
 def copy(source, to):
     """The file and its dates."""
     with open(source, "rb") as f:
@@ -115,6 +149,9 @@ elif verb == "device info lockState":
 elif verb == "device info files":
     container()
     root, files = os.path.join(data, options["--subdirectory"]), []
+    if "/" in options["--subdirectory"] and not os.path.isdir(root):
+        # The text a dropped connection gives a listing too.
+        finish(1, "ERROR: The system failed to get a list of files on the remote device")
     for folder, _, names in os.walk(root):
         for name in names:
             path = os.path.join(folder, name)
@@ -135,9 +172,9 @@ elif verb == "device copy to":
     container()
     source, path = options["--source"], os.path.join(data, options["--destination"])
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    s = os.stat(source)
-    # As devicectl: a destination of the same size and date is left as it is.
-    if not os.path.exists(path) or (os.stat(path).st_size, int(os.stat(path).st_mtime)) != (s.st_size, int(s.st_mtime)):
+    if os.path.isdir(source):
+        copy_folder(source, path)
+    elif not same(source, path):
         copy(source, path)
 elif verb == "device copy from":
     container()

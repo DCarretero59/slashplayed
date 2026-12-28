@@ -11,6 +11,8 @@ class PlayHarness: XCTestCase {
     private(set) var pipeline: Pipeline!
     private let cdn = BlizzardCDNTests.FakeCDN()
     private var restore: [() -> Void] = []
+    /// What retryingDrops reported (the wireless drop hints go by it).
+    let drops = Locked<[Device.DropEvent.Phase]>([])
     nonisolated(unsafe) private static var defaults: UserDefaults?
     /// A client that binds (one import), compiled once.
     private static let clients = Result<[Data], Error> {
@@ -113,6 +115,8 @@ class PlayHarness: XCTestCase {
         _ = try await GameInstall.read()
         pipeline = Pipeline(watching: false)
         Device.log = { [weak pipeline] line in Task { @MainActor in pipeline?.appendLog(line) } }
+        // Not to Pipeline.shared, which the first drop would make: it watches for devices, so it'd ask these too.
+        Device.setDropObserver { [drops] event in drops.withLock { $0.append(event.phase) } }
         await pipeline.refreshDevices()
     }
 
@@ -225,6 +229,9 @@ class PlayHarness: XCTestCase {
         try "\(calls.lowerBound) \(calls.upperBound) \(text)".write(to: home.appending(path: "fault"), atomically: true, encoding: .utf8)
     }
 
+    /// What goes wrong with the folders the next Play copies to a device (fake-devicectl.py's `folder`).
+    func folders(_ what: String) throws { try what.write(to: home.appending(path: "folder"), atomically: true, encoding: .utf8) }
+
     /// Every file on a device as "path: size date text", less what the launcher writes.
     func files(on udid: String = phone, dates: Bool = false) throws -> [String: String] {
         let data = home.appending(path: "\(udid)/data").path
@@ -276,7 +283,7 @@ class PlayHarness: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         let calls = lines(log)
-        for name in try FileManager.default.contentsOfDirectory(atPath: home.path) where name.hasPrefix("hook-") || ["fault", "short"].contains(name) {
+        for name in try FileManager.default.contentsOfDirectory(atPath: home.path) where name.hasPrefix("hook-") || ["fault", "short", "folder"].contains(name) {
             try FileManager.default.removeItem(at: home.appending(path: name))
         }
         let failed = pipeline.steps.first { $0.state == .failed }

@@ -240,6 +240,20 @@ redundant `copying` marker write and skips files already matching on the device 
 `copying`: it says the copy stopped and that a Play finishes it, before the sign-in, and it deletes a
 `done` marker.
 
+The CDN indexes go many to a call. A first copy has about 1,500, most under 0.2 MB, and a `devicectl` call
+takes 0.2 s to 2 s whatever it carries. So the first goes by itself, which makes sure of the device's folder (a
+listing of one that isn't there fails as a dropped connection does), and the rest go in folders of clones, at
+most 128 files and 32 MB each (`GameFiles.sendIndexes`, `indexBatchFiles`): about a second of data, which is
+what a drop can lose. Fewer than 8 go one by one. After each folder the device's is listed (once more if anything
+is missing from the answer), and only a file listed with its name and size counts as sent; any other goes by
+itself, as every file used to. If nothing of a folder shows up, or it fails other than by a drop, the rest of that
+copy goes one by one and the log says so. A drop stops the copy as at any file, and the next Play sends that
+folder again (`devicectl` skips the files of it that arrived); if it drops again, its files go one by one, so a
+folder that can't get through never stops every Play. A folder's files are dirty in the `CopyJournal` from before
+it goes until they're seen on the device, and one that was dirty already must have the right date there too.
+Only these files go together: they're named by their content, and they're outside what the copy marker covers. The
+archives, their indexes, `.build.info`, the marker, and the delete list go one by one, in the order above.
+
 Transient Wi-Fi `devicectl` tunnel drops during file listings, app installs, and copies are retried by
 `Device.retryingDrops`, and drops during launches by `ClientLauncher`; both emit operation-scoped
 `Device.DropEvent` notifications (`.retrying`, `.recovered`, `.exhausted`, and `.aborted`) without
