@@ -181,6 +181,84 @@ final class PlayTests: PlayHarness {
         XCTAssertEqual(text("Documents/Data/data/data.000"), "build 1 data/data.000")
     }
 
+    /// Battle.net saving an archive while devicectl reads it, the last time in the same second: the device has the
+    /// file half written, with the size and second of the whole one, which devicectl then skips. An empty file sent
+    /// first has it copied, in the same Play, or in the next whichever of the two stops. The other archive, changed
+    /// too, goes once.
+    func testAnArchiveSavedTwiceInASecondIsSentAgain() async throws {
+        copying(true)
+        try await settle()
+        for name in ["data.000", "data.001"] { try write("mac/Data/data/" + name, "an update", age: 86_000) }
+        try keepPhone()
+        let archive = "copy to Documents/Data/data/data.000", other = "copy to Documents/Data/data/data.001"
+        let source = mac.appending(path: "Data/data/data.000"), kept = root.appending(path: "archive")
+        try FileManager.default.copyItem(at: source, to: kept)
+        let saved = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: source.path)[.modificationDate] as? Date)
+        let plain = try await play()
+        XCTAssertEqual(plain.calls.filter { $0 == archive }.count, 1)
+        let n = try XCTUnwrap(plain.calls.firstIndex(of: archive)) + 1
+        func save(_ text: String, call: Int, at seconds: Double) throws {
+            let ns = (Int(saved.timeIntervalSince1970) + 6000) * 1_000_000_000 + Int(seconds * 1e9)
+            try before(call: call, "/usr/bin/python3 -c \"import os;p='\(source.path)';open(p,'w').write('\(text)');os.utime(p,ns=(\(ns),\(ns)))\"")
+        }
+        func start(failing: ClosedRange<Int>? = nil) async throws -> Played {
+            try putPhoneBack()
+            try FileManager.default.removeItem(at: source)
+            try FileManager.default.copyItem(at: kept, to: source)
+            try save("half", call: n, at: 0.1)
+            try save("full", call: n + 1, at: 0.6)
+            if let failing { try fail(failing, "Something else went wrong") }
+            return try await play()
+        }
+        let played = try await start()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(played.calls.filter { $0.hasPrefix("copy to") },
+                       ["copy to Library/spcopying.txt", archive, other, archive, archive, "copy to Library/spcopying.txt", Self.sendsList])
+        XCTAssertEqual(text("Documents/Data/data/data.000"), "full")
+        let right = try files()
+        let nothing = try await play()
+        XCTAssertEqual(try sent(nothing), [])
+
+        let last = try XCTUnwrap(played.calls.lastIndex(of: archive)) + 1
+        // From each call on; and only the empty file's three tries.
+        for failing in [n + 1, last - 1, last, last + 1].map({ $0...($0 + 500) }) + [(last - 1)...(last + 1)] {
+            let cut = try await start(failing: failing)
+            XCTAssertNotNil(cut.failure, "\(failing)")
+            XCTAssertFalse(cut.launched)
+            XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying, "\(failing)")
+            if failing.lowerBound == last { XCTAssertEqual(text("Documents/Data/data/data.000"), "") }
+            let next = try await play()
+            XCTAssertNil(next.failure, "\(failing)")
+            XCTAssertTrue(next.launched)
+            XCTAssertEqual(try files(), right, "\(failing)")
+        }
+    }
+
+    /// The same between two Plays: the first copied the archive and stopped, and what it noted of the file sent
+    /// (its date in full) tells the next that this isn't it.
+    func testAnArchiveSavedAgainAfterACopyStoppedIsSentAgain() async throws {
+        copying(true)
+        try await settle()
+        for name in ["data.000", "data.001"] { try write("mac/Data/data/" + name, "an update", age: 86_000) }
+        try keepPhone()
+        let archive = "copy to Documents/Data/data/data.000"
+        let plain = try await play()
+        let n = try XCTUnwrap(plain.calls.firstIndex(of: archive)) + 1
+        try putPhoneBack()
+        try fail((n + 1)...(n + 500), "Something else went wrong")
+        let cut = try await play()
+        XCTAssertNotNil(cut.failure)
+        let source = mac.appending(path: "Data/data/data.000")
+        let date = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: source.path)[.modificationDate] as? Date)
+        try Data("AN UPDATE".utf8).write(to: source)
+        try FileManager.default.setAttributes([.modificationDate: date.addingTimeInterval(0.5)], ofItemAtPath: source.path)
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertEqual(next.calls.filter { $0 == archive }.count, 2)
+        XCTAssertEqual(text("Documents/Data/data/data.000"), "AN UPDATE")
+    }
+
     // MARK: A delete list no listing mentions
 
     private var archive: String { "Documents/Data/data/data.000" }

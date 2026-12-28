@@ -272,6 +272,11 @@ than the last copy): an index the device's client wrote is never deleted. `devic
 file whose size and modification time both match the destination's, so a `.build.info` the companion
 writes is dated one to two seconds after the device's (or the Mac's, when the store goes), on a whole second:
 a second after a date with a fraction can read back as just under one, which counts as the same date.
+An archive or index Battle.net saves while it's being copied, the last time in the second `devicectl` opened
+it, would be skipped too, and the device's half-written one would stay through every later Play. The copy
+notices the save (dates in full, `Transfer.run`) and plans the file again, so it knows: where the device's
+copy then looks the same, it sends an empty file first (`Copy.looksSent`). It's one call more, for such a
+file alone, or for the one a copy stopped on when the device turns out to have it.
 
 ## Addons and profiles sync
 
