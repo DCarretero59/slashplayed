@@ -43,7 +43,7 @@ final class NoRoomTests: PlayHarness {
     }
 
     /// Leaves the phone room for `bytes` more than it holds now: what's deleted there makes more.
-    private func room(_ bytes: Int64) throws {
+    private func reportFree(_ bytes: Int64) throws {
         let data = home.appending(path: "\(Self.phone)/data/Documents")
         let used: @Sendable () -> Int64 = {
             var sum: Int64 = 0
@@ -102,7 +102,7 @@ final class NoRoomTests: PlayHarness {
         let old = made.wanted()
         try made.patch(bytes: 150_000)
         try await use([era], ticked: [era], build: 2)
-        try room(0)
+        try reportFree(0)
         try await playWithoutRoom(keeping: old)
     }
 
@@ -112,7 +112,7 @@ final class NoRoomTests: PlayHarness {
         try await use([era, tbc], ticked: [era])
         try await firstCopy()
         phone.setCompactsGameFiles(true)
-        try room(0)
+        try reportFree(0)
         try await playWithoutRoom(keeping: made.wanted())
         XCTAssertTrue(pipeline.log.contains { $0.contains("compacted store for") }, "nothing was compacted")
     }
@@ -125,7 +125,7 @@ final class NoRoomTests: PlayHarness {
         try made.vacate(1)
         XCTAssertFalse(made.wanted().contains { $0.archive == 1 })
         try await use([era, tbc], ticked: [era], build: 2)
-        try room(0)
+        try reportFree(0)
         try await playWithoutRoom(keeping: old)
     }
 
@@ -138,10 +138,10 @@ final class NoRoomTests: PlayHarness {
         try made.patch(bytes: 20_000)
         try await use([era, tbc], ticked: [era], build: 2)
         // Less than anything new takes.
-        try room(-1_000_000)
+        try reportFree(-1_000_000)
         try await playWithoutRoom(keeping: old)
         XCTAssertTrue(pipeline.log.contains { $0.contains("so it's packed again") }, "nothing was kept")
-        try room(10_000_000)
+        try reportFree(10_000_000)
         try await firstCopy()
         XCTAssertEqual(try lost(made.wanted()), 0)
     }
@@ -153,7 +153,7 @@ final class NoRoomTests: PlayHarness {
         let old = made.wanted()
         try made.patch(bytes: 150_000)
         try await use([era], ticked: [era], build: 2)
-        try room(0)
+        try reportFree(0)
         try write(device(list), data: Data("Documents/Data/data/data.000\n".utf8))
         try await playWithoutRoom(keeping: old)
         // Not in any listing.
@@ -183,7 +183,7 @@ final class NoRoomTests: PlayHarness {
         try await firstCopy()
         games([era, mop])
         try await openCompanion()
-        try room(60_000)
+        try reportFree(60_000)
         try await playWithoutRoom(keeping: made.wanted())
         try await untickPlayTick()
     }
@@ -196,14 +196,14 @@ final class NoRoomTests: PlayHarness {
         try await firstCopy()
         games([era, mop])
         try await openCompanion()
-        try room(20_000)
+        try reportFree(20_000)
         let played = try await playWithoutRoom(keeping: made.wanted())
         XCTAssertEqual(played.failure?.contains("or untick a game in Settings"), true, played.failure ?? "")
         XCTAssertEqual(played.failure?.contains("games you unticked"), false, played.failure ?? "")
         games([era])
         try await openCompanion()
         try await firstCopy()
-        try room(10_000_000)
+        try reportFree(10_000_000)
         try await untickPlayTick()
     }
 
@@ -215,7 +215,7 @@ final class NoRoomTests: PlayHarness {
         try await firstCopy()
         games([era])
         try await openCompanion()
-        try room(60_000)
+        try reportFree(60_000)
         let shared = Set(made.wanted().map(\.archive))
         let played = try await playWithoutRoom(keeping: made.wanted(Store.retail).filter { shared.contains($0.archive) })
         XCTAssertEqual(played.failure?.contains("is freed when Slashplayed next opens there: open it on the iPhone, then press Play here again"), true, played.failure ?? "")
@@ -251,7 +251,7 @@ final class NoRoomTests: PlayHarness {
         for (what, change) in [("", {})] + spoil {
             try putPhoneBack()
             try change()
-            try room(60_000)
+            try reportFree(60_000)
             let played = try await play()
             XCTAssertEqual(played.failure?.contains("more on the"), true, what)
             XCTAssertEqual(pipeline.pendingFree > 0, what.isEmpty, what)
