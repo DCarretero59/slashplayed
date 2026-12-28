@@ -16,6 +16,8 @@ struct SettingsView: View {
     @State private var teamIDDraft = ""
     @State private var checkingTeamID = false
     @State private var teamIDError: String?
+    /// The device whose copy of everything is being asked about, and the question, once its size is worked out.
+    @State private var copyAgain: (device: Device, question: String?)?
     @AppStorage(SettingsPane.key) private var pane = SettingsPane.signing
 
     var body: some View {
@@ -68,6 +70,22 @@ struct SettingsView: View {
         } message: {
             Text(changeWarning)
         }
+        .alert("Copy everything to \(copyAgain?.device.name ?? "") again?",
+               isPresented: Binding(get: { copyAgain?.question != nil }, set: { if !$0 { copyAgain = nil } }), presenting: copyAgain) { ask in
+            Button("Copy Everything") {
+                pipeline.copyEverythingAgain(on: ask.device)
+                copyAgain = nil
+            }
+            Button("Cancel", role: .cancel) { copyAgain = nil }
+                .keyboardShortcut(.defaultAction)
+        } message: { ask in
+            Text(ask.question ?? "")
+        }
+    }
+
+    private func askToCopyAgain(_ device: Device) {
+        copyAgain = (device, nil)
+        Task { copyAgain = (device, await pipeline.copyAgainQuestion(for: device)) }
     }
 
     @ViewBuilder private var signing: some View {
@@ -158,6 +176,15 @@ struct SettingsView: View {
                     Text("Compact Shared Game Files")
                 } footer: {
                     caption("Repacks only the games selected for each device before copying so unused games aren't copied.")
+                }
+            }
+            let copying = none ? [] : pipeline.devices.filter { $0.copiesGameFiles && !$0.installedFlavors.isEmpty }
+            if !copying.isEmpty {
+                CopyAgainSection(rows: copying.map { device in
+                    .init(id: device.udid, name: device.name, working: copyAgain?.device == device && copyAgain?.question == nil,
+                          unfinished: pipeline.copyingAgain(device), disabled: copyAgain != nil || pipeline.unsupportedReason(device) != nil)
+                }) { udid in
+                    if let device = copying.first(where: { $0.udid == udid }) { askToCopyAgain(device) }
                 }
             }
         }

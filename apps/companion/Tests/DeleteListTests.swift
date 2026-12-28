@@ -58,6 +58,34 @@ final class DeleteListTests: XCTestCase {
         XCTAssertTrue((archives + [kept, "Documents/Data/link"]).allSatisfy(isThere))
     }
 
+    /// One that can't be deleted stays on the list for the next start, and no game starts while it's one it would read.
+    func testAnIndexThatCantBeDeleted() throws {
+        let old = "Documents/Data/data/0a0000001f.idx", new = "Documents/Data/data/0a00000009.idx", other = "Documents/Data/data/0b000000ff.idx"
+        for path in [old, new, other] { try write(path, "index") }
+        func lock(_ path: String, _ on: Bool) throws { try FileManager.default.setAttributes([.immutable: on], ofItemAtPath: home.appending(path: path).path) }
+        defer { for path in [old, new, archives[0]] where isThere(path) { try? lock(path, false) } }
+        XCTAssertNil(sp_listed_index_left(home.path))
+        try lock(old, true)
+        try write("Library/spdelete.txt", "\(old)\n\(archives[1])\n")
+        for deleted in [1, 0] {
+            XCTAssertEqual(sp_delete_listed(home.path), "deleted \(deleted) listed files (0.0 MB), skipped 0, couldn't delete:\n\(old)\n")
+            XCTAssertEqual(sp_listed_index_left(home.path), old)
+        }
+        try lock(old, false)
+        XCTAssertEqual(sp_delete_listed(home.path), "deleted 1 listed files (0.0 MB), skipped 0")
+        XCTAssertNil(sp_listed_index_left(home.path))
+        XCTAssertFalse(isThere("Library/spdelete.txt"))
+
+        // One with a newer one beside it isn't read, nor does an archive stop a game.
+        try write(old, "index")
+        try lock(new, true)
+        try lock(archives[0], true)
+        try write("Library/spdelete.txt", "\(new)\n\(archives[0])\n")
+        XCTAssertEqual(sp_delete_listed(home.path)?.contains("couldn't delete"), true)
+        XCTAssertTrue(isThere("Library/spdelete.txt"))
+        XCTAssertNil(sp_listed_index_left(home.path))
+    }
+
     func testOnlyGameDataGoes() throws {
         XCTAssertEqual(try delete("\(kept)\nDocuments/Data/../.build.info\n/etc/hosts\n"), "deleted 0 listed files (0.0 MB), skipped 3")
         XCTAssertTrue(isThere(kept))
