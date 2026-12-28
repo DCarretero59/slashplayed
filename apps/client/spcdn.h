@@ -181,6 +181,14 @@ NSString *_Nullable sp_table_with(NSString *_Nullable text, NSString *product, N
 NSString *sp_config_with_region(NSString *_Nullable config, NSDictionary<NSString *, NSString *> *choice,
                                 NSArray<NSString *> *_Nullable *_Nonnull set);
 
+// ---- The game files the companion listed for deletion (launcher.m, before anything else)
+
+// Deletes the files under `home` that its Library/spdelete.txt names, one container-relative path per line, then the
+// list; a line for the log, nil without a list. Only regular files in Documents/Data/, never a folder, and never a
+// last line with no newline: every line the companion writes ends in one, so that one was cut short, and what's left
+// of a path can name another (Documents/Data/data is all of the game's data).
+NSString *_Nullable sp_delete_listed(NSString *home);
+
 // ---- The game's client in Library/spgames (launcher.m, sppatch.m)
 
 // Why the file at `path` isn't a client spguest can load, or nil when it is: spguest's own parse of the
