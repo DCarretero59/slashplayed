@@ -1290,3 +1290,37 @@ BOOL sp_addons_place(NSString *addons, NSString *game, BOOL hover, NSString **li
     *line = text;
     return !failed.count;
 }
+
+#pragma mark - The companion's delete list
+
+NSString *sp_delete_listed(NSString *home) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *list = [home stringByAppendingPathComponent:@"Library/spdelete.txt"];
+    NSString *text = [NSString stringWithContentsOfFile:list encoding:NSUTF8StringEncoding error:nil];
+    if (!text) return nil;
+    unsigned long deleted = 0, skipped = 0;
+    unsigned long long bytes = 0;
+    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    // What follows the last newline: nothing, or a line cut short.
+    if (lines.lastObject.length) skipped++;
+    for (NSString *line in [lines subarrayWithRange:NSMakeRange(0, lines.count - 1)]) {
+        if (!line.length) continue;
+        if (![line hasPrefix:@"Documents/Data/"] || [line.pathComponents containsObject:@".."]) {
+            skipped++;
+            continue;
+        }
+        NSString *path = [home stringByAppendingPathComponent:line];
+        NSDictionary *file = [fm attributesOfItemAtPath:path error:nil];
+        if (!file) continue;  // gone already
+        if (![file.fileType isEqual:NSFileTypeRegular]) {
+            skipped++;
+            continue;
+        }
+        if ([fm removeItemAtPath:path error:nil]) {
+            deleted++;
+            bytes += file.fileSize;
+        }
+    }
+    [fm removeItemAtPath:list error:nil];
+    return [NSString stringWithFormat:@"deleted %lu listed files (%.1f MB), skipped %lu", deleted, bytes / 1e6, skipped];
+}
