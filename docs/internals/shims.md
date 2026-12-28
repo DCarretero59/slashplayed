@@ -843,13 +843,20 @@ The `memory parts:` line has the kernel's own accounts of the app (`task_info`; 
   `graphics` (measured on an M4). So don't add them up: the footprint less `graphics` is what isn't Metal's.
 - **`external`** (pages backed by files) and `reusable` (freed, but still there) aren't in the footprint.
 
-libspSystem writes the same line twice at a game's start: `memory parts, client loaded (52 MB of code)` and
-`memory parts, client's code rewritten`. The client writes its code through an alias
-([Executable memory](loading.md#executable-memory-under-txm)), so two mappings share each page. On an M4 the kernel
-charges both to the footprint once a debugger has written the pages first, as the helper does: the test goes from 53 to 105 MB
-over the rewrite. If the second line's `internal` is higher than the first's by about the code's size, it does so on that device
-too. If it's higher by a few MB, compare the first line with what the start screen's line said: both mappings may be counted by then. That's
-accounting, not memory: the pages are there once.
+libspSystem writes the same line at a game's start: `memory parts, client loaded (52 MB of code)`, `memory parts, client's
+code rewritten`, and `memory parts, code's alias released` (with the figures from just before it), for what the next
+paragraph is about.
+
+**The client's code counted twice.** It's written through an alias ([Executable memory](loading.md#executable-memory-under-txm)),
+so two mappings share each page, and once a debugger has written the pages first, as the helper does, the kernel charges
+both to the footprint. In the test on an M4, 52 MB of code takes it from 53 to 105 MB; on the iPhone Duo it went from 129 to 182
+over the rewrite, which fits. So once the client has rewritten its code and written nothing for half a second, `spa_release`
+(`shims/system/spalias.h`) takes all access from the alias and gives read-write straight back. That drops its page table entries, and on the
+M4 the footprint is back at 53. The alias is still there: a later write goes through as before and counts only the pages
+it touches. A lock keeps a write and the release apart. It takes about 5 ms, once, off the main thread; another thread's
+page fault waited 0.05 to 0.13 ms on it. If the last line's footprint isn't lower than the one just before by about the code's size, the
+device didn't count the code twice. This is the app's memory limit only, about 1% of what Forever uses: the pages were there
+once all along, so it frees no RAM.
 
 **No malloc figures.** `malloc_zone_statistics` would tell memory in use from memory malloc only holds on to, but it keeps
 malloc's locks while it counts. On a busy M4 with a fragmented heap (1.9 of 3.2 GB in use), a call took 7 to 11 ms, and threads
