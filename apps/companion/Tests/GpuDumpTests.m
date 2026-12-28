@@ -496,7 +496,7 @@ static void draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id
     NSTask *run = [NSTask new];
     NSPipe *said = [NSPipe pipe];
     run.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
-    run.arguments = @[ [root URLByAppendingPathComponent:@"scripts/gpudump.py"].path, log.path, @"--pass", @"F2B0E1", @"--pass", @"F2B0E2" ];
+    run.arguments = @[ [root URLByAppendingPathComponent:@"scripts/gpudump.py"].path, log.path, @"--pass", @"F2B0E1", @"--pass", @"F2B0E2", @"--pass", @"F2B3E7" ];
     run.standardOutput = run.standardError = said;
     NSError *err = nil;
     XCTAssertTrue([run launchAndReturnError:&err], @"%@", err);
@@ -512,6 +512,7 @@ static void draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id
     [self want:@"F2B3E2 stores d0 T\\d+ 192x128 \\w+, then overwritten by F3B3E2"];
     [self want:@"F2B0E1: compute, [^~]*read: T\\d+ 192x128 RGBA8 private [^\n]*; made by F2B0E0\n  written: [^\n]*; then read by nobody\n"];
     [self want:@"F2B0E2: compute, [^~]*written: T\\d+ 192x128 RGBA8 private usage=read\\+write\\+target[^\n]*; then read by F2B2E0\\+F2B3E1"];
+    [self want:@"F2B3E7: render, [^~]*target c0 dontcare, store: [^\n]*; then read by F2B3E8\n"];
     [self want:@"not seen: draws in 0 indirect"];
 }
 
@@ -1027,6 +1028,34 @@ static NSArray *cases(void) {
     XCTAssertTrue([report containsString:@"3.00  all of the frame"], @"%@", report);
     XCTAssertTrue([report containsString:@"1.00  [1.0] shape aa"], @"%@", report);
     XCTAssertTrue([report containsString:@"2.00  [1.0] shape bb"], @"%@", report);
+}
+
+// Frames that ran while another one did are long because of it, not of how they were split: they aren't compared.
+- (void)testFramesThatOverlapAreNotCompared {
+    NSArray<NSString *> *(^dump)(int, NSArray<NSString *> *) = ^(int n, NSArray<NSString *> *spans) {
+        NSMutableArray *out_ = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"dump %d begin at=60.0 thermal=0 full=0 split=1", n]];
+        for (NSUInteger i = 0; i < spans.count; i++) {
+            [out_ addObject:[NSString stringWithFormat:@"frame F%lu kind=%@", i + 2, @[ @"control", @"ordered", @"free", @"control" ][i]]];
+            [out_ addObject:[NSString stringWithFormat:@"times F%luB0 gpu=0.000-1.000 E0=r:aa:F%@", i + 2, spans[i]]];
+        }
+        return [out_ arrayByAddingObject:[NSString stringWithFormat:@"dump %d end", n]];
+    };
+    // The first frame of dump 1 is a catch-up: 24 ms, 8 of them beside the next one.
+    NSArray *late = dump(1, @[ @"0.000-24.000", @"16.000-30.000", @"32.000-45.000", @"48.000-62.000" ]);
+    NSArray *normal = dump(2, @[ @"0.000-15.000", @"16.000-30.500", @"32.000-46.250", @"48.000-63.000" ]);
+    lines = [[late arrayByAddingObjectsFromArray:normal] mutableCopy];
+    NSString *report = [self read:@[]];
+    [lines setArray:@[ report ]];
+    [self want:@"GPU busy in a whole frame:  control 15\\.000 \\(14\\.000 to 15\\.000, the range; 3\\)   ordered 14\\.500 \\(14\\.500 to 14\\.500, the range; 1\\)   free 13\\.625 "];
+    [self want:@"ordered less control, by dump: -0\\.500 \\(-0\\.500 to -0\\.500, the range; 1\\)"];
+    [self want:@"free less control, by dump: -0\\.875 \\(-1\\.000 to -0\\.750, the range; 2\\)"];
+    [self want:@"2 frames ran beside another one \\(F2, F3 of dump 1\\): left out here"];
+    // A GPU that never catches up leaves nothing to compare, and the report says that instead.
+    lines = [dump(1, @[ @"0.000-20.000", @"16.000-36.000", @"32.000-52.000", @"48.000-68.000" ]) mutableCopy];
+    report = [self read:@[]];
+    XCTAssertFalse([report containsString:@"GPU busy in a whole frame"], @"%@", report);
+    [lines setArray:@[ report ]];
+    [self want:@"4 frames ran beside another one \\(F2, F3, F4, F5 of dump 1\\): left out here"];
 }
 
 // When the dumps come: 45 minutes, closer together as the heat changes, and never without end.

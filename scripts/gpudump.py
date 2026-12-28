@@ -40,7 +40,7 @@ class Pass:
         self.kind, self.id, rest = (line.split(" ", 2) + [""])[:3]
         self.frame, self.buffer, self.encoder = map(int, re.match(r"F(\d+)B(\d+)E(\d+)", self.id).groups())
         self.part, self.mode = 0, ""
-        self.f = dict(re.findall(r"(?:^| )(\w+)=(\S*)", rest))
+        self.f = dict(re.findall(r"(?:^| )([\w.]+)=(\S*)", rest))
         self.times = [(k, *map(float, re.match(r"(-?[\d.]+)-(-?[\d.]+)$", self.f[k]).groups())) for k in "VFC" if k in self.f]
         self.att = []
         for m in re.finditer(r"(?:^| )([cds]\d)(r?)=T(\d+)\.(\d+)\.(\d+):f(\d+):(\d+)x(\d+):(\w+)<([^:]*):([\w+]+)(?:>(\S+))?", rest):
@@ -435,6 +435,7 @@ def parts(dumps, shapes):
     if not split:
         return
     cost, total, reach, over, frame = ({} for _ in range(5))
+    beside = collections.defaultdict(list)  # frames that ran while another one did, by dump
     add = lambda t, k, kind, d, v: t.setdefault(k, {}).setdefault(kind, {}).setdefault(d, []).append(v)
     for i, d in enumerate(split):
         order, occ = d.all(), occurrences(d)
@@ -454,10 +455,14 @@ def parts(dumps, shapes):
                 x, y = before.times[-1][1:]  # its fragments
                 add(reach, k, kind, i, b - x)
                 add(over, k, kind, i, max(0.0, y - a))
+        _, alone, _ = sweep([(a, b, p.frame) for p in order for _, a, b in p.times])
         for f, kind in d.kinds.items():
             t = [x[1:] for p in order if p.frame == f for x in p.times]
             if kind in ("control", "ordered", "free") and t:
-                add(frame, 0, kind, i, busy(t))
+                if busy(t) - alone[f] > 0.05:
+                    beside[d.head.split()[1]].append(f"F{f}")  # as after a late frame: it's long, and its neighbour too, however they were split
+                else:
+                    add(frame, 0, kind, i, busy(t))
     flat = lambda t: [x for v in t.values() for x in v]
     def against(t, kind):
         """The same dump's frames of a kind less its control ones."""
@@ -483,6 +488,9 @@ def parts(dumps, shapes):
         for kind in ("ordered", "free"):
             if v := against(frame[0], kind):
                 print(f"      {kind} less control, by dump: {middle(v)}")
+    if beside:
+        print(f"  {sum(map(len, beside.values()))} frames ran beside another one ({'; '.join(', '.join(v) + f' of dump {n}' for n, v in beside.items())}): left out here, as each made the other longer"
+              + ("" if frame else ". None is left to compare"))
     mixed = sum(k == "mixed" for d in split for k in d.kinds.values())
     if mixed:
         print(f"  {mixed} frames were part one kind and part another (the client had begun the next one): their split encoders count, the frames don't")
