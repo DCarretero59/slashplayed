@@ -848,6 +848,40 @@ static NSArray *cases(void) {
     XCTAssertEqual(uses, labels, @"%@", said);
 }
 
+// Metal can defer finishing a render pass until the client drops an uncommitted buffer.
+// A short dump may already be over by then. There is no completion handler for that buffer.
+- (void)testUnsubmittedPassOutlivesShortDump {
+    XCTSkipUnless([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary], @"no GPU times here");
+    [self install:"60,split"];
+    spd_plan.regular = 1;
+    spd_plan.due = 0;
+    __weak id counter = nil;
+    @autoreleasepool {
+        __attribute__((objc_precise_lifetime)) id<MTLCommandBuffer> held = nil;
+        for (int i = 0; i <= SPD_TIMED_SPLIT; i++) @autoreleasepool {
+            id<CAMetalDrawable> d = [layer nextDrawable];
+            if (i == SPD_TIMED_SPLIT - 1) {
+                XCTAssertFalse(atomic_load(&spd_full));
+                counter = spd_d.samples;
+                XCTAssertNotNil(counter);
+                held = [other commandBufferWithUnretainedReferences];
+                id<MTLRenderCommandEncoder> e = [held renderCommandEncoderWithDescriptor:pass(out, MTLLoadActionClear, MTLStoreActionStore)];
+                draw(e, plain, color, 1, 1);
+                [e endEncoding];
+            }
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            [cb presentDrawable:d];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        [self waitForDump:1];
+        [self settle];
+        XCTAssertNil(spd_d.samples);
+        XCTAssertNotNil(counter, @"the deferred pass still needs the counter buffer");
+    }
+    XCTAssertNil(counter, @"the counter buffer should be released with the last command buffer");
+}
+
 // The client's proxy goes with its encoder, and a split frame leaves nothing behind.
 - (void)testSplitLetsGo {
     XCTSkipUnless([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary], @"no GPU times here");
