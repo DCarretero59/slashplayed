@@ -779,6 +779,52 @@ half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
 
+### What a long frame was doing
+
+A `gap:` line can say that the main thread was busy, not with what, and the stall report (`spuikit.m`) samples
+its stack only after 3 s without event pumping. `SP_HITCH_STACKS=<ms>` (off by default; `1` is 80 ms, the least is
+50) has `shims/appkit/sphitch.m` stop and read the main thread every 10 ms or so of a frame longer than that, until
+the frame ends or 16 times, and write one record (made-up figures and names):
+
+```
+[sp:AppKit] hitch: 187 ms, main busy | main cpu 186, gpu 19, nextDrawable 0 ms | read 0.1 MB, footprint +2 MB | 1 Metal library made, 3.1 ms | 8 samples from 80 ms on, 1 waiting, between them user 88 and system 4 ms | stopped 24 us at most (31 this session) | 0.0 s ago
+  7x running in
+     5x toy+0x31a4 (leaf) < toy+0x31bc (middle)
+     2x toy+0x3194 (leaf) < toy+0x31bc (middle)
+     1 toy+0x31fc (outer)
+     2 toy+0x3bf4 (main)
+  1x waiting in
+     1x libsystem_kernel.dylib+0xbb4 (semaphore_wait_trap) < toy+0x320c (outer)
+    then the first stack's from 2
+```
+
+- Samples with the same callers and state are one stack, with how many there were. Under it are the places it was
+  in, and after `<` the link register: who called a function that keeps no frame of its own. In one that does
+  keep one, it's only where its last call returned to. The numbered lines are the callers, innermost first.
+- **`waiting`** is a thread off its core in the kernel: a lock, a semaphore, or, when the place is ordinary code,
+  a page being read in. `system` against `user` tells kernel work (page faults) from computing.
+- The first line's figures are the `gap:` line's, for the whole gap. The stacks see only what came after the
+  threshold: what was over in the first 80 ms isn't in them. Metal libraries are the last 16 the client made; a
+  pipeline shows only in the stacks.
+- Nothing before NSApp exists counts, nor a gap with the GPU gate closed or an app or scene change in it, so
+  the background, the way back, and Control Center say nothing.
+- At most 20 records a minute and 120 a session (a zone's loading can use up a minute's), and the log says when a
+  cap was reached. A record is at most 24 KB.
+- The client's frames are its image and an offset, so **a log with these records is private**: never in the
+  repo, an issue, or a PR.
+
+The walk is `spstack.h`, which the stall report uses too. The main thread may be stopped inside malloc's or dyld's
+lock, so until it runs again the watcher allocates nothing, takes no lock, and looks up no symbol: a break of that
+rule deadlocks the game. It reads the stack by the page, not a kernel call per frame, which halves the stop,
+and each record says how long the longest was. Symbols and writing come after the frame's end, on the watcher's thread.
+
+Off, it's one `getenv` and no thread. On, a normal frame isn't touched either: the watcher sleeps until the last
+present is 80 ms old and looks again, about 12 times a second, and only a gap over 50 ms has a load and a branch more.
+`apps/client/run.sh` passes it on; for an ordinary install start the companion with
+`open --env DEVICECTL_CHILD_SP_HITCH_STACKS=1 -a "Slashplayed Companion"` and use its Play. Any later launch without it has it
+off. With `SP_HOVER_OFF=1` the presents aren't hooked, so it never sees a frame. The companion's `HitchTests` run it on a
+toy client.
+
 ## Logs and diagnostics
 
 On the device the libSystem shim copies stderr to `Documents/spconsole.log` (older launches rotate to

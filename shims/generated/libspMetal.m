@@ -67,6 +67,7 @@ NSString *const sp_MTLDeviceWasRemovedNotification = @"MTLDeviceWasRemovedNotifi
 // ---- hand-written (EXTRA_CODE)
 #import <Metal/Metal.h>
 #import <objc/message.h>
+#include <time.h>
 
 CFArrayRef sp_MTLCopyAllDevicesWithObserver(void **observer, id handler) __asm__("_MTLCopyAllDevicesWithObserver");
 // MTLDevice properties that only macOS has, added to the device's class with the values of a
@@ -86,6 +87,21 @@ SP_DEVICE_PROP(peerGroupID, uint64_t, 0)
 SP_DEVICE_PROP(peerIndex, uint32_t, 0)
 SP_DEVICE_PROP(peerCount, uint32_t, 1)
 SP_DEVICE_PROP(isDepth24Stencil8PixelFormatSupported, BOOL, NO)
+
+// When each of the last libraries was made and how long that took, for the AppKit shim's hitch report
+// (shims/appkit/sphitch.m), which finds this with dlsym. Noted only with SP_HITCH_STACKS set.
+static BOOL sp_lib_noted;
+static _Atomic uint32_t sp_lib_count;
+static struct { _Atomic uint64_t end, took; } sp_lib_made[16];
+__attribute__((visibility("default"))) unsigned sp_metal_libraries_since(uint64_t since, uint64_t *took) {
+    unsigned n = 0;
+    for (int i = 0; i < 16; i++) {
+        if (atomic_load_explicit(&sp_lib_made[i].end, memory_order_acquire) <= since) continue;
+        n++;
+        *took += atomic_load_explicit(&sp_lib_made[i].took, memory_order_relaxed);
+    }
+    return n;
+}
 
 // visionOS refuses metallib containers older than v2.6 (no platform field) when the header's macOS
 // flag is set, with MTLLibraryErrorDomain Code=1. The client's embedded libraries are all v2.2. Clearing
@@ -110,7 +126,14 @@ NS_RETURNS_RETAINED static id sp_newLibraryWithData(id self, SEL _cmd, dispatch_
         data = dispatch_data_create(copy, n, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
     }
     NSError *err = nil;
+    uint64_t began = sp_lib_noted ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     id lib = sp_newLibraryWithData_orig(self, _cmd, data, &err);
+    if (began) {
+        uint32_t i = atomic_fetch_add_explicit(&sp_lib_count, 1, memory_order_relaxed) % 16;
+        uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        atomic_store_explicit(&sp_lib_made[i].took, end - began, memory_order_relaxed);
+        atomic_store_explicit(&sp_lib_made[i].end, end, memory_order_release);
+    }
     if (!lib)
         sp_stub_log([NSString stringWithFormat:@"newLibraryWithData: failed (%zu bytes, header %@): %@",
                      n, [NSData dataWithBytes:b length:n < 16 ? n : 16], err].UTF8String);
@@ -152,6 +175,7 @@ static void sp_add_device_props(id dev) {
     dispatch_once(&once, ^{
         Class c = object_getClass(dev);
         sp_bc_install(dev);
+        sp_lib_noted = getenv("SP_HITCH_STACKS") != NULL;
         Method m = class_getInstanceMethod(c, @selector(newLibraryWithData:error:));
         sp_newLibraryWithData_orig = (void *)method_setImplementation(m, (IMP)sp_newLibraryWithData);
         Method nd = class_getInstanceMethod(NSClassFromString(@"CAMetalLayer"), sel_registerName("nextDrawable"));

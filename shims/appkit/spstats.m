@@ -149,6 +149,8 @@ static void *sp_stats_watch(void *unused) {
     return NULL;
 }
 
+#include "sphitch.m"
+
 static void sp_stats_start(void) {
     static BOOL started;
     if (started) return;
@@ -159,6 +161,7 @@ static void sp_stats_start(void) {
     pthread_t t;
     pthread_create(&t, NULL, sp_stats_watch, NULL);
     pthread_detach(t);
+    sphi_start();
     NSSet *thermal = [NSSet setWithObjects:NSProcessInfoThermalStateDidChangeNotification,
                                            NSProcessInfoPowerStateDidChangeNotification, nil];
     NSDictionary<NSNotificationName, NSString *> *events = @{

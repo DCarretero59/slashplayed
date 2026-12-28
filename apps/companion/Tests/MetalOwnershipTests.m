@@ -200,6 +200,22 @@ static id device;
 }
 
 /// Every hook is on the stand-ins, so the tests above went through the shim's functions, not past them.
+- (void)testLibrariesAreCountedForTheHitchReport {
+    refuse = NO;
+    uint64_t took = 0, start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    sp_lib_noted = NO;
+    [self run:LIBRARY pool:YES format:MTLPixelFormatRGBA8Unorm];
+    XCTAssertEqual(sp_metal_libraries_since(start, &took), 0u, @"off, none are noted");
+    sp_lib_noted = YES;
+    for (int i = 0; i < 3; i++) [self run:LIBRARY pool:YES format:MTLPixelFormatRGBA8Unorm];
+    XCTAssertEqual(sp_metal_libraries_since(start, &took), 3u);
+    XCTAssertGreaterThan(took, 0u);
+    XCTAssertEqual(sp_metal_libraries_since(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &took), 0u, @"none since");
+    for (int i = 0; i < 40; i++) [self run:LIBRARY pool:YES format:MTLPixelFormatRGBA8Unorm];
+    XCTAssertEqual(sp_metal_libraries_since(start, &took), 16u, @"the last 16 at most");
+    sp_lib_noted = NO;
+}
+
 - (void)testTheHooksAreIn {
     const struct { Class cls; const char *sel; IMP fn; } hooks[] = {
         {SPFakeDevice.class, "newTextureWithDescriptor:", (IMP)sp_bc_dev_new},
