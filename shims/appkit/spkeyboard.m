@@ -390,7 +390,7 @@ static SPKeyboardView *sp_kb_view;
     return YES;
 }
 
-// Empties the buffer, telling the keyboard (its autocorrect and capitals read the text before the caret):
+// Empties the buffer, telling the keyboard (its autocorrect reads the text before the caret):
 // the game's box has changed under it, or what was typed is done with.
 - (void)sp_forget_flushing:(BOOL)flush {
     if (flush) {
@@ -671,11 +671,16 @@ static NSRange sp_kb_clamp(NSRange r, NSUInteger len) {
 
 // ---- UITextInputTraits
 //
-// The game's dark, with the keyboard's own help (autocorrect, capitals, predictions) as in any text field,
-// but no curly quotes or long dashes, which game chat doesn't use and which no US key types. No inline
-// predictions or Writing Tools: they draw over text this view doesn't draw.
+// The game's dark, with the keyboard's own help (autocorrect, predictions) as in any text field, but no
+// curly quotes or long dashes, which game chat doesn't use and which no US key types. No inline
+// predictions or Writing Tools: they draw over text this view doesn't draw. No automatic capitals, which a
+// view that doesn't say gets: each Shift the keyboard turns on or off by itself (as it opens, after the first
+// letter, as the buffer empties) lays out its keys again on the main thread, which the game's frames share.
 - (UIKeyboardAppearance)keyboardAppearance {
     return UIKeyboardAppearanceDark;
+}
+- (UITextAutocapitalizationType)autocapitalizationType {
+    return UITextAutocapitalizationTypeNone;
 }
 - (UITextSmartQuotesType)smartQuotesType {
     return UITextSmartQuotesTypeNo;
