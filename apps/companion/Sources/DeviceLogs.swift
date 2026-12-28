@@ -114,7 +114,13 @@ enum DeviceLogs {
         var out = ["== \(name): \(time(lines.first)) to \(time(lines.last))"]
 
         let stats = lines.filter { $0.contains("stats: ") }
-        let fps = stats.compactMap { l in l.firstMatch(of: /([0-9.]+) fps/).flatMap { Double($0.1) } }
+        // A window ends early when the app goes inactive or comes back, and says how long it was and which: the fps
+        // are those of play, 15 s or longer, when there are any (lines before that say neither, and all count).
+        let play = stats.filter { l in
+            guard let m = l.firstMatch(of: /\| ([0-9.]+) s (active|inactive|background|mixed)/) else { return true }
+            return m.2 == "active" && (Double(m.1) ?? 0) >= 15
+        }
+        let fps = (play.isEmpty ? stats : play).compactMap { l in l.firstMatch(of: /([0-9.]+) fps/).flatMap { Double($0.1) } }
         if fps.isEmpty {
             out.append("  no stats lines")
         } else {

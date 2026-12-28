@@ -9,8 +9,9 @@ device where an iPhone's answer differs from a Mac's. --trace joins it, by order
 times of an Instruments Metal trace exported as gpu-encoders.csv and gpu-intervals.csv.
 
 Then, over every dump in the log: with SP_GPU_DUMP=60,split, what each dispatch of a compute encoder costs, and the
-frames where such encoders were split beside the ones of the same dump left alone (control); and each pass by the
-phone's thermal state, the ones that grew most first. Between them, the render passes given the same as in the frame before.
+frames where such encoders were split beside the ones of the same dump left alone (control); the render passes given
+the same as in the frame before; each pass by the phone's thermal state, the ones that grew most first; and the time of
+draws that never change, which shows the GPU's clock.
 
 "alone" is time when nothing else ran on the GPU: the most that removing the pass can save. "share" splits the time
 of passes that ran at once evenly between them, so the shares add up to the frame.
@@ -40,7 +41,7 @@ class Pass:
         self.kind, self.id, rest = (line.split(" ", 2) + [""])[:3]
         self.frame, self.buffer, self.encoder = map(int, re.match(r"F(\d+)B(\d+)E(\d+)", self.id).groups())
         self.part, self.mode = 0, ""
-        self.f = dict(re.findall(r"(?:^| )(\w+)=(\S*)", rest))
+        self.f = dict(re.findall(r"(?:^| )([\w.]+)=(\S*)", rest))
         self.times = [(k, *map(float, re.match(r"(-?[\d.]+)-(-?[\d.]+)$", self.f[k]).groups())) for k in "VFC" if k in self.f]
         self.att = []
         for m in re.finditer(r"(?:^| )([cds]\d)(r?)=T(\d+)\.(\d+)\.(\d+):f(\d+):(\d+)x(\d+):(\w+)<([^:]*):([\w+]+)(?:>(\S+))?", rest):
@@ -435,12 +436,48 @@ def busy(spans):
     return share[0]
 
 
-def parts(dumps, shapes):
+def crowded(d):
+    """The frames that ran beside another one, as after a late frame: each is long because of the other, however it was split."""
+    _, alone, _ = sweep([(a, b, p.frame) for p in d.all() for _, a, b in p.times])
+    return {f for f in {p.frame for p in d.all()} if busy([x[1:] for p in d.all() if p.frame == f for x in p.times]) - alone[f] > 0.05}
+
+
+def clock(dumps, shapes):
+    """({(dump's number, frame): ms}, how many) of the single triangles that every frame has and that ran beside nothing else.
+    They're the same work each time, so what changes in their time is the GPU's clock."""
+    frames = {}
+    for d in dumps:
+        late, mine, rest = crowded(d), collections.defaultdict(dict), collections.defaultdict(list)
+        for (k, f), ps in occurrences(d).items():
+            p = shapes.get(k[0], ps[0])
+            if p.kind == "render" and p.f.get("draws") == "1" and p.f.get("vtx") == "3" and ps[0].times and ps[0].times[-1][0] == "F":
+                mine[f][k] = ps[0].times[-1][1:]
+            else:
+                rest[f] += [x[1:] for p in ps for x in p.times]
+        for f in mine.keys() - late:
+            frames[d.head.split()[1], f] = {k: (a, b) for k, (a, b) in mine[f].items() if b > a and busy([(max(a, x), min(b, y)) for x, y in rest[f]]) < 0.05 * (b - a)}
+    same = set.intersection(*map(set, frames.values())) if frames else set()
+    return ({at: busy([t[k] for k in same]) for at, t in frames.items()} if same else {}), len(same)
+
+
+def speeds(dumps, fixed, many):
+    if not fixed:
+        return
+    print(f"\nthe GPU's clock, by {many} draws that are the same in every frame and ran alone (GPU ms of the frame / of those draws: only the quotient compares work)")
+    for d in dumps:
+        n = d.head.split()[1]
+        v = [(f, d.kinds.get(f, "none"), busy([x[1:] for p in d.all() if p.frame == f for x in p.times]), fixed[n, f]) for f in sorted({p.frame for p in d.all()}) if (n, f) in fixed]
+        if v:
+            print(f"  dump {n}:  " + "   ".join(f"F{f}{'' if k == 'none' else ' ' + k} {b:.3f} / {c:.3f} = {b / c:.2f}" for f, k, b, c in v))
+
+
+def parts(dumps, shapes, fixed):
     """What each dispatch costs, and split frames beside the control ones of the same dump."""
     split = [d for d in dumps if d.field("split") == "1"]
     if not split:
         return
-    cost, total, reach, over, frame = ({} for _ in range(5))
+    cost, total, reach, over, frame, level = ({} for _ in range(6))
+    beside = {}
     add = lambda t, k, kind, d, v: t.setdefault(k, {}).setdefault(kind, {}).setdefault(d, []).append(v)
     for i, d in enumerate(split):
         order, occ = d.all(), occurrences(d)
@@ -460,10 +497,16 @@ def parts(dumps, shapes):
                 x, y = before.times[-1][1:]  # its fragments
                 add(reach, k, kind, i, b - x)
                 add(over, k, kind, i, max(0.0, y - a))
+        number, late = d.head.split()[1], crowded(d)
+        if late:
+            beside[number] = [f"F{f}" for f in sorted(late)]
+        usual = statistics.median([v for (n, _), v in fixed.items() if n == number] or [0])
         for f, kind in d.kinds.items():
             t = [x[1:] for p in order if p.frame == f for x in p.times]
-            if kind in ("control", "ordered", "free") and t:
+            if kind in ("control", "ordered", "free") and t and f not in late:
                 add(frame, 0, kind, i, busy(t))
+                if (number, f) in fixed:
+                    add(level, 0, kind, i, busy(t) * usual / fixed[number, f])
     flat = lambda t: [x for v in t.values() for x in v]
     def against(t, kind):
         """The same dump's frames of a kind less its control ones."""
@@ -489,6 +532,11 @@ def parts(dumps, shapes):
         for kind in ("ordered", "free"):
             if v := against(frame[0], kind):
                 print(f"      {kind} less control, by dump: {middle(v)}")
+                if level and (v := against(level[0], kind)):
+                    print(f"        at one clock: {middle(v)}")
+    if beside:
+        print(f"  {sum(map(len, beside.values()))} frames ran beside another one ({'; '.join(', '.join(v) + f' of dump {n}' for n, v in beside.items())}): left out here, as each made the other longer"
+              + ("" if frame else ". None is left to compare"))
     mixed = sum(k == "mixed" for d in split for k in d.kinds.values())
     if mixed:
         print(f"  {mixed} frames were part one kind and part another (the client had begun the next one): their split encoders count, the frames don't")
@@ -527,11 +575,15 @@ def changed(a, b):
 
 
 def repeats(dumps, shapes):
-    """The render passes that were given the same as in the frame before, and what differed in the others."""
-    rows, pairs = collections.OrderedDict(), 0
+    """The render passes that were given the same as in the frame before, and what differed in the others. A pair with a frame
+    that ran beside another one is left out whole, as parts() does: its times are too long, and it's no usual step of the game."""
+    rows, pairs, beside = collections.OrderedDict(), 0, []
     for d in dumps:
         frames = sorted({int(re.match(r"F(\d+)", i)[1]) for i in d.inputs})
         if len(frames) < 2 or frames[1] != frames[0] + 1:
+            continue
+        if crowded(d) & set(frames[:2]):
+            beside.append(f"F{frames[0]} and F{frames[1]} of dump {d.head.split()[1]}")
             continue
         pairs += 1
         share, alone, _ = sweep([(a, b, p.id) for p in d.all() for _, a, b in p.times])
@@ -552,13 +604,15 @@ def repeats(dumps, shapes):
                 row["why"].update(changed(a, b))
             if isinstance(p, Pass):  # what the GPU made: the same to the hash, whatever is in it
                 row["made"] |= {f"{t}{n}" for (t, n), (_, by, _) in p.binds.items() if by} | {f"T{x['tex']} (loaded)" for x in p.att if x["load"] == "load"}
-    if not pairs:
+    if not pairs and not beside:
         return
     print(f"\nrender passes given the same as in the frame before, over {pairs} pairs of frames (ms a frame: share, alone; what differs is certain, the same is only a lead)")
     for k, x in sorted(rows.items(), key=lambda kv: (-(kv[1]["same"] / kv[1]["n"]), -kv[1]["share"])):
         why = f"; differs: {'; '.join(f'{w}' for w, _ in x['why'].most_common(4))}{', and more' if len(x['why']) > 4 else ''}" if x["why"] else ""
         made = f"; made by the GPU: {', '.join(sorted(x['made'])[:6])}{', and more' if len(x['made']) > 6 else ''}" if x["made"] and x["same"] else ""
         print(f"  {x['share'] / x['n']:6.3f} {x['alone'] / x['n']:6.3f}  same in {x['same']} of {x['n']}{' (with a gap)' if x['gap'] else ''}  {about(shapes, k[0], dumps)}{f', number {k[1] + 1} of these' if k[1] else ''}{why}{made}")
+    if beside:
+        print(f"  {len(beside)} pairs left out, as one or both frames ran beside another one ({'; '.join(beside)})" + ("" if pairs else ". None is left to compare"))
 
 
 THERMAL = {"0": "nominal", "1": "fair", "2": "serious", "3": "critical"}
@@ -693,7 +747,9 @@ def main():
             trace(d, o.trace)
     else:
         print(d.head + "\na short dump: only times, which are in the tables below")
-    parts(whole, shapes)
+    fixed, many = clock(whole, shapes)
+    speeds(whole, fixed, many)
+    parts(whole, shapes, fixed)
     repeats(whole, shapes)
     heat(whole, shapes, o.top)
     capabilities(asked, answers)

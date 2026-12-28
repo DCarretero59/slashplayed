@@ -498,7 +498,7 @@ static void draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id
     NSTask *run = [NSTask new];
     NSPipe *said = [NSPipe pipe];
     run.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
-    run.arguments = @[ [root URLByAppendingPathComponent:@"scripts/gpudump.py"].path, log.path, @"--pass", @"F2B0E1", @"--pass", @"F2B0E2" ];
+    run.arguments = @[ [root URLByAppendingPathComponent:@"scripts/gpudump.py"].path, log.path, @"--pass", @"F2B0E1", @"--pass", @"F2B0E2", @"--pass", @"F2B3E7" ];
     run.standardOutput = run.standardError = said;
     NSError *err = nil;
     XCTAssertTrue([run launchAndReturnError:&err], @"%@", err);
@@ -514,6 +514,7 @@ static void draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id
     [self want:@"F2B3E2 stores d0 T\\d+ 192x128 \\w+, then overwritten by F3B3E2"];
     [self want:@"F2B0E1: compute, [^~]*read: T\\d+ 192x128 RGBA8 private [^\n]*; made by F2B0E0\n  written: [^\n]*; then read by nobody\n"];
     [self want:@"F2B0E2: compute, [^~]*written: T\\d+ 192x128 RGBA8 private usage=read\\+write\\+target[^\n]*; then read by F2B2E0\\+F2B3E1"];
+    [self want:@"F2B3E7: render, [^~]*target c0 dontcare, store: [^\n]*; then read by F2B3E8\n"];
     [self want:@"not seen: draws in 0 indirect"];
 }
 
@@ -1031,6 +1032,53 @@ static NSArray *cases(void) {
     XCTAssertTrue([report containsString:@"2.00  [1.0] shape bb"], @"%@", report);
 }
 
+// Frames that ran while another one did are long because of it, not of how they were split: they aren't compared.
+- (void)testFramesThatOverlapAreNotCompared {
+    NSArray<NSString *> *(^dump)(int, NSArray<NSString *> *) = ^(int n, NSArray<NSString *> *spans) {
+        NSMutableArray *out_ = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"dump %d begin at=60.0 thermal=0 full=0 split=1", n]];
+        for (NSUInteger i = 0; i < spans.count; i++) {
+            [out_ addObject:[NSString stringWithFormat:@"frame F%lu kind=%@", i + 2, @[ @"control", @"ordered", @"free", @"control" ][i]]];
+            [out_ addObject:[NSString stringWithFormat:@"times F%luB0 gpu=0.000-1.000 E0=r:aa:F%@", i + 2, spans[i]]];
+        }
+        return [out_ arrayByAddingObject:[NSString stringWithFormat:@"dump %d end", n]];
+    };
+    // The first frame of dump 1 is a catch-up: 24 ms, 8 of them beside the next one.
+    NSArray *late = dump(1, @[ @"0.000-24.000", @"16.000-30.000", @"32.000-45.000", @"48.000-62.000" ]);
+    NSArray *normal = dump(2, @[ @"0.000-15.000", @"16.000-30.500", @"32.000-46.250", @"48.000-63.000" ]);
+    lines = [[late arrayByAddingObjectsFromArray:normal] mutableCopy];
+    NSString *report = [self read:@[]];
+    [lines setArray:@[ report ]];
+    [self want:@"GPU busy in a whole frame:  control 15\\.000 \\(14\\.000 to 15\\.000, the range; 3\\)   ordered 14\\.500 \\(14\\.500 to 14\\.500, the range; 1\\)   free 13\\.625 "];
+    [self want:@"ordered less control, by dump: -0\\.500 \\(-0\\.500 to -0\\.500, the range; 1\\)"];
+    [self want:@"free less control, by dump: -0\\.875 \\(-1\\.000 to -0\\.750, the range; 2\\)"];
+    [self want:@"2 frames ran beside another one \\(F2, F3 of dump 1\\): left out here"];
+    // A GPU that never catches up leaves nothing to compare, and the report says that instead.
+    lines = [dump(1, @[ @"0.000-20.000", @"16.000-36.000", @"32.000-52.000", @"48.000-68.000" ]) mutableCopy];
+    report = [self read:@[]];
+    XCTAssertFalse([report containsString:@"GPU busy in a whole frame"], @"%@", report);
+    [lines setArray:@[ report ]];
+    [self want:@"4 frames ran beside another one \\(F2, F3, F4, F5 of dump 1\\): left out here"];
+}
+
+// The same work takes longer at a lower clock. Draws that are the same in every frame, and ran alone, show it.
+- (void)testFixedDrawsShowTheClock {
+    NSMutableArray *all = [NSMutableArray array];
+    // sig cc is a fixed draw, dd one that compute ran beside in one frame, ee one that isn't a single triangle.
+    [all addObjectsFromArray:@[ @"dump 1 begin at=60.0 thermal=0 full=0 split=1",
+        @"shape cc render F2B0E1 sig=cc draws=1 inst=1 vtx=3 c0=T1.0.0:f80:192x128:clear<-:store", @"shape dd render F2B0E2 sig=dd draws=1 inst=1 vtx=3 c0=T1.0.0:f115:192x128:clear<-:store",
+        @"shape ee render F2B0E0 sig=ee draws=7 inst=7 vtx=3 c0=T1.0.0:f115:192x128:clear<-:store",
+        @"frame F2 kind=control", @"times F2B0 gpu=0.000-1.000 E0=r:ee:F0.000-8.000 E1=r:cc:F8.000-10.000 E2=r:dd:F10.000-11.000 E3=c:bb:C10.000-12.000",
+        @"frame F3 kind=ordered", @"times F3B0 gpu=0.000-1.000 E0=r:ee:F20.000-26.000 E1=r:cc:F26.000-27.000 E2=r:dd:F27.000-28.000 E3=c:bb:C28.000-29.000",
+        @"dump 1 end" ]];
+    lines = all;
+    NSString *report = [self read:@[]];
+    [lines setArray:@[ report ]];
+    [self want:@"the GPU's clock, by 1 draws "];
+    [self want:@"dump 1:  F2 control 12\\.000 / 2\\.000 = 6\\.00   F3 ordered 9\\.000 / 1\\.000 = 9\\.00\n"];
+    // Busy it was 3 ms less; at one clock it's 1.5 times the work.
+    [self want:@"ordered less control, by dump: -3\\.000 [^\n]*\n +at one clock: 4\\.500 "];
+}
+
 // When the dumps come: 45 minutes, closer together as the heat changes, and never without end.
 - (void)testPlan {
     for (int s = 0; s < 3; s++) {
@@ -1183,5 +1231,52 @@ enum { RING = 65536, STILL = 0, MOVES, MESH, MESH_MOVES, PRIVATE, MANY, INPUT_PA
         [self want:@"same in 0 of 1  render [^\n]*, number 4 of these; differs: v0: 1 of 2 rows of its 24 bytes \\(0\\)\n"];
         [self tearDown];
     }
+}
+
+// A pair is compared only if neither frame ran beside another one, and never with a frame of another pair or dump.
+- (void)testInputsOfLateFramesAreLeftOut {
+    // Each frame: a pass that repeats, a compute encoder (in parts in the second frame), and two passes alike, of which the
+    // second one's constants move. The third frame has only times.
+    NSArray<NSString *> *(^dump)(int, NSArray<NSNumber *> *, double, NSString *) = ^(int n, NSArray<NSNumber *> *starts, double length, NSString *still) {
+        NSMutableArray *o = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"dump %d begin at=60.0 thermal=0 full=1 split=1", n]];
+        for (int i = 0; i < 3; i++) {
+            const double t = starts[i].doubleValue, u = t + length;
+            if (!i) [o addObjectsFromArray:@[
+                [NSString stringWithFormat:@"render F2B0E0 F=%.3f-%.3f sig=aa draws=1 inst=1 vtx=3 pso=1/1 view=8x8 scissored=0 uses=T5:f c0=T1.0.0:f80:8x8:clear<-:store>tex T1.readby=F2B0E2+F3B0E0", t, u],
+                [NSString stringWithFormat:@"compute F2B0E1 C=%.3f-%.3f sig=bb type=serial n=2 ops=8x8x1,8x8x1", u, u + 1],
+                [NSString stringWithFormat:@"render F2B0E2 F=%.3f-%.3f sig=cc draws=1 inst=1 vtx=674 pso=1/1 view=8x8 scissored=0 uses=T1:f<F2B0E0 c0=T2.0.0:f115:8x8:clear<-:store>unused", u + 1, u + 2],
+                [NSString stringWithFormat:@"render F2B0E3 F=%.3f-%.3f sig=cc draws=1 inst=1 vtx=674 pso=1/1 view=8x8 scissored=0 uses=T1:f<F2B0E0 c0=T2.0.1:f115:8x8:clear<-:store>unused", u + 2, u + 3] ]];
+            else [o addObject:[NSString stringWithFormat:@"times F%dB0 gpu=%.3f-%.3f E0=r:aa:F%.3f-%.3f E1p1=co:bb:C%.3f-%.3f E1p2=co:bb:C%.3f-%.3f E2=r:cc:F%.3f-%.3f E3=r:cc:F%.3f-%.3f",
+                i + 2, t, u + 3, t, u, u, u + .5, u + .5, u + 1, u + 1, u + 2, u + 2, u + 3]];
+            if (i < 2) [o addObjectsFromArray:@[
+                [NSString stringWithFormat:@"inputs F%dB0E0 %@:P1,ft0/T5,f0/4/ab12", i + 2, i ? still : @"0000000a"],
+                [NSString stringWithFormat:@"inputs F%dB0E2 0000000b:P1,ft0/T1,v0/32/ab12.cd34", i + 2],
+                [NSString stringWithFormat:@"inputs F%dB0E3 0000000%c:P1,ft0/T1,v0/32/ab12.%@", i + 2, i ? 'd' : 'c', i ? @"0002" : @"0001"] ]];
+        }
+        return [o arrayByAddingObject:[NSString stringWithFormat:@"dump %d end", n]];
+    };
+    NSString *(^report)(NSArray *) = ^(NSArray<NSArray *> *dumps) {
+        lines = [NSMutableArray array];
+        for (NSArray *d in dumps) [lines addObjectsFromArray:d];
+        NSString *r = [self read:@[ @"--pass", @"F2B0E0" ]];
+        lines = [@[ r ] mutableCopy];
+        return r;
+    };
+    NSArray *normal = dump(1, @[ @0, @16, @32 ], 2, @"0000000a");
+    // Late: the first frame runs into the second, and the second into a third that has no inputs. What they were given
+    // differs from the normal dump, so counting either would show.
+    NSArray *first = dump(2, @[ @0, @10, @40 ], 9, @"0000000e"), *second = dump(3, @[ @0, @16, @26 ], 9, @"0000000e");
+    report(@[ normal, first, second ]);
+    [self want:@"given the same as in the frame before, over 1 pairs of frames"];
+    [self want:@"\n   2\\.000  2\\.000  same in 1 of 1  render 8x8 BGRA8, 1 draws, 3 vertices\n"];
+    [self want:@"\n   1\\.000  1\\.000  same in 1 of 1  render 8x8 RGBA16F, 1 draws, 674 vertices; made by the GPU: T1\n"];
+    [self want:@"\n   1\\.000  1\\.000  same in 0 of 1  render 8x8 RGBA16F, 1 draws, 674 vertices, number 2 of these; differs: v0: 1 of 2 rows of its 32 bytes \\(1\\)\n"];
+    [self want:@"\n  2 pairs left out, as one or both frames ran beside another one \\(F2 and F3 of dump 2; F2 and F3 of dump 3\\)\n"];
+    [self want:@"then read by F2B0E2\\+F3B0E0"];  // and the inputs' lines leave a pass's readers alone
+    XCTAssertFalse([report(@[ normal ]) containsString:@"pairs left out"]);
+    // Nothing but late ones: said, not shown as a normal pair.
+    NSString *late = report(@[ first ]);
+    XCTAssertFalse([late containsString:@"same in"], @"%@", late);
+    [self want:@"over 0 pairs of frames[^\n]*\n  1 pairs left out, [^\n]* \\(F2 and F3 of dump 2\\)\\. None is left to compare\n"];
 }
 @end

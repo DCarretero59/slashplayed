@@ -1,12 +1,13 @@
 // Play-session stats for triage. #included in the generated libspAppKit.m (gen_stubs.py
 // EXTRA_INCLUDES), before sphover.m, whose present hooks call sp_stats_frame.
 //
-// Every 30 s three lines. "stats:": frames presented and the worst gap between two, how many gaps ran over
-// 50 ms, how busy the GPU was and its time per frame, CPU (100 = one core, and the busiest three threads
-// over the window), the footprint jetsam counts (and its peak), what's left before the app's limit, and the
-// thermal state. "frames:" (spframe.h, facts from spframe.m): what a frame's time went to. "memory
-// parts:" (../system/spmemory.h): what the footprint is made of. A gap over 150 ms gets a "gap:" line of its
-// own, up to 5 s later. How to read them: docs/internals/shims.md.
+// Every 30 s, and when the app goes inactive, to the background, or comes back, three lines. "stats:":
+// frames presented and the worst gap between two, how many gaps ran over 50 ms, how busy the GPU was and its
+// time per frame, CPU (100 = one core, and the busiest three threads over the window), the footprint jetsam
+// counts (and its peak), what's left before the app's limit, the thermal state, the display's side, and the
+// window's length and the app's mode in it. "frames:" (spframe.h, facts from spframe.m): what a frame's time
+// went to. "memory parts:" (../system/spmemory.h): what the footprint is made of. A gap over 150 ms gets a
+// "gap:" line of its own, up to 5 s later. How to read them: docs/internals/shims.md.
 // Lifecycle changes (scene activation, background, memory warnings, thermal and low-power
 // changes) are logged as they happen. With SP_HOVER_OFF=1 the presents aren't hooked and fps reads 0.
 #import <Metal/Metal.h>
@@ -77,7 +78,144 @@ static void sp_stats_memory(void) {
     sp_stats_say(line);
 }
 
-static void sp_stats_line(double secs, spf_window *w) {
+// ---- the display's side: what could make the same frame cost more after the app was interrupted
+//
+// Whether the scene is captured (recorded, mirrored), its window's size, and the client's drawable's. Read on the
+// main thread at scene and app changes and once a window, never in a frame; other threads read the copy. A
+// change is logged when it's seen: capture at once (a trait change), the sizes at the latest a window later
+// (spwindow.m and the Metal shim's nextDrawable log theirs as they happen).
+
+static CALayer *sp_hover_metal_layer;  // sphover.m: the client's, on the main thread
+static _Atomic int sp_shown_capture = -1;                     // -1 unknown, 0 off, 1 on
+static _Atomic uint64_t sp_shown_window, sp_shown_drawable;  // width << 32 | height; 0 unknown
+
+static uint64_t sp_shown_size(CGSize s) {
+    if (!(s.width >= 1 && s.height >= 1 && s.width < 1e6 && s.height < 1e6)) return 0;
+    return (uint64_t)llround(s.width) << 32 | (uint64_t)llround(s.height);
+}
+
+static NSString *sp_shown_text(int capture, uint64_t window, uint64_t drawable) {
+    NSString *(^size)(uint64_t) = ^(uint64_t v) {
+        return v ? [NSString stringWithFormat:@"%ux%u", (unsigned)(v >> 32), (unsigned)v] : @"?";
+    };
+    return [NSString stringWithFormat:@"capture %s, window %@, drawable %@", capture < 0 ? "?" : capture ? "on" : "off",
+            size(window), size(drawable)];
+}
+
+static NSString *sp_shown(void) {
+    return sp_shown_text(atomic_load_explicit(&sp_shown_capture, memory_order_relaxed),
+                         atomic_load_explicit(&sp_shown_window, memory_order_relaxed),
+                         atomic_load_explicit(&sp_shown_drawable, memory_order_relaxed));
+}
+
+// The copy's new values, and a line when something known became something else.
+static void sp_shown_set(int capture, uint64_t window, uint64_t drawable) {
+    int c = atomic_exchange_explicit(&sp_shown_capture, capture, memory_order_relaxed);
+    uint64_t w = atomic_exchange_explicit(&sp_shown_window, window, memory_order_relaxed);
+    uint64_t d = atomic_exchange_explicit(&sp_shown_drawable, drawable, memory_order_relaxed);
+    if ((c >= 0 && c != capture) || (w && w != window) || (d && d != drawable))
+        sp_stats_say([NSString stringWithFormat:@"lifecycle: display changed, was %@ | %@", sp_shown_text(c, w, d),
+                      sp_stats_state()].UTF8String);
+}
+
+// Main thread.
+static void sp_shown_refresh(void) {
+    UIWindow *window = sp_window;
+    int capture = -1;
+    if (window) {
+        static __weak UIWindow *watched;
+        if (watched != window) {
+            watched = window;
+            [window registerForTraitChanges:@[UITraitSceneCaptureState.class]
+                                withHandler:^(id<UITraitEnvironment> env, UITraitCollection *before) { sp_shown_refresh(); }];
+        }
+        UISceneCaptureState state = window.traitCollection.sceneCaptureState;
+        capture = state == UISceneCaptureStateActive ? 1 : state == UISceneCaptureStateInactive ? 0 : -1;
+    }
+    CALayer *layer = sp_hover_metal_layer;
+    CGSize drawable = [layer respondsToSelector:@selector(drawableSize)] ? [[layer valueForKey:@"drawableSize"] CGSizeValue] : CGSizeMake(0, 0);
+    sp_shown_set(capture, sp_shown_size(window.bounds.size), sp_shown_size(drawable));
+}
+
+// ---- what a session costs the battery: its level, whether it's charging, and the screen's brightness
+//
+// Read on the main thread as a window starts, and only then: UIKit may ask another process for them, and there's
+// no wake-up of our own for it. What the system doesn't give (Vision Pro's brightness) is left out.
+
+static _Atomic int sp_power_level = -1;   // tenths of a percent; -1 not given, as below
+static _Atomic int sp_power_state;        // a UIDeviceBatteryState, 0 unknown
+static _Atomic int sp_power_bright = -1;  // percent
+
+// ", battery 81% unplugged, brightness 59%", or as much of it as there is.
+static NSString *sp_power_text(int level, int state, int bright) {
+    static const char *states[] = {"", " unplugged", " charging", " full"};
+    NSMutableString *out = [NSMutableString string];
+    if (level >= 0) [out appendFormat:@", battery %g%%%s", level / 10.0, state >= 0 && state <= 3 ? states[state] : ""];
+    if (bright >= 0) [out appendFormat:@", brightness %d%%", bright];
+    return out;
+}
+
+static NSString *sp_power(void) {
+    return sp_power_text(atomic_load_explicit(&sp_power_level, memory_order_relaxed),
+                         atomic_load_explicit(&sp_power_state, memory_order_relaxed),
+                         atomic_load_explicit(&sp_power_bright, memory_order_relaxed));
+}
+
+// The copy's new values, and a line when the level moved or the charger came or went: the level goes in steps, so
+// the time between two of them is what gives percent an hour.
+static void sp_power_set(int level, int state, int bright) {
+    int l = atomic_exchange_explicit(&sp_power_level, level, memory_order_relaxed);
+    int s = atomic_exchange_explicit(&sp_power_state, state, memory_order_relaxed);
+    atomic_store_explicit(&sp_power_bright, bright, memory_order_relaxed);
+    if (l >= 0 && level >= 0 && (l != level || s != state))
+        sp_stats_say([NSString stringWithFormat:@"battery: was%@, now%@", [sp_power_text(l, s, -1) substringFromIndex:1],
+                      [sp_power_text(level, state, bright) substringFromIndex:1]].UTF8String);
+}
+
+// Main thread.
+static void sp_power_refresh(void) {
+    UIDevice *device = UIDevice.currentDevice;
+    if (!device.batteryMonitoringEnabled) device.batteryMonitoringEnabled = YES;
+    float level = device.batteryLevel;  // -1 when unknown
+    int bright = -1;
+#if !TARGET_OS_VISION
+    UIScreen *screen = sp_window.windowScene.screen;
+    if (screen) bright = (int)lround(screen.brightness * 100);
+#endif
+    sp_power_set(level >= 0 ? (int)lroundf(level * 1000) : -1, (int)device.batteryState, bright);
+}
+
+// ---- the windows: 30 s, or less when the app goes inactive, to the background, or comes back
+
+enum { SP_MODE_ACTIVE, SP_MODE_INACTIVE, SP_MODE_BACKGROUND };
+static const char *const sp_mode_names[] = {"active", "inactive", "background"};
+static _Atomic uint32_t sp_stats_mode;       // changes so far << 2 | the mode now; the main thread writes it
+static _Atomic uint64_t sp_stats_mode_at;    // when it last changed
+static dispatch_semaphore_t sp_stats_wake;   // made before the thread and the observers
+static double sp_stats_second = 1e9;         // the tests' is shorter
+#define SP_WINDOW_LEAST 1.0                  // seconds: under this a rate says nothing
+
+// Main thread. Only a store and a signal: the stats thread ends its window when it gets to run.
+static void sp_stats_set_mode(uint32_t mode) {
+    uint32_t was = atomic_load_explicit(&sp_stats_mode, memory_order_relaxed);
+    if ((was & 3) == mode) return;
+    atomic_store_explicit(&sp_stats_mode_at, sp_frame_now(), memory_order_relaxed);
+    atomic_store_explicit(&sp_stats_mode, ((was >> 2) + 1) << 2 | mode, memory_order_release);
+    dispatch_semaphore_signal(sp_stats_wake);
+}
+
+// Sleeps that many seconds; YES at once when the mode isn't `mode` any more.
+static BOOL sp_stats_rest(uint32_t mode, double seconds) {
+    dispatch_time_t end = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * sp_stats_second));
+    for (;;) {
+        if (atomic_load_explicit(&sp_stats_mode, memory_order_acquire) != mode) return YES;
+        if (dispatch_semaphore_wait(sp_stats_wake, end)) return atomic_load_explicit(&sp_stats_mode, memory_order_acquire) != mode;
+    }
+}
+
+// from and to: the mode's word at the window's start and end. One change ends a window, so it was all in the mode
+// it began with, but for the time the thread took to notice; more than one before it did, and it's mixed.
+static void sp_stats_line(double secs, spf_window *w, uint32_t from, uint32_t to) {
     // Only called on sp_stats_watch's single thread; compute delta from the monotonic counter so
     // sphud.m can sample the same counter independently with zero extra per-frame atomic writes.
     static uint64_t last_frames;
@@ -90,14 +228,29 @@ static void sp_stats_line(double secs, spf_window *w) {
     static char gpu[96], line[1024];
     sp_frame_top top[3] = {{0}};
     w->frames = frames;
+    static uint32_t decompressed;
+    task_vm_info_data_t vm = {0};
+    BOOL known = spm_read(&vm);
+    uint32_t pages = (uint32_t)vm.decompressions - decompressed;
+    if (known) decompressed = (uint32_t)vm.decompressions;
+    uint32_t changes = (to >> 2) - (from >> 2);
+    const char *mode = changes > 1 ? "mixed" : sp_mode_names[from & 3];
+    double late = changes ? (sp_frame_now() - atomic_load_explicit(&sp_stats_mode_at, memory_order_relaxed)) / 1e9 : 0;
     unsigned threads = sp_frame_window(secs, w, top);
+    if (secs < SP_WINDOW_LEAST) {  // everything above is read, so the next window starts clean
+        sp_stats_say([NSString stringWithFormat:@"short window: %.2f s %s, %llu frames, worst %llu ms, %llu over 50 ms", secs, mode,
+                     frames, worst / 1000000, slow].UTF8String);
+        return;
+    }
     spf_gpu_text(w, cbs, gpu, sizeof gpu);
     NSMutableString *cpu = [NSMutableString stringWithFormat:@"cpu %s%% (%u threads",
                             spf_num(w->cpu_known, w->cpu_ms / (secs * 10), 0).s, threads];
     for (int k = 0; k < 3 && top[k].share >= 0.5; k++)
         [cpu appendFormat:@"%s %s %.0f%%", k ? "," : ":", top[k].name, top[k].share];
-    sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | %s | %@) | %@", frames / secs,
-                 worst / 1000000, slow, gpu, cpu, sp_stats_state()].UTF8String);
+    sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | %s | %@) | %@ | %@ | %.1f s %s%@, %@ pages decompressed%@",
+                 frames / secs, worst / 1000000, slow, gpu, cpu, sp_stats_state(), sp_shown(), secs, mode,
+                 late >= 0.5 ? [NSString stringWithFormat:@" (ended %.1f s late)", late] : @"",
+                 known ? @(pages) : @"?", sp_power()].UTF8String);
     if (!frames) return;
     spf_frames_text(w, line, sizeof line);
     sp_stats_say(line);
@@ -141,22 +294,28 @@ static void *sp_stats_watch(void *unused) {
     spf_window w = {0};
     sp_frame_top top[3] = {{0}};
     sp_frame_window(0, &w, top);  // where the first window starts
+    uint32_t mode = atomic_load_explicit(&sp_stats_mode, memory_order_acquire);
     for (;;) {
         w = (spf_window){0};
-        for (int i = 0; i < 6; i++) @autoreleasepool {
+        dispatch_async(dispatch_get_main_queue(), ^{ sp_shown_refresh(), sp_power_refresh(); });
+        BOOL cut = NO;
+        for (int i = 0; i < 6 && !cut; i++) @autoreleasepool {
             sp_look_arm();
-            sleep(1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
+            cut = sp_stats_rest(mode, 1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
             if (sp_look_take(&w.gpu)) w.looks++;
-            sleep(4);
+            if (!cut) cut = sp_stats_rest(mode, 4);
             sp_stats_gaps();
         }
+        // Before the figures: a change after this ends the next window at once.
+        uint32_t next = atomic_load_explicit(&sp_stats_mode, memory_order_acquire);
         uint64_t now = sp_frame_now();
+        double secs = (now - last) / 1e9;
         @autoreleasepool {
             sp_thermal_poll();
-            sp_stats_line((now - last) / 1e9, &w);
-            sp_stats_memory();
+            sp_stats_line(secs, &w, mode, next);
+            if (secs >= SP_WINDOW_LEAST) sp_stats_memory();
         }
-        last = now;
+        last = now, mode = next;
     }
     return NULL;
 }
@@ -170,6 +329,7 @@ static void sp_stats_start(void) {
     sp_frame_main = pthread_self();  // the client's main thread: spuikit.m starts UIKit on it
     // Apple requires reading thermalState before registering for NSProcessInfoThermalStateDidChangeNotification.
     (void)NSProcessInfo.processInfo.thermalState;
+    sp_stats_wake = dispatch_semaphore_create(0);
     pthread_t t;
     pthread_create(&t, NULL, sp_stats_watch, NULL);
     pthread_detach(t);
@@ -192,10 +352,17 @@ static void sp_stats_start(void) {
         NSProcessInfoThermalStateDidChangeNotification: @"thermal state changed",
         NSProcessInfoPowerStateDidChangeNotification: @"low power mode changed",
     };
+    NSDictionary<NSNotificationName, NSNumber *> *modes = @{
+        UIApplicationWillResignActiveNotification: @(SP_MODE_INACTIVE),
+        UIApplicationDidBecomeActiveNotification: @(SP_MODE_ACTIVE),
+        UIApplicationDidEnterBackgroundNotification: @(SP_MODE_BACKGROUND),
+    };
     for (NSNotificationName name in events) {
+        NSNumber *mode = modes[name];
         NSString *what = events[name];
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
+            if (mode) sp_stats_set_mode(mode.unsignedIntValue);
             sp_aside_note_limit();
             BOOL warning = [name isEqual:UIApplicationDidReceiveMemoryWarningNotification];
             if (![thermal containsObject:name])
@@ -203,8 +370,10 @@ static void sp_stats_start(void) {
             if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
             if (warning)
                 sp_memory_pressure_relief("memory warning");
-            sp_stats_say([NSString stringWithFormat:@"lifecycle: %@ | %@%@", what, sp_stats_state(),
-                         [thermal containsObject:name] ? @"" : sp_stats_scenes()].UTF8String);
+            BOOL ui = ![thermal containsObject:name];  // those two may come on any thread
+            if (ui) sp_shown_refresh();
+            sp_stats_say([NSString stringWithFormat:@"lifecycle: %@ | %@ | %@%@", what, sp_stats_state(), sp_shown(),
+                         ui ? sp_stats_scenes() : @""].UTF8String);
         }];
     }
 }
