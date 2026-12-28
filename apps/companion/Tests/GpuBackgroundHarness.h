@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) int origCommitCalls;
 @property (atomic) int completedHandlerAdds;
 @property (atomic) CFTimeInterval gpuDuration;
+@property (atomic) CFTimeInterval gpuStart;
+@property (nonatomic, readonly) NSUInteger completedHandlerCount;
 @property (nonatomic, copy, nullable) void (^onOrigCommit)(SPTestGpuCommandBuffer *cb);
 @property (nonatomic, copy, nullable) void (^onOrigEnqueue)(SPTestGpuCommandBuffer *cb);
 
@@ -42,11 +44,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSUInteger)releaseCompleted;
 + (BOOL)isPaused;
 + (uint64_t)recordedCommitCount;
-+ (uint64_t)sampledCompletedHandlerCount;
+/// The stats' look at whole frames (spframe.m): start one, present and commit frames, then what share of
+/// their time the GPU was busy, or -1 when the look says nothing.
++ (void)startLook;
++ (void)presentWithCommandBuffer:(SPTestGpuCommandBuffer *)cb;
++ (double)gpuBusyShareOfLook;
 + (uint64_t)parkedWorkerCount;
 + (uint64_t)droppedMainCount;
 + (void)setSimulateMainThreadForCurrentThread:(BOOL)isMain;
-+ (void)recordSampledStatsForCommandBuffer:(SPTestGpuCommandBuffer *)cb;
 @end
 
 NS_ASSUME_NONNULL_END

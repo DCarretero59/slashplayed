@@ -2,7 +2,7 @@
 
 The shim libraries stand in for the macOS frameworks the client imports, on top of UIKit, RemoteIO, and
 the device's own Metal. This page is how they're made and what the hand-written ones do: sandbox fixes,
-the event loop, the window, input, audio, Metal, what differs on the iPad and iPhone, heat, and logs.
+the event loop, the window, input, audio, Metal, what differs on the iPad and iPhone, heat, what limits a frame, and logs.
 
 ## Generated and hand-written
 
@@ -21,7 +21,7 @@ The hand-written families:
 | Directory | Library | What it does |
 |---|---|---|
 | `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi↔cellular handoff recovery (`spnet_tune.h`). Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
-| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
+| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats; what limits a frame is `spframe.m`, with pure-C arithmetic in `spframe.h`), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
@@ -570,7 +570,8 @@ that killed another process, not Slashplayed.
 ## Heat
 
 Heat is the main limit on session length on the headset. Measured with the shim's `stats:` lines
-(fps, GPU time per frame from command-buffer timestamps, CPU, memory, thermal state every 30 s):
+(fps, GPU time per frame from command-buffer timestamps, CPU, memory, thermal state every 30 s). The GPU
+figures here and in [research.md](../research.md) are from builds that added the buffers' times up, so work that overlapped counts twice:
 
 - Uncapped, the client renders ~119 fps on the headset (the display reports 60 Hz) and reaches the
   `serious` thermal state after ~4 min, `critical` at ~86 min.
@@ -645,6 +646,57 @@ client frames per second), a packed lock-free cap and Thermal Saver snapshot in 
 mutating Thermal Saver timing, formats fixed buffers in pure C (`sphud_format.c`) with zero heap
 allocations, and skips UIKit label/color writes whenever fields are unchanged. With `SP_HOVER_OFF=1`
 presents aren't hooked, so FPS displays `-- fps` while memory and thermal state continue updating.
+
+## What limits a frame
+
+`spstats.m` writes two lines every 30 s, always, and one for each gap over 150 ms between presents
+(`spframe.h` has the arithmetic, `spframe.m` the collecting). The figures here are made up:
+
+```
+[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal
+[sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | gaps: gpu busy 9, main busy 44, main waiting 7
+[sp:AppKit] gap: 237 ms, main busy | gpu 12, main cpu 221, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
+```
+
+- **`gpu busy`** is the share of the time looked at in which at least one command buffer was between its GPU
+  start and end: the union of the buffers' times, so it never passes 100%, and the ms per frame can be set against the
+  frame's time. On a tile GPU one buffer's vertex work runs beside another's fragment work, and a buffer's time
+  runs from its first vertex to its last fragment, waits on other buffers included. So the union is an upper
+  bound: under about 90% the GPU did run dry and wasn't the limit, while near 100% it always had something in
+  hand, which nearly always means it is. `overlap` is the sum over the union, and `span` is from a frame's first buffer
+  starting to its last ending, so it's latency, not work.
+- Every 5 s, a **look** keeps the buffers of ten whole frames in a row and reads their times a second later. Six
+  looks are about a second of the 30, so a rare hitch isn't in them (the gaps are for that). `?`
+  means no look held: too few frames (under about 12 fps), or a buffer that failed or wasn't done.
+- **`nextDrawable`** is the time blocked in it, and in brackets the main thread's. Waiting there while
+  the GPU is busy is the GPU's doing; without it, it's the display's pace, as at a steady 60.
+- **`cpu ms/frame`** is thread CPU time over the window, not a snapshot. `presenter` is the thread that presents. `waiting
+  for a core` is all threads' time ready to run but not running.
+- **`instructions/frame`** against the clock and the instructions per cycle tells more work from the same work on a
+  slower core. Those are the whole process's: no public call gives them for one thread. `on cores` is the
+  main thread's own: which core it was on each time it came from the client's work to pump events. The slow cores have the low
+  numbers (0-3 of 6 on the iPhone Duo, 0-3 of 8 on an M1).
+- **`main priority`** and `qos` are what the main thread has at the window's end (0x21 is user-interactive, 0x0
+  a thread that left the QoS system).
+- **The buckets** are gaps between presents, as the client submits them, not as the display shows them.
+- **`gaps`** is a guess per gap over 50 ms, from what filled over half of it: the app being away or a memory warning, then
+  the longest of the GPU's work on the frame before, the main thread's CPU, and the presenter's, then
+  `nextDrawable`, disk reads (1 MB), and footprint growth (64 MB). `main waiting` is none of these: a lock, a worker
+  thread, or a timer. Pipelines aren't counted: one built on the main thread reads as `main busy`.
+
+| Limit | What it looks like |
+|---|---|
+| GPU | `gpu busy` near 100%, its ms per frame about the frame's time, a long `nextDrawable`, main well below the frame's time |
+| Main thread, more work | `main` CPU about the frame's time, `gpu busy` well under 90%, and more instructions per frame than in fast windows |
+| Main thread, slow core | the same, with the instructions per frame unchanged, a low share on fast cores, and the main thread on the low numbers |
+| Too few cores | a long `waiting for a core` |
+| Another thread | `main` CPU and `gpu busy` both low, gaps `main waiting` |
+| The display | `gpu busy` and `main` low, the buckets all at 17 ms (or 34), a `nextDrawable` that fills the frame |
+
+A frame that misses 16.7 ms on a 60 Hz display is shown for 33.3, so a steady 34-42 fps is a mix of the two (at 40 fps,
+half the frames are late), not every frame taking 25 ms.
+
+It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
 
 ## Logs and diagnostics
 

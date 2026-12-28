@@ -1,4 +1,4 @@
-// Pure-C lock-free 64-bit packed state machine for spgpu.m and unbiased GPU stats sampling.
+// Pure-C lock-free 64-bit packed state machine for spgpu.m.
 // Kept free of Apple/ObjC headers so it can be compiled and stress-tested under ThreadSanitizer
 // on Linux as well as inside libspAppKit.m and GpuBackgroundHarness.m on macOS/iOS/visionOS.
 #ifndef SP_GPU_GATE_H
@@ -65,13 +65,6 @@ static inline bool sp_gpu_gate_transition_state(_Atomic uint64_t *gate,
             return true;
         }
     }
-}
-
-// Unbiased 1-in-16 Fibonacci-hashed sampler for command buffer GPU timing. Avoids phase-locking
-// onto a fixed command-buffer position within 16..24 CB/frame cycles.
-#define SP_STATS_GPU_SAMPLE_STRIDE 16
-static inline bool sp_stats_should_sample_cb(uint64_t seq) {
-    return ((seq * 0x9e3779b97f4a7c15ULL) >> 60) == 0;
 }
 
 #endif

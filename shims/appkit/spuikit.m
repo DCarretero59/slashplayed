@@ -460,6 +460,16 @@ static void *sp_stall_watch(void *arg) {
 
 static void sp_stats_start(void);  // spstats.m
 
+// How often the main thread, coming from the client's work, was on each core: whether that work ran on a fast
+// one, which no public call says for one thread (spframe.m). It's the only writer; reading the number is two
+// instructions, no system call.
+static uint32_t sp_frame_main_core[16];
+static void sp_frame_on_core(void) {
+    size_t core;
+    if (pthread_cpu_number_np(&core) || core >= 16) return;
+    __atomic_store_n(&sp_frame_main_core[core], sp_frame_main_core[core] + 1, __ATOMIC_RELAXED);
+}
+
 static void sp_uikit_start(void) {
     static BOOL started;
     if (started) return;
@@ -482,6 +492,7 @@ static void sp_uikit_start(void) {
 static void sp_uikit_pump(BOOL wait) {
     if (sp_in_uikit) return;
     atomic_fetch_add_explicit(&sp_pumps, 1, memory_order_relaxed);
+    sp_frame_on_core();
     if (!wait) CFRunLoopWakeUp(CFRunLoopGetMain());
     sp_switch_to(YES);
 }

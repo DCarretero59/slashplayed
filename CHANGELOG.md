@@ -74,6 +74,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- The first **Copy Game Files from This Mac** to an iPad, iPhone, or Vision Pro spends much less time on the
+  game's roughly 1,500 small index files: they now go many at a time instead of one by one. Any that don't
+  arrive are sent again by themselves.
 - After a game update, **Copy Game Files from This Mac** now sends mostly what's new when it copies only
   some of your Mac's games, instead of everything again (about 51 GB, close to half an hour over USB, for
   Forever, even for a small update). Now and then, once enough old data has piled up, it still sends
@@ -116,6 +119,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Preparing only some of your Mac's games to copy no longer takes up more and more of the Mac's memory as
   it goes, which could slow the whole Mac down with a large game like Forever. It's also about twice as
   fast.
+- When a game's update, or a game you just ticked, doesn't fit on your iPad, iPhone, or Vision Pro, the Mac
+  companion no longer has Slashplayed delete game data the games already there still need, which could
+  leave them unable to start until the copy fit. The same could happen if you opened Slashplayed while
+  a copy was running or after it stopped. The message about space now says what really makes room.
 - If the Mac companion's list of old game files is cut short on its way to your iPad, iPhone, or Vision Pro,
   Slashplayed can no longer delete the rest of the game's data by mistake.
 - **Copy Game Files from This Mac**, when it copies only some of your Mac's games, no longer skips a game
