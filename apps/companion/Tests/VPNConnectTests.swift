@@ -130,12 +130,12 @@ final class VPNConnectTests: XCTestCase {
     // ---- the first connect, and Slashplayed's own VPN started beside it
 
     /// Of every state the VPNs can be in, one lets Slashplayed's start before the connect has failed: set up, off,
-    /// the one chosen in Settings, no other on, and nothing the person said against it.
+    /// the one chosen in Settings and used last, no other on, and nothing the person said against it.
     func testOnlyOneStateStartsIt() {
-        for bits in 0..<32 {
-            let b = (0..<5).map { ObjCBool(bits >> $0 & 1 == 1) }
-            let v = SPVPNs(off: b[0], chosen: b[1], others: b[2], mine: b[3], declined: b[4])
-            XCTAssertEqual(sp_vpn_may_start(v), bits == 0b00011, "\(v)")
+        for bits in 0..<64 {
+            let b = (0..<6).map { ObjCBool(bits >> $0 & 1 == 1) }
+            let v = SPVPNs(off: b[0], chosen: b[1], used: b[2], others: b[3], mine: b[4], declined: b[5])
+            XCTAssertEqual(sp_vpn_may_start(v), bits == 0b000111, "\(v)")
         }
     }
 
@@ -160,6 +160,21 @@ final class VPNConnectTests: XCTestCase {
         let r = Self.meanwhile(Port(.silent)) { _ in .nothing }
         XCTAssertEqual(r.err, ETIMEDOUT)
         XCTAssertEqual(r.seconds, SPConnectSeconds, accuracy: 0.5)
+    }
+
+    /// Something started that fails leaves the connect its time, and its own answer, not a timeout sooner.
+    func testAFailedStartLeavesTheConnectItsTime() {
+        let r = Self.meanwhile(Port(.silent)) { $0 < 0.6 ? .started : .nothing }
+        XCTAssertEqual(r.err, ETIMEDOUT)
+        XCTAssertEqual(r.seconds, SPConnectSeconds, accuracy: 0.5)
+    }
+
+    /// Nothing is started once the connect's time is up, however long the thread was held up before.
+    func testNothingStartsPastTheConnectsTime() {
+        var late = false
+        let port = Port(.silent), t = Self.now()
+        _ = sp_connect_meanwhile(port.address, 0.25, { _ in sleep(4) }, { late = late || Self.now() - t > SPConnectSeconds; return .nothing })
+        XCTAssertFalse(late)
     }
 
     /// Something started that takes longer than a connect is given, and then is done.

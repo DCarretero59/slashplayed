@@ -67,17 +67,18 @@ int sp_connect_meanwhile(struct sockaddr_in a, double alone, void (^pump)(double
     int err, fd = begin((struct sockaddr *)&a, sizeof a, &err);
     if (fd < 0) return err;
     struct pollfd p = {.fd = fd, .events = POLLOUT};
-    BOOL started = NO;
+    SPMeanwhile m = SPMeanwhileNothing;
+    err = ETIMEDOUT;
     for (int ms = (int)(alone * 1000);; ms = 0) {
-        // Looked at right before each `meanwhile`, so nothing's started once the connect has an answer.
+        // Looked at right before each `meanwhile`, so nothing's started once the connect has an answer, or once its
+        // time is up (the app suspended meanwhile, say).
         if (p.fd >= 0 && poll(&p, 1, ms) == 1) {
             err = outcome(fd);
-            if (!err || !started) break;
             p.fd = -1;
         }
-        SPMeanwhile m = meanwhile();
-        started = m == SPMeanwhileStarted;
-        if (m == SPMeanwhileDone || (!started && now() >= end)) {
+        if (!err || (m == SPMeanwhileNothing && (p.fd < 0 || now() >= end))) break;
+        m = meanwhile();
+        if (m == SPMeanwhileDone) {
             err = ETIMEDOUT;
             break;
         }
@@ -88,10 +89,12 @@ int sp_connect_meanwhile(struct sockaddr_in a, double alone, void (^pump)(double
 }
 
 // Never over someone else's VPN: iOS runs one at a time. Another that's on shows as an interface (`others`), but
-// one still connecting doesn't yet, and neither may some kinds. `chosen` covers those: iOS keeps one app's VPN
-// configuration enabled at a time, so with another's in use Slashplayed's isn't. Not set up yet isn't `off`
-// either: iOS asks the person then, which waits until the connect has failed.
-BOOL sp_vpn_may_start(SPVPNs v) { return v.off && v.chosen && !v.others && !v.mine && !v.declined; }
+// one still connecting (by itself, On Demand) doesn't yet, and some kind may never. Two things cover those.
+// `chosen`: enabling an app's VPN configuration disables the other apps' (NEVPNManager.h), so with another's in use
+// Slashplayed's isn't. And `used`, which takes nobody's word: whoever plays through another VPN has the last
+// connect go through that one. Not set up yet isn't `off` either: iOS asks the person then, which waits until the
+// connect has failed.
+BOOL sp_vpn_may_start(SPVPNs v) { return v.off && v.chosen && v.used && !v.others && !v.mine && !v.declined; }
 
 int sp_connect_tries(double seconds, struct sockaddr_in (^target)(void), SPHeard (^heard)(int err)) {
     // The tries under way, oldest first, and when each began.
