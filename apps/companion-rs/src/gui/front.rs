@@ -271,3 +271,48 @@ impl Frontend for Gui {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::*;
+
+    /// The spinner's next frame can wait; what the run says can't: each report and each question asks for a
+    /// frame at once, over the spinner's later one.
+    #[test]
+    fn the_run_draws_at_once_under_a_spinner() {
+        let ctx = egui::Context::default();
+        let (asked, frames) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |r| {
+            let _ = asked.send(r.delay);
+        });
+        // Until only the spinner asks for the next frame, and that one waits: what's asked for on the way is dropped.
+        let settle = || {
+            let next = (0..5).map(|_| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), super::super::spinner);
+                out.textures_delta.clear();
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            });
+            assert_eq!(next.last(), Some(super::super::SPIN));
+            while frames.try_recv().is_ok() {}
+        };
+        let gui = Gui { shared: Handle::default(), ctx: ctx.clone(), password: Mutex::new(None) };
+        for event in [
+            Event::Step(Step::Install),
+            Event::Say("signed".into()),
+            Event::Wait(Wait::Trust { device: "iPhone".into() }),
+            Event::Progress(50),
+        ] {
+            settle();
+            gui.report(event.clone());
+            assert_eq!(frames.try_recv(), Ok(Duration::ZERO), "{event:?} waited for the spinner");
+        }
+        settle();
+        let mut question = gui.sign_in(PairOnly::NotInstalled);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(question.as_mut().poll(&mut cx).is_pending());
+        assert!(lock(&gui.shared).question.is_some());
+        assert_eq!(frames.try_recv(), Ok(Duration::ZERO), "a question waited for the spinner");
+    }
+}

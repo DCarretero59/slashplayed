@@ -12,7 +12,7 @@ mod theme;
 mod tests;
 
 use eframe::egui;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use egui::{Align, Button, Layout, RichText, TextEdit};
 use isideload::auth::apple_account::TwoFactorCallbackResponse;
@@ -230,6 +230,32 @@ fn note(ui: &mut egui::Ui, text: &str) {
     );
 }
 
+/// How often the spinner moves. egui's own (Ui::spinner) asks for the next frame at once, so the window drew
+/// itself at the display's rate for as long as it waited: minutes, for Developer Mode. And with the display off
+/// nothing holds that rate back on a Mac: thousands of frames a second, about half a core.
+const SPIN: Duration = Duration::from_millis(100);
+
+/// egui's spinner, moving every SPIN. Only its own next frame waits that long: a word from the run (front.rs's
+/// Gui::with), a key, or the pointer still draws at once, since egui takes the soonest frame asked for.
+fn spinner(ui: &mut egui::Ui) {
+    let size = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::accesskit::Role::ProgressIndicator));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint_after(SPIN);
+    // The arc egui draws, with its size, color, and motion.
+    let (time, radius) = (ui.input(|i| i.time), size * 0.5 - 2.0);
+    let (start, sweep) = (time * std::f64::consts::TAU, 240f64.to_radians() * time.sin());
+    let points = 16;
+    let arc = (0..points).map(|i| {
+        let (sin, cos) = (start + sweep * f64::from(i) / f64::from(points)).sin_cos();
+        rect.center() + radius * egui::vec2(cos as f32, sin as f32)
+    });
+    ui.painter().line(arc.collect(), egui::Stroke::new(3.0, ui.visuals().strong_text_color()));
+}
+
 enum Mark {
     Done,
     Failed,
@@ -266,7 +292,7 @@ impl App {
         self.header(ui, "Connect your device");
         if s.step.is_none() || s.step == Some(Step::Kit) {
             ui.horizontal(|ui| {
-                ui.spinner();
+                spinner(ui);
                 ui.label("Getting the Slashplayed app…");
             });
             return;
@@ -276,7 +302,7 @@ impl App {
                 ui.label("Plug in your iPhone or iPad with its cable, and unlock it.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    spinner(ui);
                     ui.label(RichText::new("Looking for it…").color(DIM));
                 });
                 return;
@@ -302,13 +328,13 @@ impl App {
                 note(ui, &w.text());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    spinner(ui);
                     ui.label(RichText::new("Waiting for the device…").color(DIM));
                 });
             }
             None => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    spinner(ui);
                     ui.label("Connecting…");
                 });
             }
@@ -509,7 +535,7 @@ impl App {
                     if error.is_some() {
                         mark(ui, Mark::Failed);
                     } else {
-                        ui.spinner();
+                        spinner(ui);
                     }
                     ui.label(RichText::new(label).strong());
                 } else {
@@ -650,7 +676,7 @@ impl App {
                     }));
                 }
                 if busy {
-                    ui.spinner();
+                    spinner(ui);
                 }
                 if ui.button("Close").clicked() {
                     close = true;
