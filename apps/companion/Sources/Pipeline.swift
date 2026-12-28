@@ -211,7 +211,7 @@ final class Pipeline {
     /// setUpHelper's for the games' clients, and the files step's for the login files. Dropped by whatever
     /// the files step sends but the delete list, so it's only gone by when nothing else was sent since.
     private var listed: Device.Files?
-    /// Blocks the plan's compacted store no longer uses, kept so the archives they're in aren't sent again
+    /// Blocks the plan's compacted store, or the kept whole one, no longer uses, kept so the archives they're in aren't sent again
     /// (planGameFiles).
     private var unusedStoreBytes: Int64 = 0
     /// Why the last plan left the device's store as it is; nil if it didn't.
@@ -1858,10 +1858,10 @@ final class Pipeline {
         let streaming = copy ? nil : "The game fetches the rest of its data from Blizzard on the \(device.noun) as it needs it."
         let notes = [finishing, kept ?? streaming, deleting.isEmpty ? nil : deleting].compactMap { $0 }.joined(separator: "\n")
         let deletingDetail = notes.isEmpty ? nil : notes
-        if unusedStoreBytes > 0, plan.storeKept == nil, try await !hasSpace(for: plan) {
+        if !packAll, unusedStoreBytes > 0, plan.storeKept == nil, try await !hasSpace(for: plan) {
             // They take room this device doesn't have: the same games with everything packed again, as every
             // rebuild was before any archives were kept, and the space checked for that.
-            appendLog("[companion] the \(device.noun) has no room for the \(Self.bytes(unusedStoreBytes)) of unused blocks in the compacted store, so it's packed again")
+            appendLog("[companion] the \(device.noun) has no room for the \(Self.bytes(unusedStoreBytes)) of unused blocks in the \(device.getsWholeStore ? "kept game files, so they're this Mac's as they are" : "compacted store, so it's packed again")")
             return try await syncGameFiles(flavors, copy: asked, pass: pass, confirmed: confirmed,
                                            priorDuration: priorDuration, forceCopy: forceCopy, packAll: true)
         }
@@ -2091,15 +2091,26 @@ final class Pipeline {
                 copies = GameFiles.copyUnfinished(markerSize: marker?.size)
             }
             let chosenInstalled = device.installedFlavors
-            if device.compactsGameFiles && device.holdsDataSubset && !chosenInstalled.isEmpty {
-                let products = chosenInstalled.map(\.product)
-                let root = Flavor.installRoot
+            let products = chosenInstalled.map(\.product)
+            let root = Flavor.installRoot
+            /// Whether the plan will send the Mac's store.
+            func storeGoes() -> Bool {
+                let macRows = (try? GameStore.installTable(root).byProduct) ?? [:]
+                let differs = products.filter { p in macRows[p]?["Build Key"] != clients[p] }
+                let unplayed = GameFiles.unplayedSincePatch(root: root, rows: macRows,
+                                                            games: chosenInstalled.map { ($0.product, $0.folder) })
+                return differs.isEmpty && unplayed.isEmpty && aheadProducts.isEmpty
+            }
+            if copies && device.getsWholeStore {
+                if storeGoes() {
+                    switch try await wholeStore(root: root, startOver: packAll, packedSince: packedSince) {
+                    case .success(let dir): compactedDataDir = dir
+                    case .failure(let e): return .failure(e)
+                    }
+                }
+            } else if device.compactsGameFiles && device.holdsDataSubset && !chosenInstalled.isEmpty {
                 if copies {
-                    let macRows = (try? GameStore.installTable(root).byProduct) ?? [:]
-                    let differs = products.filter { p in macRows[p]?["Build Key"] != clients[p] }
-                    let unplayed = GameFiles.unplayedSincePatch(root: root, rows: macRows,
-                                                                games: chosenInstalled.map { ($0.product, $0.folder) })
-                    if differs.isEmpty && unplayed.isEmpty && aheadProducts.isEmpty {
+                    if storeGoes() {
                         let analysis = try await Task.detached {
                             try GameStoreCompactor.analyze(root: root, products: products)
                         }.value
@@ -2165,6 +2176,52 @@ final class Pipeline {
         }
     }
 
+    /// The Mac's whole store as it's sent to a device with all of its games (GameStoreCompactor.prepareWhole): its folder,
+    /// or nil when the Mac's own files are to go. Fails only when Battle.net is still writing the store.
+    private func wholeStore(root: URL, startOver: Bool, packedSince: Date?) async throws -> Result<URL?, Error> {
+        if GameFiles.recentWrite() != nil, !GameStoreCompactor.hasWhole(root: root, packedSince: packedSince) {
+            // Nothing is built from a store still being written: the caller waits, then asks again. Without a set
+            // yet, the Mac's own files say whether there's anything to wait for.
+            return GameStoreCompactor.hasAnyWhole ? .failure(GameStoreCompactor.StillChanging()) : .success(nil)
+        }
+        let work = Task.detached {
+            try GameStoreCompactor.prepareWhole(root: root, startOver: startOver, packedSince: packedSince) { progress in
+                guard progress.totalBytes > 0 else { return }
+                Task { @MainActor in
+                    self.set(.files, .active, title: "Preparing game files…",
+                             detail: "\(Self.bytes(progress.bytesWritten)) of the \(Self.bytes(progress.totalBytes)) that changed since the last copy",
+                             progress: progress.fractionCompleted)
+                }
+            }
+        }
+        do {
+            let set = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            unusedStoreBytes = set.unusedBytes
+            if !set.fromCache {
+                appendLog("[companion] kept this Mac's game files as they're sent: \(SetupStatus.count(set.archiveCount, "archive")), \(set.addedArchives) with what changed since they first were, \(Self.bytes(set.unusedBytes)) more than this Mac's")
+            }
+            return .success(set.dataDir)
+        } catch let e as CancellationError {
+            throw e
+        } catch let e as GameStoreCompactor.StillChanging {
+            return .failure(e)
+        } catch {
+            appendLog("[companion] sending this Mac's game files as they are: \(error.localizedDescription)")
+            return .success(nil)
+        }
+    }
+
+    /// Deletes the kept whole store once no device is sent it (a game unticked, copying off, the game or the last
+    /// device gone), or when this Mac is short of space, which Battle.net may need before the next Play.
+    func dropWholeStore() {
+        guard !isBusy, GameStoreCompactor.hasAnyWhole, GameInstall.known != nil else { return }
+        // While Battle.net updates a game, it may look as if it isn't installed.
+        let isUsed = devices.contains(where: \.getsWholeStore) || GameFiles.recentWrite() != nil
+        if let why = GameStoreCompactor.dropWhole(isUsed: isUsed) {
+            appendLog("[companion] deleted the kept game files: \(why)")
+        }
+    }
+
     /// Stops a sync whose copies need more than the device has free (Device.freeSpaceNow; for the headset,
     /// when the client last started; less a margin, for what's changed since), rather than fill the device partway through.
     /// Of the deletions only what the store that's there can do without is sent (Plan.freeable), mostly nothing: the
@@ -2188,11 +2245,14 @@ final class Pipeline {
     /// went through, or at once when that's safe (Plan.freeable), and in both cases when Slashplayed is next opened.
     static func noRoom(_ plan: GameFiles.Plan, for device: Device, growth: Int64, free: String) -> String {
         let noun = device.noun, games = device.flavors
+        // With every game ticked, what's unused there is what the kept whole store added (GameStoreCompactor.prepareWhole).
+        let unticked = device.holdsDataSubset
         let needs = "\(games.map(\.name).joined(separator: " + ")) needs \(bytes(growth)) more on the \(device.name), but it has \(free). "
         if !plan.freeable.isEmpty {
-            return needs + "The \(bytes(plan.freeableBytes)) of games you unticked is freed when Slashplayed next opens there: open it on the \(noun), then press Play here again. If it still doesn't fit, free space on the \(noun)."
+            return needs + "The \(bytes(plan.freeableBytes)) of \(unticked ? "games you unticked" : "old game data there") is freed when Slashplayed next opens there: open it on the \(noun), then press Play here again. If it still doesn't fit, free space on the \(noun)."
         }
         let kept = plan.unusedArchives.isEmpty ? ""
+            : !unticked ? " The \(bytes(plan.unusedArchiveBytes)) of old game data there is freed only after this copy."
             // Which game is new can't be told: a game that was copied and never played looks the same.
             : games.count > 1 ? " To use the \(bytes(plan.unusedArchiveBytes)) of games you unticked: untick the game you just added too and press Play, which frees that as Slashplayed opens on the \(noun), then tick the game again."
             : " What games you unticked still take there is freed only after this copy."
@@ -2490,6 +2550,7 @@ final class Pipeline {
                 await chooseDevice()
                 // In the background: a game Battle.net installed or removed shows; a stalled drive holds nothing.
                 GameInstall.refresh()
+                dropWholeStore()
             } else {
                 refreshUSBLink()
             }

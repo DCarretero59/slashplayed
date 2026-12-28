@@ -160,6 +160,9 @@ enum Paths {
     /// Cached compacted single-flavor CASC stores built from the Mac's shared World of Warcraft install.
     static var compactedStore: URL { directory(support.appending(path: "compacted")) }
 
+    /// The Mac's whole store as it was last sent to the devices with all of its games (GameStoreCompactor.prepareWhole).
+    static var wholeStore: URL { directory(support.appending(path: "whole")) }
+
     /// The device's build dir (one per platform).
     static func clientDir(_ device: Device) -> URL { directory(support.appending(path: "client-\(device.platform)")) }
 

@@ -85,6 +85,14 @@ All notable changes to Slashplayed are documented here. The format is based on
   some of your Mac's games, instead of everything again (about 51 GB, close to half an hour over USB, for
   Forever, even for a small update). Now and then, once enough old data has piled up, it still sends
   everything. Until then, the game can take up to 10% more space on your iPad, iPhone, or Vision Pro.
+- After a game update, **Copy Game Files from This Mac** now also sends mostly what's new when your iPad, iPhone,
+  or Vision Pro has all of your Mac's games, instead of every large file the update touched (often most of the
+  games). Now and then, and after a very large update, it still sends much more. For this, the companion can use
+  up to about 12 GB on your Mac after a copy, more once the game updates and until the next Play, and the games up
+  to about 7 GB more on your device. With less than 30 GB free on your Mac, it goes back to sending the large files.
+  A large Battle.net update can need more free space on your Mac than before, up to about twice as much. If
+  Battle.net says there isn't enough, turn **Copy Game Files from This Mac** off and leave the companion open for a
+  few minutes, which frees that space.
 - **Settings > Signing** now checks your saved Apple token's expiry, signing-certificate limits, and
   recorded renewal failures, keeping **Sign In to Apple…** available and showing matching guidance when a
   token has expired, expires before the next 5-day renewal window, or cannot extend an expiring signing

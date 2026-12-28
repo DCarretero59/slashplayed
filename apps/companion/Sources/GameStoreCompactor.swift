@@ -21,6 +21,9 @@ import Foundation
 /// A rebuild after a patch keeps the last build's archives as they are, byte for byte, and adds the new
 /// blocks in new ones (`Base`), so a sync sends those and the indexes, not the whole store again. Anything
 /// that doesn't fit that packs everything, as a first build does.
+///
+/// For a device with every game of the Mac's there's nothing to leave out, but the same is done to its
+/// archives as they were last sent (`prepareWhole`).
 enum GameStoreCompactor {
     /// Minimum bytes saved before compaction is used automatically over direct archive copying.
     /// (A var for the tests.)
@@ -48,6 +51,25 @@ enum GameStoreCompactor {
     /// was added to for months has the shape of one packed whole: full archives, and one of any size at the
     /// end. The Mac's own store is no more even than that (141 archives of 645 to 1074 MB on one install).
     static let minKeptShare = 0.6
+
+    /// The most space the whole store's set (`prepareWhole`) may take on this Mac, when it's built: what its clones
+    /// hold that Battle.net has overwritten since, and the archives added to it. Past that, half of it is cleared,
+    /// by sending some of the Mac's archives again. The device's copy is larger than the Mac's by about half as much.
+    ///
+    /// Over two years of patches like one month's on one install (32 GB of new blocks, in the archives where that
+    /// month's were), today's copies send 1655 GB. With 4 GB here it's 335, with 8 GB 174, with 12 GB 114, with
+    /// 16 GB 94, and with 24 GB 72: past 12 GB, each GB held saves less than one in twenty of what's left.
+    static let maxWholeHeldBytes: Int64 = 12_000_000_000
+
+    /// The set is only kept while this much is free. A clone makes Battle.net's own update need room for what it
+    /// overwrites, not just for what it adds, so an update that writes less than this never fails for the set.
+    /// All that Battle.net wrote in that month was at most 25 GB.
+    /// (A var for the tests.)
+    static var minWholeFreeBytes: Int64 = 30_000_000_000
+
+    /// The highest archive number: three digits in its name, for the client and a sync alike (an index has room
+    /// for 1023).
+    static let maxArchiveNumber = 999
 
     /// The Mac's store changed under every attempt to build from it.
     struct StillChanging: Error {}
@@ -136,6 +158,8 @@ enum GameStoreCompactor {
         var unusedBytes: Int64 = 0
         /// Blocks copied as the Mac has them though their bytes don't match their key.
         var damagedBlocks = 0
+        /// Archives of the whole store's set that aren't the Mac's.
+        var addedArchives = 0
     }
 
     /// The disk a build is written to: replaced in tests, to fill it, or to stop or look at any step.
@@ -171,7 +195,12 @@ enum GameStoreCompactor {
         /// The keys (hex) whose bytes didn't match them when copied, so a rebuild reads them again.
         var damaged: [String]
         var unusedBytes: Int64
-        /// When packing it began, if it was packed whole; nil when it was made on the last build.
+        /// Of the whole store's set (`prepareWhole`): the archives the companion wrote. The others are clones of the
+        /// Mac's, whose blocks nobody checked. And the indexes' SHA-256, as the Mac's own have its dates.
+        var own: [Int]?
+        var indexHashes: [String: String]?
+        /// When packing it began, if it was packed whole (`prepareWhole`: started from the Mac's store as it is); nil when
+        /// it was made on the last build.
         var packed: Date?
     }
 
@@ -182,6 +211,12 @@ enum GameStoreCompactor {
         var srcOffset: Int
         var size: UInt32
         var isPair30: Bool
+
+        /// Its index entries in the Mac's store.
+        var macEntries: [IndexEntry] {
+            [IndexEntry(bucket: bucket, archive: srcArchive, offset: srcOffset, size: size)]
+                + (isPair30 ? [IndexEntry(bucket: bucket, archive: srcArchive, offset: srcOffset + 30, size: size - 30)] : [])
+        }
     }
 
     private struct OutIndexEntry {
@@ -368,7 +403,7 @@ enum GameStoreCompactor {
     /// With `packedSince`, only one packed whole since then.
     static func cached(root: URL, products: [String], cacheBase: URL = Paths.compactedStore, packedSince: Date? = nil) -> Result? {
         guard let analysis = try? analyze(root: root, products: products) else { return nil }
-        return loadValidCache(analysis: analysis, cacheBase: cacheBase, packedSince: packedSince)
+        return loadValidCache(analysis.cacheKey, cacheBase: cacheBase, packedSince: packedSince)
     }
 
     /// Prepares (or reuses a matching cached) compacted CASC v7 store for `products` under `cacheBase`.
@@ -387,23 +422,30 @@ enum GameStoreCompactor {
         disk: Disk = Disk(),
         onProgress: (@Sendable (Progress) -> Void)? = nil
     ) throws -> Result {
+        try whileUnchanged(root: root, products: products) { key in
+            let full = try readFullIndexes(root)
+            let collected = try collectBlocks(root: root, products: products, full: full)
+            let analysis = buildAnalysis(root: root, products: products, full: full, collected: collected, cacheKey: key)
+            let builder = Builder(root: root, cacheBase: cacheBase, maxArchiveBytes: maxArchiveBytes,
+                                  minFreeMarginBytes: minFreeMarginBytes, disk: disk, onProgress: onProgress,
+                                  indexVersions: full.versions, blocks: collected.blocks, analysis: analysis)
+            if let hit = loadValidCache(key, cacheBase: cacheBase, packedSince: packedSince), !packAll || hit.unusedBytes == 0 {
+                // The build before it is still there when the companion quit just after publishing this one.
+                try? prune(cacheBase, disk) { $0 != key }
+                return hit
+            }
+            return try builder.build(packAll: packAll || packedSince != nil)
+        }
+    }
+
+    /// Runs `build` with the key of the Mac's store as it is now, and again when the store changed under it.
+    private static func whileUnchanged(root: URL, products: [String], _ build: (String) throws -> Result) throws -> Result {
         for _ in 0..<maxAttempts {
             // Battle.net can write to the store while it's read: a build that saw some of it before a change
             // and some after is thrown away and started again.
             let before = try sourceKey(root: root, products: products)
             do {
-                let full = try readFullIndexes(root)
-                let collected = try collectBlocks(root: root, products: products, full: full)
-                let analysis = buildAnalysis(root: root, products: products, full: full, collected: collected, cacheKey: before)
-                let builder = Builder(root: root, cacheBase: cacheBase, maxArchiveBytes: maxArchiveBytes,
-                                      minFreeMarginBytes: minFreeMarginBytes, disk: disk, onProgress: onProgress,
-                                      indexVersions: full.versions, blocks: collected.blocks, analysis: analysis)
-                if let hit = loadValidCache(analysis: analysis, cacheBase: cacheBase, packedSince: packedSince), !packAll || hit.unusedBytes == 0 {
-                    // The build before it is still there when the companion quit just after publishing this one.
-                    try? builder.prune { $0 != analysis.cacheKey }
-                    return hit
-                }
-                return try builder.build(packAll: packAll || packedSince != nil)
+                return try build(before)
             } catch let e as CancellationError {
                 throw e
             } catch {
@@ -411,6 +453,110 @@ enum GameStoreCompactor {
             }
         }
         throw StillChanging()
+    }
+
+    // MARK: Every game
+
+    /// What the products of a build of every block the Mac's indexes name are called.
+    private static let everything = ["every-block"]
+
+    /// Why the Mac's own files are sent instead of a set of them.
+    enum NoWholeSet: LocalizedError {
+        case volume, lowSpace(Int64)
+        var errorDescription: String? {
+            switch self {
+            case .volume: "the game isn't on this Mac's own APFS volume, where a copy of a file takes no space"
+            case .lowSpace(let free): "this Mac has \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) free, under the \(ByteCountFormatter.string(fromByteCount: minWholeFreeBytes, countStyle: .file)) it keeps for Battle.net"
+            }
+        }
+    }
+
+    /// The Mac's store as a device that has all of its games gets it. The first time it's the store as it is: clones of
+    /// its archives and indexes, with their dates, so just what a copy from the Mac's own folder sends, and nothing for
+    /// a device that has that. Once Battle.net has changed it, it's the same archives still, the blocks they lack in
+    /// new ones, and new indexes: a patch is sent as its blocks, not as the archives it wrote in.
+    ///
+    /// Throws when there can't be one (`NoWholeSet`, a full disk, …), and the Mac's own files are to be sent. Whatever is
+    /// wrong with the last set starts it over, which takes no space. `startOver` does that unless the set is the Mac's
+    /// store as it is already: for a device without room for the added archives. `packedSince` does unless the set was
+    /// started since then, as `prepare`'s: for a device that's sent everything again, whose damage may have come from the
+    /// set. Its clones too: the Mac's own archives may have been put right since. `cacheBase` is this set's alone.
+    static func prepareWhole(
+        root: URL,
+        cacheBase: URL = Paths.wholeStore,
+        maxArchiveBytes: Int = defaultMaxArchiveBytes,
+        maxHeldBytes: Int64 = maxWholeHeldBytes,
+        minFreeBytes: Int64 = minWholeFreeBytes,
+        startOver: Bool = false,
+        packedSince: Date? = nil,
+        disk: Disk = Disk(freeBytes: unusedBytes),
+        onProgress: (@Sendable (Progress) -> Void)? = nil
+    ) throws -> Result {
+        try FileManager.default.createDirectory(at: cacheBase, withIntermediateDirectories: true)
+        // Asked first: a Mac that can't have a set shouldn't have its indexes read at every Play to find out.
+        guard canClone(from: root.appending(path: "Data/data"), to: cacheBase) else { throw NoWholeSet.volume }
+        if let free = disk.freeBytes(cacheBase), free < minFreeBytes {
+            try? prune(cacheBase, disk) { _ in true }
+            throw NoWholeSet.lowSpace(free)
+        }
+        // A Time Machine backup would hold all of it, whatever it takes here.
+        var folder = cacheBase, values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
+        return try whileUnchanged(root: root, products: everything) { key in
+            if let hit = loadValidCache(key, cacheBase: cacheBase, packedSince: packedSince), !startOver || hit.addedArchives == 0 {
+                try? prune(cacheBase, disk) { $0 != key }
+                return hit
+            }
+            let full = try readFullIndexes(root)
+            let collected = try collectBlocks(root: root, products: everything, full: full)
+            let analysis = buildAnalysis(root: root, products: everything, full: full, collected: collected, cacheKey: key)
+            return try Builder(root: root, cacheBase: cacheBase, maxArchiveBytes: maxArchiveBytes, minFreeMarginBytes: minFreeBytes,
+                               disk: disk, onProgress: onProgress, indexVersions: full.versions, blocks: collected.blocks,
+                               analysis: analysis).buildWhole(startOver: startOver || packedSince != nil, maxHeldBytes: maxHeldBytes)
+        }
+    }
+
+    /// Whether the set is there for the Mac's store as it is now. Reads no index.
+    static func hasWhole(root: URL, cacheBase: URL = Paths.wholeStore, packedSince: Date? = nil) -> Bool {
+        (try? sourceKey(root: root, products: everything)).flatMap { loadValidCache($0, cacheBase: cacheBase, packedSince: packedSince) } != nil
+    }
+
+    /// Whether there's a set at all, whatever it was made from.
+    static var hasAnyWhole: Bool { !contents(Paths.wholeStore).isEmpty }
+
+    /// Deletes the set when no device is sent it any more (`isUsed`), or this Mac is short of space. Why, if it did.
+    static func dropWhole(isUsed: Bool, cacheBase: URL = Paths.wholeStore, minFreeBytes: Int64 = minWholeFreeBytes,
+                          disk: Disk = Disk(freeBytes: unusedBytes)) -> String? {
+        guard !contents(cacheBase).isEmpty else { return nil }
+        let free = disk.freeBytes(cacheBase) ?? .max
+        guard !isUsed || free < minFreeBytes else { return nil }
+        try? prune(cacheBase, disk) { _ in true }
+        return isUsed ? NoWholeSet.lowSpace(free).localizedDescription : "no device is sent all of this Mac's games"
+    }
+
+    /// The bytes free on the volume, without what macOS could clear for it: Battle.net may not count on that.
+    static func unusedBytes(at url: URL) -> Int64? {
+        var s = statfs()
+        return statfs(url.path, &s) == 0 ? Int64(s.f_bavail) * Int64(s.f_bsize) : nil
+    }
+
+    private static func canClone(from: URL, to: URL) -> Bool {
+        var a = stat(), b = stat()
+        guard stat(from.path, &a) == 0, stat(to.path, &b) == 0, a.st_dev == b.st_dev else { return false }
+        return (try? to.resourceValues(forKeys: [.volumeSupportsFileCloningKey]))?.volumeSupportsFileCloning == true
+    }
+
+    private static func contents(_ folder: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+    }
+
+    /// Deletes the builds in `cacheBase` that are `unwanted`.
+    private static func prune(_ cacheBase: URL, _ disk: Disk, _ unwanted: (String) -> Bool) throws {
+        for name in contents(cacheBase) where unwanted(name) {
+            try disk.willChange("delete \(name)")
+            try? FileManager.default.removeItem(at: cacheBase.appending(path: name))
+        }
     }
 
     /// The build's folder name, which says what it was made from (`cacheKey(...)`), as the Mac's store is now.
@@ -437,6 +583,41 @@ enum GameStoreCompactor {
 
         private struct SourceChanged: Error {}
         private struct TooManyArchives: Error {}
+
+        private var isEverything: Bool { analysis.products == GameStoreCompactor.everything }
+        private var srcDataDir: URL { root.appending(path: "Data/data") }
+
+        /// `prepareWhole`'s: on the last set, or the Mac's store as it is.
+        func buildWhole(startOver: Bool, maxHeldBytes: Int64) throws -> Result {
+            // What a build that was killed left: only space.
+            try prune { $0.contains(".building-") }
+            if !startOver, let base = lastWhole(cacheBase: cacheBase, wanted: blocks, maxArchiveBytes: maxArchiveBytes,
+                                                maxHeldBytes: maxHeldBytes, srcDataDir: srcDataDir),
+               hasRoom(for: base.newBytes + indexBytes) {
+                do {
+                    return try write(on: base)
+                } catch let e where !(e is CancellationError || e is SourceChanged) {
+                    // Too many archives, no space, a block that isn't right when it's read back, …
+                }
+            }
+            return try write(on: macsOwn())
+        }
+
+        /// The Mac's store as it is, every file of it to be cloned.
+        private func macsOwn() throws -> Base {
+            let archives = macArchives(srcDataDir)
+            var base = Base(dataDir: srcDataDir, archives: [:], keys: Set(blocks.map(\.key)), buckets: [], unusedBytes: 0,
+                            freeNumbers: [], nextNumber: archives.count, newBytes: 0, indexes: [:])
+            // Every archive with a block in it, and none missing between two others.
+            guard blocks.allSatisfy({ $0.srcArchive < archives.count }) else { throw Failure("The Mac's store lacks an archive.") }
+            for (n, file) in archives.enumerated() { base.archives[String(format: "data.%03d", n)] = file }
+            for item in try newestIndexes(in: srcDataDir).values {
+                guard let s = GameFiles.fileStamp(srcDataDir.appending(path: item.name)) else { throw SourceChanged() }
+                base.indexes![item.name] = .init(size: s.size, date: s.date.timeIntervalSince1970)
+            }
+            guard base.indexes!.count == 16 else { throw Failure("The Mac's store doesn't have 16 indexes.") }
+            return base
+        }
 
         /// Builds on the last build when that can be, or packs everything. The last build stays until the new
         /// one is published, unless there's only room for one.
@@ -485,16 +666,9 @@ enum GameStoreCompactor {
 
         private var indexBytes: Int64 { Int64(blocks.count + analysis.pair30Count) * 18 + 17 * 65_536 }
 
-        private func others() -> [String] {
-            (try? FileManager.default.contentsOfDirectory(atPath: cacheBase.path)) ?? []
-        }
+        private func others() -> [String] { contents(cacheBase) }
 
-        func prune(_ unwanted: (String) -> Bool) throws {
-            for name in others().sorted() where unwanted(name) {
-                try disk.willChange("delete \(name)")
-                try? FileManager.default.removeItem(at: cacheBase.appending(path: name))
-            }
-        }
+        private func prune(_ unwanted: (String) -> Bool) throws { try GameStoreCompactor.prune(cacheBase, disk, unwanted) }
 
         /// Writes the build next to the others and publishes it: `base`'s archives as they are and the blocks
         /// it doesn't have in new ones, or every block (`base` nil).
@@ -515,10 +689,12 @@ enum GameStoreCompactor {
                 files[name] = .init(size: stamp.size, date: stamp.date.timeIntervalSince1970)
             }
 
-            for (name, was) in (base?.archives ?? [:]).sorted(by: { $0.key < $1.key }) {
+            let kept = (base?.archives ?? [:]).merging(base?.indexes ?? [:]) { archive, _ in archive }
+            for (name, was) in kept.sorted(by: { $0.key < $1.key }) {
                 try Task.checkCancellation()
                 try disk.willChange("keep \(name)")
-                try disk.clone(base!.dataDir.appending(path: name), outDataDir.appending(path: name))
+                let from = base!.renewed.contains(name) ? srcDataDir : base!.dataDir
+                try disk.clone(from.appending(path: name), outDataDir.appending(path: name))
                 try publishable(name)
                 guard files[name] == was else { throw Failure("\(name) of the last compacted build changed.") }
             }
@@ -528,11 +704,10 @@ enum GameStoreCompactor {
             let blocks = self.blocks.filter { base?.keys.contains($0.key) != true }
                 .sorted { ($0.srcArchive, $0.srcOffset) < ($1.srcArchive, $1.srcOffset) }
             let totalBlockBytes = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
-            let srcDataDir = root.appending(path: "Data/data")
 
             /// The archive being written, hashed for its date as it's written.
             var dst: (name: String, handle: FileHandle, hash: SHA256)?
-            var damaged: [String] = []
+            var damaged: [String] = [], added = base?.own ?? []
 
             func closeArchive() throws {
                 guard let done = dst else { return }
@@ -553,7 +728,11 @@ enum GameStoreCompactor {
                 let name = String(format: "data.%03d", number), url = outDataDir.appending(path: name)
                 // A rebuild has no more archives than the Mac's store: their headers are then the game's own,
                 // and a later sync can have one deleted from the device (GameFiles.unusedArchives).
-                if base != nil, !fm.fileExists(atPath: srcDataDir.appending(path: name).path) { throw TooManyArchives() }
+                // The whole store's set needs more: their headers are made as the game's are (makeArchiveSentinels).
+                if isEverything ? number > maxArchiveNumber : base != nil && !fm.fileExists(atPath: srcDataDir.appending(path: name).path) {
+                    throw TooManyArchives()
+                }
+                added.append(number)
                 try disk.willChange("create \(name)")
                 guard fm.createFile(atPath: url.path, contents: nil) else {
                     throw Failure("Couldn't create compacted archive \(name).")
@@ -563,6 +742,9 @@ enum GameStoreCompactor {
 
             // The numbers `base` left free first (the small last archive it writes again), then the next ones.
             var numbers = base?.freeNumbers ?? [], next = base?.nextNumber ?? 0
+            // Numbers to write again share what there is to write: none may be missing between two others.
+            let maxArchiveBytes = numbers.count > 1 && isEverything
+                ? min(self.maxArchiveBytes, archiveHeaderBytes + Int(totalBlockBytes) / numbers.count) : self.maxArchiveBytes
             func nextNumber() -> Int {
                 if !numbers.isEmpty { return numbers.removeFirst() }
                 next += 1
@@ -672,7 +854,7 @@ enum GameStoreCompactor {
             let archiveCount = next
 
             // Write all 16 sorted, checksummed, 64 KiB-padded v7 .idx files.
-            for bucket in 0..<16 {
+            for bucket in 0..<16 where base?.indexes == nil {
                 try Task.checkCancellation()
                 let version = indexVersions[bucket] ?? 1
                 let name = String(format: "%02x%08x.idx", bucket, version)
@@ -688,7 +870,8 @@ enum GameStoreCompactor {
                 try setDate(contentDate(SHA256.hash(data: idxData)), of: name)
             }
 
-            if base != nil {
+            // The Mac's own files, every one unchanged, have nothing of the companion's to be read back.
+            if base != nil && base?.indexes == nil {
                 try disk.willChange("read back")
                 try readBack(outDataDir, archives: archiveCount, damaged: Set(damaged))
             }
@@ -705,7 +888,12 @@ enum GameStoreCompactor {
                 files: files,
                 damaged: damaged.sorted(),
                 unusedBytes: base?.unusedBytes ?? 0,
-                packed: base == nil ? began : nil
+                own: isEverything ? added.sorted() : nil,
+                indexHashes: !isEverything ? nil : try files.keys.filter { $0.hasSuffix(".idx") }.reduce(into: [:]) {
+                    $0![$1] = hex(SHA256.hash(data: try Data(contentsOf: outDataDir.appending(path: $1))))
+                },
+                // The Mac's store as it is (macsOwn, the one with its indexes) has nothing of an earlier set either.
+                packed: base == nil || base?.indexes != nil ? began : nil
             )
             let ready = buildDir.appending(path: "ready.json")
             try disk.willChange("write ready.json")
@@ -741,9 +929,10 @@ enum GameStoreCompactor {
                 pair30Count: analysis.pair30Count,
                 fromCache: false,
                 cacheKey: analysis.cacheKey,
-                keptArchives: base?.archives.count ?? 0,
+                keptArchives: base?.indexes == nil ? (base?.archives.count ?? 0) - (base?.renewed.count ?? 0) : 0,
                 unusedBytes: manifest.unusedBytes,
-                damagedBlocks: damaged.count
+                damagedBlocks: damaged.count,
+                addedArchives: manifest.own?.count ?? 0
             )
         }
 
@@ -985,6 +1174,11 @@ enum GameStoreCompactor {
         var nextNumber: Int
         /// The bytes to write.
         var newBytes: Int64
+        /// Of the whole store's set: the kept archives the companion wrote, the ones to clone from the Mac's store as
+        /// they are there now, and the indexes to clone when nothing is to be written (the Mac's own).
+        var own: [Int] = []
+        var renewed: Set<String> = []
+        var indexes: [String: ReadyManifest.File]?
     }
 
     /// A published build that's still as it was written: its manifest, if every file has the size and the
@@ -1008,8 +1202,7 @@ enum GameStoreCompactor {
     /// the MD5 of its block's header, which holds the MD5 of every chunk, so it's the same bytes), and its bytes
     /// matched the key when they were copied (`isWhole`).
     private static func lastBuild(products: [String], cacheBase: URL, wanted: [BlockPlan], maxArchiveBytes: Int) -> Base? {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: cacheBase.path)) ?? []
-        for name in names.sorted() where !name.contains(".building-") {
+        for name in contents(cacheBase) where !name.contains(".building-") {
             let dir = cacheBase.appending(path: name)
             if let manifest = intactManifest(dir), manifest.products == products {
                 return base(on: manifest, dataDir: dir.appending(path: "data"), wanted: wanted, maxArchiveBytes: maxArchiveBytes)
@@ -1018,11 +1211,205 @@ enum GameStoreCompactor {
         return nil
     }
 
-    private static func base(on manifest: ReadyManifest, dataDir: URL, wanted: [BlockPlan], maxArchiveBytes: Int) -> Base? {
+    /// `lastBuild` of the whole store's set; nil when it's to be started over.
+    private static func lastWhole(cacheBase: URL, wanted: [BlockPlan], maxArchiveBytes: Int, maxHeldBytes: Int64, srcDataDir: URL) -> Base? {
+        for dir in contents(cacheBase).filter({ !$0.contains(".building-") }).map({ cacheBase.appending(path: $0) }) {
+            guard let manifest = intactManifest(dir), let own = manifest.own else { continue }
+            let dataDir = dir.appending(path: "data")
+            return base(on: manifest, dataDir: dataDir, wanted: wanted, maxArchiveBytes: maxArchiveBytes, whole:
+                Whole(own: Set(own), manifest: manifest, dataDir: dataDir, srcDataDir: srcDataDir, maxHeldBytes: maxHeldBytes))
+        }
+        return nil
+    }
+
+    /// The Mac's archives, by number, up to the first it lacks.
+    private static func macArchives(_ srcDataDir: URL) -> [ReadyManifest.File] {
+        var out: [ReadyManifest.File] = []
+        while let s = GameFiles.fileStamp(srcDataDir.appending(path: String(format: "data.%03d", out.count))) {
+            out.append(.init(size: s.size, date: s.date.timeIntervalSince1970))
+        }
+        return out
+    }
+
+    /// Where a rebuild finds or puts every block: the archives' sizes, each wanted block's entries (nil: to be
+    /// written), the numbers to write again, and the archives to take from the Mac's store as they are now.
+    private struct Layout {
+        var sizes: [Int64]
+        var places: [[IndexEntry]?]
+        var free: [Int] = []
+        var renewed: [Int: ReadyManifest.File] = [:]
+
+        /// Whether a block is the last thing in its archive.
+        func ends(_ e: IndexEntry) -> Bool { Int64(e.offset) + Int64(e.size) == sizes[e.archive] }
+
+        /// Drops the last archives, of the `own` ones and those to be written again, that nothing used is in: no
+        /// number may be missing between two others.
+        mutating func dropLast(_ own: Set<Int>) {
+            let used = Set(places.lazy.compactMap { $0?[0].archive })
+            while let n = sizes.indices.last, n > 0, own.contains(n) || free.contains(n), !used.contains(n) {
+                sizes.removeLast()
+                free.removeAll { $0 == n }
+            }
+        }
+
+        /// Has archive `n` written again.
+        mutating func rewrite(_ n: Int) {
+            free.append(n)
+            for i in places.indices where places[i]?[0].archive == n { places[i] = nil }
+        }
+    }
+
+    /// What the whole store's set is rebuilt from, and how much of it is kept.
+    private struct Whole {
+        var own: Set<Int>
+        var manifest: ReadyManifest
+        var dataDir: URL
+        var srcDataDir: URL
+        var maxHeldBytes: Int64
+
+        func fit(_ l: inout Layout, wanted: [BlockPlan], maxArchiveBytes: Int) {
+            let macs = macArchives(srcDataDir), changed = overwritten()
+            for i in unsound(wanted, l.places, changed) { l.places[i] = nil }
+            // With something to write, the last archive written is filled up. The Mac's stay as they are.
+            if l.places.contains(where: { $0 == nil }), let n = own.min(by: { (l.sizes[$0], $0) < (l.sizes[$1], $1) }),
+               Double(l.sizes[n]) < Double(maxArchiveBytes) * minKeptShare { l.rewrite(n) }
+
+            /// What each archive takes on this Mac, but for the ones to be written.
+            var held = l.sizes.indices.map { n in
+                own.contains(n) ? l.free.contains(n) ? 0 : l.sizes[n]
+                    : min(l.sizes[n], (changed[n] ?? []).reduce(Int64(0)) { $0 + Int64(min($1.upperBound, Int(l.sizes[n])) - min($1.lowerBound, Int(l.sizes[n]))) })
+            }
+            func total() -> Int64 {
+                held.reduce(0, +) + zip(wanted, l.places).reduce(Int64(0)) { $0 + ($1.1 == nil ? Int64($1.0.size) : 0) }
+            }
+            // Too much: the archives that give back the most are replaced, a clone by the Mac's of that number as it is
+            // now (no space here, and the blocks added since that are in it leave the added archives), an added one by
+            // what's still used of it.
+            if total() > maxHeldBytes {
+                let last = l.places.indices.filter { i in l.places[i].map { own.contains($0[0].archive) && l.ends($0[0]) } ?? false }
+                    .map { (i: $0, place: l.places[$0]!) }
+                while total() > maxHeldBytes / 2 {
+                    var gain = l.sizes.indices.map { own.contains($0) && held[$0] > 0 ? held[$0] - Int64(archiveHeaderBytes) : held[$0] }
+                    for (b, place) in zip(wanted, l.places) {
+                        if let n = place?[0].archive, own.contains(n) { gain[n] -= Int64(b.size) }
+                        // Not one that's the Mac's as it is already.
+                        if place.map({ own.contains($0[0].archive) }) ?? true, gain.indices.contains(b.srcArchive),
+                           !own.contains(b.srcArchive), held[b.srcArchive] > 0 { gain[b.srcArchive] += Int64(b.size) }
+                    }
+                    guard let n = gain.indices.max(by: { gain[$0] < gain[$1] }), gain[n] > 0 else { break }
+                    held[n] = 0
+                    if own.contains(n) || n >= macs.count {
+                        l.rewrite(n)
+                    } else {
+                        l.renewed[n] = macs[n]
+                        l.sizes[n] = macs[n].size
+                    }
+                    for (i, b) in wanted.enumerated() where l.renewed[b.srcArchive] != nil || l.places[i]?[0].archive == n {
+                        l.places[i] = l.renewed[b.srcArchive] == nil ? nil : b.macEntries
+                    }
+                }
+                l.dropLast(own)
+                // An archive is indexed to its very end, as the Mac's are: an added one that stays keeps its last block,
+                // unless that's the last of the Mac's archive too.
+                for (i, place) in last where l.sizes.indices.contains(place[0].archive) && !l.free.contains(place[0].archive) {
+                    if let now = l.places[i], now[0].archive != place[0].archive {
+                        if l.ends(now[0]) { l.rewrite(place[0].archive) } else { l.places[i] = place }
+                    }
+                }
+            }
+            l.dropLast(own)
+            l.free.sort()
+        }
+
+        /// Where the Mac's archives aren't their clones any more, by number.
+        private func overwritten() -> [Int: [Range<Int>]] {
+            var out: [Int: [Range<Int>]] = [:]
+            for n in 0..<manifest.archiveCount where !own.contains(n) {
+                let name = String(format: "data.%03d", n), was = manifest.files[name]!, mac = srcDataDir.appending(path: name)
+                let now = GameFiles.fileStamp(mac)
+                if now?.size == was.size, now?.date.timeIntervalSince1970 == was.date { continue }
+                out[n] = rewritten(mac, dataDir.appending(path: name)) ?? [0..<Int.max]
+            }
+            return out
+        }
+
+        /// The wanted blocks to write again though the clones have them. Nobody checked the Mac's archives, and a block
+        /// that Battle.net repaired has the key and size of the damaged one in the clone. So a block stays only if
+        /// it's the very bytes the Mac's store has now, as good as a copy of that, or if it's whole.
+        private func unsound(_ wanted: [BlockPlan], _ places: [[IndexEntry]?], _ changed: [Int: [Range<Int>]]) -> [Int] {
+            var check: [Int: [(i: Int, at: IndexEntry)]] = [:]
+            for (i, entries) in places.enumerated() {
+                guard let at = entries?.first, !own.contains(at.archive) else { continue }
+                if wanted[i].srcArchive == at.archive, wanted[i].srcOffset == at.offset {
+                    guard let ranges = changed[at.archive] else { continue }
+                    // The first range that ends after the block starts.
+                    var low = 0, high = ranges.count
+                    while low < high {
+                        let mid = (low + high) / 2
+                        if ranges[mid].upperBound > at.offset { high = mid } else { low = mid + 1 }
+                    }
+                    if low == ranges.count || ranges[low].lowerBound >= at.offset + Int(at.size) { continue }
+                }
+                check[at.archive, default: []].append((i, at))
+            }
+            let bad = Locked<[Int]>([]), archives = Array(check)
+            DispatchQueue.concurrentPerform(iterations: archives.count) { k in
+                let (n, blocks) = archives[k]
+                let fd = open(dataDir.appending(path: String(format: "data.%03d", n)).path, O_RDONLY)
+                defer { if fd >= 0 { close(fd) } }
+                var out: [Int] = []
+                for (i, at) in blocks.sorted(by: { $0.at.offset < $1.at.offset }) {
+                    var bytes = [UInt8](repeating: 0, count: Int(at.size))
+                    if pread(fd, &bytes, bytes.count, off_t(at.offset)) != bytes.count || !bytes.withUnsafeBytes({
+                        GameStoreCompactor.isWhole($0, key: wanted[i].key, archive: n, offset: at.offset)
+                    }) { out.append(i) }
+                }
+                bad.withLock { $0 += out }
+            }
+            return bad.value
+        }
+    }
+
+    /// Where two files' bytes aren't the same ones on the disk: what was written to one since the other was cloned from
+    /// it. Nil when the volume doesn't say.
+    static func rewritten(_ a: URL, _ b: URL) -> [Range<Int>]? {
+        func extents(_ url: URL) -> [(range: Range<Int>, place: Int64)]? {
+            let fd = open(url.path, O_RDONLY)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            let size = Int(lseek(fd, 0, SEEK_END))
+            var out: [(range: Range<Int>, place: Int64)] = [], at = 0
+            while at < size {
+                var l = log2phys()
+                (l.l2p_contigbytes, l.l2p_devoffset) = (off_t(size - at), off_t(at))
+                guard fcntl(fd, F_LOG2PHYS_EXT, &l) != -1, l.l2p_contigbytes > 0 else { return nil }
+                out.append((at..<(at + Int(l.l2p_contigbytes)), l.l2p_devoffset))
+                at += Int(l.l2p_contigbytes)
+            }
+            return out
+        }
+        guard let x = extents(a), let y = extents(b) else { return nil }
+        var out: [Range<Int>] = [], i = 0, j = 0, at = 0
+        func add(_ r: Range<Int>) {
+            if let last = out.last, last.upperBound == r.lowerBound { out[out.count - 1] = last.lowerBound..<r.upperBound } else { out.append(r) }
+        }
+        while i < x.count, j < y.count {
+            let end = min(x[i].range.upperBound, y[j].range.upperBound)
+            if x[i].place - Int64(x[i].range.lowerBound) != y[j].place - Int64(y[j].range.lowerBound) { add(at..<end) }
+            at = end
+            if x[i].range.upperBound == end { i += 1 }
+            if y[j].range.upperBound == end { j += 1 }
+        }
+        if let end = [x, y].compactMap({ $0.last?.range.upperBound }).max(), end > at { add(at..<end) }
+        return out
+    }
+
+    private static func base(on manifest: ReadyManifest, dataDir: URL, wanted: [BlockPlan], maxArchiveBytes: Int, whole: Whole? = nil) -> Base? {
         // The indexes say where everything is, so they're read back whole: small, and dated by their bytes.
         for (name, file) in manifest.files where name.hasSuffix(".idx") {
             guard let bytes = try? Data(contentsOf: dataDir.appending(path: name)),
-                  contentDate(SHA256.hash(data: bytes)).timeIntervalSince1970 == file.date else { return nil }
+                  manifest.indexHashes.map({ $0[name] == hex(SHA256.hash(data: bytes)) })
+                      ?? (contentDate(SHA256.hash(data: bytes)).timeIntervalSince1970 == file.date) else { return nil }
         }
         guard let index = try? readFullIndexes(in: dataDir), index.versions.count == 16 else { return nil }
         let sizes = (0..<manifest.archiveCount).map { manifest.files[String(format: "data.%03d", $0)]!.size }
@@ -1041,18 +1428,18 @@ enum GameStoreCompactor {
             return found
         }
 
-        var places = wanted.map(place)
-        // With something to write, the archives that aren't full enough to keep go into it (minKeptShare).
-        var free: [Int] = []
-        if places.contains(where: { $0 == nil }) {
-            free = sizes.indices.filter { Double(sizes[$0]) < Double(maxArchiveBytes) * minKeptShare }
-            for i in places.indices where places[i].map({ free.contains($0[0].archive) }) == true { places[i] = nil }
+        var layout = Layout(sizes: sizes, places: wanted.map(place))
+        if let whole {
+            whole.fit(&layout, wanted: wanted, maxArchiveBytes: maxArchiveBytes)
+        } else if layout.places.contains(where: { $0 == nil }) {
+            // With something to write, the archives that aren't full enough to keep go into it (minKeptShare).
+            for n in sizes.indices where Double(sizes[n]) < Double(maxArchiveBytes) * minKeptShare { layout.rewrite(n) }
         }
-        let kept = sizes.indices.filter { !free.contains($0) }
+        let places = layout.places, kept = layout.sizes.indices.filter { !layout.free.contains($0) }
         guard !kept.isEmpty else { return nil }
 
         var base = Base(dataDir: dataDir, archives: [:], keys: [], buckets: Array(repeating: [], count: 16), unusedBytes: 0,
-                        freeNumbers: free, nextNumber: sizes.count, newBytes: 0)
+                        freeNumbers: layout.free, nextNumber: layout.sizes.count, newBytes: 0)
         var used: Int64 = 0
         for (block, entries) in zip(wanted, places) {
             guard let entries else {
@@ -1064,17 +1451,25 @@ enum GameStoreCompactor {
             for e in entries { base.buckets[e.bucket].append(OutIndexEntry(key: block.key, archive: e.archive, offset: e.offset, size: e.size)) }
         }
         var sentinels = 0
+        // A renewed archive holds what it does on the Mac now, not what the last build's indexes say.
+        for n in layout.renewed.keys {
+            for (bucket, key) in makeArchiveSentinels(index: n, srcDataDir: whole!.srcDataDir).1.enumerated() {
+                base.buckets[bucket].append(OutIndexEntry(key: key, archive: n, offset: bucket * 30, size: 30))
+                sentinels += 1
+            }
+        }
+        let same = Set(kept).subtracting(layout.renewed.keys)
         let written = Set(zip(wanted, places).lazy.filter { $0.1 == nil }.map(\.0.key))
         for (key, entries) in index.entriesByKey {
             // A block no longer used stays in the indexes, so the build is a store like the Mac's own, filled
             // from end to end with indexed blocks, some of them another game's. Not one that wasn't whole: it
             // would be taken as good if it were used again, since the new build's list doesn't have it.
             if !base.keys.contains(key), !written.contains(key), damaged.isEmpty || !damaged.contains(hexKey(key)) {
-                for e in entries where e.offset >= archiveHeaderBytes && kept.contains(e.archive) {
+                for e in entries where e.offset >= archiveHeaderBytes && same.contains(e.archive) {
                     base.buckets[e.bucket].append(OutIndexEntry(key: key, archive: e.archive, offset: e.offset, size: e.size))
                 }
             }
-            for e in entries where e.offset < archiveHeaderBytes && kept.contains(e.archive) {
+            for e in entries where e.offset < archiveHeaderBytes && same.contains(e.archive) {
                 base.buckets[e.bucket].append(OutIndexEntry(key: key, archive: e.archive, offset: e.offset, size: e.size))
                 sentinels += 1
             }
@@ -1082,13 +1477,22 @@ enum GameStoreCompactor {
         guard sentinels == kept.count * 16 else { return nil }
         for n in kept {
             let name = String(format: "data.%03d", n)
-            base.archives[name] = manifest.files[name]
+            base.archives[name] = layout.renewed[n] ?? manifest.files[name]
+            if layout.renewed[n] != nil { base.renewed.insert(name) }
+        }
+        if let whole {
+            base.own = kept.filter { whole.own.contains($0) }
+            // How much larger the set is than the Mac's store.
+            base.unusedBytes = max(0, layout.sizes.indices.reduce(base.newBytes) { $0 + (layout.free.contains($1) ? 0 : layout.sizes[$1]) }
+                - macArchives(whole.srcDataDir).reduce(Int64(0)) { $0 + $1.size })
+            return base
         }
         base.unusedBytes = kept.reduce(Int64(0)) { $0 + sizes[$1] - Int64(archiveHeaderBytes) } - used
         guard base.unusedBytes >= 0, Double(base.unusedBytes) <= Double(used + base.newBytes) * maxUnusedShare else { return nil }
         return base
     }
 
+    private static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
     private static func hexKey(_ key: GameStore.KeyPrefix) -> String { String(format: "%016llx%02x", key.high, key.low) }
 
     /// Whether a block as written at `(archive, offset)` is all there and its key's: it starts right
@@ -1258,6 +1662,32 @@ enum GameStoreCompactor {
             }
         }
 
+        // One past the Mac's last, made as Blizzard's are. On one install, each of the 141 archives' keys end in the same
+        // bytes, after the archive's number (two bytes) and the one byte under 16 that has the key's own bucket be
+        // the one before the header's.
+        if index > 0, let fh = try? FileHandle(forReadingFrom: srcDataDir.appending(path: "data.000")) {
+            defer { try? fh.close() }
+            if let first = try? fh.read(upToCount: archiveHeaderBytes), first.count == archiveHeaderBytes {
+                var out = Data(), keys: [GameStore.KeyPrefix] = []
+                for i in 0..<16 {
+                    var key = (0..<16).map { first[15 - $0] }
+                    (key[0], key[1], key[2]) = (0, UInt8(index & 0xFF), UInt8(index >> 8))
+                    let x = key[0..<9].reduce(0, ^)
+                    key[0] = UInt8(((i + 15) & 15) ^ Int((x & 15) ^ (x >> 4)))
+                    var header = Array(key.reversed()) + [UInt8](repeating: 0, count: 14)
+                    header.withUnsafeMutableBufferPointer { p in
+                        putLE32(p, 16, 30)
+                        putLE16(p, 20, 1)
+                        putLE32(p, 22, checksumA(UnsafeBufferPointer(p)))
+                        putLE32(p, 26, checksumB(UnsafeBufferPointer(p), archive: index, offset: i * 30))
+                    }
+                    out.append(contentsOf: header)
+                    keys.append(GameStore.KeyPrefix(key.prefix(9)))
+                }
+                return (out, keys)
+            }
+        }
+
         // Synthesize 16 valid sentinel headers when the source archive didn't carry Blizzard's own.
         var out = Data(count: archiveHeaderBytes)
         var keys: [GameStore.KeyPrefix] = []
@@ -1303,7 +1733,11 @@ enum GameStoreCompactor {
         var buildKeys: [String: String] = [:]
         var cdnKeys: [String: String] = [:]
 
-        for product in products.sorted() {
+        if products == everything {
+            // Whatever the indexes name, in a build or not: all that a copy of the Mac's own files has.
+            wantedKeys = Set(full.entriesByKey.lazy.filter { $0.value.contains { $0.offset >= archiveHeaderBytes } }.map(\.key))
+        }
+        for product in products.sorted() where products != everything {
             guard let row = info[product], let buildKey = row["Build Key"], !buildKey.isEmpty else {
                 throw Failure("The game install's .build.info has no build for \(product).")
             }
@@ -1500,12 +1934,18 @@ enum GameStoreCompactor {
             let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             hasher.update(data: Data("i:\(name):\(sz):\(Int64(mtime))\n".utf8))
         }
+        if sortedProducts == everything {
+            // Scan and Repair can put a block right where it is, and touch no index.
+            for (n, file) in macArchives(dataDir).enumerated() {
+                hasher.update(data: Data("a:\(n):\(file.size):\(file.date)\n".utf8))
+            }
+        }
         let digest = hasher.finalize().prefix(12).map { String(format: "%02x", $0) }.joined()
         return "\(sortedProducts.joined(separator: "-"))-\(digest)"
     }
 
-    private static func loadValidCache(analysis: Analysis, cacheBase: URL, packedSince: Date? = nil) -> Result? {
-        let dir = cacheBase.appending(path: analysis.cacheKey)
+    private static func loadValidCache(_ cacheKey: String, cacheBase: URL, packedSince: Date? = nil) -> Result? {
+        let dir = cacheBase.appending(path: cacheKey)
         guard let manifest = intactManifest(dir) else { return nil }
         if let packedSince, (manifest.packed ?? .distantPast) < packedSince { return nil }
         return Result(
@@ -1515,9 +1955,10 @@ enum GameStoreCompactor {
             keyCount: manifest.keyCount,
             pair30Count: manifest.pair30Count,
             fromCache: true,
-            cacheKey: analysis.cacheKey,
+            cacheKey: cacheKey,
             unusedBytes: manifest.unusedBytes,
-            damagedBlocks: manifest.damaged.count
+            damagedBlocks: manifest.damaged.count,
+            addedArchives: manifest.own?.count ?? 0
         )
     }
 

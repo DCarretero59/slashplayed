@@ -193,6 +193,11 @@ struct Device: Identifiable, Hashable, Sendable {
     /// flavor installed on the Mac is chosen.
     var holdsDataSubset: Bool { !Flavor.installed.allSatisfy(flavors.contains) }
 
+    /// Whether a Play sends the device all of the Mac's store: it copies, and its games are the Mac's.
+    var getsWholeStore: Bool {
+        copiesGameFiles && !installedFlavors.isEmpty && !holdsDataSubset && missingFlavors.isEmpty
+    }
+
     /// The space free on the device when the client last started, as the launcher wrote it to
     /// Library/spfree.txt (FreeSpace.Launcher). Nil if the client hasn't started since the launcher began
     /// writing it. The window asks freeSpaceNow, which brings it up to date for an iPad or
