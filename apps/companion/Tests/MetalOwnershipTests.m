@@ -21,6 +21,8 @@
 #define SPDPso SPOwnershipDPso
 #define SPDStep SPOwnershipDStep
 #define SPDSplit SPOwnershipDSplit
+// And the depth draw's, which DepthDrawTests compiles.
+#define SPDDHeld SPOwnershipDDHeld
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcomma"            // a, b, c on one line, as spbc.m writes them
 #pragma clang diagnostic ignored "-Wunused-function"  // what only the client's calls use

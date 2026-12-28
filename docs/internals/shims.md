@@ -598,6 +598,39 @@ The companion's `GpuDumpTests` draw the same frames with and without it, through
 compare the pixels; the same of split encoders with every kind of binding, and by the timestamps that the ordered ones
 do wait.
 
+### A depth copy, drawn (SP_DEPTH_DRAW)
+
+An experiment, off by default, that no player has: `SP_DEPTH_DRAW=1` has `shims/metal/spdepthdraw.m` take the client's
+copy of its whole depth and stencil texture out of the blit, and draw it at the start of the pass that loads it. The
+pass then needn't load what the blit just stored. On an M4 that's 0.23 ms of GPU time a frame, for 13 us of CPU
+(`research/depthdraw`). Off, it's one `getenv`, and nothing is hooked.
+
+**Knowing what comes next.** When the client asks for the copy, nobody knows what it will do after it. So the copy is
+held, and the next call decides. The blit encoder, and once it has ended its command buffer, gets another class
+meanwhile, a subclass of its own made at run time, in which every method of Metal's classes leads to one trampoline:
+that encodes the copy just as it was asked for, gives the object its class back, and goes on into the method. So any
+other encoder, a commit, a present, an event, a handler, a second copy, or a method added in a later OS gets the
+real copy first. Only buffer copies, labels, and debug groups leave it held. A render pass is looked at: if its depth
+and stencil are the copy, both loaded and stored, with every target of the same size and no counters, layers, or
+samples, it's drawn there, and the client gets the encoder as a new one is. (Its pipeline is the one thing that can't be unset:
+the client must set one before it draws anyway.) If not, the copy is encoded first.
+
+**What's never held**: part of a texture, one with mips, layers, or samples, a view, one from a heap, shared, or
+untracked, a copy in a command buffer that doesn't retain, or in a blit with counters. And a texture whose values
+may not survive being drawn: -0, or outside 0 to 1. Those only come from a clear or a copy, so every clear, load, and
+copy of a depth texture is followed from the first. Metal 4's queues and the file loading ones aren't, and turn it off
+for good. So does a GPU that doesn't give the right bits, which a small draw at the start finds out; until then, and until the
+pass's pipeline is made on another thread, copies are real.
+
+**Comparing.** `SP_DEPTH_DRAW=ab` turns it on, off, off, and on, for 60 frames each, and logs a line for each four:
+GPU time a frame (the time its command buffers kept the GPU busy, the first 15 frames of a block left out), time from
+frame to frame, the thermal state, and which way the copies went. `scripts/depthdraw.py <spconsole.log>` reads them. With `1`
+the ways are logged every 1,800 frames.
+With `SP_GPU_DUMP`, the dump shows what was encoded: the pass with one draw more, and no copy.
+
+The companion's `DepthDrawTests` draw the same frames with it on and off, for each kind of call above and hundreds at
+random, and compare the bits of every target.
+
 ## iPad
 
 iPadOS behaves like visionOS for everything on this page and in [Running the client](loading.md) (TXM and
