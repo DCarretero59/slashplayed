@@ -36,6 +36,8 @@ static void sp_gpu_enter_background(void) {}
 static void sp_gpu_enter_foreground(void) {}
 static BOOL sp_gpu_is_paused(void) { return NO; }
 static NSUInteger sp_gpu_release_completed(void) { return 0; }
+static void sp_aside_leave(void) {}
+static void sp_aside_forget(void) {}
 static void sp_stats_start(void) {}
 static void sp_loading_attach(void) {}
 static void sp_window_scene_connected(void) {}

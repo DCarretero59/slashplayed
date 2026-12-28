@@ -191,6 +191,7 @@ static void sp_stats_start(void) {
         NSString *what = events[name];
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
+            sp_aside_note_limit();
             if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
             if ([name isEqual:UIApplicationDidReceiveMemoryWarningNotification])
                 sp_memory_pressure_relief("memory warning");

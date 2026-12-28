@@ -84,6 +84,8 @@ static void sp_gpu_enter_background(void);  // spgpu.m
 static void sp_gpu_enter_foreground(void);  // spgpu.m
 static BOOL sp_gpu_is_paused(void);  // spgpu.m
 static NSUInteger sp_gpu_release_completed(void);  // spgpu.m
+static void sp_aside_leave(void);  // spaside.m
+static void sp_aside_forget(void);  // spaside.m
 
 // Lightweight memory pressure relief safe to call on sceneWillResignActive: and memory warnings
 // without pausing GPU submissions or blocking the main run loop: releases completed command buffers
@@ -140,6 +142,8 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
     // background task can hold the network connection without triggering iOS background GPU
     // rejection (kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted) and DeviceLost.
     sp_gpu_enter_background();
+    // Then get under the background's lower memory limit, if the game is over it.
+    sp_aside_leave();
     UIApplication *app = UIApplication.sharedApplication;
     if (sp_bg_task_running) return;
     sp_bg_task = [app beginBackgroundTaskWithName:@"sp keep connection" expirationHandler:^{
@@ -577,6 +581,7 @@ __attribute__((visibility("default"), noreturn)) void sp_uikit_fail(const char *
 // Looked up in the main executable, which a dev harness without it doesn't have.
 static int sp_terminate_reply = -1;  // -1 while no Later reply is pending
 static void sp_terminate_now(NSApplication *app, id delegate) {
+    sp_aside_forget();
     sp_gpu_enter_foreground();
     NSNotification *n = [NSNotification notificationWithName:@"NSApplicationWillTerminateNotification" object:app];
     SEL will = sel_registerName("applicationWillTerminate:");
