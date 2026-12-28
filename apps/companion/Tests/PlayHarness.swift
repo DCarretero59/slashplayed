@@ -6,11 +6,16 @@ import XCTest
 @MainActor
 class PlayHarness: XCTestCase {
     /// This process's own: the companion's temporary files are named by them.
-    nonisolated static let phone = "FAKE-PHONE-\(getpid())", tablet = "FAKE-TABLET-\(getpid())"
+    nonisolated static let phone = "FAKE-PHONE-\(owner)", tablet = "FAKE-TABLET-\(owner)"
+    /// Set in a second process that is the companion of a test in another one (playUntilKilled): its folder and pid.
+    nonisolated static let joined = ProcessInfo.processInfo.environment["SP_PLAY_ROOT"]
+    private nonisolated static let owner = ProcessInfo.processInfo.environment["SP_PLAY_PID"] ?? "\(getpid())"
     private(set) var root: URL!
     private(set) var pipeline: Pipeline!
     private let cdn = BlizzardCDNTests.FakeCDN()
     private var restore: [() -> Void] = []
+    /// What retryingDrops reported (the wireless drop hints go by it).
+    let drops = Locked<[Device.DropEvent.Phase]>([])
     nonisolated(unsafe) private static var defaults: UserDefaults?
     /// A client that binds (one import), compiled once.
     private static let clients = Result<[Data], Error> {
@@ -33,7 +38,8 @@ class PlayHarness: XCTestCase {
         // By its real path (/private/var), as listing a folder gives it.
         let temporary = try XCTUnwrap(realpath(NSTemporaryDirectory(), nil))
         defer { free(temporary) }
-        root = URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
+        root = Self.joined.map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         // The app's settings, in a file of this test's, not the run's (TestIsolation): each begins with none.
         Self.defaults = try XCTUnwrap(UserDefaults(suiteName: root.appending(path: "defaults").path))
@@ -44,7 +50,9 @@ class PlayHarness: XCTestCase {
         XCTAssertIdentical(defaults, Self.defaults)
 
         let fake = home.appending(path: "devicectl")
-        try FileManager.default.copyItem(at: ClientAssemblyTests.repo.appending(path: "apps/companion/Tests/fake-devicectl.py"), to: fake)
+        if Self.joined == nil {
+            try FileManager.default.copyItem(at: ClientAssemblyTests.repo.appending(path: "apps/companion/Tests/fake-devicectl.py"), to: fake)
+        }
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
         let (xcrun, retryWait, dropWait, stopWait, log) = (Device.xcrun, Device.retryWait, Device.dropWait, Device.stopWait, Device.log)
         restore.append { (Device.xcrun, Device.retryWait, Device.dropWait, Device.stopWait, Device.log) = (xcrun, retryWait, dropWait, stopWait, log) }
@@ -77,6 +85,10 @@ class PlayHarness: XCTestCase {
             "IDEProvisioningTeamByIdentifier": ["made-up": [["teamID": "ABCDE12345", "teamName": "Made Up", "isFreeProvisioningTeam": false]]],
         ] : [:] }
 
+        if Self.joined != nil {
+            try publish(build: 1)
+            return try await openCompanion()
+        }
         defaults.set("ABCDE12345", forKey: Signing.teamKey)
         defaults.set(mac.path, forKey: Flavor.installRootKey)
         defaults.set(true, forKey: Device.copyGameFilesSettledKey)
@@ -103,7 +115,7 @@ class PlayHarness: XCTestCase {
         pipeline = nil
         restore.reversed().forEach { $0() }
         restore = []
-        try? FileManager.default.removeItem(at: root)
+        if Self.joined == nil { try? FileManager.default.removeItem(at: root) }
     }
 
     // MARK: The Mac
@@ -113,6 +125,8 @@ class PlayHarness: XCTestCase {
         _ = try await GameInstall.read()
         pipeline = Pipeline(watching: false)
         Device.log = { [weak pipeline] line in Task { @MainActor in pipeline?.appendLog(line) } }
+        // Not to Pipeline.shared, which the first drop would make: it watches for devices, so it'd ask these too.
+        Device.setDropObserver { [drops] event in drops.withLock { $0.append(event.phase) } }
         await pipeline.refreshDevices()
     }
 
@@ -225,6 +239,43 @@ class PlayHarness: XCTestCase {
         try "\(calls.lowerBound) \(calls.upperBound) \(text)".write(to: home.appending(path: "fault"), atomically: true, encoding: .utf8)
     }
 
+    /// What goes wrong with the folders the next Play copies to a device (fake-devicectl.py's `folder`).
+    func folders(_ what: String) throws { try what.write(to: home.appending(path: "folder"), atomically: true, encoding: .utf8) }
+
+    /// How many bytes of game files the phone has room for (nil: any), until it's changed.
+    func room(_ bytes: Int?) throws {
+        let file = home.appending(path: "room")
+        if let bytes { try "\(bytes)".write(to: file, atomically: true, encoding: .utf8) } else { try FileManager.default.removeItem(at: file) }
+    }
+
+    /// Plays in a process of its own, `test` (which only plays) of this class, on this test's devices, Mac, and
+    /// settings, and kills it (SIGKILL) at the `n`th `call`: "before" the device does anything, "during", or "after"
+    /// its answer (fake-devicectl.py's `kill`). This process then plays as the companion opened again.
+    func playUntilKilled(_ when: String, _ n: Int, _ call: String, test: String) async throws {
+        try? FileManager.default.removeItem(at: home.appending(path: "calls.log"))
+        try "\(when) \(n) \(call)".write(to: home.appending(path: "kill"), atomically: true, encoding: .utf8)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0])
+        child.arguments = ["-XCTest", "SPCompanionTests.\(type(of: self))/\(test)", Bundle(for: PlayHarness.self).bundlePath]
+        // Not Xcode's own, which would have it report to the run this test is in.
+        child.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("XCTest") && !$0.key.hasPrefix("XCODE") && $0.key != "DYLD_INSERT_LIBRARIES" }
+            .merging(["SP_PLAY_ROOT": root.path, "SP_PLAY_PID": Self.owner]) { $1 }
+        let log = root.appending(path: "child.log")
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        child.standardOutput = try FileHandle(forWritingTo: log)
+        child.standardError = child.standardOutput
+        try child.run()
+        for _ in 0..<6000 where child.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        let hung = child.isRunning
+        if hung { child.terminate() }
+        child.waitUntilExit()
+        let said = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").suffix(1500)
+        guard !hung, child.terminationReason == .uncaughtSignal, child.terminationStatus == SIGKILL else {
+            throw Failure("the companion wasn't killed \(when) \(call): \(child.terminationReason.rawValue) \(child.terminationStatus) \(said)")
+        }
+        try await openCompanion()
+    }
+
     /// Every file on a device as "path: size date text", less what the launcher writes.
     func files(on udid: String = phone, dates: Bool = false) throws -> [String: String] {
         let data = home.appending(path: "\(udid)/data").path
@@ -276,7 +327,7 @@ class PlayHarness: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         let calls = lines(log)
-        for name in try FileManager.default.contentsOfDirectory(atPath: home.path) where name.hasPrefix("hook-") || ["fault", "short"].contains(name) {
+        for name in try FileManager.default.contentsOfDirectory(atPath: home.path) where name.hasPrefix("hook-") || ["fault", "short", "folder", "kill"].contains(name) {
             try FileManager.default.removeItem(at: home.appending(path: name))
         }
         let failed = pipeline.steps.first { $0.state == .failed }

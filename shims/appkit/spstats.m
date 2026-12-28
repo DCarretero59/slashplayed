@@ -1,16 +1,19 @@
 // Play-session stats for triage. #included in the generated libspAppKit.m (gen_stubs.py
 // EXTRA_INCLUDES), before sphover.m, whose present hooks call sp_stats_frame.
 //
-// Every 30 s one line: frames presented and the worst gap between two, how many gaps ran over 50 ms,
-// the footprint jetsam counts (and its peak), what's left before the app's limit, and the thermal
-// state. Lifecycle changes (scene activation, background, memory warnings, thermal and low-power
+// Every 30 s two lines. "stats:": frames presented and the worst gap between two, how many gaps ran over
+// 50 ms, how busy the GPU was and its time per frame, CPU (100 = one core, and the busiest three threads
+// over the window), the footprint jetsam counts (and its peak), what's left before the app's limit, and the
+// thermal state. "frames:" (spframe.h, facts from spframe.m): what a frame's time went to. A gap over
+// 150 ms gets a "gap:" line of its own, up to 5 s later. How to read them: docs/internals/shims.md.
+// Lifecycle changes (scene activation, background, memory warnings, thermal and low-power
 // changes) are logged as they happen. With SP_HOVER_OFF=1 the presents aren't hooked and fps reads 0.
-// For the heat: CPU (the process's threads, summed, and the busiest three by name) and GPU (the time
-// each committed command buffer spent on the GPU, summed over the 30 s; overlaps count twice).
 #import <Metal/Metal.h>
 #include <mach/mach.h>
 #include <stdatomic.h>
 #include <time.h>
+
+#include "spframe.m"
 
 extern size_t os_proc_available_memory(void);
 
@@ -29,64 +32,16 @@ static uint64_t sp_stats_read_total_frames(void) {
 }
 #endif
 
-static void sp_stats_frame(void) {
+static void sp_stats_frame(id<MTLCommandBuffer> cb) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t last = atomic_exchange(&sp_stats_last_ns, now);
     atomic_fetch_add_explicit(&sp_stats_frames, 1, memory_order_relaxed);
+    sp_frame_present(cb, now, last);
     if (!last) return;
     uint64_t gap = now - last;
     if (gap > 50000000) sp_stats_slow++;
     uint64_t worst = sp_stats_worst_ns;
     while (gap > worst && !atomic_compare_exchange_weak(&sp_stats_worst_ns, &worst, gap)) {}
-}
-
-static _Atomic uint64_t sp_stats_gpu_ns, sp_stats_cbs;
-
-// Sample GPU timing on an unbiased 1-in-16 Fibonacci-hashed subset of command buffers (~62
-// callbacks/s instead of ~1,000/s) to cut completion-handler allocations and IOGPU callback
-// wakeups by ~94% without phase-locking onto fixed per-frame command-buffer positions. Called from
-// spgpu.m's commit hook.
-static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
-    uint64_t n = atomic_fetch_add_explicit(&sp_stats_cbs, 1, memory_order_relaxed);
-    if (!sp_stats_should_sample_cb(n)) return;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        CFTimeInterval t = done.GPUEndTime - done.GPUStartTime;
-        if (t > 0 && t < 10)
-            atomic_fetch_add_explicit(&sp_stats_gpu_ns,
-                                      (uint64_t)(t * 1e9) * SP_STATS_GPU_SAMPLE_STRIDE,
-                                      memory_order_relaxed);
-    }];
-}
-
-// CPU use of the process (100 = one core), and its busiest three threads, from the scheduler's
-// decaying per-thread usage.
-static NSString *sp_stats_cpu(void) {
-    thread_act_array_t threads;
-    mach_msg_type_number_t n;
-    if (task_threads(mach_task_self(), &threads, &n) != KERN_SUCCESS) return @"cpu ?";
-    struct { int usage; char name[64]; } top[3] = {{0}};
-    int total = 0;
-    for (mach_msg_type_number_t i = 0; i < n; i++) {
-        thread_extended_info_data_t info;
-        mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
-        if (thread_info(threads[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS) {
-            total += info.pth_cpu_usage;
-            for (int k = 0; k < 3; k++) {
-                if (info.pth_cpu_usage <= top[k].usage) continue;
-                memmove(&top[k + 1], &top[k], sizeof top[0] * (2 - k));
-                top[k].usage = info.pth_cpu_usage;
-                snprintf(top[k].name, sizeof top[k].name, "%s", info.pth_name[0] ? info.pth_name : "?");
-                break;
-            }
-        }
-        mach_port_deallocate(mach_task_self(), threads[i]);
-    }
-    vm_deallocate(mach_task_self(), (vm_address_t)threads, n * sizeof *threads);
-    NSMutableString *out = [NSMutableString stringWithFormat:@"cpu %d%% (%u threads:", total * 100 / TH_USAGE_SCALE, n];
-    for (int k = 0; k < 3 && top[k].usage; k++)
-        [out appendFormat:@"%s %s %d%%", k ? "," : "", top[k].name, top[k].usage * 100 / TH_USAGE_SCALE];
-    [out appendString:@")"];
-    return out;
 }
 
 static const char *sp_stats_thermal(void) {
@@ -111,7 +66,7 @@ static NSString *sp_stats_state(void) {
         sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "", cap_str];
 }
 
-static void sp_stats_line(double secs) {
+static void sp_stats_line(double secs, spf_window *w) {
     // Only called on sp_stats_watch's single thread; compute delta from the monotonic counter so
     // sphud.m can sample the same counter independently with zero extra per-frame atomic writes.
     static uint64_t last_frames;
@@ -120,10 +75,34 @@ static void sp_stats_line(double secs) {
     last_frames = total_frames;
     uint64_t slow = atomic_exchange(&sp_stats_slow, 0);
     uint64_t worst = atomic_exchange(&sp_stats_worst_ns, 0);
-    uint64_t gpu = atomic_exchange(&sp_stats_gpu_ns, 0), cbs = atomic_exchange(&sp_stats_cbs, 0);
-    sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | gpu %.0f%% (%.1f ms/frame, "
-                 "%llu buffers) | %@ | %@", frames / secs, worst / 1000000, slow, gpu / (secs * 1e7),
-                 frames ? gpu / 1e6 / frames : 0.0, cbs, sp_stats_cpu(), sp_stats_state()].UTF8String);
+    uint64_t cbs = atomic_exchange(&sp_stats_cbs, 0);
+    static char gpu[96], line[1024];
+    sp_frame_top top[3] = {{0}};
+    w->frames = frames;
+    unsigned threads = sp_frame_window(secs, w, top);
+    spf_gpu_text(w, cbs, gpu, sizeof gpu);
+    NSMutableString *cpu = [NSMutableString stringWithFormat:@"cpu %s%% (%u threads",
+                            spf_num(w->cpu_known, w->cpu_ms / (secs * 10), 0).s, threads];
+    for (int k = 0; k < 3 && top[k].share >= 0.5; k++)
+        [cpu appendFormat:@"%s %s %.0f%%", k ? "," : ":", top[k].name, top[k].share];
+    sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | %s | %@) | %@", frames / secs,
+                 worst / 1000000, slow, gpu, cpu, sp_stats_state()].UTF8String);
+    if (!frames) return;
+    spf_frames_text(w, line, sizeof line);
+    sp_stats_say(line);
+}
+
+// The gaps over 150 ms since the last call: eight at most, and how many more there were.
+static void sp_stats_gaps(void) {
+    spf_gap g;
+    uint64_t at;
+    char line[256];
+    while (sp_frame_next_gap(&g, &at)) {
+        spf_gap_text(&g, (sp_frame_now() - at) / 1e9, line, sizeof line);
+        sp_stats_say(line);
+    }
+    uint32_t more = atomic_exchange(&sp_gap_missed, 0);
+    if (more) sp_stats_say([NSString stringWithFormat:@"gap: %u more over 150 ms", more].UTF8String);
 }
 
 // Every scene, its state, and its windows (hidden, alpha, frame), for app and scene events: once the
@@ -147,13 +126,23 @@ static NSString *sp_stats_scenes(void) {
 static void *sp_stats_watch(void *unused) {
     (void)unused;
     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
-    uint64_t last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t last = sp_frame_now();
+    spf_window w = {0};
+    sp_frame_top top[3] = {{0}};
+    sp_frame_window(0, &w, top);  // where the first window starts
     for (;;) {
-        sleep(30);
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        w = (spf_window){0};
+        for (int i = 0; i < 6; i++) @autoreleasepool {
+            sp_look_arm();
+            sleep(1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
+            if (sp_look_take(&w.gpu)) w.looks++;
+            sleep(4);
+            sp_stats_gaps();
+        }
+        uint64_t now = sp_frame_now();
         @autoreleasepool {
             sp_thermal_poll();
-            sp_stats_line((now - last) / 1e9);
+            sp_stats_line((now - last) / 1e9, &w);
         }
         last = now;
     }
@@ -164,6 +153,7 @@ static void sp_stats_start(void) {
     static BOOL started;
     if (started) return;
     started = YES;
+    sp_frame_main = pthread_self();  // the client's main thread: spuikit.m starts UIKit on it
     // Apple requires reading thermalState before registering for NSProcessInfoThermalStateDidChangeNotification.
     (void)NSProcessInfo.processInfo.thermalState;
     pthread_t t;
@@ -192,8 +182,11 @@ static void sp_stats_start(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
             sp_aside_note_limit();
+            BOOL warning = [name isEqual:UIApplicationDidReceiveMemoryWarningNotification];
+            if (![thermal containsObject:name])
+                atomic_store_explicit(warning ? &sp_frame_warned_ns : &sp_frame_away_ns, sp_frame_now(), memory_order_relaxed);
             if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
-            if ([name isEqual:UIApplicationDidReceiveMemoryWarningNotification])
+            if (warning)
                 sp_memory_pressure_relief("memory warning");
             sp_stats_say([NSString stringWithFormat:@"lifecycle: %@ | %@%@", what, sp_stats_state(),
                          [thermal containsObject:name] ? @"" : sp_stats_scenes()].UTF8String);

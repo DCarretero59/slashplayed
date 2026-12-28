@@ -9,6 +9,7 @@
 
 static void sp_thermal_flush_for_background(void) {}
 static void sp_stats_record_commit(id<MTLCommandBuffer> cb) { (void)cb; }
+static void sp_stats_drawable(uint64_t ns) { (void)ns; }
 
 // A disk that fills up after so many bytes.
 static uint64_t test_disk = UINT64_MAX;

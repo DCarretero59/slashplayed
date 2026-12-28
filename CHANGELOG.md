@@ -74,6 +74,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- The first **Copy Game Files from This Mac** to an iPad, iPhone, or Vision Pro spends much less time on the
+  game's roughly 1,500 small index files: they now go many at a time instead of one by one. Any that don't
+  arrive are sent again by themselves.
 - After a game update, **Copy Game Files from This Mac** now sends mostly what's new when it copies only
   some of your Mac's games, instead of everything again (about 51 GB, close to half an hour over USB, for
   Forever, even for a small update). Now and then, once enough old data has piled up, it still sends

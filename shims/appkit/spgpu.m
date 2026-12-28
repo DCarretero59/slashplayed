@@ -37,7 +37,8 @@
 typedef void (*sp_gpu_void_fn)(id, SEL);
 typedef id (*sp_gpu_drawable_fn)(id, SEL);
 
-static void sp_stats_record_commit(id<MTLCommandBuffer> cb);  // spstats.m
+static void sp_stats_record_commit(id<MTLCommandBuffer> cb);  // spframe.m
+static void sp_stats_drawable(uint64_t ns);  // spframe.m
 static void sp_aside_attach(id<MTLDevice> dev);  // spaside.m, and the next
 static BOOL sp_aside_bring_back(void);
 
@@ -268,7 +269,11 @@ static id sp_gpu_next_drawable(id self, SEL _cmd) {
         sp_gpu_park_worker();
     }
     sp_gpu_drawable_fn orig = (sp_gpu_drawable_fn)atomic_load_explicit(&sp_gpu_next_drawable_orig_imp, memory_order_acquire);
-    return orig ? orig(self, _cmd) : nil;
+    if (!orig) return nil;
+    uint64_t t = sp_gpu_now_ns();
+    id d = orig(self, _cmd);
+    sp_stats_drawable(sp_gpu_now_ns() - t);
+    return d;
 }
 
 static void sp_gpu_hook_classes(Class cb_class, Class layer_class) {
