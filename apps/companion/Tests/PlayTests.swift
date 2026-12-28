@@ -18,7 +18,7 @@ final class PlayTests: PlayHarness {
     static let nothingToDo = [
         "list devices", "info apps", "copy from Library/spddi/version.txt", "info files Library -r",
         "copy from Library/spgames/spbuild-classic_era", "copy from Library/spgames/spsource-classic_era",
-        "info processes", "info files Documents -r", "copy from Documents/.build.info", "info files Library", "info lockState",
+        "info processes", "info files Documents -r", "info files Library", "copy from Documents/.build.info", "info lockState",
     ]
 
     /// Each game more is its client's stamp and source, and nothing else.

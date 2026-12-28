@@ -21,7 +21,8 @@ the owner asks for it.
   `ClientAssembly.swift` (the device app, which holds no game), `ClientBuild.swift` (its build and install,
   and each game's unchanged slice copied into the device's `Library/spgames` when the device's is missing or
   older), `BindCheck.swift` (each slice's imports against the shims, before it's copied), `Signing.swift`,
-  `GameStore.swift`/`GameFiles.swift` (archive selection, sync), `BlizzardCDN.swift` (the
+  `GameStore.swift`/`GameFiles.swift` (archive selection, sync), `AddonSync.swift`/`AddonSyncView.swift`
+  (AddOns delta sync, SavedVariables snapshots, and cross-device mirror), `BlizzardCDN.swift` (the
   patch service and CDN: version rows, configs, and the client's arm64 slice), `ClientLauncher.swift`
   (launch, following the on-device prepare), `TokenRelay.swift`, `Pairing.swift` (the device's
   RemotePairing record over USB, through idevice, and lockdown's free space), `DeveloperDiskImage.swift` (Xcode's DDI into the
@@ -37,7 +38,8 @@ the owner asks for it.
   (that reflector, a WireGuard peer on 127.0.0.1 that sends 10.7.0.1 back; the helper builds it in too), `spstyle.swift` (the launcher's look, shared by every
   SwiftUI screen: one game button, `GameButtonStyle`), `splogin.m` (the Battle.net sign-in: the keychain and `login.txt`; its screen is `spsignin.swift`),
   `spstart.m` (the start screen, every launch that doesn't name a game: the wait for a tap, `SP_START_TEXT_SIZE`, Goodmountain's
-  registration, `sp_face`; its screen is `spstartscreen.swift`; its logo is the icon's own vectors, `splogo.h`, and its face
+  registration, `sp_face`; its screen is `spstartscreen.swift`, with pure Foundation status formatting in `spstartstatus.swift`,
+  tested in the companion's `StartScreenStatusTests`; its logo is the icon's own vectors, `splogo.h`, and its face
   Goodmountain, never committed: `scripts/fetch-font.sh`), `spsettings.swift` (the start screen's Settings sheet: the sign-in's forget,
   each game's build and where it came from (`spsource-<flavor>`), Open in Files, and Reset Game Settings, Acknowledgements, and the `SP_START_DRILL` states), `spaddons.m` (each
   game's addons: the catalog, `paulstraw/slashplayed-addons`, GitHub links, a zip reader over zlib, and the record of what it
@@ -55,6 +57,8 @@ the owner asks for it.
   `spguestlaunch.m` is the launcher's load step and its preflight), `guesttest/` (spguest's test: a toy
   guest of our own, `build.sh mac` on the Mac, which CI runs, and `build.sh device`/`run.sh` on a device;
   `research/guestloadtest/README.md` has the research and the device runs),
+  `vpntest/` (the whole VPN wait, `spvpn.m` and `spconnect.m`, on the Mac against a made-up device; the companion's
+  `VPNWaitTests` runs it),
   `helper/` (the
   on-device JIT helper, a classic app extension on idevice, `Pair.swift` its pair-setup;
   `build-helper.sh`; jittest builds the same source), Info.plist and

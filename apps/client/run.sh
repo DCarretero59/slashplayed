@@ -11,7 +11,10 @@
 # work/clienttest/last-flavor for the other scripts. Arguments are passed to the client; with none, the
 # flavor's Battle.net ones (SP_ARGS; grab-token.sh prints the ones Battle.net used).
 # SP_SCALE=1 or 2 sets the AppKit shim's backing scale, over the device's Settings > Display (a dev
-# override; unset, the setting decides: Automatic is 2 on an iPhone, 1 elsewhere). SP_INPUT_LOG_MAX sets
+# override; unset, the setting decides: Automatic is 2 on an iPhone, 1 elsewhere). SP_FPS_CAP=0 or
+# 15..240 overrides Settings > Display > Frame Rate (0 for Unlimited), SP_THERMAL_SAVER=0 or 1
+# overrides Thermal Saver, and SP_PERF_HUD=0 or 1 overrides Performance Overlay (iOS/iPadOS).
+# SP_INPUT_LOG_MAX sets
 # how many input events the AppKit shim logs (default 60, 0 for no cap), and setting it at all logs every
 # key with what it types, which the default leaves out: use made-up text on such a run, never a password.
 # SP_PATCH_SERVICE replaces the patch check's service (sppatch.m) for tests: a base URL, or a path in the
@@ -65,6 +68,19 @@ else
   export DEVICECTL_CHILD_SP_LAUNCH_FLAVOR=$SP_FLAVOR
 fi
 [ -n "$SP_SCALE" ] && export DEVICECTL_CHILD_SP_SCALE=$SP_SCALE
+[ -n "$SP_FPS_CAP" ] && export DEVICECTL_CHILD_SP_FPS_CAP=$SP_FPS_CAP
+[ -n "$SP_THERMAL_SAVER" ] && export DEVICECTL_CHILD_SP_THERMAL_SAVER=$SP_THERMAL_SAVER
+[ -n "$SP_PERF_HUD" ] && export DEVICECTL_CHILD_SP_PERF_HUD=$SP_PERF_HUD
+[ -n "$SP_CHORD_MS" ] && export DEVICECTL_CHILD_SP_CHORD_MS=$SP_CHORD_MS
+[ -n "$SP_NET_TUNE" ] && export DEVICECTL_CHILD_SP_NET_TUNE=$SP_NET_TUNE
+[ -n "$SP_NET_CELLULAR_ONLY" ] && export DEVICECTL_CHILD_SP_NET_CELLULAR_ONLY=$SP_NET_CELLULAR_ONLY
+[ -n "$SP_NET_BULK_HOSTS" ] && export DEVICECTL_CHILD_SP_NET_BULK_HOSTS=$SP_NET_BULK_HOSTS
+[ -n "$SP_HOVER_BLIT" ] && export DEVICECTL_CHILD_SP_HOVER_BLIT=$SP_HOVER_BLIT
+[ -n "$SP_AUDIO_DIAG" ] && export DEVICECTL_CHILD_SP_AUDIO_DIAG=$SP_AUDIO_DIAG
+[ -n "$SP_AUDIO_RATE" ] && export DEVICECTL_CHILD_SP_AUDIO_RATE=$SP_AUDIO_RATE
+[ -n "$SP_AUDIO_BUFFER_FRAMES" ] && export DEVICECTL_CHILD_SP_AUDIO_BUFFER_FRAMES=$SP_AUDIO_BUFFER_FRAMES
+[ -n "$SP_QOS_SHAPE" ] && export DEVICECTL_CHILD_SP_QOS_SHAPE=$SP_QOS_SHAPE
+[ -n "$SP_QOS_OBSERVE" ] && export DEVICECTL_CHILD_SP_QOS_OBSERVE=$SP_QOS_OBSERVE
 [ -n "$SP_INPUT_LOG_MAX" ] && export DEVICECTL_CHILD_SP_INPUT_LOG_MAX=$SP_INPUT_LOG_MAX
 [ -n "$SP_PATCH_SERVICE" ] && export DEVICECTL_CHILD_SP_PATCH_SERVICE=$SP_PATCH_SERVICE
 [ -n "$SP_PATCH_CELLULAR" ] && export DEVICECTL_CHILD_SP_PATCH_CELLULAR=$SP_PATCH_CELLULAR

@@ -20,8 +20,8 @@ The hand-written families:
 
 | Directory | Library | What it does |
 |---|---|---|
-| `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
-| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, view geometry), `spevent.m` (input), `spimage.m` (bitmaps, images, cursors), `sphover.m` (look highlights), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
+| `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi↔cellular handoff recovery (`spnet_tune.h`). Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
+| `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spstats.m` (play-session stats), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
@@ -65,7 +65,10 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
 - **Root certificates.** The client builds its trust store from a keychain query for certificates. A
   device app sees only its own keychain, so the query found nothing and every TLS connection to
   Battle.net failed. The companion exports the Mac's system root certificates into the app
-  (`sproots.plist`), and the Security shim answers an empty certificate query with them.
+  (`sproots.plist`), and the Security shim answers a broad, unfiltered `kSecMatchLimitAll` certificate
+  query with them — permitting only an unpinned server-auth SSL policy (`kSecMatchPolicy` from
+  `SecPolicyCreateSSL(true, NULL)`), `kSecMatchTrustedOnly = true`, or an empty `kSecMatchSearchList`
+  (targeted, hostname-pinned, client-auth, and other narrowed certificate queries stay `errSecItemNotFound`).
 - **Launch credentials.** Battle.net starts the Mac client with launch credentials for one login. For
   Play with My Mac's Battle.net (the fallback sign-in), the companion catches that launch, stops the Mac
   client, and moves the credentials to the device (`Library/spnetbattle.plist`). The launcher sees the
@@ -81,17 +84,23 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   none; the device's choice is written after the import and wins. With none on the device, that launch keeps
   the Mac's, but nothing on the device depends on it: before this, the Mac's choice stayed in the device's
   prefs for every later launch of every game.
-- **Sign-in on the device.** The unmodified client signs itself in, with no Battle.net, from a file in
-  its game folder; it fills its own logon form from it, and asks for an authenticator's code in the game.
-  The launcher (`splogin.m`) asks for the Battle.net email and password once, on a screen of its own
+- **Sign-in on the device.** The unmodified client signs itself in, with no Battle.net, from `login.txt`
+  at its install root; it fills its own logon form from it, and asks for an authenticator's code in the
+  game. The launcher (`splogin.m`) asks for the Battle.net email and password once, on a screen of its own
   (SwiftUI, `spsignin.swift`), and keeps them in the keychain (readable only while unlocked, this device
-  only, never synced). It writes the file just before the client loads, after the JIT helper attaches, so
-  a launch that stops earlier leaves nothing. The libSystem shim recognizes the client's open of it by
-  the open file's path and deletes it, zeroed first, when the client closes it, the same second (the
-  client never deletes it, and doesn't read it again). One still there when the process exits (`exit`,
-  `_exit`, or `_Exit`, the client's or anyone's: a client that quits before reading it, as one with a
-  damaged install does) goes then. A launch killed before either (a signal, or the system ending it)
-  leaves one, and the launcher deletes any game's leftover at its next start, before the start screen.
+  only, never synced). It writes the file just before the client loads, after the JIT helper attaches, into
+  private, backup-excluded `Library/splogin/<flavor>/login.txt` (`0700` dir, `0600` Class A file) outside
+  file-shared `Documents/`, and passes its path in `$SP_LOGIN_FILE` so a launch that stops earlier leaves
+  nothing and Files never sees it. `sp_set_client` initializes redirection before guest linking, and the
+  libSystem shim redirects the client's read-only lookups of `<install root>/login.txt` there (`open`,
+  `openat`, `fopen`, `stat`, `lstat`, `access`, `fstatat`, `faccessat`, and `realpath`), recognizing the
+  open file by path and deleting it, zeroed first, when the client closes it, the same second (the client
+  never deletes it, and doesn't read it again). An atomic state machine prevents concurrent close and exit
+  calls from racing past an in-progress scrub, and a crash scrubs immediately before its exit delay. One
+  still there when the process exits (`exit`, `_exit`, or `_Exit`, the client's or anyone's: a client that
+  quits before reading it, as one with a damaged install does) goes then. A launch killed before either (a
+  signal, or the system ending it) leaves one, and the launcher deletes any game's leftover (both private
+  and legacy `Documents/` paths) at its next start, before the start screen.
   The client takes this path only when started with Battle.net's `-launcherlogin` option (without it, it
   reads the file and stops at its login screen), so Play passes the flavor's Battle.net arguments, less
   the credentials, and a launch from the home screen replays the last ones, else those. The file
@@ -99,6 +108,27 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   launch with fresh ones, which come only from Play with My Mac's Battle.net, writes no file and keeps
   the saved sign-in for the next launch. **Forget My Sign-In** in the start screen's Settings forgets the
   saved sign-in at the tap. The client's own typed login form doesn't work (see `docs/research.md`).
+- **Cellular socket QoS and handoff recovery (`spsystem.c`, `spnet_tune.h`, `spvpn.m`).** Non-loopback
+  TCP sockets are tuned inside `connect()` before handing off to the kernel (preserving `errno`, letting
+  any later client `setsockopt` win, and disableable with `SP_NET_TUNE=0`): non-bulk sockets get
+  `TCP_NODELAY`, and non-HTTP/HTTPS game sockets also receive `NET_SERVICE_TYPE_RD` plus cellular-safe
+  TCP keepalives (60 s idle, 15 s interval, 8 probes = 180 s drop tolerance, keeping carrier CGNAT/NAT64
+  mappings warm without dropping live 1-bar sessions during transient stalls). The launcher runs a
+  process-wide `nw_path_monitor_t` (`sp_net_monitor_start` in `spvpn.m`) that pushes live Wi-Fi/wired
+  vs. cellular/metered-hotspot state into `libspSystem` (`sp_net_set_path_state`). Bulk download sockets
+  on ports 80/443 — identified either via optional `$SP_NET_BULK_HOSTS` (with dual-tag protection in
+  `getaddrinfo` so shared auth IPs are never demoted) or behaviorally once
+  `TCP_CONNECTION_INFO.tcpi_rxbytes` reaches 1 MiB — are automatically demoted to `NET_SERVICE_TYPE_BK`
+  while on cellular or Personal Hotspot (engaging XNU's receive-side LEDBAT with `<= 40 ms` target
+  downlink queueing delay whenever foreground game traffic is active) and promoted back to
+  `NET_SERVICE_TYPE_BE` live mid-session when returning to Wi-Fi (`SP_NET_CELLULAR_ONLY=0` forces
+  rLEDBAT on Wi-Fi too for benchmarking). On steady Wi-Fi with local socket addresses captured, the
+  Utility-QoS watcher sleeps indefinitely on a condition variable with zero wakeups or `getifaddrs()`
+  calls; on path transitions or cellular, it watches `getifaddrs()` and, if a tracked game socket's
+  bound local source address disappears for more than an 8 s grace period (absorbing brief Wi-Fi flaps),
+  calls `shutdown(fd, SHUT_RDWR)` under the socket-table lock so a Wi-Fi-to-cellular switch reconnects
+  in ~8–10 s instead of stalling in XNU's multi-minute address-wait state. The loopback Agent stand-in
+  thread runs at Background QoS with `SO_NOSIGPIPE`.
 
 ## The event loop coroutine
 
@@ -111,8 +141,8 @@ So `spuikit.m` runs them as coroutines on one thread:
   its own autorelease pool stack (objc's per-thread TSD slot is swapped with the stack).
 - A `BeforeWaiting` run loop observer switches back to the client each time UIKit's run loop is about
   to sleep.
-- The client's `nextEventMatchingMask:…` switches to UIKit for one run loop iteration when its event
-  queue is empty; `-run` does the same in a loop.
+- The client's `nextEventMatchingMask:…` switches to UIKit for one run loop iteration when no matching
+  event is queued; `-run` does the same in a loop.
 
 The toy client pumps at ~59 fps for minutes with this. A watcher thread logs the main thread's stack
 when the client hasn't pumped for 3 s, which is how spins in stubbed methods are found.
@@ -183,7 +213,9 @@ The client takes input the standard AppKit way (overriding `sendEvent:`; its vie
 and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 
 - **Events.** `SPEvent`, an NSEvent subclass with real state, is queued for
-  `nextEventMatchingMask:`. `sendEvent:` delivers keys to the first responder, mouse and scroll events
+  `nextEventMatchingMask:`. When the queue holds only events that do not match the caller's restricted
+  mask, `nextEventMatchingMask:` still pumps UIKit once so pending touches and frame ticks cannot starve
+  behind unmatched events. `sendEvent:` delivers keys to the first responder, mouse and scroll events
   to the content view, and mouse moves to tracking-area owners, as AppKit does. The first 60 key,
   click, and modifier events go to the device log as `input:` lines, with their key codes, modifier
   flags, and locations. Keys that type text (letters, digits, space, punctuation) are left out
@@ -200,42 +232,75 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   right click; hover becomes mouse moves; a scroll pan becomes precise `scrollWheel:`. Each change in
   a pointer touch's button mask is a press or release, and GameController's `GCMouse` reports buttons
   too, because UIKit's mask misses a button released while another is held (both-button autorun).
-- **Finger chords (iPhone and iPad).** Fingers that land within `SP_CHORD_MS` (50 ms) of each other
-  press one button: one left, two right, three middle, held while they're down, so a two-finger drag is
-  mouselook. No button goes down until the window closes (a press can't be taken back), so a left click
-  waits out the window. The press is at the leftmost finger, or the rightmost with Settings > Touch.
-  With Accessibility Zoom on, iOS holds three-finger touches about half a second before the app gets them.
-- **Touch edit menu (iPhone and iPad).** Two fingers held still for half a second open iOS's edit menu
-  (`UIEditMenuInteraction`) as they lift, with Copy, Paste, and Keyboard; the chord's right press is
-  unchanged. Copy presses Cmd+C. Paste is the system's own, so it reads the clipboard with no "Allow
-  Paste" prompt; the shim keeps that text for the game's read while the clipboard is unchanged, then
-  presses Cmd+V, so the game's own paste runs. The interaction is on the game's view only while that
-  menu is up: attached, it opens the menu by itself on a mouse's or trackpad's secondary click, and the
-  right button never reached the game.
+- **Finger chords and Touch Response (iPhone and iPad).** Fingers that land within `SP_CHORD_MS` of each
+  other press one button: one left, two right, three middle, held while they're down, so a two-finger
+  drag is mouselook. **Settings > Touch > Touch Response** (`sp_touch_response`, overridden in dev runs by
+  `SP_CHORD_MS`) selects **Standard** (50 ms chord window), **Responsive** (25 ms window, resolving
+  early as a left press as soon as the finger moves 8 pt), or **Instant** (0 ms synchronous left press
+  with no wait, while a second finger landing together still triggers right-click/mouselook). The press
+  is at the leftmost finger, or the rightmost with Settings > Touch. With Accessibility Zoom on, iOS
+  holds three-finger touches about half a second before the app gets them.
+- **Touch edit menu and quick controls (iPhone and iPad).** Two fingers held still for half a second
+  (tracking initial positions for every finger so moving the second finger into mouselook cancels the
+  hold) open iOS's edit menu (`UIEditMenuInteraction`) as they lift, with Copy, Paste, Keyboard (omitted
+  when a hardware keyboard is connected or the on-screen keyboard is already up), Center Cursor, and
+  Display; the chord's right press is unchanged. Copy presses Cmd+C. Paste is the system's own, so it
+  reads the clipboard without an "Allow Paste" prompt (`spclipboard.m` keeps the copy while
+  `changeCount` is unchanged for both the game's Cmd+V and `spkeyboard.m`'s keyboard-bar Paste
+  button, logging only once that a read happened, never text, lengths, or cache status). Paste
+  presses Cmd+V (never synthesizing Return, which could submit a forbidden or unmeasurable focused
+  box or confirm a popup dialog), except when Command is already held, or in game while a Return is
+  pending or settling or during `sphover.m`'s 30-frame debounce when the strip goes missing while
+  `SPKeyboard` is still active (once past that debounce, hidden UI and loading screens clear
+  `focus_known` and fall back to direct Cmd+V, like login and character screens). **Center Cursor**
+  centers `sp_mouse` inside `sp_game_rect`, disables itself and leaves cursor state alone while any
+  mouse button is held (unlocked or frozen) or an unlocked iPad hardware pointer is hovering (so
+  neither clicks nor button releases are relocated), posts a zero-delta `SPMouseMoved` only when
+  unlocked, and clears `sp_pointer_offset` when no AssistiveTouch pointer is hovering so Dynamic
+  Island strip exclusion stays intact. **Display**
+  offers live **Frame Rate** presets (filtered to the display's effective refresh rate) and **Thermal
+  Saver** controls (`spquickcontrols.h`, `spthermal.m`) that save to `NSUserDefaults` and update
+  pacing immediately without restarting, marking themselves inactive under `SP_HOVER_OFF`. The
+  interaction is on the game's view only while that menu is up: attached, it opens the menu by itself
+  on a mouse's or trackpad's secondary click, and the right button never reached the game.
 - **On-screen keyboard (iPhone and iPad).** The game's view can't say when an edit box has focus (its
   text-input answers are the same however its boxes are used), so the `SPKeyboard` addon says: each
   frame it asks the game for the box with keyboard focus and sends that box's rect over the same pixel
   strip SPHover uses (frames marked `K` rather than `W`), with a count of edit boxes' `SetFocus` calls,
   so focusing the same box again (Say with chat open) is news too. `spkeyboard.m` brings the system
   keyboard up when a box gains focus and closes it when no box has it, unless a hardware keyboard is
-  connected; Done on the bar above it closes it too. That Done is a plain `UIButton`, not a toolbar's:
-  pressing a Liquid Glass bar button moves UIKit's touch delivery onto its frame-paced update cycle,
-  which under the shared main thread held every touch, app-wide, until a backup timer fired about 20 s
-  later (iOS 27.2.1). The keyboard belongs to a hidden `UITextInput` view
-  over a buffer of what was typed; after each run-loop turn's changes the game gets Backspaces back to
-  where the buffer and what it was sent differ, then the rest as key presses (unlogged), so autocorrect
-  and dictation end with the box holding the same text. The presses go out 30 ms apart, so the game lags
-  a dictated phrase; when dictation revises it, the presses not yet sent are taken back and the diff is
-  against what the game will hold, so it isn't typed only to be deleted. Its beginning sorts before the
-  buffer's first character, since the box may hold text from before the buffer: UIKit stops a held
-  Delete's repeat once the caret is at the beginning. A full `UITextInput` gets the keyboard's mic key; the app itself
-  never asks for the microphone. On an iPhone the input view's transform magnifies the box (2x, or less
-  to fit its width) above the keyboard, and UIKit maps touches through it. The menu's Keyboard brings the
-  keyboard up for the focused box, presses Return when none has focus (opening chat), and with no strip
-  (the login and character screens, where addons don't run) brings it up at the hold. Since the menu is
-  out of sight there and a tap on a box brings nothing up (GitHub issue #158, an authenticator's code),
-  a Keyboard button sits in the game's top right until the strip first shows, while no keyboard is up
-  and none is connected; it opens the keyboard at the last touch on the game, or the game's middle.
+  connected; **Done** on the bar above it closes it too, and **Paste** beside Done pastes into the
+  focused box. Both Done and Paste are plain `UIButton`s, not toolbar bar buttons: pressing a Liquid
+  Glass bar button moves UIKit's touch delivery onto its frame-paced update cycle, which under the
+  shared main thread held every touch, app-wide, until a backup timer fired about 20 s later (iOS
+  27.2.1). `UIPasteControl` wasn't used so Paste stays a plain `UIButton` matching Done and feeds the
+  key queue directly on explicit tap, at the cost of iOS's Allow Paste prompt on cross-app copies
+  (which `UIPasteControl` would avoid). Paste reads `UIPasteboard.generalPasteboard` only on tap (never
+  passively polling), sanitizes control characters, line breaks, tabs, and surrounding spaces, caps
+  length and pending queue depth (`spkeyboardpaste.h`/`.m`), refuses in-game paste when no box is
+  focused or while a Return is pending or settling across strip frames, commits active composition and
+  resets the hidden `UITextInput` buffer before queuing unlogged presses (which pause immediately on a
+  missing focus-strip frame, survive a same-box multi-line resize identified by an unchanged `SetFocus`
+  counter and matching box position and width, and cancel, including unread paste key-downs and queued
+  presses behind them still in `sp_events`, if focus, the target box, or app background state changes,
+  while preserving the paired key-up for any key the game already received), best-effort zeroes its
+  transient UTF-16 stack buffers with `memset_s` (immutable `NSString` copies from UIKit and Foundation
+  are freed unzeroed by ARC), and logs only fixed content-free messages (never pasted text, lengths, or
+  counts). The keyboard belongs to a hidden `UITextInput` view over a buffer of what was typed; after
+  each run-loop turn's changes the game gets Backspaces back to where the buffer and what it was sent
+  differ, then the rest as key presses (unlogged), so autocorrect and dictation end with the box holding
+  the same text. The presses go out 30 ms apart, so the game lags a dictated phrase; when dictation
+  revises it, the presses not yet sent are taken back and the diff is against what the game will hold,
+  so it isn't typed only to be deleted. Its beginning sorts before the buffer's first character, since
+  the box may hold text from before the buffer: UIKit stops a held Delete's repeat once the caret is at
+  the beginning. A full `UITextInput` gets the keyboard's mic key; the app itself never asks for the
+  microphone. On an iPhone the input view's transform magnifies the box (2x, or less to fit its width)
+  above the keyboard, and UIKit maps touches through it. The menu's Keyboard brings the keyboard up for
+  the focused box, presses Return when none has focus (opening chat), and with no strip (the login and
+  character screens, where addons don't run) brings it up at the hold. Since the menu is out of sight
+  there and a tap on a box brings nothing up (GitHub issue #158, an authenticator's code), a Keyboard
+  button sits in the game's top right until the strip first shows, while no keyboard is up and none is
+  connected; it opens the keyboard at the last touch on the game, or the game's middle.
 - **Mouselook.** The client hides the cursor, dissociates it from the mouse and reads drag deltas. The
   CoreGraphics shim's cursor calls go to the AppKit shim; while dissociated, deltas come from
   `GCMouse`'s raw movement and the position stays put. iPadOS honours pointer lock, so it's on by
@@ -259,8 +324,8 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 - **Touchpad swipes.** A one-finger swipe of two-fifths of a DualSense's or DualShock 4's touchpad
   within 0.6 s, with no click, presses F16 (up), F17 (down), F18 (left), or F19 (right), for addon key
   bindings (`sptouchpad.m`). The game's own touchpad cursor still moves. Controllers are polled from the
-  event pump rather than given handlers, since an element has one handler slot and the client's own
-  would be replaced.
+  event pump (at 4 ms while a swipe is active, 60 ms when idle) rather than given handlers, since an
+  element has one handler slot and the client's own would be replaced.
 - **Clipboard.** `NSPasteboard` is the general pasteboard over `UIPasteboard`, text only
   (`spclipboard.m`); `NSPasteboardTypeString` and `NSPasteboardTypeFileURL` have macOS's values, so a
   file check answers no. Pasting another app's text shows iOS's Allow Paste prompt, once per copy,
@@ -268,15 +333,22 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   the game stops drawing until it's answered. Making the view's `paste:` take Cmd+V (a paste through the
   system doesn't ask) didn't work on an iPhone: neither the system's shortcut nor a `UIKeyCommand` of the
   view's own reached it. Nothing logs the text or its length.
-- **Look highlights (visionOS).** visionOS never tells an app where the user is looking, so the game
-  gets no hover from gaze. The `SPHover` addon draws the rects of the visible clickable UI as a
-  3-pixel strip of colored blocks along the bottom of the screen; `sphover.m` blits those rows out of
-  each drawable in the client's own command buffer, decodes them, crops the strip out of the picture
-  with `contentsRect`, and places clear UIViews with a `hoverStyle` over the rects. The system draws
-  its gaze glow on those, out of process. A big UI's rects take several frames to send, so the addon
-  finishes sending them before it starts on newer ones; otherwise a UI that never stops changing would
-  never get a whole set across. Addons don't run on the login and character screens, so those get no
-  highlights.
+- **Look highlights (visionOS) and strip capture.** visionOS never tells an app where the user is
+  looking, so the game gets no hover from gaze. The `SPHover` addon (and `SPKeyboard` on iPhone and
+  iPad) draws a 3-pixel strip of colored blocks along the bottom of the screen. `SPKeyboard` gives each
+  run of same-colored blocks one stretched texture, about 14 with no box focused rather than one for each
+  of the 320 blocks; the runs meet edge to edge and never overlap, so the pixels are the same, in a fade
+  too. (`addon/test/spkeyboard.lua` compares them pixel by pixel.) `sphover.m` selects its
+  capture path per drawable texture (`sphover_policy.h`): when the client's drawable is already readable
+  (`framebufferOnly == NO`, as WoW Forever sets before its first present), it uses the 3-row blit copy
+  (~23 KB) without opening an extra render pass; when a client keeps `framebufferOnly == YES`, it reads
+  the bottom rows through a scissored tile-memory Metal framebuffer-fetch render pass (`[[color(0)]]`
+  with `colorWriteMask = None`), falling back automatically to blit readback if `SP_HOVER_BLIT=1` is
+  set or if pipeline creation or GPU execution fails. A thin opaque black cover view hides the strip
+  along the bottom of `sp_game_rect` while keeping `contentsRect` at `(0, 0, 1, 1)` so WindowServer
+  preserves 1:1 pixel-exact output and direct scanout without resampling the whole framebuffer. The addon
+  finishes each set of rects before sending a newer set, so a constantly changing UI still delivers
+  complete highlights. Addons don't run on the login and character screens, so those get no highlights.
 - **Skipping a cinematic by touch.** The game's movie frame leaves a movie only on a key (Escape,
   Space, or Enter opens its skip dialog, whose Yes and No are clickable). The `SPMovie` addon, on
   every device, has the frame take clicks and opens that dialog on one, so a tap does what Escape
@@ -291,13 +363,22 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 - **AudioToolbox.** The client asks for the macOS HAL output unit, which doesn't exist on visionOS or
   iPadOS; it gets RemoteIO. `CurrentDevice` is accepted and ignored, and a playback audio session
   (mixing with others) is set up first.
-- **The RemoteIO sample-rate bug.** Before it's initialized, RemoteIO reports its output stream
-  format with a **sample rate of 0**, where the Mac's AUHAL reports the device's (44.1 kHz,
-  interleaved float). The client mixes at the rate it reads there. At 0 its mixer spent ~20 ms of CPU
-  per 10 ms callback, the overrunning real-time IO thread garbled **all** audio on the headset (other
-  apps' too), and the client eventually died. The shim reports AUHAL's format for RemoteIO units;
-  callbacks now take ~0.08 ms.
-- **Overrunning callbacks.** The shim wraps the client's render callback. It logs the callbacks' rate, CPU
+- **The RemoteIO sample-rate bug and hardware rate matching.** Before it's initialized, RemoteIO
+  reports its output stream format with a **sample rate of 0**, where the Mac's AUHAL reports the
+  device's format. The client mixes at the rate it reads there. At 0 its mixer spent ~20 ms of CPU per
+  10 ms callback, the overrunning real-time IO thread garbled **all** audio on the headset (other apps'
+  too), and the client eventually died. The shim matches the active `AVAudioSession`'s native hardware
+  sample rate (typically 48 kHz; overridable via `SP_AUDIO_RATE`) and requests a power-of-two IO buffer
+  (1024 frames by default; overridable via `SP_AUDIO_BUFFER_FRAMES`) so RemoteIO avoids continuous
+  44.1→48 kHz software sample-rate conversion and unaligned fractional callbacks. The diagnostic render
+  callback wrapper and stall watcher thread are gated behind `SP_AUDIO_DIAG=1` so normal gameplay passes
+  the client's render callback straight to RemoteIO with zero per-callback syscalls, peak scans, or
+  polling wakeups.
+- **Interruptions and backgrounding.** When the app goes to the background, the shim stops started
+  RemoteIO units so audio mixing does not burn CPU during background grace tasks; when an interruption
+  ends or the app becomes active again, the shim reactivates the session and restarts the units the
+  client had started.
+- **Overrunning callbacks.** With diagnostics enabled, the shim wraps the client's render callback. It logs the callbacks' rate, CPU
   time, and slowest one about every 30 s, and a watcher thread logs the audio thread's stack, up to six
   times, when a callback runs past 12 ms, which is how the sample-rate bug showed. The watcher has to poll:
   every 2 ms for the first 10 s and for 10 s after a long callback, and every 100 ms otherwise, since the
@@ -465,6 +546,69 @@ Heat is the main limit on session length on the headset. Measured with the shim'
 - iPad, Classic Era at 1x: 120 fps, thermal state nominal for the first minutes; long sessions get
   hot. The game runs uncapped by default; its Max Foreground FPS setting is the next lever.
 - iPad, Retail: `serious` by about 6 min in (see the iPad section above).
+
+**Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
+**Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz displays
+and iPhone, where Core Animation caps apps at 60 Hz without `CADisableMinimumFrameDurationOnPhone`;
+Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads; default Unlimited) and an opt-in **Thermal
+Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
+`SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
+defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
+client attaches its `CAMetalLayer` (after the start screen and Settings close, so changes take effect on
+the game started next), and can also be updated live mid-session from the iPhone/iPad touch edit menu's
+**Display** submenu (`sp_thermal_apply_user_fps_cap` and `sp_thermal_apply_saver_enabled`, persisting to
+`NSUserDefaults` outside `sp_thermal_lock`, updating `sp_thermal_state` via `sp_thermal_set_user_fps_cap`
+or `sp_thermal_set_saver_enabled`, republishing the single atomic `sp_thermal_intercept_active`
+flag via `sp_thermal_sync_intercept_locked()`, and keeping new presents serialized behind any
+still-draining deferred `atTime:` queue until every deferred drawable has been handed to Metal). Active caps are enforced in `sphover.m`'s Metal present hooks by intercepting
+all three `presentDrawable*` selectors on the client's `CAMetalLayer` only (failing closed for other
+drawables and resetting on layer detach/replace) and scheduling each committed command buffer through
+`addScheduledHandler:` onto a serial present queue: relative presents (`presentDrawable:` and
+`presentDrawable:afterMinimumDuration:`) pace through `-[MTLDrawable presentAfterMinimumDuration:]`,
+while `presentDrawable:atTime:` requests pass through to `-[MTLDrawable presentAtTime:]` only once
+every earlier tracked drawable (`addPresentedHandler:`) has finished and its actual `presentedTime`
+clears the cadence (clamping fast requests to `presentAfterMinimumDuration:` and holding strictly future
+`atTime:` targets in a FIFO queue until earlier drawables complete or are discarded, so out-of-order
+enqueueing cannot bypass the cap and a discarded predecessor cannot advance a later target early).
+Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
+leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
+(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
+exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. Because pacing acts only on
+presentation cadence, backing scale, touch coordinate mapping, cursor alignment, and Metal drawable
+dimensions stay untouched; with both settings at their defaults, both the present hot path and
+`sp_window_track_scene`'s display-rate check perform only lock-free atomic loads with zero locks or syscalls.
+
+`sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
+`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With
+**Thermal Saver** enabled, `Serious` steps the effective cap down immediately to 30 fps (never raising it
+above the user's explicit cap) and `Critical` steps it down to 20 fps. Stepping back up requires 30 s of
+sustained cooling (`Critical -> Serious` to 30 fps; on 120 Hz displays `Serious -> Fair` to a 40 fps
+recovery cap and `Fair -> Nominal` back to the user's cap; on <= 60 Hz displays including iPhone, `Fair`
+holds 30 fps until `Nominal` so no unachievable 40 fps step is reported). State transitions log concisely
+as `[sp:AppKit] thermal: …` (included in triage `events:` summaries alongside `lifecycle:`), and active
+caps appear at the end of `spstats.m`'s `stats:` and `lifecycle:` lines (`, cap 30 fps`).
+
+**Performance Overlay (`sphud.m`, `sphud_format.c`).** On iPhone and iPad, **Settings > Display** adds
+an opt-in **Performance Overlay** toggle (`sp_perf_hud`; default off, overridable in dev runs with
+`SP_PERF_HUD`). Settings doesn't offer it on Vision Pro, where it's compiled out (`#if TARGET_OS_VISION`).
+When the client attaches its `CAMetalLayer` (after the start screen and Settings close), `sp_hud_attach`
+resolves the setting once; when off, it installs zero views, timers, or observers and adds no extra
+frame counters (`spstats.m`'s client-layer frame filter reuses the single `sp_thermal_match_client_layer`
+lookup shared with Thermal Saver). When on, it attaches a compact, non-interactive
+(`userInteractionEnabled = NO`, `hitTest:` and `pointInside:` passthrough) flat translucent pill
+(`zPosition = 500`, above the Metal layer and login Keyboard button, below the loading screen and custom
+cursor, with no `UIVisualEffectView` blur pass over live Metal frames) anchored top-center inside the
+root view's vertically corner-adapted safe-area region (`UIViewLayoutRegion`), clearing WoW's top-left
+player frame and top-right minimap, iPhone's Dynamic Island, iPadOS 26 window controls, and (via a
+higher-priority trailing avoidance constraint on narrow windows) the top-right login Keyboard button;
+the pill hides while iPhone keyboard zoom transforms `SPInputView`. A ~1 Hz `dispatch_source_t` timer on
+`dispatch_get_main_queue()` (disarmed while backgrounded) samples the same client-layer-scoped monotonic
+`presentDrawable*` submission counter in `spstats.m` that drives `stats:` lines (reflecting submitted
+client frames per second), a packed lock-free cap and Thermal Saver snapshot in `spthermal.m`,
+`task_vm_info.phys_footprint`, and `NSProcessInfo.processInfo.thermalState` strictly read-only without
+mutating Thermal Saver timing, formats fixed buffers in pure C (`sphud_format.c`) with zero heap
+allocations, and skips UIKit label/color writes whenever fields are unchanged. With `SP_HOVER_OFF=1`
+presents aren't hooked, so FPS displays `-- fps` while memory and thermal state continue updating.
 
 ## Logs and diagnostics
 

@@ -31,16 +31,20 @@ NSArray<NSURL *> *sp_cdn_servers(NSDictionary<NSString *, NSString *> *cdnsRow);
 // `lipo -thin arm64` of the installed executable. Fetches only what it needs, each piece checked against
 // the key that names it. *tags (when given) gets the build's install manifest's tag names once it's read
 // (the platforms, regions, and locales it ships: sp_locale_shipped), nil if it wasn't. The slice itself comes
-// through `stream`, chunk by chunk into <output>.part, which is renamed to `output` once it's whole and
+// through `stream`, chunk by chunk into <output>.<random>.part, which is renamed to `output` once it's whole and
 // checked: a request that drops is followed by one for the rest, on the next server, until three in a row (or
-// one per server) bring nothing new. NO and *problem on failure, `output` as it was and no .part left. It can
+// one per server) bring nothing new, or it has taken 30 minutes. NO and *problem on failure, `output` as it was and no .part left. It can
 // wait a few seconds between tries, so the launcher keeps it off the main thread.
 BOOL sp_cdn_slice(NSArray<NSURL *> *servers, NSString *buildConfig, NSString *cdnConfig, NSString *executable,
                   NSString *region, SPFetch fetch, SPStream stream, NSString *output, NSArray<NSString *> *_Nullable *_Nullable tags,
                   NSString *_Nullable *_Nonnull problem);
 
-// Deletes every <name>.part in `dir` (Library/spslice): what a launch that was killed or closed during a
-// download left. For the start, before any download. A line for the log, nil for none.
+// The seconds the slice's time limits count, which the tests move by hand.
+extern uint64_t (*sp_cdn_clock)(void);
+
+// Deletes everything in `dir` (Library/spslice) but the stamps and each <flavor>.arm64 that has its own: what a
+// launch killed or closed during a download, or one that failed, left. For the start, before any download. A
+// line for the log, nil for none.
 NSString *_Nullable sp_slice_parts_clear(NSString *dir);
 
 // The device's fetch: URLSession, `timeout` seconds without data at most per request (and 10 minutes in all).

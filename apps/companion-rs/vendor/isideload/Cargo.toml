@@ -10,12 +10,12 @@ documentation = "https://docs.rs/isideload"
 keywords = ["ios", "sideload"]
 
 [features]
-# Slashplayed: sideload is the high-level Sideloader and its signer, apple-codesign-quick (LGPL-2.1-or-later),
-# made optional so a binary that only uses the auth and developer-services API links no LGPL code.
+# `sideload` enables the high-level `Sideloader` and its code signer (`apple-codesign-quick`,
+# LGPL-2.1-or-later); disabling it lets consumers use only the auth and developer-services APIs.
 default = ["install", "keyring-storage", "tokio-mt", "sideload"]
 sideload = ["dep:apple-codesign-quick"]
 # default = ["wasm"]
-# Slashplayed: tokio/time for the waits between GrandSlam resends (auth/grandslam.rs, wait_busy).
+# Slashplayed: tokio/time for WebSocket timeouts and the waits between GrandSlam resends (auth/grandslam.rs, wait_busy).
 tokio-mt = ["tokio/rt-multi-thread", "tokio/time", "dep:tokio-tungstenite"]
 install = ["dep:idevice"]
 keyring-storage = ["dep:keyring"]

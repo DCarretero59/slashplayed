@@ -82,27 +82,41 @@ static NSString *fetch(NSString *product, NSString *region, NSString *table, BOO
     config.waitsForConnectivity = NO;  // offline fails now, rather than at the timeout
     config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
-    // Set on the session's queue, read here: done last.
+    // Per-request state guarded by a local lock so a late completion from an earlier timed-out
+    // request can never race with or corrupt a subsequent request.
+    NSObject *lock = [NSObject new];
+    __block BOOL done = NO;
     __block NSString *text = nil, *why = nil;
-    static atomic_bool done;
-    atomic_store(&done, false);
     NSURLSessionDataTask *task = [session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
         NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
-        if (e) why = [NSString stringWithFormat:@"%@ %ld", e.domain, (long)e.code];
-        else if (status != 200) why = [NSString stringWithFormat:@"HTTP %ld", (long)status];
-        else if (!(text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding])) why = @"not text";
-        atomic_store(&done, true);
+        NSString *localText = nil, *localWhy = nil;
+        if (e) localWhy = [NSString stringWithFormat:@"%@ %ld", e.domain, (long)e.code];
+        else if (status != 200) localWhy = [NSString stringWithFormat:@"HTTP %ld", (long)status];
+        else if (!(localText = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding])) localWhy = @"not text";
+        @synchronized (lock) {
+            text = localText;
+            why = localWhy;
+            done = YES;
+        }
     }];
     [task resume];
     // A little past the session's own timeout, in case it doesn't fire.
-    for (double end = now() + timeout + 0.5; !atomic_load(&done) && now() < end;) pump(0.05);
-    [session invalidateAndCancel];
-    if (!atomic_load(&done)) {
-        *problem = @"timed out";
-        return nil;
+    BOOL finished = NO;
+    for (double end = now() + timeout + 0.5; now() < end;) {
+        @synchronized (lock) { finished = done; }
+        if (finished) break;
+        pump(0.05);
     }
-    *problem = why;
-    return text;
+    [session invalidateAndCancel];
+    @synchronized (lock) {
+        finished = done;
+        if (!finished) {
+            *problem = @"timed out";
+            return nil;
+        }
+        *problem = why;
+        return text;
+    }
 }
 
 // Whether the network costs the person: cellular (or a hotspot), or Low Data Mode. Not known in a second
@@ -110,16 +124,22 @@ static NSString *fetch(NSString *product, NSString *region, NSString *table, BOO
 static BOOL costly_network(void (^pump)(double)) {
     if ([NSProcessInfo.processInfo.environment[@"SP_PATCH_CELLULAR"] isEqual:@"1"]) return YES;
     nw_path_monitor_t monitor = nw_path_monitor_create();
-    static atomic_int state;  // -1 until the first path, then 0 or 1
-    atomic_store(&state, -1);
+    NSObject *lock = [NSObject new];
+    __block int state = -1;  // -1 until the first path, then 0 or 1
     nw_path_monitor_set_queue(monitor, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
     nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
-        atomic_store(&state, nw_path_is_expensive(path) || nw_path_is_constrained(path));
+        int costly = (nw_path_is_expensive(path) || nw_path_is_constrained(path)) ? 1 : 0;
+        @synchronized (lock) { state = costly; }
     });
     nw_path_monitor_start(monitor);
-    for (double end = now() + 1; atomic_load(&state) < 0 && now() < end;) pump(0.05);
+    int cur = -1;
+    for (double end = now() + 1; now() < end;) {
+        @synchronized (lock) { cur = state; }
+        if (cur >= 0) break;
+        pump(0.05);
+    }
     nw_path_monitor_cancel(monitor);
-    return atomic_load(&state) == 1;
+    @synchronized (lock) { return state == 1; }
 }
 
 // ---- the screen
