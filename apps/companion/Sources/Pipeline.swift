@@ -214,6 +214,8 @@ final class Pipeline {
     /// Blocks the plan's compacted store no longer uses, kept so the archives they're in aren't sent again
     /// (planGameFiles).
     private var unusedStoreBytes: Int64 = 0
+    /// Why the last plan left the device's store as it is; nil if it didn't.
+    private var storeKeptBecause: String?
 
     /// The step before's listing of Library, gone by once, or else Library listed now.
     private func takeLibrary() async throws -> Device.Files {
@@ -422,7 +424,7 @@ final class Pipeline {
         sizeTask?.cancel()
         let games = copiesGameFiles ? games.filter(Flavor.installed.contains) : []
         let compact = compactsGameFiles
-        let key = games.map(\.rawValue).joined(separator: "+") + "@\(compact ? "c" : "r")@\(Flavor.installRoot.path)@\(GameFiles.installDate?.timeIntervalSince1970 ?? 0)"
+        let key = Self.sizeKey(games, compact: compact)
         if let cached = sizeCache[key] {
             gamesSize = cached
             return
@@ -434,6 +436,10 @@ final class Pipeline {
             sizeCache[key] = size
             gamesSize = size
         }
+    }
+
+    private static func sizeKey(_ games: [Flavor], compact: Bool) -> String {
+        games.map(\.rawValue).joined(separator: "+") + "@\(compact ? "c" : "r")@\(Flavor.installRoot.path)@\(GameFiles.installDate?.timeIntervalSince1970 ?? 0)"
     }
 
     private func refreshFreeSpace() async {
@@ -508,6 +514,58 @@ final class Pipeline {
             try await self.copyGameClients(for: nil)
             try await self.syncGameFiles(self.device.flavors, copy: true)
         }
+    }
+
+    /// Whether everything was asked to be copied to `device` again and that isn't done (copyEverythingAgain).
+    func copyingAgain(_ device: Device) -> Bool { GameFiles.CopyJournal.Store(udid: device.udid).load().again != nil }
+
+    /// Settings > Games' Copy Everything Again: packs the store again from nothing, and replaces every file of the
+    /// device's, whatever it looks like (GameFiles.CopyJournal.again). For a device whose game can't read its data.
+    /// The request is kept first: stopped anywhere, by a cancel or a quit too, the next Play that copies finishes it.
+    func copyEverythingAgain(on chosen: Device) {
+        start([.build, .device, .install, .files], on: chosen) {
+            guard self.device == chosen else { throw StepFailure(.device, "\(chosen.name) isn't paired with this Mac any more.") }
+            let journal = GameFiles.CopyJournal.Store(udid: chosen.udid)
+            var asked = journal.load()
+            asked.askAgain()
+            journal.save(asked)
+            self.appendLog("[companion] everything is copied to the \(chosen.noun) again")
+            try await self.updateBuild()
+            try await self.findDevice()
+            try await self.installBuild()
+            try await self.copyGameClients(for: nil)
+            try await self.syncGameFiles(self.device.flavors, copy: true)
+            if self.copyingAgain(chosen) {
+                throw StepFailure(.files, "\(self.storeKeptBecause ?? "")\nThe first Play that can copies everything.", title: "Couldn't copy everything again")
+            }
+        }
+    }
+
+    /// What copying everything again to `device` takes, for the question before it. Slow the first time (GameFiles.size).
+    func copyAgainQuestion(for device: Device) async -> String {
+        let games = device.installedFlavors, compact = device.compactsGameFiles
+        let key = Self.sizeKey(games, compact: compact)
+        // Read with a time limit first: a drive that doesn't answer would hold the size, and the question.
+        if sizeCache[key] == nil, (try? await GameInstall.read()) != nil {
+            sizeCache[key] = try? await GameFiles.size(of: games, compact: compact)
+        }
+        let rate = copyRates[device.udid] ?? (device.kind == .headset || usbLinks[device.udid] == nil ? 27e6 : 34e6)
+        let calls = sizeCache[key] == nil ? 0 : await Task.detached { GameFiles.callsToCopyAgain() }.value
+        return Self.copyAgainQuestion(noun: device.noun, size: sizeCache[key], calls: calls, rate: rate, started: copyingAgain(device))
+    }
+
+    static func copyAgainQuestion(noun: String, size: Int64?, calls: Int, rate: Double, started: Bool) -> String {
+        let cost = size.map { size in
+            // A devicectl call takes 0.2 to 2 s on top of its bytes. Only an estimate, so to 5 minutes.
+            let exact = (Double(size) / rate + Double(calls) * 0.6) / 60
+            let minutes = exact > 10 ? Int((exact / 5).rounded()) * 5 : max(Int(exact.rounded(.up)), 1)
+            let time = minutes < 90 ? "\(minutes) minute\(minutes == 1 ? "" : "s")" : "\((Double(minutes) / 60).formatted(.number.precision(.fractionLength(0...1)))) hours"
+            return "about \(bytes(size)), and an estimated \(time), after a few minutes of getting them ready"
+        } ?? "as much as the first copy, and as long"
+        return (started ? "This was started before and isn't finished: it goes on where it stopped. In all, it's \(cost).\n\n"
+                : "This sends all of this Mac's files for its games to the \(noun) again: \(cost).\n\n")
+            + "It replaces all the game data there, including what a game downloaded itself, which it downloads again if it needs it. Your settings, addons, and sign-in stay.\n\n"
+            + "No game can start on the \(noun) while the files are being replaced. If the copy stops or you cancel it, the next Play finishes it."
     }
 
     /// Copies the device's games' clients where Blizzard has a newer build (copyGameClients), with the app
@@ -1696,7 +1754,7 @@ final class Pipeline {
             // Slashplayed, opened on the device now or once some files are there, would delete what an earlier sync
             // listed, though this one may need it or have just sent it. Then again, for what it did delete.
             do {
-                try await GameFiles.sendDeletions([], to: device)
+                try await GameFiles.sendDeletions((try? planned.get())?.replaced ?? [], to: device)
             } catch let e as CancellationError {
                 throw e
             } catch {
@@ -1739,7 +1797,8 @@ final class Pipeline {
             let (archives, archiveBytes) = notCopied ? (plan.freeable, plan.freeableBytes) : (plan.unusedArchives, plan.unusedArchiveBytes)
             do {
                 // Always (GameFiles.sendDeletions). The plan's listing is still good for the login files after it.
-                try await GameFiles.sendDeletions(indexes + archives, to: device)
+                let named = indexes + archives
+                try await GameFiles.sendDeletions(named + (notCopied ? plan.replaced.filter { !named.contains($0) } : []), to: device)
             } catch let e as CancellationError {
                 throw e
             } catch {
@@ -1780,6 +1839,7 @@ final class Pipeline {
             "The game on the \(device.noun) has added data of its own since the last copy (\(SetupStatus.count(n, "index file")) newer than this Mac's), so its game data was left as it is rather than mixed with this Mac's."
         case nil: nil
         }
+        storeKeptBecause = kept
         if let kept { appendLog("[companion] \(kept)") }
         let day = ISO8601DateFormatter()
         for u in plan.unplayed {
@@ -1822,9 +1882,32 @@ final class Pipeline {
                                     forceCopy: Set(diff.changed))
         }
         // Once every copy succeeded: a copy cut short before this is finished at the next sync.
+        // Everything went again because the device's files can't be trusted to be what they look like, so `done` waits
+        // for the device to show each as it was sent. One that isn't goes again at the next Play.
+        func checkReplaced() async throws {
+            var journal = journalStore.load(), wrong: [String] = []
+            // A listing can leave files out: asked twice before one counts as missing.
+            for _ in 0..<2 {
+                let there = try await device.files(in: "Documents", recursive: true)
+                wrong = GameFiles.notReplaced(plan.wanted, journal, onDevice: there.reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value })
+                if wrong.isEmpty { return }
+            }
+            journal.invalidate(wrong)
+            journalStore.save(journal)
+            appendLog("[companion] not on the \(device.noun) as sent: \(wrong.prefix(5).joined(separator: " "))\(wrong.count > 5 ? ", and \(wrong.count - 5) more" : "")")
+            throw StepFailure(.files, "\(SetupStatus.count(wrong.count, "file")) didn't arrive on the \(device.noun) as \(wrong.count == 1 ? "it was" : "they were") sent. Press Play: it copies \(wrong.count == 1 ? "it" : "them") again and finishes.", title: "Couldn't copy everything again")
+        }
         // Revalidates the store snapshot off the main actor before EVERY attempt (including retries
         // after drop backoff) so a Battle.net change during backoff replans instead of writing `done`.
         func markDone(extraCopied: [GameFiles.Transfer.WatchedSource]) async throws -> GameFiles.Transfer.SnapshotDiff? {
+            if plan.again {
+                try await checkReplaced()
+                // On this Mac before the list goes, so whatever happens next, no later sync takes the old indexes for
+                // the game's new ones.
+                var journal = journalStore.load()
+                journal.leftovers = plan.leftovers
+                journalStore.save(journal)
+            }
             // Always, whatever is copied: it replaces the last one.
             try await sendDeletions()
             guard let done = plan.markDone else { return nil }
@@ -1918,7 +2001,10 @@ final class Pipeline {
                 },
                 indexes: GameFiles.indexFolder(plan.presentIndexes, on: transferDevice),
                 copyFile: { file, onDrop, onCommandStart in
-                    try await GameFiles.send(file) {
+                    try await GameFiles.send(file, sizeThere: !plan.again ? nil : {
+                        let folder = (file.destination as NSString).deletingLastPathComponent
+                        return try await transferDevice.files(in: folder, recursive: false)[(file.destination as NSString).lastPathComponent]?.size
+                    }) {
                         try await transferDevice.copy($0, to: file.destination, onDrop: onDrop, onCommandStart: onCommandStart)
                     }
                 })
@@ -1997,11 +2083,18 @@ final class Pipeline {
             // Skip compaction if the Mac's build doesn't match or hasn't run since its last patch (plan will keep the store).
             var compactedDataDir: URL?
             unusedStoreBytes = 0
+            // Everything goes again: from a store packed since that was asked for, one a stopped copy is finished from too.
+            let packedSince = GameFiles.CopyJournal.Store(udid: device.udid).load().again
+            var copies = asked
+            if !asked, packedSince != nil {
+                let marker = try await listLibrary(recursive: false)[(GameFiles.copyMarker as NSString).lastPathComponent]
+                copies = GameFiles.copyUnfinished(markerSize: marker?.size)
+            }
             let chosenInstalled = device.installedFlavors
             if device.compactsGameFiles && device.holdsDataSubset && !chosenInstalled.isEmpty {
                 let products = chosenInstalled.map(\.product)
                 let root = Flavor.installRoot
-                if asked {
+                if copies {
                     let macRows = (try? GameStore.installTable(root).byProduct) ?? [:]
                     let differs = products.filter { p in macRows[p]?["Build Key"] != clients[p] }
                     let unplayed = GameFiles.unplayedSincePatch(root: root, rows: macRows,
@@ -2016,12 +2109,12 @@ final class Pipeline {
                             // Building one reads the store for minutes, all for nothing while Battle.net still writes
                             // to it: the caller waits for that first. One that's built already is used at once.
                             if GameFiles.recentWrite() != nil,
-                               await Task.detached(operation: { GameStoreCompactor.cached(root: root, products: products) }).value == nil {
+                               await Task.detached(operation: { GameStoreCompactor.cached(root: root, products: products, packedSince: packedSince) }).value == nil {
                                 return .failure(GameStoreCompactor.StillChanging())
                             }
                             do {
                                 let compacted = try await Task.detached {
-                                    try GameStoreCompactor.prepare(root: root, products: products, packAll: packAll) { progress in
+                                    try GameStoreCompactor.prepare(root: root, products: products, packAll: packAll, packedSince: packedSince) { progress in
                                         Task { @MainActor in
                                             let detail = "\(Self.bytes(progress.bytesWritten)) of \(Self.bytes(progress.totalBytes)) — repacking only \(gameNames) so nothing has to stream on the \(noun)"
                                             self.set(.files, .active, title: "Compacting \(gameNames) game files…",

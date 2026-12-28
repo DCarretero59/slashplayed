@@ -169,6 +169,14 @@ knew.
 - **On**: Play first copies this Mac's game files, as Copy Game Files in the File menu always does
   (whichever way the setting is). The first copy is large; later copies send only what changed.
 
+**If a game says its data is damaged, or stopped starting after a copy**, use **Copy Everything Again…** in
+Settings > Games. It replaces every game file on the device, even ones that look right, with a store made from
+nothing. It asks first, with the size and an estimate of the time (Forever: about 51 GB, perhaps 30 minutes over the USB 2 cable).
+Your settings, addons, and sign-in stay; data a game downloaded itself goes, and it downloads that again if it
+needs it. No game can start on the device while the files are being replaced. If the copy stops, or you cancel
+it, the next Play finishes it. To call it off before any file was replaced, turn off **Copy Game Files from
+This Mac** for the device; it waits there until you turn that on again.
+
 **The cable sets the speed** of a copy to an iPad or iPhone. The cable that comes in the box is USB 2,
 about 32 MB/s: Classic Era (33 GB) took 17 minutes on an iPhone 16 Pro. An iPhone 15 Pro or later Pro
 and every M-chip iPad do up to 10 Gbit/s with a USB 3 cable, several times faster. When one of them

@@ -226,6 +226,39 @@ changed while it was written, it starts again, three times at most; then Play sa
 build is kept, so two devices with different games replace each other's, and a cache that was replaced or
 deleted is packed whole again, which a device that has kept archives then gets in full.
 
+**Copy Everything Again** (Settings > Games, `Pipeline.copyEverythingAgain`) is the way back when a game
+can't read a store that was copied. A sync can't see a damaged file whose size and date are right, and
+`devicectl` skips copying over one while reporting success. The same bytes always get the same date, so
+packing again changes nothing about that by itself. The request is therefore kept on the Mac first
+(`CopyJournal.again`), and until a copy has written `done`, every sync that copies the store works by it:
+
+- The compacted store must have been packed whole since the request (`ready.json`'s `packed`, `packedSince`):
+  one with kept archives, or from before, is packed again. A copy that stopped goes on with the same one.
+- Every file of the device's `Data/`, its configs and CDN indexes too, goes once, unless `copiedStamps` says it
+  went since the request. A file of the store that looks the same gets an empty one first (`Copy.looksSent`), and
+  the device is asked whether that's there. The configs and CDN indexes, most of the files (1,500) and few of
+  the bytes, are compared by size alone, so they go without that, from a clone dated as it's sent
+  (`Copy.redated`, `newDate`): never skipped, and never left empty by a stop. The indexes still go in folders, about
+  27 calls instead of 1,500. One listed after its folder counts only with the very date it went with, since the
+  one it replaces mostly has the right size, and one a folder turned out to delete goes again dated the same way.
+  Any could still be cut short, so `copying` is written before all of them.
+- Before `done` the device's files are listed: each must have the size it was sent with, and the store's
+  their date, the others one from since the request (`GameFiles.notReplaced`). So whatever `devicectl` skipped or
+  cut short while saying it worked, the copy counts as not finished, no game starts, and the next Play sends those
+  files again. A listing that leaves files out is asked for twice.
+- What else is in the device's store is deleted: the game's own indexes and archives, which would outrank or
+  outlive the new ones. That's also why an index the game wrote doesn't stop this copy. The delete list goes
+  after the last file and before `done`, and only for these files is it looked for: it has to be in `Library/`
+  with its full size, or, when Slashplayed was opened and took it, those files gone (`GameFiles.sendDeletions`).
+  Otherwise it goes once more, and then the copy stops, unfinished.
+- The launcher deletes when the app is next opened, and another sync may come before that and replace its list. So the Mac
+  keeps what was listed, with sizes and dates (`CopyJournal.leftovers`): such a file counts as gone, and goes on
+  every list until it is, the one sent before a copy or when one doesn't fit too (`Plan.replaced`). One the game writes later under the same name has another date, and stays.
+
+The old store is replaced file by file, never deleted first, so the device is without a game for as long as a
+first copy takes. Until `copying` is written nothing there has changed, and if there's no room, nothing does.
+The other reasons to leave a store alone (above) still hold: the request then waits for a Play that can.
+
 The Mac's build of a game is its row in the install's `.build.info`, or, for an installed game the file
 doesn't list, the build config in `Data/config/` whose `build-uid` is the game's product and whose
 `build-name` names the build of the client in its folder (`GameStore.installTable`). Battle.net can
@@ -324,8 +357,12 @@ device has it or doesn't list it. What it knows is in this Mac's `CopyJournal`, 
 ### What the delete list may name
 
 The launcher acts on `Library/spdelete.txt` as soon as the app is opened: before it looks at the copy
-marker, and whether or not a game is started. So the marker protects nothing from it, and a list is only
-ever there when the store beside it can do without everything it names:
+marker, and whether or not a game is started. It does so again just before it loads a game, for a list that came
+while the start screen was up. A file it can't delete stays on the list for the next start, and if that's an
+index the game would read (listed, still there, and the newest of its bucket in its folder,
+`sp_listed_index_left`), no game is loaded: the store it belonged to is gone. An index with a newer one beside
+it does no harm, and neither it nor an archive stops a game. So the marker protects nothing from the list, and
+a list is only ever there when the store beside it can do without everything it names:
 
 - **It goes after the last file and before `done`** (`markDone` in `Pipeline.syncGameFiles`). A copy that
   stops leaves `copying` and no list of its own.

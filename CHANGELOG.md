@@ -12,6 +12,10 @@ All notable changes to Slashplayed are documented here. The format is based on
   copying a subset of your Mac's installed games (enabled by default under **Settings > Games**, e.g.,
   repacking Forever alone to ~51 GB instead of ~147 GB shared with Retail) and caches the compacted store
   across devices and resumes so your device holds 100% of its game files offline without unused games.
+- **Copy Everything Again…** in the companion's **Settings > Games**, for a game that says its data is damaged
+  or stopped starting after a copy. It replaces every game file on your iPad, iPhone, or Vision Pro, even ones
+  that look right, and tells you the size and an estimate of the time before it starts. If it stops partway, the next
+  **Play** finishes it.
 - Private GitHub addon repositories now work with **Add from GitHub…** via an optional read-only **GitHub
   Access Token…** saved only in the device's keychain (sent strictly to `api.github.com` and stripped before
   asset redirects). Multi-zip GitHub releases without `release.json` also skip auxiliary `-upgrade.zip`

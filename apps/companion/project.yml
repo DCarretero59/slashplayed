@@ -138,6 +138,7 @@ targets:
       - Sources/ClientStop.swift
       - Sources/ClientBuild.swift
       - Sources/ClientLauncher.swift
+      - Sources/CopyAgainSection.swift
       - Sources/DeveloperDiskImage.swift
       - Sources/Device.swift
       - Sources/DeviceLogs.swift
