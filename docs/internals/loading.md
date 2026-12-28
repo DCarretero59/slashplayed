@@ -314,18 +314,24 @@ is: no load-command rewrite, no retype, no signature. dyld never sees it. spgues
   `__tlv_bootstrap`;
 - runs its initializers and calls `main`.
 
-**Thread-locals.** Each access to one of the client's thread-locals calls its descriptor's accessor, which
-is spguest's (`spguest_tlv.S`). It's dyld's own fast path: the thread's array of pthread values is at
-`TPIDRRO_EL0` less its low three bits, and the entry at the loader's key is the thread's storage. dyld's published
-source has one version of it for macOS, iOS, and visionOS, and libdyld and `pthread_getspecific` in iOS
-27.0 and 27.3.1 read the same register; no visionOS libdyld has been looked at. That layout isn't API, so
-the link first stores a value under the key with `pthread_setspecific` and reads the entry back through the kernel (a
-wrong address is an error there, not a crash). When the two disagree, or the key is past the array, every
-access goes the slow way, through `pthread_getspecific`, and the load's log says which it is. A thread's first
-access always does, and allocates its storage. The accessor changes no register but `x0`, `x16`, and `x17`, as
-the ABI has it. The key is made at link, before the client's constructors, as dyld makes an image's, so at a
-thread's exit the client's own keys are destroyed in the order they are on the Mac. How often the client reads
-thread-locals during play hasn't been measured, so what the fast path is worth in a frame isn't known.
+**Thread-locals.** Each access to one of the client's thread-locals calls its descriptor's accessor, which is
+spguest's (`spguest_tlv.S`). It's dyld's own fast path: the thread's array of pthread values is at `TPIDRRO_EL0`
+less its low three bits, and the entry at the loader's key is the thread's storage. dyld's published source has
+one version of it for macOS, iOS, and visionOS, and libdyld and `pthread_getspecific` in iOS 27.0 and 27.3.1
+read the same register; no visionOS libdyld has been looked at. That layout isn't API, so before the client is
+bound, the load tries it with a key of its own, on its thread and on a new one: it stores a value with
+`pthread_setspecific` and reads the entry back through the kernel (a wrong address is an error there, not a
+crash). If any read disagrees, every access goes the slow way, through `pthread_getspecific`, as they all did
+before the fast path. The launch's log says which: `thread-locals: read directly`, or `through
+pthread_getspecific`. A thread's first access always goes the slow way, and allocates its storage; only that
+path calls C, and it saves every register around it. How often the client reads thread-locals during play hasn't
+been measured, so what the fast path is worth in a frame isn't known.
+
+A thread-local of the launcher's own, holding the storage's address and read through dyld's accessor, would need
+no layout and was nearly as fast (1.8 ns against 1.3, and 8.7 for the slow way, on an M4 Mac). It isn't used
+because dyld allocates it inside a thread's first access and saves only `q0`-`q7` around the allocator. With
+ASan's allocator that changed the caller's `q8`-`q15` in one program and not in another, so a check at load
+couldn't rule it out.
 
 The three Objective-C and unwinder hooks are private. The launcher checks for them before the start screen
 (`sp_guest_hooks_problem`), so a new OS that took one away says so before anything is downloaded. Before
@@ -357,5 +363,6 @@ through spguest costs nothing measurable against dyld, at startup or in play
 (`research/guestloadtest/README.md`, "The dyld baseline"). Its test is the guest toy in
 `apps/client/guesttest/`, a program of our own built like the client: CI runs its checks on the macOS
 runner (`SP_GUEST_REFS=none apps/client/guesttest/build.sh mac`), which also shows the private hooks still
-work there, and tests the thread-local accessor by itself (`tlv.c`); the device runs are manual. The system's crash reports don't symbolicate the client, since
-dyld doesn't list it; the shims' own crash and stall stacks name it.
+work there, and tests the thread-local accessor by itself (`tlv.c`); the device runs are manual. The
+system's crash reports don't symbolicate the client, since dyld doesn't list it; the shims' own crash and
+stall stacks name it.

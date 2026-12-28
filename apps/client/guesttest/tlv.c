@@ -1,7 +1,9 @@
 // guesttest's thread-locals: the accessor in ../spguest_tlv.S and its half in ../spguest.c, by themselves, so
-// the cases a guest can't reach are too: before the key is published, a direct read that disagrees, a key past
-// the thread's array, and no key left. spguest.c is included, not linked, to get at its statics.
-// The toy covers the same accessor from a real guest. From build.sh mac, plain and under ASan and TSan.
+// the cases a guest can't reach are too: an OS that keeps a thread's values elsewhere, which the load's check must
+// notice, and the slow path it then leaves all to. spguest.c is included, not linked, to get at its statics. The toy covers the accessor from a
+// real guest. From build.sh mac, plain and under ASan and TSan.
+#include <dispatch/dispatch.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +33,7 @@ static int trashing_memalign(void **p, size_t align, size_t size) {
     return r;
 }
 
-// What the link's check asks for the slot's address: the real one, or an OS that moved it.
+// What the load's check asks for the slot's address: the real one, or an OS that moved it.
 static uintptr_t (*slot_address)(uint64_t key);
 static uintptr_t test_slot_address(uint64_t key) { return slot_address(key); }
 
@@ -41,8 +43,7 @@ static uintptr_t test_slot_address(uint64_t key) { return slot_address(key); }
 #undef spguest_tlv_slot_address
 #undef posix_memalign
 extern uintptr_t spguest_tlv_slot_address(uint64_t key);
-
-#include "tlvregs.h"
+extern uint64_t sp_tlv_changed(void (*accessor)(void), const uint64_t *descriptor, void **storage);  // tlvchanged.S
 
 static int failures;
 static void check(bool ok, const char *what) {
@@ -50,12 +51,28 @@ static void check(bool ok, const char *what) {
     if (!ok) failures++;
 }
 
+// Accessors that each change one register (for q0-q31, its upper half), to show the tests would see it: five
+// instructions each, in the order of the registers.
+__asm__(".text\n.p2align 2\n_changes_x:\n"
+        ".irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,19,20,21,22,23,24,25,26,27,28\n stp x29, x30, [sp, #-16]!\n bl _spguest_tlv_bootstrap\n mov x\\n, #0\n ldp x29, x30, [sp], #16\n ret\n .endr\n"
+        "_changes_q:\n"
+        ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n stp x29, x30, [sp, #-16]!\n bl _spguest_tlv_bootstrap\n mov v\\n\\().d[1], xzr\n ldp x29, x30, [sp], #16\n ret\n .endr\n");
+extern const uint32_t changes_x[], changes_q[];
+typedef void (*Accessor)(void);
+
 // Two variables of a pretend image: an int that starts at 5, and one far into the block that starts at 9.
 #define BLOCK 4096
 #define FAR 4000
 static uint64_t near_tlv[3], far_tlv[3];
-static int *near_(void) { const char *w; return sp_tlv_checked(near_tlv, 0, &w); }
-static int *far_(void) { const char *w; return sp_tlv_checked(far_tlv, 0, &w); }
+static int *access_(const uint64_t *d) {
+    void *p = NULL;
+    uint64_t changed = sp_tlv_changed((Accessor)d[0], d, &p);
+    if (!changed) return p;
+    printf("     changed registers %#llx\n", (unsigned long long)changed);
+    return NULL;
+}
+static int *near_(void) { return access_(near_tlv); }
+static int *far_(void) { return access_(far_tlv); }
 
 static void *on_thread(void *(*f)(void *), void *arg) {
     pthread_t t;
@@ -64,21 +81,25 @@ static void *on_thread(void *(*f)(void *), void *arg) {
     pthread_join(t, &r);
     return r;
 }
-
-// Registers: the thread's first access allocates, the second doesn't. Returns the register that changed.
-static void *registers(void *fast) {
-    const char *slow_which, *fast_which;
-    void *a = sp_tlv_checked(near_tlv, 0, &slow_which);
-    void *b = sp_tlv_checked(near_tlv, fast != NULL, &fast_which);
-    if (slow_which) { printf("     first access changed %s\n", slow_which); return "x"; }
-    if (fast_which) { printf("     later access changed %s\n", fast_which); return "x"; }
-    return a && a == b ? NULL : "x";
+static void *first_two(void *unused) {
+    (void)unused;
+    int *a = near_(), *b = near_(), *c = far_();
+    return a && a == b && c && *a == 5 && *c == 9 && !((uintptr_t)a & 63) ? NULL : "x";
 }
 
-// Many threads: each has the template's values, its own storage, and keeps both, whatever the slot does.
+// As when a guest has just been linked: no key, and `direct` what the load's check said. The first access to
+// come makes the key and publishes it.
+static void unmade(bool direct) {
+    if (tls.key) pthread_key_delete(tls.key);
+    atomic_store(&spguest_tlv_slot, 0);
+    tls.key = 0;
+    tls.once = (pthread_once_t)PTHREAD_ONCE_INIT;
+    tls.direct = direct;
+}
+
+// Many threads: each has the template's values, its own storage, and keeps both.
 #define THREADS 48
 static atomic_int gate, bad;
-static atomic_bool stop;
 static void *storm(void *arg) {
     int me = (int)(intptr_t)arg;
     atomic_fetch_add(&gate, 1);
@@ -87,46 +108,64 @@ static void *storm(void *arg) {
     if (!n || !f || *n != 5 || *f != 9) { atomic_fetch_add(&bad, 1); return NULL; }
     *n = me;
     *f = -me;
-    for (int i = 0; i < 2000 || (me < 4 && !atomic_load(&stop)); i++)
+    for (int i = 0; i < 2000; i++)
         if (near_() != n || far_() != f || *n != me || *f != -me) { atomic_fetch_add(&bad, 1); break; }
     return NULL;
 }
-static bool storms(int rounds, bool flip) {
-    uint64_t key = atomic_load(&spguest_tlv_slot);
-    atomic_store(&bad, 0);
-    for (int r = 0; r < rounds; r++) {
-        pthread_t t[THREADS];
-        atomic_store(&gate, 0);
-        atomic_store(&stop, false);
-        if (flip) atomic_store(&spguest_tlv_slot, 0);  // these threads start before the key is published
-        for (intptr_t i = 0; i < THREADS; i++) if (pthread_create(&t[i], NULL, storm, (void *)i)) abort();
-        if (flip) {
-            while (atomic_load(&gate) < THREADS) sched_yield();
-            for (int i = 0; i < 200; i++) atomic_store(&spguest_tlv_slot, i & 1 ? 0 : key);
-        }
-        atomic_store(&spguest_tlv_slot, key);
-        atomic_store(&stop, true);
-        for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
-    }
-    return !atomic_load(&bad);
-}
 
-// Teardown: a key made after ours, whose destructor uses a thread-local once ours has freed the storage. It
-// gets the template again, as under dyld, and that is freed in the next round of destructors.
-static pthread_key_t late_key;
-static atomic_int late_value;
-static void late(void *unused) {
-    (void)unused;
+// Teardown: two pthread keys whose destructors use a thread-local, one made before the storage's key and one
+// after. The first finds the thread's own values, the second, once the storage is freed, the template's again,
+// and that is freed in the next round of destructors. (As before the accessor had a fast path.)
+static pthread_key_t early_key, late_key;
+static atomic_int early_value, late_value;
+static int in_destructor(void) {
     int *n = near_();
-    atomic_store(&late_value, n ? *n : -1);
-    if (n) *n = 77;
-    if (near_() != n || *far_() != 9) atomic_store(&late_value, -2);
+    if (!n) return -1;
+    int v = *n;
+    *n = 77;
+    return near_() == n && *n == 77 && *far_() == 9 ? v : -2;
 }
+static void early(void *unused) { (void)unused; atomic_store(&early_value, in_destructor()); *near_() = 60; }
+static void late(void *unused) { (void)unused; atomic_store(&late_value, in_destructor()); }
 static void *leaves(void *unused) {
     (void)unused;
     *near_() = 60;
+    pthread_setspecific(early_key, "x");
     pthread_setspecific(late_key, "x");
     return NULL;
+}
+
+// Signals: a handler that uses the thread-locals, landing anywhere in the accessor, or being a thread's first use.
+static atomic_bool stop, spinning;
+static atomic_int handled;
+static void handler(int sig) {
+    (void)sig;
+    int *n = near_();
+    if (!n || (*n != 5 && *n != 8)) atomic_fetch_add(&bad, 1);
+    atomic_fetch_add(&handled, 1);
+}
+static void *interrupted(void *arg) {
+    int *n = arg ? near_() : NULL;
+    if (n) *n = 8;
+    atomic_store(&spinning, true);
+    while (!atomic_load(&stop)) if (n && (near_() != n || *far_() != 9)) { atomic_fetch_add(&bad, 1); break; }
+    return NULL;
+}
+static bool signals(bool accessing, int count) {
+    pthread_t t;
+    atomic_store(&bad, 0);
+    atomic_store(&handled, 0);
+    atomic_store(&stop, false);
+    atomic_store(&spinning, false);
+    if (pthread_create(&t, NULL, interrupted, accessing ? "x" : NULL)) abort();
+    while (!atomic_load(&spinning)) sched_yield();
+    for (int i = 0; i < count; i++) {
+        pthread_kill(t, SIGUSR1);
+        while (atomic_load(&handled) <= i && !atomic_load(&bad)) sched_yield();
+    }
+    atomic_store(&stop, true);
+    pthread_join(t, NULL);
+    return !atomic_load(&bad) && atomic_load(&handled) == count;
 }
 
 // Another image's thread-locals, dyld's own: this program's.
@@ -140,13 +179,66 @@ static void *two_images(void *unused) {
     return ok && native_a == 30 && *near_() == 50 && *far_() == 90 && native_big[8999] == 1 ? NULL : "x";
 }
 
-static uintptr_t elsewhere(uint64_t key) {  // the array moved by one entry
-    return spguest_tlv_slot_address(key + 1);
+static void *on_queue(void *(*f)(void *)) {  // a libdispatch worker, which pthread_create didn't make
+    __block void *r = "x";
+    dispatch_group_t g = dispatch_group_create();
+    dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ r = f(NULL); });
+    dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+    dispatch_release(g);
+    return r;
 }
+
+static void run(const char *which, bool direct) {
+    printf("%s\n", which);
+    int wrong = 0;
+    for (int i = 0; i < 1000; i++) wrong += on_thread(first_two, NULL) != NULL;
+    check(!wrong, "a thread's first access and later ones change only x0, x16, and x17, on 1000 new threads");
+    check(!on_queue(first_two), "and on a libdispatch worker");
+    atomic_store(&bad, 0);
+    for (int r = 0; r < 40; r++) {
+        pthread_t t[THREADS];
+        if (r & 1) unmade(direct);  // these threads race to make and publish the key too
+        atomic_store(&gate, 0);
+        for (intptr_t i = 0; i < THREADS; i++) if (pthread_create(&t[i], NULL, storm, (void *)i)) abort();
+        for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+    }
+    check(!atomic_load(&bad), "48 threads starting at once, 40 times, half of them before there's a key");
+    check(atomic_load(&spguest_tlv_slot) == (direct ? tls.key : 0), direct ? "read directly" : "never read directly");
+    check(!on_thread(two_images, NULL), "this program's own thread-locals, dyld's, beside the guest's");
+    unmade(direct);
+    if (pthread_key_create(&early_key, early)) abort();
+    on_thread(first_two, NULL);  // makes the storage's key, between the two
+    if (pthread_key_create(&late_key, late)) abort();
+    on_thread(leaves, NULL);
+    check(early_key < tls.key && atomic_load(&early_value) == 60, "a destructor before the storage's finds the thread's values");
+    check(late_key > tls.key && atomic_load(&late_value) == 5, "one after it starts from the template");
+    pthread_key_delete(early_key);
+    pthread_key_delete(late_key);
+#if !__has_feature(thread_sanitizer)  // whose own locks a signal handler's atomics can take twice
+    check(signals(true, 5000), "5000 signals during accesses, whose handler makes its own");
+    wrong = 0;
+    for (int i = 0; i < 50; i++) wrong += !signals(false, 1);
+    check(!wrong, "a signal handler makes a thread's first access, 50 times");
+#else
+    (void)signals;
+#endif
+}
+
+// OSes that keep the values somewhere else.
+static pthread_t checker;
+static uintptr_t one_along(uint64_t key) { return spguest_tlv_slot_address(key + 1); }
 static uintptr_t nowhere(uint64_t key) { return key * 8; }  // the register holds nothing: page zero
+static uintptr_t only_here(uint64_t key) { return pthread_equal(pthread_self(), checker) ? spguest_tlv_slot_address(key) : 0; }
+static uintptr_t here_of_all(uint64_t key) {  // every thread's reads find the first thread's values
+    static uintptr_t first;
+    if (pthread_equal(pthread_self(), checker)) first = spguest_tlv_slot_address(key);
+    return first;
+}
 
 int main(void) {
-    slot_address = spguest_tlv_slot_address;
+    setvbuf(stdout, NULL, _IOLBF, 0);  // what a crash was in the middle of
+    signal(SIGUSR1, handler);
+    checker = pthread_self();
     uint8_t *block = calloc(1, BLOCK);
     *(int *)block = 5;
     *(int *)(block + FAR) = 9;
@@ -156,55 +248,46 @@ int main(void) {
     near_tlv[0] = far_tlv[0] = (uint64_t)spguest_tlv_bootstrap;
     far_tlv[2] = FAR;
 
-    // Before the link publishes the key.
-    check(!atomic_load(&spguest_tlv_slot), "nothing is published to start with");
-    int *early = near_();
-    check(early && *early == 5 && !((uintptr_t)early & 63), "an access before the key is published works");
-    check(!on_thread(registers, NULL), "registers are preserved with nothing published");
-    *early = 6;
+    // The tests' own eyes.
+    int seen = 0;
+    static const int xs[] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,19,20,21,22,23,24,25,26,27,28};
+    void *p;
+    for (int i = 0; i < 25; i++) seen += sp_tlv_changed((Accessor)&changes_x[5 * i], near_tlv, &p) == 1ull << xs[i];
+    for (int i = 0; i < 32; i++) seen += sp_tlv_changed((Accessor)&changes_q[5 * i], near_tlv, &p) == 1ull << (32 + i);
+    check(seen == 57, "a change to any one register the ABI preserves would be seen");
+    unmade(false);
 
-    // The link's check, on this OS, with this thread's storage already there.
-    check(tls.key >= 256 && tls.key < TLS_SLOTS, "the key is one of the array's");
-    check(tls_slot_agrees(tls.key), "a direct read agrees with pthread_getspecific on this OS");
-    check(near_() == early && *early == 6, "the check leaves the thread's storage alone");
-    atomic_store(&spguest_tlv_slot, tls.key);
-    check(near_() == early && *early == 6, "the same storage, read directly");
-
-    check(!on_thread(registers, "fast"), "registers are preserved: x1-x15, x19-x29, sp, q0-q31, and the flags when direct");
-    check(storms(20, false), "48 threads starting at once, 20 times");
-    check(storms(20, true), "48 threads across the key being published and withdrawn, 20 times");
-    check(!on_thread(two_images, NULL), "this program's own thread-locals, dyld's, beside the guest's");
-    if (pthread_key_create(&late_key, late)) abort();
-    on_thread(leaves, NULL);
-    check(late_key > tls.key && atomic_load(&late_value) == 5, "an access from a destructor after ours starts from the template");
-
-    // An OS that keeps the values elsewhere: the check says so, and doesn't crash finding out.
-    slot_address = elsewhere;
-    check(!tls_slot_agrees(tls.key), "a moved array fails the check");
-    slot_address = nowhere;
-    check(!tls_slot_agrees(tls.key), "an unmapped one fails it too");
+    // The load's check.
+    pthread_key_t next, after;
+    pthread_key_create(&next, NULL);
+    pthread_key_delete(next);
     slot_address = spguest_tlv_slot_address;
-    check(!tls_slot_agrees(0) && !tls_slot_agrees(TLS_SLOTS) && !tls_slot_agrees(1u << 30), "key 0 and keys past the array fail it");
-    check(near_() == early && *early == 6, "and the thread's storage is still there");
-    atomic_store(&spguest_tlv_slot, 0);
-    check(!on_thread(registers, NULL) && near_() == early, "accesses then go the slow way, to the same storage");
-
-    // Every other key taken: the last one works, and none left is an error rather than key 0.
+    check(tls_direct_works(), "a direct read agrees with pthread_getspecific on this OS");
+    slot_address = one_along;
+    check(!tls_direct_works(), "an array moved by an entry is noticed");
+    slot_address = nowhere;
+    check(!tls_direct_works(), "one that isn't there is noticed, with no crash");
+    slot_address = only_here;
+    check(!tls_direct_works(), "one that's only right on the first thread is noticed");
+    slot_address = here_of_all;
+    check(!tls_direct_works(), "one that isn't the thread's own is noticed");
+    slot_address = spguest_tlv_slot_address;
+    pthread_key_create(&after, NULL);
+    check(after == next && !tls.key && !atomic_load(&spguest_tlv_slot), "the check leaves no key behind, and publishes nothing");
+    pthread_key_delete(after);
     static pthread_key_t all[TLS_SLOTS];
     int n = 0;
     while (n < TLS_SLOTS && !pthread_key_create(&all[n], NULL)) n++;
     check(n > 1 && all[n - 1] == TLS_SLOTS - 1, "the last key libpthread gives is the array's last");
-    pthread_key_t ours = tls.key;
-    tls.once = (pthread_once_t)PTHREAD_ONCE_INIT;
-    pthread_once(&tls.once, tls_init_key);
-    check(tls.key_error == EAGAIN, "no key left is an error");
-    pthread_key_delete(all[n - 1]);
-    tls.once = (pthread_once_t)PTHREAD_ONCE_INIT;
-    pthread_once(&tls.once, tls_init_key);
-    bool agrees = tls_slot_agrees(tls.key);
-    atomic_store(&spguest_tlv_slot, tls.key);
-    check(!tls.key_error && tls.key == TLS_SLOTS - 1 && agrees && !on_thread(registers, "fast"), "the last key reads directly");
-    tls.key = ours;
+    check(!tls_direct_works(), "no key left for the check is a no");
+    pthread_key_delete(all[--n]);
+    check(tls_direct_works() && !tls_slot_exists(0) && !tls_slot_exists(TLS_SLOTS), "the array's last key reads directly, and none past it would");
+    while (n) pthread_key_delete(all[--n]);
+
+    unmade(true);
+    run("read directly:", true);
+    unmade(false);
+    run("what's left when the check says no:", false);
 
     printf("tlv: %d failure(s)\n", failures);
     return failures ? 1 : 0;

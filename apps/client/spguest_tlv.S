@@ -4,9 +4,13 @@
 // The fast path is dyld's own (__tlv_get_addr in its libdyld/threadLocalHelpers.s, one source for macOS, iOS,
 // and visionOS; iOS 27.0's and 27.3.1's libdyld have the same instructions): the thread's array of pthread
 // values is at TPIDRRO_EL0 less its low three bits, and our key's entry is the thread's storage. Three
-// differences: the key comes from spguest_tlv_slot, not the descriptor; 0 there (not published, or the link's
+// differences: the key comes from spguest_tlv_slot, not the descriptor; 0 there (no key yet, or the load's
 // check failed: spguest.c) means the slow path; and the slow path saves q8-q31 too. The slow path is a thread's
 // first access, and every access while the slot is 0. From Tolkara's GuestTLSArm64.S (MIT).
+//
+// Why not a thread-local of the launcher's own, read through dyld's accessor, which would need no layout: dyld
+// allocates that on a thread's first access and saves only q0-q7 around the allocator, so the guest's other
+// vector registers could change there, and whether they do depends on the path the allocator takes. ASan's does.
 #if defined(__aarch64__)
 .text
 .p2align 2
@@ -16,7 +20,7 @@
     and \reg, \reg, #0xfffffffffffffff8
 .endm
 
-// uintptr_t spguest_tlv_slot_address(uint64_t key): where the fast path reads, for the link's check of it.
+// uintptr_t spguest_tlv_slot_address(uint64_t key): where the fast path reads, for the load's check of it.
 .globl _spguest_tlv_slot_address
 .private_extern _spguest_tlv_slot_address
 _spguest_tlv_slot_address:
@@ -24,6 +28,7 @@ _spguest_tlv_slot_address:
     add x0, x17, x0, lsl #3
     ret
 
+.p2align 6  // in one cache line wherever the linker puts it: 1.26 ns an access on an M4, and 1.48 split over two
 .globl _spguest_tlv_bootstrap
 _spguest_tlv_bootstrap:
     adrp x16, _spguest_tlv_slot@PAGE

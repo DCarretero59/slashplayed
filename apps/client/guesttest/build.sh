@@ -3,7 +3,8 @@
 # research and the device runs).
 #   ./build.sh mac      builds the toy guest and the Mac host, and runs the toy on the Mac, then tries broken
 #                       copies of it (malformed.c), then the thread-local accessor by itself (tlv.c; also under
-#                       ASan and TSan): exits non-zero on any failed check, or a broken copy taken or crashed on. CI runs it with SP_GUEST_REFS=none (.github/workflows/ci.yml).
+#                       ASan and TSan): exits non-zero on any failed check, or a broken copy taken or crashed on. CI runs
+#                       it with SP_GUEST_REFS=none (.github/workflows/ci.yml).
 #   ./build.sh device   builds the toy and SPGuestLoadTest.app (the device host, with the on-device JIT helper,
 #                       PlugIns/SPJitHelper.appex), signs it, and installs it. The toy itself is never signed:
 #                       run.sh copies it into the app's Documents/.
@@ -44,7 +45,7 @@ if [ "$REFS" != none ]; then
   TOY_EXTRA=(-DSP_REFS $OUT/refs.o -Wl,-F,$OUT/fw $(otool -L "$CLIENT" | sed -n 's|^.*/\([A-Za-z]*\)\.framework/.*|-framework \1|p')
     -lc++abi -lbsm)
 fi
-clang++ -std=c++17 -arch arm64 -mmacosx-version-min=11.0 -fobjc-arc -O1 -Wall -x objective-c++ toy.mm -x none tlvregs.S \
+clang++ -std=c++17 -arch arm64 -mmacosx-version-min=11.0 -fobjc-arc -O1 -Wall -x objective-c++ toy.mm -x none tlvchanged.S \
   "${TOY_EXTRA[@]}" -Wl,-export_dynamic -Wl,-U,_sp_missing_weak -o $OUT/toy-guest
 echo "toy: $(dyld_info -fixups $OUT/toy-guest | grep -c ' ') fixup lines (dyld-info opcodes), imports from SP_GUEST_REFS=$REFS"
 
@@ -61,10 +62,13 @@ if [ "$MODE" = mac ]; then
   # The accessor by itself, in the cases a guest can't reach (tlv.c).
   for san in none address thread; do
     clang -arch arm64 -mmacosx-version-min=11.0 -O1 -Wall $([ $san = none ] || echo "-g -fsanitize=$san") -I .. \
-      tlv.c tlvregs.S ../spguest_tlv.S -o $OUT/tlv-$san
+      tlv.c tlvchanged.S ../spguest_tlv.S -o $OUT/tlv-$san
     echo "tlv.c, sanitizer: $san"
     $OUT/tlv-$san
   done
+  # And the toy in a host under ASan, for the storage's life in a real guest.
+  clang -arch arm64 -mmacosx-version-min=11.0 -O1 -g -fsanitize=address -Wall -I .. host.c ../spguest.c ../spguest_tlv.S -o $OUT/host-address
+  $OUT/host-address $OUT/toy-guest
   exit
 fi
 
