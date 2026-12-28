@@ -186,7 +186,8 @@ iOS cryptex comes from the `doronz88/DeveloperDiskImage` mirror at run time, fro
 file checked against a pinned SHA-256. Slashplayed never hosts it. The files go to `Library/spddi/` as
 `DeveloperDiskImage.swift` puts Xcode's, with `version.txt` last. All of it is downloaded and checked first,
 and then an older copy's `version.txt` and `files.txt` go before its files do, so a copy cut short (unplugged,
-no room) is never named as a whole one: the next run, or the next Play from the Mac, copies it again.
+no room) is never named as a whole one: the next run, or the next Play from the Mac, copies it again. If one of
+the two is there and can't be removed, the run stops before the image's files, and the old image stays whole.
 `src/live/tests.rs` stops the token's copy and the image's at every request to a made-up device.
 - The pin is the mirror's image as published: Xcode 27 beta's build 27A5228h.
 - On a device the Mac companion set up, `version.txt` names Xcode's image, so the tool replaces that copy
