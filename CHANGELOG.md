@@ -74,6 +74,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- After a game update, **Copy Game Files from This Mac** now sends mostly what's new when it copies only
+  some of your Mac's games, instead of everything again (about 51 GB, close to half an hour over USB, for
+  Forever, even for a small update). Now and then, once enough old data has piled up, it still sends
+  everything. Until then, the game can take up to 10% more space on your iPad, iPhone, or Vision Pro.
 - **Settings > Signing** now checks your saved Apple token's expiry, signing-certificate limits, and
   recorded renewal failures, keeping **Sign In to Apple…** available and showing matching guidance when a
   token has expired, expires before the next 5-day renewal window, or cannot extend an expiring signing

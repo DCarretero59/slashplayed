@@ -17,6 +17,10 @@ import Foundation
 /// - Each v7 `.idx` file is sorted by 9-byte key prefix (for `pair_30`, outer entry first), carries
 ///   Jenkins `hashlittle2` header and iterative per-entry checksums, and is zero-padded to a 64 KiB
 ///   boundary.
+///
+/// A rebuild after a patch keeps the last build's archives as they are, byte for byte, and adds the new
+/// blocks in new ones (`Base`), so a sync sends those and the indexes, not the whole store again. Anything
+/// that doesn't fit that packs everything, as a first build does.
 enum GameStoreCompactor {
     /// Minimum bytes saved before compaction is used automatically over direct archive copying.
     static let defaultMinSavingsBytes: Int64 = 4_000_000_000
@@ -29,8 +33,26 @@ enum GameStoreCompactor {
 
     private static let archiveHeaderBytes = 16 * 30  // 480 bytes
     /// 2: the files are dated by their content. Every file of a build from before that has .build.info's date,
-    /// which says nothing about it, so those builds are never reused.
-    private static let cacheFormatVersion = 2
+    /// which says nothing about it, so those builds are never reused. 3: ready.json lists the files and the
+    /// blocks that weren't whole, which building on a build takes. A build packed whole has the same bytes, so
+    /// the same dates, in 2 and 3: rebuilding one sends nothing.
+    private static let cacheFormatVersion = 3
+
+    /// How much of a build's archives may be blocks no longer used, against the used ones, before everything
+    /// is packed again. The device holds them too.
+    static let maxUnusedShare = 0.10
+
+    /// The smallest archive a rebuild keeps, as a share of the largest allowed. Only the last archive written
+    /// can be smaller, and the next rebuild with something to add writes it again, filled up. So a build that
+    /// was added to for months has the shape of one packed whole: full archives, and one of any size at the
+    /// end. The Mac's own store is no more even than that (141 archives of 645 to 1074 MB on one install).
+    static let minKeptShare = 0.6
+
+    /// The Mac's store changed under every attempt to build from it.
+    struct StillChanging: Error {}
+
+    /// How many times a build starts over when the Mac's store changed under it.
+    private static let maxAttempts = 3
 
     /// The dates generated files get: one second of these 2^28 for each content (`contentDate`).
     ///
@@ -108,9 +130,30 @@ enum GameStoreCompactor {
         var pair30Count: Int
         var fromCache: Bool
         var cacheKey: String
+        /// Archives the last build had too, unchanged, and the bytes of blocks no longer used in them.
+        var keptArchives = 0
+        var unusedBytes: Int64 = 0
+        /// Blocks copied as the Mac has them though their bytes don't match their key.
+        var damagedBlocks = 0
+    }
+
+    /// The disk a build is written to: replaced in tests, to fill it, or to stop or look at any step.
+    struct Disk {
+        var freeBytes: (URL) -> Int64? = GameStoreCompactor.availableBytes
+        /// Copies a file without copying its bytes, or fails (a volume other than APFS).
+        var clone: (URL, URL) throws -> Void = { from, to in
+            guard clonefile(from.path, to.path, 0) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        /// Called before each change to the cache folder.
+        var willChange: (String) throws -> Void = { _ in }
     }
 
     private struct ReadyManifest: Codable {
+        struct File: Codable, Equatable {
+            var size: Int64
+            var date: Double
+        }
+
         var formatVersion: Int
         var cacheKey: String
         var products: [String]
@@ -118,6 +161,11 @@ enum GameStoreCompactor {
         var totalBytes: Int64
         var keyCount: Int
         var pair30Count: Int
+        /// Every file as it was published: a build with a changed one is never used.
+        var files: [String: File]
+        /// The keys (hex) whose bytes didn't match them when copied, so a rebuild reads them again.
+        var damaged: [String]
+        var unusedBytes: Int64
     }
 
     private struct BlockPlan {
@@ -250,7 +298,8 @@ enum GameStoreCompactor {
         try readFullIndexes(in: root.appending(path: "Data/data"))
     }
 
-    static func readFullIndexes(in dir: URL) throws -> FullIndexes {
+    /// The newest index file of each bucket in `dir`.
+    private static func newestIndexes(in dir: URL) throws -> [Int: (version: Int, name: String)] {
         var newest: [Int: (version: Int, name: String)] = [:]
         for name in try FileManager.default.contentsOfDirectory(atPath: dir.path)
             where name.hasSuffix(".idx") && name.count == 14 {
@@ -259,6 +308,11 @@ enum GameStoreCompactor {
             if let have = newest[bucket], have.version >= version { continue }
             newest[bucket] = (version, name)
         }
+        return newest
+    }
+
+    static func readFullIndexes(in dir: URL) throws -> FullIndexes {
+        let newest = try newestIndexes(in: dir)
         var entriesByKey: [GameStore.KeyPrefix: [IndexEntry]] = [:]
         var versions: [Int: Int] = [:]
         var newestNames: [Int: String] = [:]
@@ -296,9 +350,10 @@ enum GameStoreCompactor {
     /// Analyzes the selected products on `root` without copying any data, returning exact compacted
     /// vs raw archive sizes and the deterministic cache key.
     static func analyze(root: URL, products: [String]) throws -> Analysis {
+        let key = try sourceKey(root: root, products: products)
         let full = try readFullIndexes(root)
         let collected = try collectBlocks(root: root, products: products, full: full)
-        return buildAnalysis(root: root, products: products, full: full, collected: collected)
+        return buildAnalysis(root: root, products: products, full: full, collected: collected, cacheKey: key)
     }
 
     /// Returns a ready cached compacted store for `(root, products)` if its fingerprint still matches,
@@ -310,244 +365,575 @@ enum GameStoreCompactor {
 
     /// Prepares (or reuses a matching cached) compacted CASC v7 store for `products` under `cacheBase`.
     /// Checks `Task.checkCancellation()` regularly during the copy and publishes atomically only once
-    /// every archive and `.idx` file is complete.
+    /// every archive and `.idx` file is complete. `packAll` packs everything unless the cached build has no
+    /// unused blocks: for a device without the room they take.
     static func prepare(
         root: URL,
         products: [String],
         cacheBase: URL = Paths.compactedStore,
         maxArchiveBytes: Int = defaultMaxArchiveBytes,
         minFreeMarginBytes: Int64 = macFreeMarginBytes,
+        packAll: Bool = false,
+        disk: Disk = Disk(),
         onProgress: (@Sendable (Progress) -> Void)? = nil
     ) throws -> Result {
-        let full = try readFullIndexes(root)
-        let collected = try collectBlocks(root: root, products: products, full: full)
-        let analysis = buildAnalysis(root: root, products: products, full: full, collected: collected)
+        for _ in 0..<maxAttempts {
+            // Battle.net can write to the store while it's read: a build that saw some of it before a change
+            // and some after is thrown away and started again.
+            let before = try sourceKey(root: root, products: products)
+            do {
+                let full = try readFullIndexes(root)
+                let collected = try collectBlocks(root: root, products: products, full: full)
+                let analysis = buildAnalysis(root: root, products: products, full: full, collected: collected, cacheKey: before)
+                let builder = Builder(root: root, cacheBase: cacheBase, maxArchiveBytes: maxArchiveBytes,
+                                      minFreeMarginBytes: minFreeMarginBytes, disk: disk, onProgress: onProgress,
+                                      indexVersions: full.versions, blocks: collected.blocks, analysis: analysis)
+                if let hit = loadValidCache(analysis: analysis, cacheBase: cacheBase), !packAll || hit.unusedBytes == 0 {
+                    // The build before it is still there when the companion quit just after publishing this one.
+                    try? builder.prune { $0 != analysis.cacheKey }
+                    return hit
+                }
+                return try builder.build(packAll: packAll)
+            } catch let e as CancellationError {
+                throw e
+            } catch {
+                if (try? sourceKey(root: root, products: products)) == before { throw error }
+            }
+        }
+        throw StillChanging()
+    }
 
-        if let hit = loadValidCache(analysis: analysis, cacheBase: cacheBase) {
-            return hit
+    /// The build's folder name, which says what it was made from (`cacheKey(...)`), as the Mac's store is now.
+    private static func sourceKey(root: URL, products: [String]) throws -> String {
+        let info = try GameStore.buildInfo(root)
+        let keys = { (column: String) in
+            products.reduce(into: [String: String]()) { $0[$1] = info[$1]?[column] ?? "" }
+        }
+        return cacheKey(root: root, products: products.sorted(), buildKeys: keys("Build Key"), cdnKeys: keys("CDN Key"),
+                        newestNames: try newestIndexes(in: root.appending(path: "Data/data")).mapValues(\.name))
+    }
+
+    /// One build of `blocks` into `cacheBase`.
+    private struct Builder {
+        var root: URL
+        var cacheBase: URL
+        var maxArchiveBytes: Int
+        var minFreeMarginBytes: Int64
+        var disk: Disk
+        var onProgress: (@Sendable (Progress) -> Void)?
+        var indexVersions: [Int: Int]
+        var blocks: [BlockPlan]
+        var analysis: Analysis
+
+        private struct SourceChanged: Error {}
+        private struct TooManyArchives: Error {}
+
+        /// Builds on the last build when that can be, or packs everything. The last build stays until the new
+        /// one is published, unless there's only room for one.
+        func build(packAll: Bool) throws -> Result {
+            try FileManager.default.createDirectory(at: cacheBase, withIntermediateDirectories: true)
+            // What a build that was killed left: only space.
+            try prune { $0.contains(".building-") }
+            if !packAll, let base = lastBuild(products: analysis.products, cacheBase: cacheBase, wanted: blocks,
+                                              maxArchiveBytes: maxArchiveBytes),
+               hasRoom(for: base.newBytes + indexBytes) {
+                do {
+                    return try write(on: base)
+                } catch let e where !(e is CancellationError || e is SourceChanged) {
+                    // A volume without clones, too many archives, no space, …: pack everything instead.
+                }
+            }
+            if hasRoom(for: analysis.compactedBytes) {
+                do {
+                    return try write(on: nil)
+                } catch let e where isOutOfSpace(e) && !others().isEmpty {
+                    // Something else took the space the last build could give back.
+                }
+            }
+            try makeRoom()
+            return try write(on: nil)
         }
 
-        let fm = FileManager.default
-        try fm.createDirectory(at: cacheBase, withIntermediateDirectories: true)
+        /// Deletes the other builds for the space they hold, if that's enough: otherwise they stay.
+        private func makeRoom() throws {
+            let held = others().reduce(Int64(0)) { $0 + allocatedBytes(cacheBase.appending(path: $1)) }
+            guard hasRoom(for: analysis.compactedBytes - held) else { throw noRoom() }
+            try prune { _ in true }
+            guard hasRoom(for: analysis.compactedBytes) else { throw noRoom() }
+        }
 
-        // Check Mac disk headroom before staging a fresh compacted store (accounting for any old
-        // sibling caches we can safely clear first so an update doesn't require 2× disk space).
-        pruneSiblingCaches(in: cacheBase, keeping: analysis.cacheKey)
-        if minFreeMarginBytes >= 0, let free = availableBytes(at: cacheBase) {
-            let needed = analysis.compactedBytes + minFreeMarginBytes
-            if free < needed {
-                let fmt = { (n: Int64) in ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
-                throw Failure("Not enough free space on this Mac to compact the game files (need \(fmt(needed)), have \(fmt(free))).")
+        private func noRoom() -> Failure {
+            let fmt = { (n: Int64) in ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+            return Failure("Not enough free space on this Mac to compact the game files (need \(fmt(analysis.compactedBytes + minFreeMarginBytes)), have \(fmt(disk.freeBytes(cacheBase) ?? 0))).")
+        }
+
+        /// Whether `bytes` more leave the margin free (yes when that isn't known, or isn't asked).
+        private func hasRoom(for bytes: Int64) -> Bool {
+            guard minFreeMarginBytes >= 0, let free = disk.freeBytes(cacheBase) else { return true }
+            return free >= bytes + minFreeMarginBytes
+        }
+
+        private var indexBytes: Int64 { Int64(blocks.count + analysis.pair30Count) * 18 + 17 * 65_536 }
+
+        private func others() -> [String] {
+            (try? FileManager.default.contentsOfDirectory(atPath: cacheBase.path)) ?? []
+        }
+
+        func prune(_ unwanted: (String) -> Bool) throws {
+            for name in others().sorted() where unwanted(name) {
+                try disk.willChange("delete \(name)")
+                try? FileManager.default.removeItem(at: cacheBase.appending(path: name))
             }
         }
 
-        let finalDir = cacheBase.appending(path: analysis.cacheKey)
-        let buildDir = cacheBase.appending(path: "\(analysis.cacheKey).building-\(UUID().uuidString.prefix(8))")
-        let outDataDir = buildDir.appending(path: "data")
-        try fm.createDirectory(at: outDataDir, withIntermediateDirectories: true)
-        defer {
-            if fm.fileExists(atPath: buildDir.path) {
-                try? fm.removeItem(at: buildDir)
+        /// Writes the build next to the others and publishes it: `base`'s archives as they are and the blocks
+        /// it doesn't have in new ones, or every block (`base` nil).
+        private func write(on base: Base?) throws -> Result {
+            let fm = FileManager.default
+            let finalDir = cacheBase.appending(path: analysis.cacheKey)
+            let buildDir = cacheBase.appending(path: "\(analysis.cacheKey).building-\(UUID().uuidString.prefix(8))")
+            let outDataDir = buildDir.appending(path: "data")
+            defer { try? fm.removeItem(at: buildDir) }
+            try disk.willChange("create the folder")
+            try fm.createDirectory(at: outDataDir, withIntermediateDirectories: true)
+
+            var files: [String: ReadyManifest.File] = [:]
+            func publishable(_ name: String) throws {
+                guard let stamp = GameFiles.fileStamp(outDataDir.appending(path: name)) else {
+                    throw Failure("Couldn't read back the compacted \(name).")
+                }
+                files[name] = .init(size: stamp.size, date: stamp.date.timeIntervalSince1970)
             }
-        }
 
-        // Sort blocks by (srcArchive, srcOffset) so each source archive is opened once and read sequentially.
-        let blocks = collected.blocks.sorted { ($0.srcArchive, $0.srcOffset) < ($1.srcArchive, $1.srcOffset) }
-        let totalBlockBytes = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
-
-        var outBuckets = [[OutIndexEntry]](repeating: [], count: 16)
-        let srcDataDir = root.appending(path: "Data/data")
-
-        var dstArch = 0
-        var dstOff = 0
-        var dstHandle: FileHandle?
-        var writeBuf = Data()
-        writeBuf.reserveCapacity(4 << 20)  // 4 MiB buffered output
-        var totalOutputBytes: Int64 = 0
-        var dstHash = SHA256()
-        var dates: [String: Date] = [:]  // file name -> contentDate
-
-        func flushWriteBuf() throws {
-            guard !writeBuf.isEmpty, let h = dstHandle else { return }
-            try h.write(contentsOf: writeBuf)
-            dstHash.update(data: writeBuf)
-            writeBuf.removeAll(keepingCapacity: true)
-        }
-
-        func closeDstArchive() throws {
-            try flushWriteBuf()
-            try dstHandle?.close()
-            dstHandle = nil
-            dates[String(format: "data.%03d", dstArch)] = contentDate(dstHash.finalize())
-            dstHash = SHA256()
-        }
-
-        func openDstArchive(_ index: Int) throws {
-            let url = outDataDir.appending(path: String(format: "data.%03d", index))
-            guard fm.createFile(atPath: url.path, contents: nil) else {
-                throw Failure("Couldn't create compacted archive \(url.lastPathComponent).")
-            }
-            dstHandle = try FileHandle(forWritingTo: url)
-            let (sentinelBytes, sentinelKeys) = makeArchiveSentinels(index: index, srcDataDir: srcDataDir)
-            writeBuf.append(sentinelBytes)
-            dstOff = archiveHeaderBytes
-            totalOutputBytes += Int64(archiveHeaderBytes)
-            for bucket in 0..<16 {
-                outBuckets[bucket].append(OutIndexEntry(
-                    key: sentinelKeys[bucket],
-                    archive: index,
-                    offset: bucket * 30,
-                    size: 30
-                ))
-            }
-        }
-
-        try openDstArchive(dstArch)
-
-        var currentSrcArch = -1
-        var srcHandle: FileHandle?
-        defer {
-            try? srcHandle?.close()
-            try? dstHandle?.close()
-        }
-
-        var readBuf = [UInt8]()
-        var bytesWritten: Int64 = 0
-        var lastReportedBytes: Int64 = 0
-        let reportStride: Int64 = 16 << 20  // 16 MiB
-
-        onProgress?(Progress(bytesWritten: 0, totalBytes: totalBlockBytes, archivesWritten: 0,
-                             totalBlocks: blocks.count, blocksWritten: 0))
-
-        for (blockIdx, block) in blocks.enumerated() {
-            if (blockIdx & 1023) == 0 {
+            for (name, was) in (base?.archives ?? [:]).sorted(by: { $0.key < $1.key }) {
                 try Task.checkCancellation()
+                try disk.willChange("keep \(name)")
+                try disk.clone(base!.dataDir.appending(path: name), outDataDir.appending(path: name))
+                try publishable(name)
+                guard files[name] == was else { throw Failure("\(name) of the last compacted build changed.") }
+            }
+            var outBuckets = base?.buckets ?? [[OutIndexEntry]](repeating: [], count: 16)
+
+            // Sort blocks by (srcArchive, srcOffset) so each source archive is opened once and read sequentially.
+            let blocks = self.blocks.filter { base?.keys.contains($0.key) != true }
+                .sorted { ($0.srcArchive, $0.srcOffset) < ($1.srcArchive, $1.srcOffset) }
+            let totalBlockBytes = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
+            let srcDataDir = root.appending(path: "Data/data")
+
+            /// The archive being written: its bytes go out a buffer at a time, hashed for its date and with
+            /// each block checked against its key at the same time as they're written.
+            var dst: (name: String, number: Int, offset: Int, handle: FileHandle, hash: SHA256)?
+            var buffer = Data(), unchecked: [(key: GameStore.KeyPrefix, range: Range<Int>, archive: Int, offset: Int)] = []
+            var damaged: [String] = []
+            buffer.reserveCapacity(Self.bufferBytes + (4 << 20))
+
+            func flush() throws {
+                guard !buffer.isEmpty, var hash = dst?.hash, let handle = dst?.handle else { return }
+                try disk.willChange("write \(dst!.name)")
+                let failure = Locked<Error?>(nil), bad = Locked<[GameStore.KeyPrefix]>([]), blocks = unchecked
+                buffer.withUnsafeBytes { raw in
+                    withUnsafeMutablePointer(to: &hash) { hash in
+                        DispatchQueue.concurrentPerform(iterations: blocks.count + 2) { i in
+                            if i == 0 {
+                                do { try handle.write(contentsOf: raw) } catch { failure.value = error }
+                            } else if i == 1 {
+                                hash.pointee.update(bufferPointer: raw)
+                            } else {
+                                let b = blocks[i - 2]
+                                if !isWhole(UnsafeRawBufferPointer(rebasing: raw[b.range]), key: b.key, archive: b.archive, offset: b.offset) {
+                                    bad.withLock { $0.append(b.key) }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let failure = failure.value { throw failure }
+                damaged += bad.value.map(hexKey)
+                dst!.hash = hash
+                buffer.removeAll(keepingCapacity: true)
+                unchecked.removeAll(keepingCapacity: true)
             }
 
-            let blockSize = Int(block.size)
-            if dstOff + blockSize > maxArchiveBytes && dstOff > archiveHeaderBytes {
-                try closeDstArchive()
-                dstArch += 1
-                try openDstArchive(dstArch)
+            func closeArchive() throws {
+                guard let done = dst else { return }
+                try flush()
+                // On the disk before the build that names it is published: later builds keep this archive.
+                try done.handle.synchronize()
+                try done.handle.close()
+                try setDate(contentDate(dst!.hash.finalize()), of: done.name)
+                dst = nil
             }
 
-            if block.srcArchive != currentSrcArch {
-                try srcHandle?.close()
-                let srcURL = srcDataDir.appending(path: String(format: "data.%03d", block.srcArchive))
-                srcHandle = try FileHandle(forReadingFrom: srcURL)
-                currentSrcArch = block.srcArchive
+            func setDate(_ date: Date, of name: String) throws {
+                try disk.willChange("date \(name)")
+                try fm.setAttributes([.modificationDate: date], ofItemAtPath: outDataDir.appending(path: name).path)
+                try publishable(name)
             }
 
-            guard let sh = srcHandle else {
-                throw Failure("Missing source archive handle for data.\(String(format: "%03d", block.srcArchive)).")
-            }
-            try sh.seek(toOffset: UInt64(block.srcOffset))
-            let chunk = try sh.read(upToCount: blockSize) ?? Data()
-            guard chunk.count == blockSize else {
-                throw Failure("Source archive data.\(String(format: "%03d", block.srcArchive)) ended early at offset \(block.srcOffset).")
-            }
-
-            let placedOffset = dstOff
-            if !block.isPair30 && blockSize >= 30 {
-                if readBuf.count < blockSize { readBuf = [UInt8](repeating: 0, count: blockSize) }
-                chunk.copyBytes(to: &readBuf, count: blockSize)
-                patchChecksumBIfNeeded(&readBuf, count: blockSize, archive: dstArch, offset: placedOffset)
-                writeBuf.append(contentsOf: readBuf.prefix(blockSize))
-            } else {
-                writeBuf.append(chunk)
+            func openArchive(_ number: Int) throws {
+                let name = String(format: "data.%03d", number), url = outDataDir.appending(path: name)
+                // A rebuild has no more archives than the Mac's store: their headers are then the game's own,
+                // and a later sync can have one deleted from the device (GameFiles.unusedArchives).
+                if base != nil, !fm.fileExists(atPath: srcDataDir.appending(path: name).path) { throw TooManyArchives() }
+                try disk.willChange("create \(name)")
+                guard fm.createFile(atPath: url.path, contents: nil) else {
+                    throw Failure("Couldn't create compacted archive \(name).")
+                }
+                let (sentinelBytes, sentinelKeys) = makeArchiveSentinels(index: number, srcDataDir: srcDataDir)
+                dst = (name, number, archiveHeaderBytes, try FileHandle(forWritingTo: url), SHA256())
+                buffer.append(sentinelBytes)
+                for bucket in 0..<16 {
+                    outBuckets[bucket].append(OutIndexEntry(key: sentinelKeys[bucket], archive: number, offset: bucket * 30, size: 30))
+                }
             }
 
-            if writeBuf.count >= (4 << 20) {
-                try flushWriteBuf()
+            // The numbers `base` left free first (the small last archive it writes again), then the next ones.
+            var numbers = base?.freeNumbers ?? [], next = base?.nextNumber ?? 0
+            func nextNumber() -> Int {
+                if !numbers.isEmpty { return numbers.removeFirst() }
+                next += 1
+                return next - 1
             }
 
-            outBuckets[block.bucket].append(OutIndexEntry(
-                key: block.key,
-                archive: dstArch,
-                offset: placedOffset,
-                size: block.size
-            ))
-            if block.isPair30 && block.size >= 30 {
+            if base == nil || !blocks.isEmpty { try openArchive(nextNumber()) }
+
+            var currentSrcArch = -1
+            var srcHandle: FileHandle?
+            defer {
+                try? srcHandle?.close()
+                try? dst?.handle.close()
+            }
+
+            var readBuf = [UInt8]()
+            var bytesWritten: Int64 = 0
+            var lastReportedBytes: Int64 = 0
+            let reportStride: Int64 = 16 << 20  // 16 MiB
+            var newArchives = 1
+
+            onProgress?(Progress(bytesWritten: 0, totalBytes: totalBlockBytes, archivesWritten: 0,
+                                 totalBlocks: blocks.count, blocksWritten: 0))
+
+            for (blockIdx, block) in blocks.enumerated() {
+                if (blockIdx & 1023) == 0 {
+                    try Task.checkCancellation()
+                }
+
+                let blockSize = Int(block.size)
+                if dst!.offset + blockSize > maxArchiveBytes && dst!.offset > archiveHeaderBytes {
+                    try closeArchive()
+                    try openArchive(nextNumber())
+                    newArchives += 1
+                }
+
+                if block.srcArchive != currentSrcArch {
+                    try srcHandle?.close()
+                    let srcURL = srcDataDir.appending(path: String(format: "data.%03d", block.srcArchive))
+                    srcHandle = try FileHandle(forReadingFrom: srcURL)
+                    currentSrcArch = block.srcArchive
+                }
+
+                guard let sh = srcHandle else {
+                    throw Failure("Missing source archive handle for data.\(String(format: "%03d", block.srcArchive)).")
+                }
+                try sh.seek(toOffset: UInt64(block.srcOffset))
+                let chunk = try sh.read(upToCount: blockSize) ?? Data()
+                guard chunk.count == blockSize else {
+                    throw Failure("Source archive data.\(String(format: "%03d", block.srcArchive)) ended early at offset \(block.srcOffset).")
+                }
+
+                let archive = dst!.number, placedOffset = dst!.offset, start = buffer.count
+                if !block.isPair30 && blockSize >= 30 {
+                    if readBuf.count < blockSize { readBuf = [UInt8](repeating: 0, count: blockSize) }
+                    chunk.copyBytes(to: &readBuf, count: blockSize)
+                    patchChecksumBIfNeeded(&readBuf, count: blockSize, archive: archive, offset: placedOffset)
+                    buffer.append(contentsOf: readBuf.prefix(blockSize))
+                } else {
+                    buffer.append(chunk)
+                }
+                unchecked.append((block.key, start..<buffer.count, archive, placedOffset))
+
                 outBuckets[block.bucket].append(OutIndexEntry(
                     key: block.key,
-                    archive: dstArch,
-                    offset: placedOffset + 30,
-                    size: block.size - 30
+                    archive: archive,
+                    offset: placedOffset,
+                    size: block.size
                 ))
+                if block.isPair30 && block.size >= 30 {
+                    outBuckets[block.bucket].append(OutIndexEntry(
+                        key: block.key,
+                        archive: archive,
+                        offset: placedOffset + 30,
+                        size: block.size - 30
+                    ))
+                }
+
+                dst!.offset += blockSize
+                bytesWritten += Int64(blockSize)
+                if buffer.count >= Self.bufferBytes {
+                    try flush()
+                }
+
+                if bytesWritten - lastReportedBytes >= reportStride {
+                    lastReportedBytes = bytesWritten
+                    try Task.checkCancellation()
+                    onProgress?(Progress(bytesWritten: bytesWritten, totalBytes: totalBlockBytes,
+                                         archivesWritten: newArchives, totalBlocks: blocks.count,
+                                         blocksWritten: blockIdx + 1))
+                }
             }
 
-            dstOff += blockSize
-            totalOutputBytes += Int64(blockSize)
-            bytesWritten += Int64(blockSize)
+            try srcHandle?.close()
+            srcHandle = nil
+            try closeArchive()
+            // No archive may be missing between two others.
+            guard numbers.isEmpty else { throw TooManyArchives() }
+            let archiveCount = next
 
-            if bytesWritten - lastReportedBytes >= reportStride {
-                lastReportedBytes = bytesWritten
+            // Write all 16 sorted, checksummed, 64 KiB-padded v7 .idx files.
+            for bucket in 0..<16 {
                 try Task.checkCancellation()
-                onProgress?(Progress(bytesWritten: bytesWritten, totalBytes: totalBlockBytes,
-                                     archivesWritten: dstArch + 1, totalBlocks: blocks.count,
-                                     blocksWritten: blockIdx + 1))
+                let version = indexVersions[bucket] ?? 1
+                let name = String(format: "%02x%08x.idx", bucket, version)
+                let sortedEntries = outBuckets[bucket].sorted { a, b in
+                    if a.key.high != b.key.high { return a.key.high < b.key.high }
+                    if a.key.low != b.key.low { return a.key.low < b.key.low }
+                    // For pair_30 entries sharing a key, Blizzard places the outer (smaller offset, larger size) first.
+                    return a.offset < b.offset
+                }
+                let idxData = encodeIndexV7(bucket: bucket, entries: sortedEntries)
+                try disk.willChange("write \(name)")
+                try idxData.write(to: outDataDir.appending(path: name), options: .atomic)
+                try setDate(contentDate(SHA256.hash(data: idxData)), of: name)
             }
-        }
 
-        try srcHandle?.close()
-        srcHandle = nil
-        try closeDstArchive()
-        let archiveCount = dstArch + 1
+            let totalBytes = files.values.reduce(Int64(0)) { $0 + $1.size }
+            let manifest = ReadyManifest(
+                formatVersion: cacheFormatVersion,
+                cacheKey: analysis.cacheKey,
+                products: analysis.products,
+                archiveCount: archiveCount,
+                totalBytes: totalBytes,
+                keyCount: analysis.keyCount,
+                pair30Count: analysis.pair30Count,
+                files: files,
+                damaged: damaged.sorted(),
+                unusedBytes: base?.unusedBytes ?? 0
+            )
+            let ready = buildDir.appending(path: "ready.json")
+            try disk.willChange("write ready.json")
+            try JSONEncoder().encode(manifest).write(to: ready)
+            try syncToDisk(ready)
 
-        // Write all 16 sorted, checksummed, 64 KiB-padded v7 .idx files.
-        for bucket in 0..<16 {
+            // The blocks came from the store these indexes describe only if it's still the same one.
             try Task.checkCancellation()
-            let version = full.versions[bucket] ?? 1
-            let name = String(format: "%02x%08x.idx", bucket, version)
-            let sortedEntries = outBuckets[bucket].sorted { a, b in
-                if a.key.high != b.key.high { return a.key.high < b.key.high }
-                if a.key.low != b.key.low { return a.key.low < b.key.low }
-                // For pair_30 entries sharing a key, Blizzard places the outer (smaller offset, larger size) first.
-                return a.offset < b.offset
+            guard try sourceKey(root: root, products: analysis.products) == analysis.cacheKey else { throw SourceChanged() }
+
+            try disk.willChange("publish")
+            if fm.fileExists(atPath: finalDir.path) {
+                // A damaged build of the same store, or one with unused blocks: swapped, so there's always one.
+                if renamex_np(buildDir.path, finalDir.path, UInt32(RENAME_SWAP)) != 0 {
+                    try fm.removeItem(at: finalDir)
+                    try fm.moveItem(at: buildDir, to: finalDir)
+                }
+            } else {
+                try fm.moveItem(at: buildDir, to: finalDir)
             }
-            let idxData = encodeIndexV7(bucket: bucket, entries: sortedEntries)
-            let url = outDataDir.appending(path: name)
-            try idxData.write(to: url, options: .atomic)
-            totalOutputBytes += Int64(idxData.count)
-            dates[name] = contentDate(SHA256.hash(data: idxData))
+            // Only one build is kept. What can't be deleted now is at the next build.
+            try? prune { $0 != analysis.cacheKey }
+
+            onProgress?(Progress(bytesWritten: totalBlockBytes, totalBytes: totalBlockBytes,
+                                 archivesWritten: newArchives, totalBlocks: blocks.count,
+                                 blocksWritten: blocks.count))
+
+            return Result(
+                dataDir: finalDir.appending(path: "data"),
+                archiveCount: archiveCount,
+                totalBytes: totalBytes,
+                keyCount: analysis.keyCount,
+                pair30Count: analysis.pair30Count,
+                fromCache: false,
+                cacheKey: analysis.cacheKey,
+                keptArchives: base?.archives.count ?? 0,
+                unusedBytes: manifest.unusedBytes,
+                damagedBlocks: damaged.count
+            )
         }
 
-        // Date every generated archive and index by its content, so interrupted copies and several devices
-        // match by exact (size, date) without re-sending, and never match a file that changed.
-        for (name, date) in dates {
-            try fm.setAttributes([.modificationDate: date], ofItemAtPath: outDataDir.appending(path: name).path)
+        /// How much is read before it's written, hashed, and checked at once: enough blocks to share out.
+        private static let bufferBytes = 16 << 20
+
+        /// Has a file, and everything written before it, on the disk itself, so a power cut can't leave a
+        /// published build with archives that never got there.
+        private func syncToDisk(_ url: URL) throws {
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            if fcntl(handle.fileDescriptor, F_FULLFSYNC) != 0 { try handle.synchronize() }
+        }
+    }
+
+    private static func isOutOfSpace(_ error: Error) -> Bool {
+        var next: NSError? = error as NSError
+        while let e = next {
+            if e.domain == NSPOSIXErrorDomain && (e.code == Int(ENOSPC) || e.code == Int(EDQUOT)) { return true }
+            if e.domain == NSCocoaErrorDomain && e.code == CocoaError.fileWriteOutOfSpace.rawValue { return true }
+            next = e.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    private static func allocatedBytes(_ folder: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey]
+        let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys))
+        return (files?.allObjects as? [URL] ?? []).reduce(Int64(0)) {
+            $0 + Int64((try? $1.resourceValues(forKeys: keys))?.totalFileAllocatedSize ?? 0)
+        }
+    }
+
+    // MARK: Building on the last build
+
+    /// What a rebuild takes over from the last build of the same games.
+    private struct Base {
+        var dataDir: URL
+        /// The archives kept, as they were published.
+        var archives: [String: ReadyManifest.File]
+        /// The keys of the blocks in them that are still used, their index entries (the archives' sentinels
+        /// too), and the bytes of the ones that aren't.
+        var keys: Set<GameStore.KeyPrefix>
+        var buckets: [[OutIndexEntry]]
+        var unusedBytes: Int64
+        /// The archive numbers to write again, and the first new one.
+        var freeNumbers: [Int]
+        var nextNumber: Int
+        /// The bytes to write.
+        var newBytes: Int64
+    }
+
+    /// A published build that's still as it was written: its manifest, if every file has the size and the
+    /// date it had then. (Its date is made from its bytes, and writing to a file changes it.)
+    private static func intactManifest(_ dir: URL) -> ReadyManifest? {
+        guard let data = try? Data(contentsOf: dir.appending(path: "ready.json")),
+              let manifest = try? JSONDecoder().decode(ReadyManifest.self, from: data),
+              manifest.formatVersion == cacheFormatVersion, manifest.cacheKey == dir.lastPathComponent,
+              manifest.archiveCount > 0, manifest.files.count == manifest.archiveCount + 16 else { return nil }
+        let dataDir = dir.appending(path: "data")
+        for i in 0..<manifest.archiveCount where manifest.files[String(format: "data.%03d", i)] == nil { return nil }
+        for (name, file) in manifest.files {
+            guard let stamp = GameFiles.fileStamp(dataDir.appending(path: name)),
+                  stamp.size == file.size, stamp.date.timeIntervalSince1970 == file.date else { return nil }
+        }
+        return manifest
+    }
+
+    /// The last build of exactly these products, if a new build of `wanted` can be made on it; nil when
+    /// everything is to be packed. A block stays where it is when it has the same key and size there (a key is
+    /// the MD5 of its block's header, which holds the MD5 of every chunk, so it's the same bytes), and its bytes
+    /// matched the key when they were copied (`isWhole`).
+    private static func lastBuild(products: [String], cacheBase: URL, wanted: [BlockPlan], maxArchiveBytes: Int) -> Base? {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: cacheBase.path)) ?? []
+        for name in names.sorted() where !name.contains(".building-") {
+            let dir = cacheBase.appending(path: name)
+            if let manifest = intactManifest(dir), manifest.products == products {
+                return base(on: manifest, dataDir: dir.appending(path: "data"), wanted: wanted, maxArchiveBytes: maxArchiveBytes)
+            }
+        }
+        return nil
+    }
+
+    private static func base(on manifest: ReadyManifest, dataDir: URL, wanted: [BlockPlan], maxArchiveBytes: Int) -> Base? {
+        // The indexes say where everything is, so they're read back whole: small, and dated by their bytes.
+        for (name, file) in manifest.files where name.hasSuffix(".idx") {
+            guard let bytes = try? Data(contentsOf: dataDir.appending(path: name)),
+                  contentDate(SHA256.hash(data: bytes)).timeIntervalSince1970 == file.date else { return nil }
+        }
+        guard let index = try? readFullIndexes(in: dataDir), index.versions.count == 16 else { return nil }
+        let sizes = (0..<manifest.archiveCount).map { manifest.files[String(format: "data.%03d", $0)]!.size }
+        let damaged = Set(manifest.damaged)
+
+        /// `block`'s entries in the last build if it can stay there.
+        func place(_ block: BlockPlan) -> [IndexEntry]? {
+            guard let found = index.entriesByKey[block.key]?.sorted(by: { $0.offset < $1.offset }),
+                  found.count == (block.isPair30 ? 2 : 1), let at = found.first,
+                  at.size == block.size, at.bucket == block.bucket, at.offset >= archiveHeaderBytes,
+                  sizes.indices.contains(at.archive), Int64(at.offset) + Int64(at.size) <= sizes[at.archive],
+                  damaged.isEmpty || !damaged.contains(hexKey(block.key)) else { return nil }
+            if block.isPair30 {
+                guard found[1].archive == at.archive, found[1].offset == at.offset + 30, found[1].size + 30 == at.size else { return nil }
+            }
+            return found
         }
 
-        let manifest = ReadyManifest(
-            formatVersion: cacheFormatVersion,
-            cacheKey: analysis.cacheKey,
-            products: analysis.products,
-            archiveCount: archiveCount,
-            totalBytes: totalOutputBytes,
-            keyCount: analysis.keyCount,
-            pair30Count: analysis.pair30Count
-        )
-        let manifestData = try JSONEncoder().encode(manifest)
-        try manifestData.write(to: buildDir.appending(path: "ready.json"), options: .atomic)
-
-        if fm.fileExists(atPath: finalDir.path) {
-            try fm.removeItem(at: finalDir)
+        var places = wanted.map(place)
+        // With something to write, the archives that aren't full enough to keep go into it (minKeptShare).
+        var free: [Int] = []
+        if places.contains(where: { $0 == nil }) {
+            free = sizes.indices.filter { Double(sizes[$0]) < Double(maxArchiveBytes) * minKeptShare }
+            for i in places.indices where places[i].map({ free.contains($0[0].archive) }) == true { places[i] = nil }
         }
-        try fm.moveItem(at: buildDir, to: finalDir)
+        let kept = sizes.indices.filter { !free.contains($0) }
+        guard !kept.isEmpty else { return nil }
 
-        onProgress?(Progress(bytesWritten: totalBlockBytes, totalBytes: totalBlockBytes,
-                             archivesWritten: archiveCount, totalBlocks: blocks.count,
-                             blocksWritten: blocks.count))
+        var base = Base(dataDir: dataDir, archives: [:], keys: [], buckets: Array(repeating: [], count: 16), unusedBytes: 0,
+                        freeNumbers: free, nextNumber: sizes.count, newBytes: 0)
+        var used: Int64 = 0
+        for (block, entries) in zip(wanted, places) {
+            guard let entries else {
+                base.newBytes += Int64(block.size)
+                continue
+            }
+            base.keys.insert(block.key)
+            used += Int64(block.size)
+            for e in entries { base.buckets[e.bucket].append(OutIndexEntry(key: block.key, archive: e.archive, offset: e.offset, size: e.size)) }
+        }
+        var sentinels = 0
+        for (key, entries) in index.entriesByKey {
+            for e in entries where e.offset < archiveHeaderBytes && kept.contains(e.archive) {
+                base.buckets[e.bucket].append(OutIndexEntry(key: key, archive: e.archive, offset: e.offset, size: e.size))
+                sentinels += 1
+            }
+        }
+        guard sentinels == kept.count * 16 else { return nil }
+        for n in kept {
+            let name = String(format: "data.%03d", n)
+            base.archives[name] = manifest.files[name]
+        }
+        base.unusedBytes = kept.reduce(Int64(0)) { $0 + sizes[$1] - Int64(archiveHeaderBytes) } - used
+        guard base.unusedBytes >= 0, Double(base.unusedBytes) <= Double(used + base.newBytes) * maxUnusedShare else { return nil }
+        return base
+    }
 
-        return Result(
-            dataDir: finalDir.appending(path: "data"),
-            archiveCount: archiveCount,
-            totalBytes: totalOutputBytes,
-            keyCount: analysis.keyCount,
-            pair30Count: analysis.pair30Count,
-            fromCache: false,
-            cacheKey: analysis.cacheKey
-        )
+    private static func hexKey(_ key: GameStore.KeyPrefix) -> String { String(format: "%016llx%02x", key.high, key.low) }
+
+    /// Whether a block as written at `(archive, offset)` is all there and its key's: the local header (or 30 zero
+    /// bytes) is right for its key, size, and place, the key is the MD5 of the BLTE header (of the whole
+    /// block when it has none), and every chunk matches the MD5 the header has for it.
+    static func isWhole(_ block: UnsafeRawBufferPointer, key: GameStore.KeyPrefix, archive: Int, offset: Int) -> Bool {
+        let p = block.bindMemory(to: UInt8.self)
+        guard p.count > 38 else { return false }
+        if !p[0..<30].allSatisfy({ $0 == 0 }) {
+            let local = UnsafeBufferPointer(rebasing: p[0..<30])
+            guard GameStore.KeyPrefix(local[7..<16].reversed()) == key, Int(le32(local, 16)) == p.count,
+                  le32(local, 22) == checksumA(local), le32(local, 26) == checksumB(local, archive: archive, offset: offset)
+            else { return false }
+        }
+        let blte = UnsafeRawBufferPointer(rebasing: block[30...])
+        func be(_ at: Int, _ count: Int) -> Int { blte[at..<(at + count)].reduce(0) { $0 << 8 | Int($1) } }
+        guard be(0, 4) == 0x424C_5445 else { return false }  // BLTE
+        let header = be(4, 4)
+        guard header <= blte.count, header == 0 || header >= 12 else { return false }
+        let hashed = header == 0 ? blte : UnsafeRawBufferPointer(rebasing: blte[..<header])
+        guard GameStore.KeyPrefix(Array(Insecure.MD5.hash(data: hashed).prefix(9))) == key else { return false }
+        if header == 0 { return true }
+        let chunks = be(9, 3)
+        guard 12 + chunks * 24 == header else { return false }
+        var at = header
+        for i in 0..<chunks {
+            let entry = 12 + i * 24, size = be(entry, 4)
+            guard at + size <= blte.count,
+                  Insecure.MD5.hash(data: UnsafeRawBufferPointer(rebasing: blte[at..<(at + size)]))
+                      .elementsEqual(blte[(entry + 8)..<(entry + 24)]) else { return false }
+            at += size
+        }
+        return at == blte.count
     }
 
     // MARK: Binary Format Helpers
@@ -866,7 +1252,8 @@ enum GameStoreCompactor {
         root: URL,
         products: [String],
         full: FullIndexes,
-        collected: Collected
+        collected: Collected,
+        cacheKey: String
     ) -> Analysis {
         let fm = FileManager.default
         let dataDir = root.appending(path: "Data/data")
@@ -885,23 +1272,6 @@ enum GameStoreCompactor {
             }
         }
 
-        // Fingerprint: format version + products + build/CDN keys + newest .idx names/sizes/mtimes.
-        var hasher = SHA256()
-        hasher.update(data: Data("sp-compact-v\(cacheFormatVersion)\n".utf8))
-        for p in sortedProducts {
-            hasher.update(data: Data("p:\(p):\(collected.buildKeys[p] ?? ""):\(collected.cdnKeys[p] ?? "")\n".utf8))
-        }
-        for bucket in 0..<16 {
-            guard let name = full.newestNames[bucket] else { continue }
-            let attrs = try? fm.attributesOfItem(atPath: dataDir.appending(path: name).path)
-            let sz = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            hasher.update(data: Data("i:\(name):\(sz):\(Int64(mtime))\n".utf8))
-        }
-        let digest = hasher.finalize().prefix(12).map { String(format: "%02x", $0) }.joined()
-        let label = sortedProducts.joined(separator: "-")
-        let cacheKey = "\(label)-\(digest)"
-
         return Analysis(
             products: sortedProducts,
             buildKeys: collected.buildKeys,
@@ -916,47 +1286,44 @@ enum GameStoreCompactor {
         )
     }
 
-    private static func loadValidCache(analysis: Analysis, cacheBase: URL) -> Result? {
+    /// Fingerprint: format version + products + build/CDN keys + newest .idx names/sizes/mtimes.
+    private static func cacheKey(root: URL, products sortedProducts: [String], buildKeys: [String: String],
+                                 cdnKeys: [String: String], newestNames: [Int: String]) -> String {
         let fm = FileManager.default
-        let dir = cacheBase.appending(path: analysis.cacheKey)
-        let readyURL = dir.appending(path: "ready.json")
-        guard let data = try? Data(contentsOf: readyURL),
-              let manifest = try? JSONDecoder().decode(ReadyManifest.self, from: data),
-              manifest.formatVersion == cacheFormatVersion,
-              manifest.cacheKey == analysis.cacheKey,
-              manifest.archiveCount > 0 else { return nil }
-        let dataDir = dir.appending(path: "data")
-        // Verify every archive and all 16 .idx files still exist on disk.
-        for i in 0..<manifest.archiveCount {
-            guard fm.fileExists(atPath: dataDir.appending(path: String(format: "data.%03d", i)).path) else {
-                return nil
-            }
+        let dataDir = root.appending(path: "Data/data")
+        var hasher = SHA256()
+        hasher.update(data: Data("sp-compact-v\(cacheFormatVersion)\n".utf8))
+        for p in sortedProducts {
+            hasher.update(data: Data("p:\(p):\(buildKeys[p] ?? ""):\(cdnKeys[p] ?? "")\n".utf8))
         }
         for bucket in 0..<16 {
-            let ver = analysis.indexVersions[bucket] ?? 1
-            let name = String(format: "%02x%08x.idx", bucket, ver)
-            guard fm.fileExists(atPath: dataDir.appending(path: name).path) else { return nil }
+            guard let name = newestNames[bucket] else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: dataDir.appending(path: name).path)
+            let sz = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            hasher.update(data: Data("i:\(name):\(sz):\(Int64(mtime))\n".utf8))
         }
+        let digest = hasher.finalize().prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "\(sortedProducts.joined(separator: "-"))-\(digest)"
+    }
+
+    private static func loadValidCache(analysis: Analysis, cacheBase: URL) -> Result? {
+        let dir = cacheBase.appending(path: analysis.cacheKey)
+        guard let manifest = intactManifest(dir) else { return nil }
         return Result(
-            dataDir: dataDir,
+            dataDir: dir.appending(path: "data"),
             archiveCount: manifest.archiveCount,
             totalBytes: manifest.totalBytes,
             keyCount: manifest.keyCount,
             pair30Count: manifest.pair30Count,
             fromCache: true,
-            cacheKey: analysis.cacheKey
+            cacheKey: analysis.cacheKey,
+            unusedBytes: manifest.unusedBytes,
+            damagedBlocks: manifest.damaged.count
         )
     }
 
-    private static func pruneSiblingCaches(in cacheBase: URL, keeping cacheKey: String) {
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(atPath: cacheBase.path) else { return }
-        for item in items where item != cacheKey {
-            try? fm.removeItem(at: cacheBase.appending(path: item))
-        }
-    }
-
-    private static func availableBytes(at url: URL) -> Int64? {
+    static func availableBytes(at url: URL) -> Int64? {
         let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
                                                         .volumeAvailableCapacityKey])
         if let v = values?.volumeAvailableCapacityForImportantUsage, v > 0 { return v }

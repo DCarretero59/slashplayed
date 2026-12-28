@@ -170,6 +170,31 @@ remembered: a deleted cache, another device, or a Mac clock that went back gives
 date. A build from before this (`cacheFormatVersion` 1) is never reused, so the first copy after it sends
 the whole compacted store once, which repairs a device that was left with such a store.
 
+A rebuild (any change to the Mac's indexes calls for one) starts from the last build of the same games: its
+archives are cloned as they are (`clonefile`, so no space and the same dates), the blocks they don't have go
+into new archives, and the indexes are written again. So a sync after a patch sends the new archives and
+indexes instead of the whole store. A block can stay when it has the same key and size: a key is the MD5 of
+its block's BLTE header, which holds the MD5 of each chunk. Blocks are checked against that as they're
+written (`isWhole`, on every core, while the same bytes are written and hashed); one that fails is copied as
+the Mac has it, listed in `ready.json`, and read again by the next build. The rules that keep such a store
+like one packed whole, and like the Mac's own:
+
+- **Its shape.** Only the last archive may be smaller than 0.6 of the largest size (`minKeptShare`), and the
+  next build with new blocks writes it again, filled up. The Mac's own archives are that uneven too.
+- **Unused blocks** in kept archives stay under 10% (`maxUnusedShare`), or everything is packed again and
+  sent again. A device without room for them gets the store packed whole (`Pipeline.syncGameFiles`, `packAll`).
+- **Never more archives than the Mac's store has**, whose own archive headers they start with.
+- **Anything else packs everything**: a file of the last build that was changed, cut short, or lost (every
+  file's size and date are in `ready.json`, and the indexes are hashed again), other games, an older
+  format, a volume without clones, or any error on the way.
+
+The new build is written beside the last one and renamed into place, with its bytes on the disk first, and the
+last one is deleted after that. Only when there's no room for both is it deleted before (which leaves as much
+room as a rebuild always had), and not at all when that wouldn't be enough either. If the Mac's indexes
+changed while it was written, it starts again, three times at most; then Play says to wait for Battle.net. One
+build is kept, so two devices with different games replace each other's, and a cache that was replaced or
+deleted is packed whole again, which a device that has kept archives then gets in full.
+
 The Mac's build of a game is its row in the install's `.build.info`, or, for an installed game the file
 doesn't list, the build config in `Data/config/` whose `build-uid` is the game's product and whose
 `build-name` names the build of the client in its folder (`GameStore.installTable`). Battle.net can
