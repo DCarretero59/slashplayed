@@ -370,10 +370,14 @@ only what changed (1.64 GB for TBC Anniversary).
 the device isn't filled partway.
 
 - Untick a game in Settings > Games, or free space on the device.
-- **Unticked games are freed only at the next client start.** Xcode's device tools can copy files but
-  not delete them, so the companion leaves a list, and the client deletes those files when it next starts.
-  So to swap one game for another: untick the new game for now, play the remaining game once (that
-  frees the old one's files), then tick the new game and play again.
+- **Unticked games are freed only when Slashplayed is next opened on the device.** Xcode's device tools
+  can copy files but not delete them, so the companion leaves a list, and Slashplayed deletes those files
+  as it opens, before you pick a game. The companion leaves it only when the games on the device can do
+  without those files, so do what its message says: either open Slashplayed on the device and press Play in
+  the companion again, or untick the new game for now, press Play with the games that are left (that frees
+  the old one's files), then tick the new game and press Play again.
+- With only one game ticked and no room for its update, free space on the device: the game's old data
+  stays until the new data is there.
 - The free space shown is the figure in the device's Settings > General > <device> Storage (e.g. iPhone
   Storage), which counts space the device can clear (caches) as free. An iPad or iPhone the Mac can
   reach reports it as it is now; the headset, as of the client's last start. Before Slashplayed first

@@ -156,11 +156,11 @@ class PlayHarness: XCTestCase {
     private static let products = Flavor.allCases.filter { $0.clientPath == BlizzardCDNTests.exePath }.map(\.product)
 
     /// Makes build `n` (1 or 2) Blizzard's current one of the Classic games, in every region.
-    func publish(build n: Int) throws {
-        let build = try published[n] ?? BlizzardCDNTests().addBuild(cdn, seed: UInt32(n), client: try Self.clients.get()[n - 1])
+    func publish(build n: Int, of products: [String] = products) throws {
+        let build = try published[n] ?? BlizzardCDNTests().addBuild(cdn, seed: UInt32(n), client: try Self.clients.get()[(n - 1) % 2])
         published[n] = build
         for region in ["us", "eu"] {
-            for product in Self.products {
+            for product in products {
                 let service = "\(region).version.battle.net/v2/products/\(product)/"
                 cdn[service + "versions"] = Data(("Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|KeyRing!HEX:16|BuildId!DEC:4|VersionsName!String:0|ProductConfig!HEX:16\n"
                     + "\(region)|\(build.buildConfig)|\(build.cdnConfig)||\(n)|1.15.\(n).100|\n").utf8)
@@ -188,6 +188,31 @@ class PlayHarness: XCTestCase {
         for name in ["data/data.000", "data/data.001", "data/0000000005.idx", "ecache/0000000005.idx"] {
             try write("mac/Data/" + name, "build \(n) \(name)", age: n == 1 ? 90_000 : 86_400)
         }
+    }
+
+    /// `made` as the Mac's install, each of `games` one of its games at a build of its own, Blizzard's current one.
+    func useStore(_ made: SyntheticGameStore, _ games: [(flavor: Flavor, product: String, build: Int)]) async throws {
+        var rows: [String] = []
+        for game in games {
+            try publish(build: game.build, of: [game.flavor.product])
+            let build = try XCTUnwrap(published[game.build])
+            let version = BlizzardCDN.Version(region: "us", buildConfig: build.buildConfig, cdnConfig: build.cdnConfig, keyRing: "",
+                                              buildID: "\(game.build)", versionsName: "1.15.\(game.build).100", productConfig: "")
+            rows.append(BlizzardCDN.buildInfoLine(product: game.flavor.product, version: version, cdns: .init(path: "p", hosts: "h", servers: "s"), tags: "OSX us enUS text?"))
+            try write(game.flavor.clientExecutable(in: mac), data: Data("client".utf8))
+            try write(mac.appending(path: "\(game.flavor.folder)/Logs/a.log"), data: Data("log".utf8), age: 3600)
+            let config = made.root.appending(path: "Data/" + GameFiles.configPath(try XCTUnwrap(made.buildKeys[game.product])))
+            try write(mac.appending(path: "Data/" + GameFiles.configPath(build.buildConfig)), data: Data(contentsOf: config), age: 90_000)
+        }
+        let info = mac.appending(path: ".build.info"), data = mac.appending(path: "Data/data")
+        try write(info, data: Data(GameStore.buildInfoText(rows).utf8))
+        try FileManager.default.setAttributes([.modificationDate: made.clock], ofItemAtPath: info.path)
+        try? FileManager.default.removeItem(at: data)
+        try FileManager.default.copyItem(at: made.data, to: data)
+        // Twice: a read that was running already, as from openCompanion, may have looked before the games were here.
+        _ = try await GameInstall.read()
+        let found = try await GameInstall.read().flavors
+        XCTAssertTrue(games.allSatisfy { found.contains($0.flavor) }, "\(found)")
     }
 
     func games(_ flavors: [Flavor], on udid: String = phone) {

@@ -7,7 +7,7 @@ import Foundation
 /// own, and the addons come with the device app, whose launcher places them). A file is copied when the
 /// device's copy is missing or differs in size or mtime: devicectl keeps the Mac's mtime, so after a patch only the files Battle.net touched are
 /// copied. devicectl can't delete files, so the index files a patch replaced are listed for the device's
-/// launcher to delete at its next start (Library/spdelete.txt, apps/client/launcher.m).
+/// launcher to delete when the app is next opened (Library/spdelete.txt, apps/client/launcher.m).
 /// A device that holds only some of the installed flavors gets only the data.NNN archives their builds
 /// use (GameStore, as seed.sh's SP_DATA_PRODUCTS), worked out again at each sync since a patch
 /// can put blocks in new archives; every other file in Data/ is copied as usual. Archives on the device
@@ -199,6 +199,13 @@ enum GameFiles {
         /// Device archives (Documents/Data/data/data.NNN) none of the device's flavors use.
         var unusedArchives: [String]
         var unusedArchiveBytes: Int64
+        /// Those of `unusedArchives` that can go though nothing of this plan is copied, as when it doesn't fit: the
+        /// store on the device stays the one the ticked games read. Empty unless that's sure (freeable).
+        var freeable: [String] = []
+        var freeableBytes: Int64 = 0
+        /// The device may have a delete list from an earlier sync that Slashplayed hasn't opened to act on. It would
+        /// even while this plan is copied, so it goes first, and the device is looked at again (Pipeline.syncGameFiles).
+        var listWaits = false
         /// Unused archives weren't looked for, since a chosen flavor isn't installed on the Mac.
         var keptArchives: Bool
         /// Why the device's game store (the archives and their indexes) wasn't copied, when copying
@@ -529,6 +536,18 @@ enum GameFiles {
                     // Also when nothing of the store is left to copy: a copy stopped after its last file.
                     markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil,
                     storeSnapshot: snapshot)
+        let deviceRows = deviceText.flatMap(GameStore.BuildInfo.init)?.byProduct ?? [:]
+        if copyStore, !unfinished, activeCompactedDir == nil {
+            plan.freeable = freeable(unused, onDevice: onDevice, mac: macData.map(\.relative), copies: sorted,
+                                     sameBuilds: chosenInstalled.allSatisfy { game in
+                                         deviceRows[game.product].map { $0["Build Key"] == macRows[game.product]?["Build Key"] } ?? true
+                                     })
+            plan.freeableBytes = bytes(plan.freeable)
+        }
+        // Only when some of the store goes: with nothing to copy, this sync's own list replaces it all the same. This Mac's
+        // word for it counts too, though a list it sent has mostly been acted on by the next Play.
+        plan.listWaits = plan.markDone != nil && ((library[(deleteList as NSString).lastPathComponent]?.size ?? 0) > 0
+            || UserDefaults.standard.bool(forKey: deleteListKey(device.udid)))
         let planned = Set(sorted.map(\.destination))
         plan.presentIndexes = macData.compactMap { url, relative, info in
             let copy = Copy(source: url, destination: prefix + relative, size: info.size, replacing: 0, sourceDate: info.date)
@@ -663,6 +682,16 @@ enum GameFiles {
         }
     }
 
+    /// Which of the `unused` archives can go with nothing copied. They're unused by the Mac's indexes and its builds of
+    /// the ticked games, which says nothing about a store that has others: after a patch, or with the Mac's archives
+    /// where compacted ones are to go, the device's own indexes may still need them. So all of them or none: only
+    /// when the device's indexes are the Mac's, every one and no other, and its rows for the games are the same builds.
+    private static func freeable(_ unused: [String], onDevice: Device.Files, mac: [String], copies: [Copy], sameBuilds: Bool) -> [String] {
+        let isIndex = { (path: String) in path.hasPrefix("Documents/Data/data/") && path.hasSuffix(".idx") }
+        let device = Set(onDevice.keys.filter(isIndex)), wanted = Set(mac.map { "Documents/Data/" + $0 }.filter(isIndex))
+        return sameBuilds && !device.isEmpty && device == wanted && !copies.contains { isIndex($0.destination) } ? unused : []
+    }
+
     /// What the flavors need on a device, from the Mac's install: when copying a compacted subset
     /// saves at least 4 GB, returns the compacted footprint (~51 GB for Forever instead of ~147 GB
     /// shared with Retail); otherwise sums the archives they use, the rest of Data/, and .build.info.
@@ -763,8 +792,13 @@ enum GameFiles {
         return deletions
     }
 
-    /// The paths the launcher deletes at its next start, and then the list itself.
+    /// The paths the launcher deletes, and then the list itself, as soon as Slashplayed is opened on the device: before
+    /// it reads the copy marker, and whether or not a game is started. So a list is only ever there when the store that's
+    /// there can do without what it names, whatever happens next: it goes after the last file and before `done`.
     static let deleteList = "Library/spdelete.txt"
+
+    /// Set while the last list this Mac sent the device named anything: a listing can leave the list out.
+    static func deleteListKey(_ udid: String) -> String { "deleteListSent.\(udid)" }
 
     /// Writes the delete list for the launcher, replacing any older one, which may name a file the Mac has again.
     /// Sent with nothing to delete too: whether an older one is there can't be asked. devicectl leaves files out of
@@ -780,6 +814,7 @@ enum GameFiles {
         try paths.map { $0 + "\n" }.joined().write(to: list, atomically: true, encoding: .utf8)
         try Data().write(to: empty, options: .atomic)
         try await device.copy(empty, to: deleteList)
+        UserDefaults.standard.set(paths.isEmpty ? nil : true, forKey: deleteListKey(device.udid))
         if !paths.isEmpty { try await device.copy(list, to: deleteList) }
     }
 
