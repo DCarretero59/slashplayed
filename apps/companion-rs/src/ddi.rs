@@ -76,6 +76,16 @@ async fn download(downloads: &mut Downloads, f: &File, url: &str) -> Result<Vec<
 
 /// Copies the image into the container unless it holds this version already. Returns whether it copied.
 pub async fn send_if_needed(afc: &mut idevice::afc::AfcClient, ui: &dyn Frontend) -> Result<bool, Report> {
+    send(afc, ui, &mut Downloads::new(), FILES, url).await
+}
+
+pub(crate) async fn send(
+    afc: &mut idevice::afc::AfcClient,
+    ui: &dyn Frontend,
+    downloads: &mut Downloads,
+    pinned: &[File],
+    url: impl Fn(&File) -> String,
+) -> Result<bool, Report> {
     let want = version();
     if let Some(have) = device::get(afc, &format!("{DEVICE_DIR}/version.txt")).await
         && String::from_utf8_lossy(&have).trim() == want
@@ -83,16 +93,20 @@ pub async fn send_if_needed(afc: &mut idevice::afc::AfcClient, ui: &dyn Frontend
         return Ok(false);
     }
     // All of it downloaded and checked before anything goes to the device.
-    let mut downloads = Downloads::new();
     let mut files = Vec::new();
-    for f in FILES {
-        files.push((f, download(&mut downloads, f, &url(f)).await?));
+    for f in pinned {
+        files.push((f, download(downloads, f, &url(f)).await?));
+    }
+    // What names the old copy goes before its files do: left there, a copy that stops halfway would keep the old
+    // version's name on a mix of the two, and the Mac companion, whose Xcode has that version, wouldn't mend it.
+    for name in ["version.txt", "files.txt"] {
+        let _ = afc.remove(format!("{DEVICE_DIR}/{name}")).await;
     }
     for (f, data) in &files {
         ui.say(&format!("copying the developer disk image's {} ({} bytes)", f.path, data.len()));
         device::put(afc, &format!("{DEVICE_DIR}/Restore/{}", f.path), data).await?;
     }
-    let list: String = FILES.iter().map(|f| format!("{}\n", f.path)).collect();
+    let list: String = pinned.iter().map(|f| format!("{}\n", f.path)).collect();
     device::put(afc, &format!("{DEVICE_DIR}/files.txt"), list.as_bytes()).await?;
     device::put(afc, &format!("{DEVICE_DIR}/version.txt"), format!("{want}\n").as_bytes()).await?;
     Ok(true)

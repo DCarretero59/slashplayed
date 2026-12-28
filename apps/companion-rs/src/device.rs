@@ -354,8 +354,11 @@ pub async fn put(afc: &mut AfcClient, path: &str, data: &[u8]) -> Result<(), Rep
         let _ = afc.mk_dir(dir.clone()).await;
     }
     let mut f = afc.open(path.to_string(), AfcFopenMode::WrOnly).await?;
-    f.write_entire(data).await?;
-    f.close().await?;
+    // Closed after a write that failed too (no room left), so the device isn't left with it open.
+    let written = f.write_entire(data).await;
+    let closed = f.close().await;
+    written?;
+    closed?;
     Ok(())
 }
 
