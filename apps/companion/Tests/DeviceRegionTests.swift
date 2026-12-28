@@ -267,25 +267,28 @@ final class DeviceRegionTests: XCTestCase {
         XCTAssertEqual(set as? [String], ["portal", "textLocale", "audioLocale"])
     }
 
-    /// A game copied from a Mac in Europe (issue #94): the companion's first Config.wtf says the Mac's region and
+    /// A game copied from a Mac in Europe (issue #94): its first Config.wtf says the Mac's region and
     /// languages, and one an older companion sent, "us" whatever the Mac's, is moved to the Mac's row at the next
     /// start, so the client signs in to Europe's account server. The Mac's own row decides both.
     func testMacGameConfigFollowsTheMacsRow() {
         let frTags = "OSX x86_64 EU? acct-FRA? geoip-FR? frFR speech?:OSX x86_64 EU? acct-FRA? geoip-FR? frFR text?"
         let choice = sp_game_region("wowf", nil, GameFiles.macRegion("wowf", row: ["Branch": "eu", "Tags": frTags]), nil, "US", ["en-US"])
         let config = "SET portal \"eu\"\nSET textLocale \"frFR\"\nSET audioLocale \"frFR\"\n"
-        XCTAssertEqual(GameFiles.firstConfig(region: "eu", tags: frTags), config)
         var set: NSArray?
-        XCTAssertEqual(sp_config_with_region(config, choice, &set), config)  // the launcher agrees with it
+        XCTAssertEqual(sp_config_with_region(nil, choice, &set), config)
+        XCTAssertEqual(sp_config_with_region(config, choice, &set), config)
         XCTAssertEqual(set?.count, 0)
         let old = "SET gxApi \"metal\"\nSET portal \"us\"\nSET textLocale \"enUS\"\nSET audioLocale \"enUS\"\n"
         XCTAssertEqual(sp_config_with_region(old, choice, &set), "SET gxApi \"metal\"\n" + config)
         XCTAssertEqual(set as? [String], ["portal", "textLocale", "audioLocale"])
         // Speech and text apart; Europe's English as enUS (issue #88); no locale in the Tags: the region's own.
-        let mixed = "OSX x86_64 EU? deDE speech?:OSX x86_64 EU? enGB text?"
-        XCTAssertEqual(GameFiles.firstConfig(region: "eu", tags: mixed),
+        func first(_ region: String, _ tags: String) -> String {
+            let row = GameFiles.macRegion("wowf", row: ["Branch": region, "Tags": tags])
+            return sp_config_with_region(nil, sp_game_region("wowf", nil, row, nil, "US", ["en-US"]), &set)
+        }
+        XCTAssertEqual(first("eu", "OSX x86_64 EU? deDE speech?:OSX x86_64 EU? enGB text?"),
                        "SET portal \"eu\"\nSET textLocale \"enUS\"\nSET audioLocale \"deDE\"\n")
-        XCTAssertEqual(GameFiles.firstConfig(region: "kr", tags: "OSX x86_64 KR?"),
+        XCTAssertEqual(first("kr", "OSX x86_64 KR?"),
                        "SET portal \"kr\"\nSET textLocale \"koKR\"\nSET audioLocale \"koKR\"\n")
     }
 }

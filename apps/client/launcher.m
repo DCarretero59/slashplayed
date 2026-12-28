@@ -402,8 +402,8 @@ static void region_sync(NSString *flavor, NSDictionary<NSString *, NSString *> *
 // which nothing writes on the device; without those it falls back on Config.wtf's portal, textLocale, and
 // audioLocale. With neither it opens its region picker, a Mac nib the device doesn't have, so the client exits
 // by itself (code 255), and saves all three as "" on its way out, so every later launch of that game exits the
-// same way. A Config.wtf without them is easy to come by: the one the launcher makes itself for a game's first
-// launch (the render scale and the intro, below), one Reset Game Settings deleted, or those blanks. So every
+// same way. A Config.wtf without them is easy to come by: a game's first launch has none (the companion
+// sends none, so that it can't replace a player's), Reset Game Settings deletes it, and those blanks. So every
 // launch adds any that are missing and replaces any that are "", from the game's region (`choice`). A value
 // already set stays (a person's own choice in the game, or the game's), except that a portal that isn't the
 // game's region gets all three replaced: a game whose region the device decides and that Settings moved, or a
