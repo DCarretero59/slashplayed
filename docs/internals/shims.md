@@ -188,8 +188,17 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
 - **What can go.** Textures and buffers in `MTLStorageModePrivate` that the client made (the only kind nothing
   but the GPU can write, so a copy stays right while the gate is closed), and whole private heaps. The client
   keeps textures in heaps, and purgeable state belongs to the heap, so all that lives in one is listed, and a
-  heap where two live resources share memory, or one can't be copied (multisampled, combined depth and stencil),
-  stays. The list holds weak references: about 0.1 us for each resource made, nothing for a frame.
+  heap where two live resources share memory, or one can't be copied (multisampled, combined depth and stencil,
+  an acceleration structure), stays. So does an automatic heap with more than one resource, as Metal doesn't
+  give their offsets. The list holds weak references: about 0.1 us for each resource made, nothing
+  for a frame.
+- **A heap with anything unknown in it stays**, since it would come back without that, and nothing would say so.
+  In an automatic heap `usedSize` is exactly the sum of its live resources' `allocatedSize`, so any difference
+  keeps it: more is something unlisted, less is something made aliasable. In a placement heap `usedSize` is
+  always 0 and `isAliasable` always true (measured on an M4), so there the listing has to be complete by itself: every maker in the system's own
+  `MTLHeap` protocol must be hooked, and one resource that couldn't be listed keeps every heap here for the rest
+  of the run. A heap for sparse resources is never listed, as textures made elsewhere get its memory. The log
+  counts the heaps left alone ("holding more than is known").
 - **The lower limit** has no API. A launching app starts out under it, so the footprint plus
   `os_proc_available_memory()` at the first scene events is that limit, and the same sum in front is the higher
   one. Where the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
@@ -198,7 +207,14 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
   falls only then. The background task gives it that second. After 3 s the log says what it came to, and if the
   footprint didn't fall, nothing is set aside again in that run.
 - **Coming back** waits for room: memory returns only as it fits under the limit of the moment, so the gate can
-  stay closed until the higher limit is back, 5 s at most. UIKit keeps the main thread meanwhile.
+  stay closed until the higher limit is back, 5 s at most. UIKit keeps the main thread meanwhile, so the client's
+  loop, and with it input, key repeats, and resizes, is held (`shims/appkit/test/wait.m held`). What the client
+  put on the main run loop itself (timers, main-queue blocks) isn't, there or in the background: a commit from
+  one of those is dropped, and the resume line counts it as "main-thread skipped".
+- **A refill that fails** (iOS refuses GPU work until the scene is in front) is tried again every 100 ms, from
+  where it stopped and with the same staging buffer, until those 5 s are up. The log has the first failure and
+  the result: "refilled at try N", or "COULDN'T BE REFILLED". After the latter the game goes on, and what was in
+  that memory (textures, mostly) looks wrong until the client loads it again.
 - **Leaving again** during that wait marks it all volatile again. The copies are still right, and what was
   taken but not yet refilled stays marked so.
 - **On any failure** while leaving (no disk space, a GPU error) nothing is marked. Copying stops at about 1.5 s:

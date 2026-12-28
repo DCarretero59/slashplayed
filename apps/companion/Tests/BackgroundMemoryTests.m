@@ -26,6 +26,28 @@ static ssize_t test_pread(int fd, void *p, size_t n, off_t at) {
     return pread(fd, p, n, at);
 }
 
+// A GPU that refuses the shim's own work, as iOS's does until the scene is in front: the copy never runs, and its
+// command buffer ends in an error.
+static int test_refusals, test_refused;
+static __unsafe_unretained id test_refused_cb;
+static void (*test_commit_orig)(id, SEL);
+static void test_commit(id cb, SEL _cmd) {
+    if (test_refusals <= 0) return test_commit_orig(cb, _cmd);
+    test_refusals--;
+    test_refused++;
+    test_refused_cb = cb;
+}
+static NSUInteger (*test_status_orig)(id, SEL);
+static NSUInteger test_status(id cb, SEL _cmd) {
+    return cb == test_refused_cb ? MTLCommandBufferStatusError : test_status_orig(cb, _cmd);
+}
+static intptr_t test_wait(dispatch_semaphore_t s, dispatch_time_t limit) {
+    if (!test_refused_cb) return dispatch_semaphore_wait(s, limit);
+    return 0;  // refused at once
+}
+static BOOL test_no_calloc;
+static void *test_calloc(size_t n, size_t size) { return test_no_calloc ? NULL : calloc(n, size); }
+
 static uint64_t test_available, test_footprint;
 static uint64_t sp_aside_available(void) { return test_available; }
 static uint64_t sp_aside_footprint(void) { return test_footprint; }
@@ -35,9 +57,13 @@ static uint64_t sp_aside_footprint(void) { return test_footprint; }
 #include "../../../shims/appkit/spgpu.m"
 #define pwrite test_pwrite
 #define pread test_pread
+#define calloc test_calloc
+#define dispatch_semaphore_wait test_wait
 #include "../../../shims/appkit/spaside.m"
 #undef pwrite
 #undef pread
+#undef calloc
+#undef dispatch_semaphore_wait
 #pragma clang diagnostic pop
 
 #define MB SP_ASIDE_MB
@@ -100,6 +126,8 @@ static void limits(uint64_t footprint, uint64_t limit) {
 
 - (void)tearDown {
     if (!dev) return;
+    test_refusals = 0;
+    test_refused_cb = nil;
     limits(1000 * MB, HIGHER);
     [self comeBack];
 }
@@ -171,13 +199,15 @@ static MTLTextureDescriptor *descriptor(MTLPixelFormat format, NSUInteger w, NSU
     return d;
 }
 
-static id<MTLHeap> heap(NSUInteger size) {
+static id<MTLHeap> heapOf(MTLHeapType type, NSUInteger size) {
     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
-    hd.type = MTLHeapTypePlacement;
+    hd.type = type;
     hd.storageMode = MTLStorageModePrivate;
     hd.size = size;
     return [dev newHeapWithDescriptor:hd];
 }
+
+static id<MTLHeap> heap(NSUInteger size) { return heapOf(MTLHeapTypePlacement, size); }
 
 // A bit of everything the client may keep in private memory: every kind of texture, buffers, and a full heap.
 static NSArray<id<MTLResource>> *everything(void) {
@@ -272,6 +302,25 @@ static NSUInteger purge(int every) {
         n++;
     }
     return n;
+}
+
+// What run writes to the log, from a new line on. Xcode has os_log's lines on stderr too, after a time and a
+// process: a line of the shim's own starts with "[sp:".
+static NSString *said(void (^run)(void)) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/spaside-said.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
+    int file = mkstemp(path), was = dup(2);
+    unlink(path);
+    fflush(stderr);
+    dup2(file, 2);
+    run();
+    fflush(stderr);
+    dup2(was, 2);
+    close(was);
+    NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)lseek(file, 0, SEEK_END)];
+    pread(file, d.mutableBytes, d.length, 0);
+    close(file);
+    return [@"\n" stringByAppendingString:[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]];
 }
 
 // ---- tests
@@ -378,6 +427,115 @@ static NSUInteger purge(int every) {
     XCTAssertEqual([shared setPurgeableState:MTLPurgeableStateKeepCurrent], MTLPurgeableStateNonVolatile);
 }
 
+static BOOL aside(id<MTLHeap> h) {
+    for (SPAside *a in sp_aside_items) if ((id)a->owner == (id)h) return YES;
+    return NO;
+}
+- (BOOL)goesAside:(id<MTLHeap>)h {
+    limits(7000 * MB, HIGHER);
+    [self leave];
+    BOOL went = aside(h);
+    XCTAssertEqual([h setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile, !went);
+    [self comeBack];
+    return went;
+}
+
+// A heap goes aside whole, so one with anything in it that isn't listed must stay: it would come back without it.
+- (void)testAHeapHoldingSomethingUnknownStays {
+    MTLTextureDescriptor *d = descriptor(MTLPixelFormatBC3_RGBA, 1024, 1024, YES);
+    id<MTLHeap> automatic = heapOf(MTLHeapTypeAutomatic, 16 << 20), placed = heap(16 << 20);
+    NSMutableArray *all = [NSMutableArray arrayWithObjects:[automatic newTextureWithDescriptor:d],
+        [placed newTextureWithDescriptor:d offset:0], nil];
+    NSArray *before = [self filled:all];
+    XCTAssertTrue([self goesAside:automatic]);
+    XCTAssertTrue([self goesAside:placed]);
+
+    // Made past the hooks.
+    @autoreleasepool {
+        id<MTLTexture> past = sp_aside_heap_texture_orig(automatic, @selector(newTextureWithDescriptor:), d);
+        NSData *was = fill(past);
+        XCTAssertFalse([self goesAside:automatic]);
+        XCTAssertTrue([contents(past) isEqual:was]);
+    }
+    XCTAssertTrue([self goesAside:automatic]);
+
+    // Its memory may be handed to another, and is here, to one not listed: the sizes match again.
+    @autoreleasepool {
+        id<MTLHeap> h = heapOf(MTLHeapTypeAutomatic, 16 << 20);
+        id<MTLTexture> loose = [h newTextureWithDescriptor:d];
+        [loose makeAliasable];
+        XCTAssertFalse([self goesAside:h]);
+        id<MTLTexture> past = sp_aside_heap_texture_orig(h, @selector(newTextureWithDescriptor:), d);
+        XCTAssertEqual(h.usedSize, loose.allocatedSize);
+        XCTAssertFalse([self goesAside:h]);
+        (void)past.width;
+    }
+
+    if (dev.supportsRaytracing) {
+        for (id<MTLHeap> h in @[ automatic, placed ]) {
+            @autoreleasepool {
+                id a = h == placed ? [h newAccelerationStructureWithSize:200000 offset:8 << 20] : [h newAccelerationStructureWithSize:200000];
+                XCTAssertNotNil(a);
+                XCTAssertFalse([self goesAside:h]);
+                XCTAssertEqual([a allocatedSize] > 0, YES);
+            }
+            XCTAssertTrue([self goesAside:h]);
+        }
+    }
+    [self check:all are:before];
+}
+
+// The list couldn't grow, so something isn't in it: from then on no heap goes, and the rest still does.
+- (void)testALostListingKeepsHeapsHere {
+    id<MTLHeap> h = heap(16 << 20);
+    id<MTLTexture> t = [h newTextureWithDescriptor:descriptor(MTLPixelFormatBC3_RGBA, 1024, 1024, YES) offset:0];
+    id<MTLBuffer> own = [dev newBufferWithLength:32 << 20 options:MTLResourceStorageModePrivate];
+    XCTAssertTrue([self goesAside:h]);
+    NSMutableArray *kept = [NSMutableArray new];
+    test_no_calloc = YES;
+    size_t room = sp_aside_room;
+    for (size_t i = 0; i <= room; i++) [kept addObject:[h newBufferWithLength:256 options:MTLResourceStorageModePrivate offset:8 << 20]];
+    test_no_calloc = NO;
+    XCTAssertTrue(sp_aside_unlisted);
+    [kept removeAllObjects];
+    XCTAssertFalse([self goesAside:h]);
+    [self leave];
+    BOOL found = NO;
+    for (SPAside *a in sp_aside_items) found |= a->owner == own;
+    XCTAssertTrue(found);
+    [self comeBack];
+    sp_aside_unlisted = NO;
+    (void)t.width;
+}
+
+- (void)testAMakerALaterSystemAddsIsNoticed {
+    const char *known[] = {"newTextureWithDescriptor:", "newTextureWithDescriptor:offset:", "newBufferWithLength:options:",
+        "newBufferWithLength:options:offset:", "newAccelerationStructureWithSize:", "newAccelerationStructureWithSize:offset:",
+        "newAccelerationStructureWithDescriptor:", "newAccelerationStructureWithDescriptor:offset:"};
+    XCTAssertFalse(sp_aside_unlisted);  // this system's are all hooked
+    XCTAssertTrue(sp_aside_all_makers(objc_getProtocol("MTLHeap"), known, 8));
+    XCTAssertFalse(sp_aside_all_makers(objc_getProtocol("MTLHeap"), known, 7));
+    XCTAssertFalse(sp_aside_all_makers(nil, known, 8));
+}
+
+// Sparse resources get a heap's memory without being made by it, so the heap isn't listed at all.
+- (void)testAHeapForSparseResourcesStays {
+    if (@available(macOS 26, *)) {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.size = 16 << 20;
+        hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+        id<MTLHeap> placed = [dev newHeapWithDescriptor:hd];
+        id<MTLTexture> t = [placed newTextureWithDescriptor:descriptor(MTLPixelFormatBC3_RGBA, 1024, 1024, YES) offset:0];
+        XCTAssertNotNil(t);
+        XCTAssertFalse([self goesAside:placed]);
+    }
+    id<MTLHeap> sparse = heapOf(MTLHeapTypeSparse, 16 << 20);
+    XCTAssertNotNil(sparse);
+    XCTAssertFalse([sp_aside_live() containsObject:sparse]);
+}
+
 - (void)testABusyGPUOrAFullDiskChangesNothing {
     NSArray *all = @[ [dev newBufferWithLength:400 << 20 options:MTLResourceStorageModePrivate] ];
     NSArray *before = [self filled:all];
@@ -415,6 +573,9 @@ static NSUInteger purge(int every) {
     [self leave];  // some were taken, and are back without their contents
     for (SPAside *a in sp_aside_items)  // volatile, or still empty
         XCTAssertNotEqual([a->owner setPurgeableState:MTLPurgeableStateKeepCurrent], MTLPurgeableStateNonVolatile);
+    NSUInteger empty = 0;
+    for (SPAside *a in sp_aside_items) empty += a->refill;
+    XCTAssertEqual(empty, 1u);  // still known to be without its contents
     test_available = 80 * MB;
     sp_gpu_enter_foreground();
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
@@ -464,7 +625,8 @@ static NSUInteger purge(int every) {
     sp_gpu_enter_foreground();
     XCTAssertTrue(sp_gpu_is_paused());
     test_reads = INT_MAX;
-    [self comeBack];
+    NSString *log = said(^{ [self comeBack]; });
+    XCTAssertTrue([log containsString:@"refilled at try 2\n"], @"%@", log);  // nothing left over from the first
     [self check:mips are:mipsBefore];
     [self check:all are:before];
 
@@ -484,6 +646,58 @@ static NSUInteger purge(int every) {
     test_unreadable = YES;
     sp_aside_room_wait_ms = 300;
     [self comeBack];
+}
+
+// The GPU refuses work until the scene is in front, which can be after the first tries. They leave the gate
+// closed, reuse one staging buffer, and say it once; the first try that's let through puts it all back.
+- (void)testARefusedRefillWorksOnceTheGPUIsAllowed {
+    if (!test_commit_orig) {
+        test_commit_orig = (void (*)(id, SEL))sp_gpu_commit_orig_imp;
+        sp_gpu_commit_orig_imp = (void *)test_commit;
+        Method m = class_getInstanceMethod(object_getClass([queue commandBuffer]), @selector(status));
+        test_status_orig = (NSUInteger (*)(id, SEL))method_getImplementation(m);
+        method_setImplementation(m, (IMP)test_status);
+    }
+    NSMutableArray *all = [NSMutableArray new];
+    for (int i = 0; i < 6; i++) [all addObject:[dev newBufferWithLength:64 << 20 options:MTLResourceStorageModePrivate]];
+    NSArray *before = [self filled:all];
+    [self leave];
+    NSUInteger n = sp_aside_items.count;
+    XCTAssertGreaterThan(n, 3u);
+    XCTAssertEqual(purge(1), n);
+    test_refusals = INT_MAX;
+    test_refused = 0;
+    NSString *log = said(^{
+        sp_gpu_enter_foreground();
+        id<MTLBuffer> staging = sp_aside_refiller->staging;
+        id<MTLCommandQueue> first = sp_aside_refiller->queue;
+        NSDate *start = [NSDate date];
+        [self pump:^{ return (BOOL)(test_refused >= 4); }];
+        XCTAssertGreaterThan(-start.timeIntervalSinceNow, 0.25);  // 100 ms apart, not every 20
+        XCTAssertTrue(sp_gpu_is_paused());
+        XCTAssertTrue(sp_aside_refiller->staging == staging);
+        XCTAssertTrue(sp_aside_refiller->queue != first);
+        test_refusals = 0;
+        test_refused_cb = nil;
+        [self comeBack];
+    });
+    [self check:all are:before];
+    NSString *failed = @"\n[sp:AppKit] memory: a copy failed", *end = [NSString stringWithFormat:@"%lu of %lu had been taken, refilled at try %d\n",
+        (unsigned long)n, (unsigned long)n, test_refused + 1];
+    XCTAssertEqual([log componentsSeparatedByString:failed].count, 2u, @"%@", log);
+    XCTAssertTrue([log containsString:end], @"%@", log);
+
+    // Refused to the end: the game goes on, and the log says so.
+    [self leave];
+    n = purge(1);
+    test_refusals = INT_MAX;
+    sp_aside_room_wait_ms = 300;
+    log = said(^{ [self comeBack]; });
+    test_refusals = 0;
+    test_refused_cb = nil;
+    XCTAssertEqual([log componentsSeparatedByString:failed].count, 2u, @"%@", log);
+    end = [NSString stringWithFormat:@"and %lu COULDN'T BE REFILLED in", (unsigned long)n];
+    XCTAssertTrue([log containsString:end], @"%@", log);
 }
 
 // Another thread waits at the gate with work that uses the memory: it runs only once the contents are back.

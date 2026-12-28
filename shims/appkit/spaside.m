@@ -77,6 +77,8 @@ static void sp_aside_note_limit(void) {
 static os_unfair_lock sp_aside_lock = OS_UNFAIR_LOCK_INIT;
 static __weak id *sp_aside_list;
 static size_t sp_aside_count, sp_aside_room;
+// Something may live in a heap without being listed: no heap goes aside then, for the rest of the run.
+static _Atomic BOOL sp_aside_unlisted;
 
 static void sp_aside_register(id resource) {
     if (!resource) return;
@@ -98,6 +100,7 @@ static void sp_aside_register(id resource) {
             size_t room = sp_aside_room ? sp_aside_room * 2 : 4096;
             __weak id *bigger = (__weak id *)calloc(room, sizeof(id));
             if (!bigger) {
+                sp_aside_unlisted = YES;
                 os_unfair_lock_unlock(&sp_aside_lock);
                 return;
             }
@@ -144,6 +147,10 @@ NS_RETURNS_RETAINED static id sp_aside_dev_buffer(id self, SEL _cmd, NSUInteger 
 SP_ASIDE_ORIG(sp_aside_dev_heap, MTLHeapDescriptor *);
 NS_RETURNS_RETAINED static id sp_aside_dev_heap(id self, SEL _cmd, MTLHeapDescriptor *d) {
     id<MTLHeap> h = sp_aside_dev_heap_orig(self, _cmd, d);
+    // Memory of a heap for sparse resources is handed to textures and buffers made outside it.
+    if (h.type != MTLHeapTypeAutomatic && h.type != MTLHeapTypePlacement) return h;
+    if (@available(iOS 26, macOS 26, visionOS 26, *))
+        if (d.maxCompatiblePlacementSparsePageSize) return h;
     if (h.storageMode == MTLStorageModePrivate && object_getClass(h) == sp_aside_heap_class) sp_aside_register(h);
     return h;
 }
@@ -172,6 +179,52 @@ NS_RETURNS_RETAINED static id sp_aside_heap_buffer_at(id self, SEL _cmd, NSUInte
     id b = sp_aside_heap_buffer_at_orig(self, _cmd, length, options, offset);
     sp_aside_register(b);
     return b;
+}
+// These can't be copied, so a heap with one in it stays.
+SP_ASIDE_ORIG(sp_aside_heap_accel, NSUInteger);
+NS_RETURNS_RETAINED static id sp_aside_heap_accel(id self, SEL _cmd, NSUInteger size) {
+    id a = sp_aside_heap_accel_orig(self, _cmd, size);
+    sp_aside_register(a);
+    return a;
+}
+SP_ASIDE_ORIG(sp_aside_heap_accel_at, NSUInteger, NSUInteger);
+NS_RETURNS_RETAINED static id sp_aside_heap_accel_at(id self, SEL _cmd, NSUInteger size, NSUInteger offset) {
+    id a = sp_aside_heap_accel_at_orig(self, _cmd, size, offset);
+    sp_aside_register(a);
+    return a;
+}
+SP_ASIDE_ORIG(sp_aside_heap_accel_desc, id);
+NS_RETURNS_RETAINED static id sp_aside_heap_accel_desc(id self, SEL _cmd, id d) {
+    id a = sp_aside_heap_accel_desc_orig(self, _cmd, d);
+    sp_aside_register(a);
+    return a;
+}
+SP_ASIDE_ORIG(sp_aside_heap_accel_desc_at, id, NSUInteger);
+NS_RETURNS_RETAINED static id sp_aside_heap_accel_desc_at(id self, SEL _cmd, id d, NSUInteger offset) {
+    id a = sp_aside_heap_accel_desc_at_orig(self, _cmd, d, offset);
+    sp_aside_register(a);
+    return a;
+}
+
+// Whether sels (n of them) are all the ways this OS's Metal has to make something in a heap: its own protocol
+// says, so a maker a later one adds is noticed.
+static BOOL sp_aside_all_makers(Protocol *heap, const char *const *sels, size_t n) {
+    if (!heap) return NO;
+    BOOL all = YES;
+    for (int required = 0; required < 2; required++) {
+        unsigned count = 0;
+        struct objc_method_description *m = protocol_copyMethodDescriptionList(heap, required, YES, &count);
+        for (unsigned i = 0; i < count; i++) {
+            const char *name = sel_getName(m[i].name);
+            BOOL known = strncmp(name, "new", 3) != 0;
+            for (size_t k = 0; k < n && !known; k++) known = strcmp(name, sels[k]) == 0;
+            if (known) continue;
+            all = NO;
+            sp_aside_say([NSString stringWithFormat:@"heaps stay in the background: -[MTLHeap %s] isn't known", name]);
+        }
+        free(m);
+    }
+    return all;
 }
 
 static id<MTLDevice> sp_aside_device;  // nil unless the hooks are in
@@ -204,6 +257,10 @@ static void sp_aside_attach(id<MTLDevice> dev) {
         SP_ASIDE_HOOK(sp_aside_heap_class, "newTextureWithDescriptor:offset:", sp_aside_heap_texture_at),
         SP_ASIDE_HOOK(sp_aside_heap_class, "newBufferWithLength:options:", sp_aside_heap_buffer),
         SP_ASIDE_HOOK(sp_aside_heap_class, "newBufferWithLength:options:offset:", sp_aside_heap_buffer_at),
+        SP_ASIDE_HOOK(sp_aside_heap_class, "newAccelerationStructureWithSize:", sp_aside_heap_accel),
+        SP_ASIDE_HOOK(sp_aside_heap_class, "newAccelerationStructureWithSize:offset:", sp_aside_heap_accel_at),
+        SP_ASIDE_HOOK(sp_aside_heap_class, "newAccelerationStructureWithDescriptor:", sp_aside_heap_accel_desc),
+        SP_ASIDE_HOOK(sp_aside_heap_class, "newAccelerationStructureWithDescriptor:offset:", sp_aside_heap_accel_desc_at),
         SP_ASIDE_HOOK(object_getClass(dev), "newHeapWithDescriptor:", sp_aside_dev_heap),
         SP_ASIDE_HOOK(object_getClass(dev), "newTextureWithDescriptor:", sp_aside_dev_texture),
         SP_ASIDE_HOOK(object_getClass(dev), "newBufferWithLength:options:", sp_aside_dev_buffer),
@@ -215,6 +272,11 @@ static void sp_aside_attach(id<MTLDevice> dev) {
             sp_aside_say([NSString stringWithFormat:@"nothing is set aside in the background: no %s", hooks[i].sel]);
             return;
         }
+    const char *makers[sizeof hooks / sizeof *hooks];
+    size_t known = 0;
+    for (size_t i = 0; i < n; i++)
+        if (hooks[i].cls == sp_aside_heap_class) makers[known++] = hooks[i].sel;
+    if (!sp_aside_all_makers(objc_getProtocol("MTLHeap"), makers, known)) sp_aside_unlisted = YES;
     for (size_t i = 0; i < n; i++) {
         Method m = class_getInstanceMethod(hooks[i].cls, sel_registerName(hooks[i].sel));
         *hooks[i].orig = method_getImplementation(m);
@@ -234,7 +296,7 @@ static void sp_aside_attach(id<MTLDevice> dev) {
     id<MTLResource> owner;  // what's marked volatile: an MTLHeap (its setPurgeableState: is the same) or the resource
     NSArray<id<MTLResource>> *parts;
     uint64_t bytes, start;  // its size in memory, and where its copy starts in the file
-    BOOL refill;            // it was taken, and its contents aren't back yet
+    BOOL refill, taken;     // it was taken, and its contents aren't back yet; it was taken
 }
 @end
 @implementation SPAside
@@ -244,7 +306,13 @@ static NSMutableArray<SPAside *> *sp_aside_items;  // nil when nothing is aside;
 static int sp_aside_file = -1;
 static uint64_t sp_aside_generation;  // each leave and return: a timer from an earlier one does nothing
 static uint64_t sp_aside_wait_start;
+static BOOL sp_aside_complained;  // this leave or return has logged a failure: its retries' aren't
 static BOOL sp_aside_useless;  // marking memory volatile didn't lower the footprint here
+
+static void sp_aside_complain(NSString *s) {
+    if (!sp_aside_complained) sp_aside_say(s);
+    sp_aside_complained = YES;
+}
 
 static BOOL sp_aside_can_copy(id<MTLResource> r) {
     if ([r conformsToProtocol:@protocol(MTLBuffer)]) return ((id<MTLBuffer>)r).length % 4 == 0;
@@ -256,14 +324,34 @@ static BOOL sp_aside_can_copy(id<MTLResource> r) {
     case MTLTextureType3D: break;
     default: return NO;  // multisampled, or one the client doesn't make
     }
+    if (t.isSparse) return NO;  // its memory is a heap's
+    if (@available(iOS 26, macOS 26, visionOS 26, *))
+        if (t.sparseTextureTier != MTLTextureSparseTierNone) return NO;
     if (t.compressionType != MTLTextureCompressionTypeLossless) return NO;  // lossy ones change when copied back
     if (!sp_aside_block(t.pixelFormat, &side, &bytes)) return NO;
     // A depth texture is copied in one piece, a colour one by rows.
     return t.pixelFormat < MTLPixelFormatDepth16Unorm || (uint64_t)t.width * t.height * bytes <= SP_ASIDE_STAGING;
 }
 
+// Whether parts are all that lives in the heap. Taken with something unknown in it, the heap would come back
+// without that, and nothing would say so. An automatic heap's usedSize is exactly the sum of what lives in it:
+// more is something unknown, or something dropped that isn't gone yet, and less something made aliasable, whose
+// memory may be another's by now. In a placement heap usedSize is always 0, so there only the listing says:
+// every maker is hooked (sp_aside_all_makers), and one resource not listed keeps every heap here.
+static BOOL sp_aside_heap_known(id<MTLHeap> heap, NSArray<id<MTLResource>> *parts) {
+    if (sp_aside_unlisted) return NO;
+    BOOL placement = heap.type == MTLHeapTypePlacement;
+    uint64_t sum = 0, used = heap.usedSize;
+    for (id<MTLResource> r in parts) {
+        if (!placement && r.isAliasable) return NO;  // in a placement heap every one says so
+        sum += r.allocatedSize;
+    }
+    return used == sum || (placement && !used);
+}
+
 // All of a heap's live resources, if they can be put back: each copyable, and none sharing memory with another,
-// as then only one of them holds contents and nothing says which.
+// as then only one of them holds contents and nothing says which. (In an automatic heap Metal gives every offset
+// as 0, so one with more than one resource stays.)
 static BOOL sp_aside_heap_ready(NSArray<id<MTLResource>> *parts) {
     NSArray<id<MTLResource>> *sorted = [parts sortedArrayUsingComparator:^NSComparisonResult(id<MTLResource> a, id<MTLResource> b) {
         return a.heapOffset < b.heapOffset ? NSOrderedAscending : a.heapOffset > b.heapOffset ? NSOrderedDescending : NSOrderedSame;
@@ -276,8 +364,8 @@ static BOOL sp_aside_heap_ready(NSArray<id<MTLResource>> *parts) {
     return YES;
 }
 
-// Everything that could go aside, largest first.
-static NSArray<SPAside *> *sp_aside_candidates(void) {
+// Everything that could go aside, largest first, and in *unknown the heaps that hold more than is known.
+static NSArray<SPAside *> *sp_aside_candidates(NSUInteger *unknown) {
     NSMutableArray<SPAside *> *all = [NSMutableArray new];
     NSMapTable<id, NSMutableArray *> *heaps = [NSMapTable mapTableWithKeyOptions:NSMapTableObjectPointerPersonality
                                                                    valueOptions:NSMapTableStrongMemory];
@@ -299,6 +387,10 @@ static NSArray<SPAside *> *sp_aside_candidates(void) {
     }
     for (id<MTLHeap> heap in heaps) {
         NSArray *parts = [heaps objectForKey:heap];
+        if (!sp_aside_heap_known(heap, parts)) {
+            ++*unknown;
+            continue;
+        }
         if (!parts.count || !sp_aside_heap_ready(parts)) continue;
         SPAside *a = [SPAside new];
         a->owner = (id<MTLResource>)heap;
@@ -316,7 +408,7 @@ static NSArray<SPAside *> *sp_aside_candidates(void) {
 
 @interface SPAsideCopy : NSObject {
 @public
-    BOOL saving;
+    BOOL saving, stuck;  // stuck: the GPU may still be reading the staging buffer
     id<MTLCommandQueue> queue;
     id<MTLBuffer> staging;
     id<MTLCommandBuffer> cb;
@@ -359,12 +451,12 @@ static BOOL sp_aside_flush(SPAsideCopy *c) {
     [c->cb addCompletedHandler:^(id<MTLCommandBuffer> cb) { dispatch_semaphore_signal(done); }];
     // Past the gate, which is closed: the original commit.
     ((sp_gpu_void_fn)atomic_load_explicit(&sp_gpu_commit_orig_imp, memory_order_acquire))(c->cb, @selector(commit));
-    BOOL ok = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC)) == 0 &&
-              c->cb.status == MTLCommandBufferStatusCompleted;
-    if (!ok) sp_aside_say([NSString stringWithFormat:@"a copy failed: %@", c->cb.error ?: @"the GPU took too long"]);
+    c->stuck = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC)) != 0;
+    BOOL ok = !c->stuck && c->cb.status == MTLCommandBufferStatusCompleted;
+    if (!ok) sp_aside_complain([NSString stringWithFormat:@"a copy failed: %@", c->cb.error ?: @"the GPU took too long"]);
     if (ok && c->saving) {
         ok = sp_aside_io(YES, c->staging.contents, c->used, c->at);
-        if (!ok) sp_aside_say([NSString stringWithFormat:@"a copy couldn't be written (errno %d)", errno]);
+        if (!ok) sp_aside_complain([NSString stringWithFormat:@"a copy couldn't be written (errno %d)", errno]);
     }
     c->at += c->used;
     c->used = 0;
@@ -378,7 +470,7 @@ static BOOL sp_aside_piece(SPAsideCopy *c, uint64_t n, uint64_t *offset) {
     uint64_t padded = (n + 15) & ~15ULL;  // the largest block is 16 bytes, and offsets are multiples of it
     if (c->used + padded > SP_ASIDE_STAGING && !sp_aside_flush(c)) return NO;
     if (!c->saving && !sp_aside_io(NO, (uint8_t *)c->staging.contents + c->used, n, c->at + c->used)) {
-        sp_aside_say([NSString stringWithFormat:@"a copy couldn't be read back (errno %d)", errno]);
+        sp_aside_complain([NSString stringWithFormat:@"a copy couldn't be read back (errno %d)", errno]);
         return NO;
     }
     if (!c->cb) {
@@ -455,7 +547,12 @@ static BOOL sp_aside_open_file(uint64_t need) {
     return NO;
 }
 
+static SPAsideCopy *sp_aside_refiller;  // kept from one try to the next: its staging buffer is 32 MB
+static unsigned sp_aside_tries;
+
 static void sp_aside_drop(void) {
+    sp_aside_refiller = nil;
+    sp_aside_tries = 0;
     sp_aside_items = nil;
     if (sp_aside_file >= 0) close(sp_aside_file);
     sp_aside_file = -1;
@@ -480,6 +577,7 @@ static void sp_aside_check_later(uint64_t graphics_before, uint64_t marked) {
 static void sp_aside_leave(void) {
     sp_aside_generation++;
     sp_aside_wait_start = 0;
+    sp_aside_complained = NO;
     if (sp_aside_items) {  // left again before all of it was back, the gate still closed: the copies are still right
         for (SPAside *a in sp_aside_items) [a->owner setPurgeableState:MTLPurgeableStateVolatile];
         return;
@@ -492,7 +590,10 @@ static void sp_aside_leave(void) {
     uint64_t t0 = sp_gpu_now_ns(), graphics = 0;
     sp_aside_task_footprint(&graphics);
     @autoreleasepool {
-        NSArray<SPAside *> *all = sp_aside_candidates();
+        NSUInteger unknown = 0;
+        NSArray<SPAside *> *all = sp_aside_candidates(&unknown);
+        NSString *stay = unknown ? [NSString stringWithFormat:@"; %lu heap%s left alone, holding more than is known",
+                                    (unsigned long)unknown, unknown == 1 ? "" : "s"] : @"";
         size_t n = all.count;
         uint64_t *sizes = calloc(n + 1, sizeof *sizes);
         if (!sizes) return;
@@ -516,26 +617,42 @@ static void sp_aside_leave(void) {
         if (copy && !sp_aside_flush(copy)) copy = nil;
         if (!copy || !items.count) {
             sp_aside_drop();
-            return sp_aside_say([NSString stringWithFormat:@"nothing set aside of %llu MB wanted (%zu candidates)", need >> 20, n]);
+            return sp_aside_say([NSString stringWithFormat:@"nothing set aside of %llu MB wanted (%zu candidates)%@", need >> 20, n, stay]);
         }
         for (SPAside *a in items) [a->owner setPurgeableState:MTLPurgeableStateVolatile];
         sp_aside_items = items;
         sp_aside_say([NSString stringWithFormat:@"set aside %llu MB of %llu MB wanted (%lu of %zu candidates) in %.0f ms; "
-                      "footprint %llu MB, the background's limit %llu MB", marked >> 20, need >> 20,
-                      (unsigned long)items.count, n, (sp_gpu_now_ns() - t0) / 1e6, footprint >> 20, (unsigned long long)sp_aside_lowest >> 20]);
+                      "footprint %llu MB, the background's limit %llu MB%@", marked >> 20, need >> 20,
+                      (unsigned long)items.count, n, (sp_gpu_now_ns() - t0) / 1e6, footprint >> 20, (unsigned long long)sp_aside_lowest >> 20, stay]);
         sp_aside_check_later(graphics, marked);
     }
 }
 
+// Refills what was taken, as far as it gets: the next try goes on from there. A try can fail only because the
+// scene isn't in front yet, as iOS refuses GPU work until it is.
 static BOOL sp_aside_refill(void) {
-    BOOL ok = YES;
     for (SPAside *a in sp_aside_items) {
         if (!a->refill) continue;
-        SPAsideCopy *copy = sp_aside_copy(NO, a->start);
-        if (copy && sp_aside_copy_item(copy, a) && sp_aside_flush(copy)) a->refill = NO;
-        else ok = NO;
+        SPAsideCopy *c = sp_aside_refiller ?: (sp_aside_refiller = sp_aside_copy(NO, 0));
+        if (!c) {
+            sp_aside_complain(@"no buffer to refill with");
+            return NO;
+        }
+        c->at = a->start;
+        if (sp_aside_copy_item(c, a) && sp_aside_flush(c)) {
+            a->refill = NO;
+            continue;
+        }
+        [c->blit endEncoding];
+        c->blit = nil;
+        c->cb = nil;
+        c->used = 0;
+        // Metal may ignore a queue whose work failed, so the next try gets a new one.
+        c->queue = [sp_aside_device newCommandQueue];
+        if (c->stuck || !c->queue) sp_aside_refiller = nil;
+        return NO;
     }
-    return ok;
+    return YES;
 }
 
 // First thing in sp_gpu_enter_foreground. YES when all is back as the client left it and the gate may open; NO
@@ -546,10 +663,13 @@ static BOOL sp_aside_bring_back(void) {
     sp_aside_generation++;
     if (!sp_aside_items) return YES;
     uint64_t now = sp_gpu_now_ns();
-    if (!sp_aside_wait_start) sp_aside_wait_start = now;
+    if (!sp_aside_wait_start) {
+        sp_aside_wait_start = now;
+        sp_aside_complained = NO;
+    }
     BOOL late = now - sp_aside_wait_start > sp_aside_room_wait_ms * 1000000ULL, all_back = YES;
     uint64_t bytes = 0, first = sp_aside_available(), given = 0;
-    NSUInteger taken = 0;
+    NSUInteger taken = 0, lost = 0;
     for (SPAside *a in sp_aside_items) {
         bytes += a->bytes;
         if ([a->owner setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile) continue;
@@ -560,20 +680,27 @@ static BOOL sp_aside_bring_back(void) {
             continue;
         }
         given += a->bytes;
-        if ([a->owner setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) a->refill = YES;
+        if ([a->owner setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) a->refill = a->taken = YES;
     }
-    for (SPAside *a in sp_aside_items) taken += a->refill;
-    if (all_back) all_back = sp_aside_refill();
+    for (SPAside *a in sp_aside_items) taken += a->taken;
+    BOOL room = all_back;
+    if (room && taken) {
+        sp_aside_tries++;
+        all_back = sp_aside_refill();
+    }
     if (!all_back && !late) {
         uint64_t generation = sp_aside_generation;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (room ? 100 : 20) * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if (generation == sp_aside_generation) sp_gpu_enter_foreground();
         });
         return NO;
     }
-    sp_aside_say([NSString stringWithFormat:@"%llu MB back after %.0f ms: %lu of %lu had been taken%s", bytes >> 20,
-                  (sp_gpu_now_ns() - sp_aside_wait_start) / 1e6, (unsigned long)taken, (unsigned long)sp_aside_items.count,
-                  !taken ? "" : all_back ? ", refilled" : ", and COULDN'T ALL BE REFILLED"]);
+    for (SPAside *a in sp_aside_items) lost += a->refill;
+    NSString *end = lost ? [NSString stringWithFormat:@", and %lu COULDN'T BE REFILLED in %u tries", (unsigned long)lost, sp_aside_tries]
+        : sp_aside_tries > 1 ? [NSString stringWithFormat:@", refilled at try %u", sp_aside_tries]
+        : sp_aside_tries ? @", refilled" : @"";
+    sp_aside_say([NSString stringWithFormat:@"%llu MB back after %.0f ms: %lu of %lu had been taken%@", bytes >> 20,
+                  (sp_gpu_now_ns() - sp_aside_wait_start) / 1e6, (unsigned long)taken, (unsigned long)sp_aside_items.count, end]);
     sp_aside_wait_start = 0;
     sp_aside_drop();
     return YES;

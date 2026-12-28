@@ -3,7 +3,7 @@
 // no window server or Simulator. One case per process, since the coroutine starts once:
 //   clang -target arm64-apple-ios26.0-macabi -isysroot "$SDK" -iframework "$SDK/System/iOSSupport/System/Library/Frameworks"
 //     -fobjc-arc -O1 -framework UIKit -framework Foundation shims/appkit/test/wait.m -o wait   (SDK: the macOS one)
-//   ./wait <idle|ports|inside|busy|flag|queue>       # exits 1 with a line on stdout when the case fails
+//   ./wait <idle|ports|inside|busy|flag|queue|held>       # exits 1 with a line on stdout when the case fails
 // Every limit is on what the machine's load can't fail by itself: counts, CPU time, and waits' ends with
 // seconds of slack.
 #import <UIKit/UIKit.h>
@@ -31,10 +31,11 @@ static int toy_main(int argc, char **argv, NSString *principal, NSString *delega
 #undef UIApplicationMain
 #undef NSApplication
 #undef NSAlert
-// This harness has no scene or GPU work. Model a foreground app throughout the wait.
+// This harness has no scene or GPU work. A foreground app throughout the wait, but for "held".
+static BOOL gate_closed;
 static void sp_gpu_enter_background(void) {}
 static void sp_gpu_enter_foreground(void) {}
-static BOOL sp_gpu_is_paused(void) { return NO; }
+static BOOL sp_gpu_is_paused(void) { return gate_closed; }
 static NSUInteger sp_gpu_release_completed(void) { return 0; }
 static void sp_aside_leave(void) {}
 static void sp_aside_forget(void) {}
@@ -139,6 +140,37 @@ static void flag(BOOL main) {
     CHECK(worst < 2, "the wait ended %.1f ms after its flag at worst", worst * 1e3);
 }
 
+// While the GPU gate is closed (the background, and up to 5 s of the return while spaside.m refills), the client's
+// loop doesn't run at all, however often UIKit's turns: what it would commit on the main thread is dropped.
+// Main-queue blocks and timers do run, the client's own too: they're the run loop's, not the client's loop.
+static void held(void) {
+    static int pumps, pumps_at_close, held_turns;
+    static double opened;
+    CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting, true, 0,
+        ^(CFRunLoopObserverRef o, CFRunLoopActivity a) { held_turns += gate_closed; }), kCFRunLoopCommonModes);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gate_closed = YES;
+        pumps_at_close = pumps;
+        for (int i = 1; i <= 50; i++)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                if (i < 50) return;
+                gate_closed = NO;
+                opened = now();
+            });
+    });
+    double back = 0;
+    int during = 0;
+    for (double end = now() + 20; !back && now() < end; pumps++) {
+        sp_uikit_pump(NO);  // as the client's nextEventMatchingMask:
+        if (gate_closed) during++;
+        if (opened) back = now();
+    }
+    CHECK(during == 0, "the client's loop ran %d times with the gate closed", during);
+    CHECK(back && pumps - pumps_at_close <= 1, "and %d times before it opened", pumps - pumps_at_close);
+    CHECK(held_turns > 3, "UIKit's loop turned %d times meanwhile", held_turns);
+    CHECK(back - opened < 5, "the client went on %.3f s after it opened", back - opened);
+}
+
 int main(int argc, char **argv) {
     NSString *mode = argc > 1 ? @(argv[1]) : @"";
     alarm(60);  // a wait that hangs
@@ -150,7 +182,8 @@ int main(int argc, char **argv) {
         else if ([mode isEqual:@"busy"]) busy();
         else if ([mode isEqual:@"flag"]) flag(NO);
         else if ([mode isEqual:@"queue"]) flag(YES);
-        else { fprintf(stderr, "usage: %s <idle|ports|inside|busy|flag|queue>\n", argv[0]); exit(2); }
+        else if ([mode isEqual:@"held"]) held();
+        else { fprintf(stderr, "usage: %s <idle|ports|inside|busy|flag|queue|held>\n", argv[0]); exit(2); }
     }
     exit(0);
 }
