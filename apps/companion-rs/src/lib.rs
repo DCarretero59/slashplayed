@@ -4,6 +4,7 @@
 pub mod account;
 pub mod ddi;
 pub mod device;
+pub mod download;
 pub mod flow;
 pub mod gui;
 pub mod keystore;

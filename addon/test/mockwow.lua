@@ -6,6 +6,8 @@
 -- the frames, then the mock UI's edit box does (SetFocus), and the rect expected is that box's; two frames
 -- before the end its SetFocus is called again, as choosing Say with chat open does, which has to send a
 -- new message with the same rect.
+-- With churn as the third argument, SPHover.lua gets a busy UI: 400 rects, more chunks than there are frames
+-- between two scans, and one of them moves on every frame but the last 60.
 
 local SCREEN_W, SCREEN_H = 1366, 768  -- UIParent units at effective scale 1 (16:9, 768 tall)
 
@@ -122,6 +124,16 @@ if focusMode then
     expected = { { 250, 200, 100, 10 } }
 end
 
+local moving
+if arg[3] == "churn" then
+    for i = #expected + 1, 400 do
+        local rect = { 200 + i % 40 * 20, 80 + math.floor(i / 40) * 20, 12, 12 }
+        button("Button", UIParent, rect, nil, rect)
+        moving = rect  -- the frame's own rect, and the one expected
+    end
+    moving[1] = 20  -- where it stops
+end
+
 dofile(arg[1])
 local strip
 for _, f in ipairs(frames) do
@@ -137,6 +149,7 @@ for frame = 1, tonumber(arg[2]) do
         focus = editBox
         editBox:SetFocus()
     end
+    if moving then moving[1] = 20 + math.max(0, tonumber(arg[2]) - 60 - frame) % 300 end
     strip.scripts.OnUpdate(strip, 1 / 60)
     local line = {}
     for i, t in ipairs(strip.textures) do
