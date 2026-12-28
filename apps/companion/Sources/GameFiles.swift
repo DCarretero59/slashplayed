@@ -528,7 +528,7 @@ enum GameFiles {
                         continue
                     }
                     // Skip per-product folders belonging to unchosen flavors (e.g., Data/wow/ when only Forever is chosen).
-                    if let slash = relative.firstIndex(of: "/") {
+                    if subset, let slash = relative.firstIndex(of: "/") {
                         let top = String(relative[..<slash])
                         if top != "ecache" && !chosenProducts.contains(top) { continue }
                     }
@@ -594,7 +594,11 @@ enum GameFiles {
                                              before: min(mac!.date, deviceDate ?? .distantPast)) : []
         let missingChosen = flavors.filter { !chosenInstalled.contains($0) }
         let keptArchives = archives != nil && !missingChosen.isEmpty
-        var unused = keptArchives ? [] : archives.map { unusedArchives(onDevice: onDevice, using: $0, data: data) } ?? []
+        // All of the Mac's own are used: only the ones the companion added to a set of them go.
+        let own = archives == nil && copyStore ? Set(macData.compactMap {
+            $0.relative.wholeMatch(of: /data\/data\.([0-9]{3})/).flatMap { Int($0.1) }
+        }) : nil
+        var unused = keptArchives ? [] : (archives ?? own).map { unusedArchives(onDevice: onDevice, using: $0, data: data) } ?? []
         // With everything sent again, the store on the device is what was sent and nothing else, as on a new
         // device: not the archives and indexes its client made, whose blocks went with the store they were in.
         let left = again ? listed.keys.filter { $0.hasPrefix(prefix) && !namedByContent(String($0.dropFirst(prefix.count))) }
@@ -760,15 +764,15 @@ enum GameFiles {
     static func configPath(_ key: String) -> String { "config/\(key.prefix(2))/\(key.dropFirst(2).prefix(2))/\(key)" }
 
     /// The archives on the device not in `used` (a successful GameStore run for the device's flavors,
-    /// never empty). Only data.NNN files, and only ones the Mac has too, so nothing the device's
-    /// client made itself is deleted.
+    /// never empty). Only data.NNN files, and only ones the Mac has too or that are dated as only the companion
+    /// dates files (GameStoreCompactor.contentDates), so nothing the device's client made itself is deleted.
     private static func unusedArchives(onDevice: [String: (size: Int64, date: Date)], using used: Set<Int>,
                                        data: URL) -> [String] {
         guard !used.isEmpty else { return [] }
         return onDevice.keys.sorted().filter { path in
             guard let n = path.firstMatch(of: /^Documents\/Data\/data\/data\.([0-9]{3})$/) else { return false }
-            return !used.contains(Int(n.1)!) &&
-                FileManager.default.fileExists(atPath: data.appending(path: "data/data.\(n.1)").path)
+            return !used.contains(Int(n.1)!) && (GameStoreCompactor.contentDates.contains(onDevice[path]!.date)
+                || FileManager.default.fileExists(atPath: data.appending(path: "data/data.\(n.1)").path))
         }
     }
 
