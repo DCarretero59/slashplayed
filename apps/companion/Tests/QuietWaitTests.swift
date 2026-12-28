@@ -137,7 +137,115 @@ final class QuietWaitTests: PlayHarness {
         XCTAssertEqual(try FakeDevice.unreadable(in: device("Documents/Data/data"), made, SyntheticGameStore.forever), 0)
         let again = try await play()
         XCTAssertEqual(try sent(again), [])
+
+        // A copy of it that stopped, finished with copying off: from the store already built, after the wait too.
+        try stopACopy()
+        let missing = device("Documents/Data/data/data.000"), whole = try Data(contentsOf: missing)
+        try FileManager.default.removeItem(at: missing)
+        try write("mac/Data/data/data.000.tmp", "Battle.net at work", age: 0)
+        let (finished, waitedAgain) = try await playWaiting { try self.write("mac/Data/data/data.000.tmp", "Battle.net at work", age: self.quiet) }
+        XCTAssertNil(finished.failure)
+        XCTAssertTrue(waitedAgain)
+        XCTAssertTrue(finished.launched)
+        XCTAssertEqual(try Data(contentsOf: missing), whole)
+        XCTAssertEqual(try FakeDevice.unreadable(in: device("Documents/Data/data"), made, SyntheticGameStore.forever), 0)
     }
+
+    // MARK: Copying off
+
+    /// The device as a copy that stopped leaves it, and copying turned off since.
+    private func stopACopy() throws {
+        try write(device(GameFiles.copyMarker), data: Data(GameFiles.copyMarkerCopying.utf8))
+        copying(false)
+    }
+
+    /// Finishing a stopped copy reads the Mac's store, so it waits as a copy does, and again when Battle.net writes
+    /// during it.
+    func testFinishingACopyWithCopyingOffWaits() async throws {
+        try stopACopy()
+        try write("mac/Data/data/data.001", "half", age: 0)
+        let (played, waited) = try await playWaiting {
+            XCTAssertNil(try? String(contentsOf: self.home.appending(path: "calls.log"), encoding: .utf8).range(of: "copy to"))
+            try self.write("mac/Data/data/data.001", "the whole update", age: self.quiet)
+        }
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(waited)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(try sent(played), [archive, GameFiles.copyMarker])
+        XCTAssertEqual(text(archive), "the whole update")
+        let nothing = try await play()
+        XCTAssertEqual(nothing.calls, PlayTests.nothingToDo)
+
+        try stopACopy()
+        try write("mac/Data/data/data.001", "an update", age: quiet - 1)
+        // Its first copy, where a Play with nothing to do sends the delete list.
+        let n = try XCTUnwrap(PlayTests.nothingToDo.firstIndex(of: Self.sendsList)) + 1
+        try before(call: n, "printf half > '\(mac.path)/Data/data/data.000'")
+        let (again, waitedDuring) = try await playWaiting { try self.write("mac/Data/data/data.000", "all of it", age: self.quiet - 2) }
+        XCTAssertNil(again.failure)
+        XCTAssertTrue(waitedDuring)
+        XCTAssertEqual(try sent(again).last, GameFiles.copyMarker)
+        XCTAssertEqual(again.count("copy to Documents/Data/data/data.000"), 1)
+        XCTAssertEqual(text("Documents/Data/data/data.000"), "all of it")
+        XCTAssertEqual(text(archive), "an update")
+    }
+
+    func testCancelWhileFinishingACopyWaitsSendsNothing() async throws {
+        try stopACopy()
+        let before = try files(dates: true)
+        try write("mac/Data/data/data.001", "an update", age: 0)
+        let (played, waited) = try await playWaiting { self.pipeline.cancel() }
+        XCTAssertTrue(waited)
+        XCTAssertFalse(played.launched)
+        XCTAssertEqual(played.failure?.hasPrefix("Cancelled"), true)
+        XCTAssertEqual(try files(dates: true), before)
+        try write("mac/Data/data/data.001", "an update", age: quiet)
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertTrue(next.launched)
+        XCTAssertEqual(text(archive), "an update")
+    }
+
+    /// With no copy to finish, or none that can be, Battle.net's writing holds nothing: not a Play that sends the game's
+    /// build files, not a plan that failed, and not what stops a copy from being finished.
+    func testNothingElseWaitsWithCopyingOff() async throws {
+        copying(false)
+        try write("mac/Data/data/data.001", "half an update", age: 0)
+        var (played, waited) = try await playWaiting()
+        XCTAssertFalse(waited)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(played.calls, PlayTests.nothingToDo)
+
+        let n = try XCTUnwrap(PlayTests.nothingToDo.firstIndex(of: "info files Documents -r")) + 1
+        try fail(n...(n + 500), "Something else went wrong")
+        (played, waited) = try await playWaiting()
+        XCTAssertNotNil(played.failure)
+        XCTAssertFalse(waited)
+
+        // The Mac's build isn't Blizzard's current one: its store can't finish the copy.
+        try stopACopy()
+        try publish(build: 2)
+        (played, waited) = try await playWaiting()
+        XCTAssertEqual(played.failure?.contains("no game can start"), true)
+        XCTAssertFalse(waited)
+        XCTAssertEqual(text(archive), "build 1 data/data.001")
+
+        copying(false)
+        try write(device(GameFiles.copyMarker), data: Data(GameFiles.copyMarkerDone.utf8))
+        (played, waited) = try await playWaiting()
+        XCTAssertNil(played.failure)
+        XCTAssertFalse(waited)
+        XCTAssertTrue(played.launched)
+
+        // No install on the Mac.
+        try stopACopy()
+        try FileManager.default.removeItem(at: mac.appending(path: ".build.info"))
+        (played, waited) = try await playWaiting()
+        XCTAssertNotNil(played.failure)
+        XCTAssertFalse(waited)
+    }
+
+    // MARK: During the wait
 
     func testAClientStartedDuringTheWaitIsStoppedBeforeAnyWrite() async throws {
         try write("mac/Data/data/data.001", "an update", age: 0)

@@ -150,6 +150,8 @@ All notable changes to Slashplayed are documented here. The format is based on
   when a server stalls or closes early, and SMS 2FA error details no longer include raw Apple response text.
 - Fullwidth punctuation and digits, halfwidth katakana, and CJK compatibility characters typed on a
   hardware or on-screen keyboard, or pasted, now reach the game's text box instead of being dropped.
+- When **Play** finishes a copy of game files that stopped, on a device you've since turned copying off for, it
+  now waits until Battle.net is done updating the game on your Mac, as any other copy does.
 - Game-file copies now detect when Battle.net modifies, removes, or adds store files while a copy or drop
   retry is underway (including across an interrupted Play), re-planning before marking the copy finished
   instead of leaving a half-updated store on the device.

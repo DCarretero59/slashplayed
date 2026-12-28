@@ -1685,12 +1685,14 @@ final class Pipeline {
         refreshUSBLink()
         if pass == 1 { try await stopClient() }
         // Planned before any wait for Battle.net, which most Plays don't need: only a plan that goes by the
-        // Mac's Data/ (or that failed, maybe on a half-written one) has to have it untouched for quietPeriod.
+        // Mac's Data/ has to have it untouched for quietPeriod, one that finishes a stopped copy though copying is off
+        // too. So does one that failed, maybe on a half-written install, but only with copying on: with it off a Play
+        // has nothing to do with the install unless there's a copy to finish, and says what failed.
         // Asked after the plan, so a write while it was made counts too. What the wait lets finish changes the
         // plan, so it's made again, and looked at the same way.
         var planned = try await planGameFiles(flavors, copy: asked, forceCopy: forceCopy, packAll: packAll)
         // One that found the store changing is always made again, even if it's just gone quiet.
-        while asked, planned.isStillChanging || ((try? planned.get())?.usesMacData ?? true) && GameFiles.recentWrite() != nil {
+        while planned.isStillChanging || ((try? planned.get())?.usesMacData ?? asked) && GameFiles.recentWrite() != nil {
             while let write = GameFiles.recentWrite() {
                 set(.files, .active, title: "Waiting for Battle.net to finish updating…",
                     detail: "\(write.path) changed \(Int(-write.date.timeIntervalSinceNow)) s ago. Game files are copied once the install has been untouched for \(Int(GameFiles.quietPeriod / 60)) minutes.")
