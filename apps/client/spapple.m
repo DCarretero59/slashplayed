@@ -23,8 +23,11 @@
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/loader.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #import "spapple/spapple.h"
@@ -32,6 +35,9 @@
 static NSString *const service = @"Slashplayed Apple token";
 static NSString *const account = @"token";
 static NSString *const pushed = @"Library/spappletoken.json";
+
+NSMutableData *sp_read_regular_file(NSString *path, size_t maxBytes, int *errOut);  // launcher.m
+BOOL sp_wipe_file(NSString *path, BOOL *wipedOut);  // launcher.m
 
 static NSString *home(NSString *relative) { return [NSHomeDirectory() stringByAppendingPathComponent:relative]; }
 
@@ -64,21 +70,38 @@ static OSStatus keychain_put(NSData *value) {
 }
 
 static void zero(NSMutableData *d) {
-    if (d.length) memset(d.mutableBytes, 0, d.length);
+    if (d.length) memset_s(d.mutableBytes, d.length, 0, d.length);
 }
 
-// Zeros, then unlink, as launcher.m's wipe. YES if there was a file.
-static BOOL wipe(NSString *path) {
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_NOFOLLOW);
-    if (fd < 0) return NO;
-    struct stat st;
-    if (!fstat(fd, &st)) {
-        static const char zeros[4096];
-        for (off_t o = 0; o < st.st_size; o += sizeof zeros) pwrite(fd, zeros, sizeof zeros, o);
-        fsync(fd);
+// Whether an anisette server URL is safe and reachable from this device: https:// only, no credentials,
+// query, or fragment, no IPv6 zone IDs, and not a loopback or 0.0.0.0/8 address (including shorthand,
+// integer, hex, and octal IPv4 forms that WHATWG/reqwest canonicalizes to loopback). The Rust spapple
+// layer also enforces and canonicalizes with reqwest::Url::parse before any network request.
+static BOOL valid_device_anisette_url(NSString *s) {
+    if (![s isKindOfClass:NSString.class] || !s.length) return NO;
+    NSURLComponents *url = [NSURLComponents componentsWithString:s];
+    if (!url || [url.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) return NO;
+    if (!url.host.length || url.user || url.password || url.query || url.fragment) return NO;
+    NSString *host = url.host.lowercaseString;
+    if ([host containsString:@"%"]) return NO;
+    if ([host hasPrefix:@"["] && [host hasSuffix:@"]"] && host.length > 2)
+        host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+    while ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
+    if (!host.length || [host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"]) return NO;
+    struct in_addr v4;
+    if (inet_aton(host.UTF8String, &v4) == 1) {
+        uint32_t addr = ntohl(v4.s_addr);
+        uint8_t first = (uint8_t)(addr >> 24);
+        if (first == 127 || first == 0) return NO;
     }
-    close(fd);
-    unlink(path.fileSystemRepresentation);
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host.UTF8String, &v6) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&v6) || IN6_IS_ADDR_UNSPECIFIED(&v6)) return NO;
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            uint8_t first = v6.s6_addr[12];
+            if (first == 127 || first == 0) return NO;
+        }
+    }
     return YES;
 }
 
@@ -93,9 +116,10 @@ static BOOL whole(id n) {
 
 // The fields spapple's Token needs, all there and of the right kinds (anisette_state may be missing, but is a
 // string when it's there; so may client_identity, a token from 1.6.1 or earlier, but when it's there it has
-// both of its strings); nil when not. Only shapes are checked: whether Apple still takes the token, only
-// Apple says.
-static NSDictionary *parse(NSData *blob) {
+// both of its strings); nil when not. If `badUrl` is non-NULL, sets it to YES when the token's shape is
+// valid except for a disallowed (non-HTTPS or local/loopback) anisette URL.
+static NSDictionary *parse_checked(NSData *blob, BOOL *badUrl) {
+    if (badUrl) *badUrl = NO;
     NSDictionary *t = blob.length ? [NSJSONSerialization JSONObjectWithData:blob options:0 error:nil] : nil;
     if (![t isKindOfClass:NSDictionary.class]) return nil;
     for (NSString *k in @[@"token", @"adsid", @"anisette_url"])
@@ -109,8 +133,14 @@ static NSDictionary *parse(NSData *blob) {
         for (NSString *k in @[@"client_info", @"user_agent"])
             if (![identity[k] isKindOfClass:NSString.class] || ![identity[k] length]) return nil;
     }
+    if (!valid_device_anisette_url(t[@"anisette_url"])) {
+        if (badUrl) *badUrl = YES;
+        return nil;
+    }
     return t;
 }
+
+static NSDictionary *parse(NSData *blob) { return parse_checked(blob, NULL); }
 
 static NSString *day(NSDate *date) {
     NSDateFormatter *f = [NSDateFormatter new];
@@ -128,20 +158,29 @@ static NSDate *stated_expiry(NSDictionary *t) {
 static void signed_in(void);
 
 NSString *sp_apple_token_import(void) {
-    NSMutableData *blob = [[NSData dataWithContentsOfFile:home(pushed)] mutableCopy];
-    if (!wipe(home(pushed))) return nil;
+    NSString *path = home(pushed);
+    int err = 0;
+    NSMutableData *blob = sp_read_regular_file(path, 1 << 20, &err);
+    if (!blob && err == ENOENT) return nil;
+    if (!blob && (err == EPERM || err == EACCES))
+        return [NSString stringWithFormat:@"apple: pushed token couldn't be read while locked (errno %d); left in place", err];
+    BOOL wiped = NO;
+    sp_wipe_file(path, &wiped);
     NSDictionary *t = parse(blob);
     NSString *line;
     if (!t) {
-        line = @"apple: the pushed token wasn't one; deleted, nothing imported";
+        line = [NSString stringWithFormat:@"apple: the pushed token wasn't valid (or used a local/non-HTTPS anisette server); %s, nothing imported",
+                                          wiped ? "wiped" : "wipe incomplete"];
     } else {
         OSStatus st = keychain_put(blob);
         // A new token answers "signin" as a sign-in here does: the next renewal uses it.
         if (st == errSecSuccess) signed_in();
         line = st == errSecSuccess
                    ? [NSString stringWithFormat:@"apple: imported the pushed token into the keychain (this device only); Apple says "
-                                                @"it's good until %@; the pushed file is deleted", day(stated_expiry(t))]
-                   : [NSString stringWithFormat:@"apple: the keychain refused the pushed token (%d); the pushed file is deleted", (int)st];
+                                                @"it's good until %@; the pushed file is %s", day(stated_expiry(t)),
+                                                wiped ? "wiped" : "wipe incomplete"]
+                   : [NSString stringWithFormat:@"apple: the keychain refused the pushed token (%d); the pushed file is %s",
+                                                (int)st, wiped ? "wiped" : "wipe incomplete"];
     }
     zero(blob);
     return line;
@@ -149,10 +188,15 @@ NSString *sp_apple_token_import(void) {
 
 NSString *sp_apple_token_describe(void) {
     NSMutableData *blob = keychain_get();
-    NSDictionary *t = parse(blob);
+    BOOL badUrl = NO;
+    NSDictionary *t = parse_checked(blob, &badUrl);
     zero(blob);
     if (!blob) return @"apple: no token";
-    if (!t) return @"apple: the keychain's token is unreadable";
+    if (!t) {
+        return badUrl
+            ? @"apple: the keychain's token uses a local or non-HTTPS anisette server; sign in again with an https:// server"
+            : @"apple: the keychain's token is unreadable";
+    }
     return [NSString stringWithFormat:@"apple: a token, Apple says good until %@", day(stated_expiry(t))];
 }
 
@@ -161,6 +205,18 @@ BOOL sp_apple_token_present(void) {
     BOOL ok = parse(blob) != nil;
     zero(blob);
     return ok;
+}
+
+// Apple's stated expiry date for the saved keychain token, or nil when there's no well-formed token
+// (returns the stated date even after expiry so Settings still offers Forget Apple Token). Both the start
+// screen's signing badge and Settings read this so an expired token never promises auto-renewal. Stated
+// expiry date only (CLAUDE.md).
+NSDate *sp_apple_token_expiry(void) {
+    NSMutableData *blob = keychain_get();
+    NSDictionary *t = parse(blob);
+    NSDate *until = t ? stated_expiry(t) : nil;
+    zero(blob);
+    return until;
 }
 
 static void signed_out(void);
@@ -174,11 +230,12 @@ static BOOL has_tunnel_appex(void) {
 NSString *sp_apple_token_forget(void) {
     OSStatus st = SecItemDelete((__bridge CFDictionaryRef) @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
                                                               (__bridge id)kSecAttrService: service});
-    BOOL file = wipe(home(pushed));
+    BOOL wiped = NO;
+    BOOL file = sp_wipe_file(home(pushed), &wiped);
     signed_out();
     return [NSString stringWithFormat:@"apple: %@%@", st == errSecSuccess ? @"forgot the token" : st == errSecItemNotFound
                                                          ? @"no token to forget" : [NSString stringWithFormat:@"couldn't forget the token: keychain %d", (int)st],
-            file ? @"; a pushed one not yet imported is deleted too" : @""];
+            file ? (wiped ? @"; a pushed one not yet imported is wiped too" : @"; a pushed one not yet imported had an incomplete wipe") : @""];
 }
 
 // The app's and its extensions' renewed profiles from Apple, with the keychain's token, for team `team` and
@@ -191,10 +248,13 @@ NSString *sp_apple_token_forget(void) {
 // keychain with the token, even when a later step failed.
 NSDictionary *sp_apple_profiles(NSString *team, NSString *app, NSString **problem, NSNumber **code, NSNumber **http) {
     NSMutableData *blob = keychain_get();
-    NSMutableDictionary *token = [parse(blob) mutableCopy];
+    BOOL badUrl = NO;
+    NSMutableDictionary *token = [parse_checked(blob, &badUrl) mutableCopy];
     zero(blob);
     if (!token) {
-        *problem = blob ? @"the keychain's Apple token is unreadable" : @"there's no Apple token on this device";
+        *problem = badUrl
+            ? @"the saved Apple token uses a local or non-HTTPS anisette server; sign in again with an https:// server"
+            : (blob ? @"the keychain's Apple token is unreadable" : @"there's no Apple token on this device");
         return nil;
     }
     NSMutableDictionary *op = [@{@"op": @"profiles", @"token": token, @"team": team, @"app": app,
@@ -345,26 +405,45 @@ NSString *sp_signer_record(void) {
 
 // The latest expiry of the profiles the launcher knows for one App ID: the embedded ones (the app's and its
 // helper's) and the renewals' copies. Only those listing the certificate the app is signed with (`signer`,
-// any when nil): iOS opens the app on no other. Nil when there's none.
-static NSDate *latest_for(NSString *appid, NSData *signer, NSArray<NSString *> *paths) {
+// any when nil): iOS opens the app on no other. Nil when there's none. When `ttlDaysOut` is non-NULL,
+// records that winning profile's TimeToLive (or ExpirationDate - CreationDate) in days, or 0 if unknown.
+static NSDate *latest_for(NSString *appid, NSData *signer, NSArray<NSString *> *paths, NSInteger *ttlDaysOut) {
     NSDate *latest = nil;
+    NSInteger ttlDays = 0;
     for (NSString *path in paths) {
         NSData *d = [NSData dataWithContentsOfFile:path];
         if (!appid || ![sp_profile_app_id(d) isEqual:appid]) continue;
         NSDictionary *p = sp_profile_plist(d);
         if (signer && !([p[@"DeveloperCertificates"] isKindOfClass:NSArray.class] && [p[@"DeveloperCertificates"] containsObject:signer])) continue;
         NSDate *e = p[@"ExpirationDate"];
-        if ([e isKindOfClass:NSDate.class] && (!latest || [e compare:latest] == NSOrderedDescending)) latest = e;
+        if ([e isKindOfClass:NSDate.class] && (!latest || [e compare:latest] == NSOrderedDescending)) {
+            latest = e;
+            NSInteger days = 0;
+            id ttl = p[@"TimeToLive"];
+            if ([ttl isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)ttl) != CFBooleanGetTypeID()) {
+                NSInteger v = [ttl integerValue];
+                if (v > 0) days = v;
+            }
+            if (!days && [p[@"CreationDate"] isKindOfClass:NSDate.class]) {
+                double span = [e timeIntervalSinceDate:p[@"CreationDate"]] / 86400.0;
+                if (span > 0.5 && span < 36500.0) days = (NSInteger)llround(span);
+            }
+            ttlDays = days;
+        }
     }
+    if (ttlDaysOut) *ttlDaysOut = ttlDays;
     return latest;
 }
 
 // When the app stops opening: the earliest of its own profiles' last day, its helper's, and its tunnel's (when
 // it has one), since without the helper's (PlugIns/SPJitHelper.appex, App ID <app>.helper) no game loads, nor
 // without the tunnel's (PlugIns/SPTunnel.appex, <app>.tunnel) on a device that has no other loopback VPN. All
-// come from one renewal, so they match in practice. And no later than its signing certificate's notAfter, which no renewal extends
-// (only a re-sign from a computer does). Nil when the app's can't be told; the app's alone when the helper's can't.
-NSDate *sp_profile_expiry(void) {
+// come from one renewal, so they match in practice. And no later than its signing certificate's notAfter, which
+// no renewal extends (only a re-sign from a computer does). Nil when the app's can't be told; the app's alone
+// when the helper's can't. When non-NULL, `*ttlDaysOut` gets the limiting profile's TTL in days (e.g. 7 for a
+// free Personal Team, 365 for a paid team, 0 if unknown) and `*certLimitsOut` is YES when the signing certificate
+// itself caps the expiry. Never exposes team IDs, certificate hashes, or account identifiers.
+NSDate *sp_profile_expiry_details(NSInteger *ttlDaysOut, BOOL *certLimitsOut) {
     NSString *appid = sp_app_id();
     NSData *signer = signer_certificate();
     NSMutableArray *paths = [NSMutableArray arrayWithObjects:[app_dir() stringByAppendingPathComponent:@"embedded.mobileprovision"],
@@ -372,15 +451,28 @@ NSDate *sp_profile_expiry(void) {
     [paths addObjectsFromArray:sp_profile_copies()];
     if (has_tunnel_appex())
         [paths addObject:[app_dir() stringByAppendingPathComponent:@"PlugIns/SPTunnel.appex/embedded.mobileprovision"]];
-    NSDate *app = latest_for(appid, signer, paths), *until = app;
+    NSInteger ttl = 0;
+    NSDate *until = latest_for(appid, signer, paths, &ttl);
     NSMutableArray *extensions = [NSMutableArray arrayWithObject:@".helper"];
     if (has_tunnel_appex()) [extensions addObject:@".tunnel"];
     for (NSString *suffix in extensions) {
-        NSDate *e = latest_for([appid stringByAppendingString:suffix], signer, paths);
-        if (until && e && [e compare:until] == NSOrderedAscending) until = e;
+        NSInteger extTtl = 0;
+        NSDate *e = latest_for([appid stringByAppendingString:suffix], signer, paths, &extTtl);
+        if (until && e && [e compare:until] == NSOrderedAscending) {
+            until = e;
+            ttl = extTtl;
+        }
     }
     NSDate *cert = certificate_expiry(signer);
-    return until && cert && [cert compare:until] == NSOrderedAscending ? cert : until;
+    BOOL certEarlier = until && cert && [cert compare:until] != NSOrderedDescending;
+    NSDate *effective = (until && cert && [cert compare:until] == NSOrderedAscending) ? cert : until;
+    if (ttlDaysOut) *ttlDaysOut = effective ? ttl : 0;
+    if (certLimitsOut) *certLimitsOut = (effective && certEarlier) ? YES : NO;
+    return effective;
+}
+
+NSDate *sp_profile_expiry(void) {
+    return sp_profile_expiry_details(NULL, NULL);
 }
 
 // The start screen's word on the renewal (Library/sprenew.txt, one line): "ok <time>" (the app's profiles
@@ -436,6 +528,13 @@ static NSString *read_state(NSDate **until) {
 BOOL sp_profiles_need_signin(void) {
     NSDate *until = nil;
     return [read_state(&until) isEqual:@"signin"];
+}
+
+// Whether the last profile renewal attempt failed (transient network/Apple/helper error): the start screen's
+// signing badge avoids promising "Auto-renews" while a failure is recorded in Library/sprenew.txt.
+BOOL sp_profiles_renew_failed(void) {
+    NSDate *until = nil;
+    return [read_state(&until) isEqual:@"failed"];
 }
 
 // Whether Settings says the app's certificate is no longer on the team: the last renewal found it missing.
@@ -849,14 +948,17 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn)) {
             server = [server stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             while ([server hasSuffix:@"/"]) server = [server substringToIndex:server.length - 1];
             if (!email.length || !password.length) return @"Type your Apple ID and its password.";
+            if (!valid_device_anisette_url(server)) return @"The anisette server has to be a reachable https:// address (not localhost or loopback).";
             NSURLComponents *url = [NSURLComponents componentsWithString:server];
-            if (![url.scheme isEqual:@"https"] || !url.host.length) return @"The anisette server has to be an https:// address.";
+            url.scheme = @"https";
+            NSString *normalized = url.string ?: server;
+            while ([normalized hasSuffix:@"/"]) normalized = [normalized substringToIndex:normalized.length - 1];
             if (!team) {
                 signin_say(@"no App ID in the embedded profile; not signing in");
                 return @"Slashplayed can’t tell which team signed it, so a sign-in can’t renew it.";
             }
-            signin_say([NSString stringWithFormat:@"signing in, with anisette from %@", url.host]);
-            run(@{@"op": @"login", @"email": email, @"password": password, @"anisette_url": server, @"team": team});
+            signin_say([NSString stringWithFormat:@"signing in, with anisette from %@", url.host.lowercaseString]);
+            run(@{@"op": @"login", @"email": email, @"password": password, @"anisette_url": normalized, @"team": team});
             return nil;
         },
         ^(NSString *kind, NSInteger number, NSString *code) {

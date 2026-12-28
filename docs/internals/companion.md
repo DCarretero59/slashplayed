@@ -179,8 +179,30 @@ delete, so the copy is made to finish instead: just before the store's first fil
 (`GameFiles.copyMarker`). The next Play that finds `copying` finishes the copy whether or not the device
 copies game files (only the ticked games' archives, as any copy), ignoring the client's indexes (they
 can't be trusted over a half-copied store), or, with no game install on the Mac or a store it can't copy
-(above), says why at the files step. The launcher won't load a game over `copying`: it says the copy
-stopped and that a Play finishes it, before the sign-in, and it deletes a `done` marker.
+(above), says why at the files step. When resuming an unfinished copy, `GameFiles.plan` omits the
+redundant `copying` marker write and skips files already matching on the device (including unchanged
+`Library/spmacregion-*` files dated to the install's `.build.info`). The launcher won't load a game over
+`copying`: it says the copy stopped and that a Play finishes it, before the sign-in, and it deletes a
+`done` marker.
+
+Transient Wi-Fi `devicectl` tunnel drops during file listings, app installs, and copies are retried by
+`Device.retryingDrops`, and drops during launches by `ClientLauncher`; both emit operation-scoped
+`Device.DropEvent` notifications (`.retrying`, `.recovered`, `.exhausted`, and `.aborted`) without
+retrying fatal errors or masking user cancellation. `Pipeline` consumes those events in FIFO order via
+an `AsyncStream` into `WirelessDropTracker` and `StepRetryOverlay` alongside polled IOKit USB status
+(`USBLink.now`, checked every 15 s in `watchDevice`, every 5 s during a copy, on each drop event, and at
+action start or launch retry), updating the active step's retry detail and surfacing a non-intrusive USB
+cable hint once an iPad or iPhone drops repeatedly over Wi-Fi (`USBLink.shouldSuggestUSB`; never shown
+for Vision Pro or a device already on USB, and cleared once USB is detected or a new action starts).
+Multi-file game copies run through `GameFiles.Transfer`, which excludes the internal `copying` marker
+from user-facing counts, freezes in-flight byte estimates during retry waits, and measures throughput
+only over winning commands on a monotonic clock (resetting on USB link changes). Before every `done`
+marker attempt—including retries after drop backoff—it re-validates full-precision local source stamps
+and live store paths across copied files, the store, and `.build.info` (ignoring volatile `shmem` and
+`.DS_Store`), triggering a replan instead of marking a mixed store done. `GameFiles.Transfer` also
+persists copied stamps and dirty destinations continuously to a per-device `GameFiles.CopyJournal`
+(cleared once `done` succeeds) so interrupted, cancelled, or resumed Plays catch sub-second same-size
+rewrites, and carries confirmed progress by destination across replan passes and finalization failures.
 
 Either way the `.build.info` rows and configs come from Blizzard, not the Mac: for each game whose image
 is Blizzard's current build, the row (`BlizzardCDN.buildInfoLine`: the version row's keys and version,
@@ -198,3 +220,56 @@ than the last copy): an index the device's client wrote is never deleted. `devic
 file whose size and modification time both match the destination's, so a `.build.info` the companion
 writes is dated one to two seconds after the device's (or the Mac's, when the store goes), on a whole second:
 a second after a date with a fraction can read back as just under one, which counts as the same date.
+
+## Addons and profiles sync
+
+**Device > Sync Addons & Profiles…** (`AddonSync.swift`, `AddonSyncView.swift`, and
+`Pipeline.syncAddonsAndProfiles`) provides three workflows over the same safe `Device.files`,
+`Device.copy`, and `Device.fetch` helpers (reusing `Device.retryingDrops`, `WirelessDropTracker`, and
+USB cable hints, and never passing `--remove-existing-content` to `devicectl`, which would wipe the
+app's data container):
+
+- **Mac to Device delta sync:** compares local files under `Interface/AddOns/` and
+  `WTF/Account/<acct>/SavedVariables/*.lua` against the device's `Documents/` listing by relative path,
+  size, and modification time (within 1 s, via `GameFiles.whyCopy`) so unchanged packs aren't re-copied,
+  while rejecting source folders whose path explicitly belongs to another flavor. Slashplayed's built-in
+  `SPKeyboard`, `SPMovie`, and `SPHover` folders are skipped case-insensitively, hidden entries and Finder
+  metadata (`.DS_Store`, `._*`, and `__MACOSX`) and `.bak` files are excluded, and `Config.wtf` and
+  credentials are never touched. Before writing any files (and only when planning finds work to write),
+  `AddonSync.waitUntilClientStopped` verifies `clientPID()` succeeds (failing loudly if `runningProcesses`
+  is missing) and waits for the player to exit WoW and close the Slashplayed app cleanly rather than sending
+  `SIGKILL` (since Exit Game relaunches Slashplayed to its start screen). If Slashplayed was running and
+  just closed, `AddonSync.runPushWorkflow` and `AddonSync.runMirrorWorkflow` refresh the destination listing
+  and replan against whatever SavedVariables or account folders WoW wrote on exit. Cancelling a sync only
+  cancels the sync task and never stops `ClientLauncher`.
+- **Account-folder resolution:** discovers WoW account folders under `Documents/<flavor>/WTF/Account/`
+  on the target device (preferring an exact or case-insensitive match to the source account, else the
+  most recently updated account with SavedVariables, and falling back to the source account folder name
+  when the device has none yet).
+- **Atomic snapshots and cross-device mirror:** Device → Mac snapshots fetch into a `0700` payload directory
+  inside a companion-owned `0700` staging container in the verified backup parent, publish atomically via
+  `renameatx_np(containerFd, "payload", parentFd, candidate, RENAME_EXCL)` with `(st_dev, st_ino)` identity
+  verification under a unique timestamped folder name (no account ID in the path) only after every file
+  succeeds, and clean up via open descriptors on failure or cancellation. Cross-device mirrors plan first,
+  check target free space, wait for a running client to close, replan if needed, and transfer through a
+  `0700` staging directory with exact source/target device error attribution and wireless drop hints for
+  both devices.
+- **EllesmereUI scale preservation:** when **Keep destination UI scale** is on and `EllesmereUI.lua`
+  already exists on the target device, `EllesmereUI.lua` is always verified even on same-length/same-second
+  metadata matches, and is fetched and merged **before** uploading any file so a merge failure never leaves
+  AddOns or SavedVariables half-synced. A byte-oriented Lua 5.1 lexer and strict SavedVariables table parser
+  (`AddonSync.preserveEllesmereUIScale`) carries the destination's top-level scalar `EllesmereUIDB.ppUIScale`
+  and `ppUIScaleAuto` entries into the incoming file without altering comments, strings, or nested tables,
+  treats an explicit `EllesmereUIDB = nil` or empty reset file as having no destination scale, refuses to
+  silently overwrite `EllesmereUI.lua` if either file is non-UTF-8, malformed, uses computed keys or missing
+  field separators, skips uploading if the merged bytes already match the destination, and stamps the staged
+  file at least 1 s newer than the destination's modification time (failing loudly if timestamping fails) so
+  `devicectl` always writes same-length edits.
+- **Safety and privacy:** local directory walks, upload staging, and backup writes traverse from verified
+  directory descriptors via `openat(..., O_NOFOLLOW)`, refusing symbolic links (including in ancestors)
+  and special files; each uploaded file is streamed from its verified descriptor into a private `0600`
+  staging file inside a `0700` directory before `devicectl` runs so retries never reopen mutable source
+  paths; device paths and account names are validated against traversal segments; and
+  `AddonSync.sanitizeFilesystemPath`, `AddonSync.sanitizePathForLog`, plus status-only `CommandFailed`
+  summaries on listings and SavedVariables transfers keep WoW account folder names and SavedVariables
+  contents out of the UI sheet, `companion.txt`, step details, and exported diagnostics.

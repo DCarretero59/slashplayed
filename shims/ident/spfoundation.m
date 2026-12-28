@@ -235,9 +235,11 @@ NSString *sp_NSUserName(void) {
 #if !TARGET_OS_OSX
     if (sp_fn_from_client((uintptr_t)__builtin_return_address(0))) r = sp_mac_user_name() ?: r;
 #endif
-    char d[120];
-    sp_ns_desc(r, NO, d, sizeof d);
-    SP_FN_LOG(20, "fn: NSUserName() = %s from +0x%lx", d, SP_CALLER);
+    if (sp_fn_tracing()) {
+        char d[120];
+        sp_ns_desc(r, NO, d, sizeof d);
+        SP_ID_LOG(20, "fn: NSUserName() = %s from +0x%lx", d, SP_CALLER);
+    }
     return r;
 }
 
@@ -246,9 +248,11 @@ NSString *sp_NSFullUserName(void) {
     static NSString *(*fn)(void);
     if (!fn) fn = (NSString *(*)(void))sp_real_foundation("NSFullUserName");
     NSString *r = fn();
-    char d[120];
-    sp_ns_desc(r, NO, d, sizeof d);
-    SP_FN_LOG(20, "fn: NSFullUserName() = %s from +0x%lx", d, SP_CALLER);
+    if (sp_fn_tracing()) {
+        char d[120];
+        sp_ns_desc(r, NO, d, sizeof d);
+        SP_ID_LOG(20, "fn: NSFullUserName() = %s from +0x%lx", d, SP_CALLER);
+    }
     return r;
 }
 
@@ -259,9 +263,11 @@ NSArray *sp_NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory dir, NSSea
     if (!fn) fn = (NSArray *(*)(NSSearchPathDirectory, NSSearchPathDomainMask, BOOL))
                       sp_real_foundation("NSSearchPathForDirectoriesInDomains");
     NSArray *r = fn(dir, mask, expand);
-    char d[300];
-    sp_ns_desc(r, NO, d, sizeof d);
-    SP_FN_LOG(40, "fn: NSSearchPathForDirectoriesInDomains(%lu, %lu, %d) = %s from +0x%lx", (unsigned long)dir,
-              (unsigned long)mask, expand, d, SP_CALLER);
+    if (sp_fn_tracing()) {
+        char d[300];
+        sp_ns_desc(r, NO, d, sizeof d);
+        SP_ID_LOG(40, "fn: NSSearchPathForDirectoriesInDomains(%lu, %lu, %d) = %s from +0x%lx", (unsigned long)dir,
+                  (unsigned long)mask, expand, d, SP_CALLER);
+    }
     return r;
 }

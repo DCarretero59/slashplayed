@@ -200,6 +200,7 @@ static void line(NSString *s) { printf("%.2f %s\n", at(), s.UTF8String); }
 #include "../spvpn.m"
 #undef connect
 
+int sp_traced(void) { return 0; }  // Test the normal launch path without a debugger.
 void sp_launch_say(NSString *s) { line(s); }
 static void pump_loop(double seconds) { CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, true); }
 void (^sp_launch_uikit(void))(double) {
