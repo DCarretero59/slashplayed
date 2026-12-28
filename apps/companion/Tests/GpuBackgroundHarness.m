@@ -1,7 +1,7 @@
 // Test-only macOS harness compiling production shims/appkit/spgpu.m verbatim so
 // GpuBackgroundTests can deterministically exercise the 3-state background GPU gate
 // (ACTIVE -> DRAINING -> PAUSED -> ACTIVE), in-flight command-buffer draining, already-enqueued
-// drain safety, main-thread non-blocking safety, and sampled GPU stats.
+// drain safety, main-thread non-blocking safety, and the stats' looks at whole frames (spframe.m).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -19,31 +19,10 @@ static BOOL sp_gpu_is_main_thread(void) {
     return pthread_main_np() != 0;
 }
 
-static _Atomic uint64_t sp_test_stats_cbs;
-static _Atomic uint64_t sp_test_stats_sampled;
-static _Atomic uint64_t sp_test_stats_gpu_ns;
-
-#include "../../../shims/appkit/spgpu_gate.h"
-
-// Mirrors spstats.m's unbiased 1-in-16 hashed sampler so tests verify the exact sampling behavior.
-static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
-    uint64_t n = atomic_fetch_add_explicit(&sp_test_stats_cbs, 1, memory_order_relaxed);
-    if (!sp_stats_should_sample_cb(n)) return;
-    atomic_fetch_add_explicit(&sp_test_stats_sampled, 1, memory_order_relaxed);
-    if ([cb respondsToSelector:@selector(addCompletedHandler:)]) {
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            CFTimeInterval t = done.GPUEndTime - done.GPUStartTime;
-            if (t > 0 && t < 10)
-                atomic_fetch_add_explicit(&sp_test_stats_gpu_ns,
-                                          (uint64_t)(t * 1e9) * SP_STATS_GPU_SAMPLE_STRIDE,
-                                          memory_order_relaxed);
-        }];
-    }
-}
-
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "../../../shims/appkit/spgpu.m"
+#include "../../../shims/appkit/spframe.m"
 #pragma clang diagnostic pop
 
 #import "GpuBackgroundHarness.h"
@@ -58,6 +37,7 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
     if ((self = [super init])) {
         _label = [label copy];
         _status = MTLCommandBufferStatusNotEnqueued;
+        _gpuStart = 1.0;
         _gpuDone = dispatch_semaphore_create(0);
         _completedHandlers = [NSMutableArray new];
         _lock = OS_UNFAIR_LOCK_INIT;
@@ -65,8 +45,9 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
     return self;
 }
 
-- (CFTimeInterval)GPUStartTime { return 1.0; }
-- (CFTimeInterval)GPUEndTime { return 1.0 + self.gpuDuration; }
+- (CFTimeInterval)GPUStartTime { return self.gpuStart; }
+- (CFTimeInterval)GPUEndTime { return self.gpuStart + self.gpuDuration; }
+- (NSUInteger)completedHandlerCount { return _completedHandlers.count; }
 
 - (void)enqueue {
     self.origEnqueueCalls += 1;
@@ -143,9 +124,7 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
     pthread_cond_broadcast(&sp_gpu_cond);
     pthread_mutex_unlock(&sp_gpu_lock);
 
-    atomic_store_explicit(&sp_test_stats_cbs, 0, memory_order_relaxed);
-    atomic_store_explicit(&sp_test_stats_sampled, 0, memory_order_relaxed);
-    atomic_store_explicit(&sp_test_stats_gpu_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&sp_stats_cbs, 0, memory_order_relaxed);
     sp_test_gpu_main_override = -1;
 }
 
@@ -170,11 +149,20 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
 }
 
 + (uint64_t)recordedCommitCount {
-    return atomic_load_explicit(&sp_test_stats_cbs, memory_order_relaxed);
+    return atomic_load_explicit(&sp_stats_cbs, memory_order_relaxed);
 }
 
-+ (uint64_t)sampledCompletedHandlerCount {
-    return atomic_load_explicit(&sp_test_stats_sampled, memory_order_relaxed);
++ (void)startLook {
+    sp_look_arm();
+}
+
++ (double)gpuBusyShareOfLook {
+    spf_gpu g = {0};
+    return sp_look_take(&g) ? g.busy / g.window : -1;
+}
+
++ (void)presentWithCommandBuffer:(SPTestGpuCommandBuffer *)cb {
+    sp_frame_present((id<MTLCommandBuffer>)cb, sp_frame_now(), 0);
 }
 
 + (uint64_t)parkedWorkerCount {
@@ -187,10 +175,6 @@ static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
 
 + (void)setSimulateMainThreadForCurrentThread:(BOOL)isMain {
     sp_test_gpu_main_override = isMain ? 1 : 0;
-}
-
-+ (void)recordSampledStatsForCommandBuffer:(SPTestGpuCommandBuffer *)cb {
-    sp_stats_record_commit((id<MTLCommandBuffer>)cb);
 }
 
 @end
