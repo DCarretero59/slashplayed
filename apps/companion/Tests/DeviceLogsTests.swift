@@ -59,6 +59,20 @@ final class DeviceLogsTests: XCTestCase {
         XCTAssertTrue(figures(stats).contains("footprint peak 7305 MB, least left 2075 MB"), figures(stats))
     }
 
+    /// An interruption's windows, and slivers of play around it, aren't the game's lowest 30 s; their memory and gaps count.
+    func testInterruptionsAreNotTheLowestFrameRate() {
+        let line = { (fps: String, worst: Int, window: String) in
+            "22:12:56 [sp:AppKit] stats: \(fps) fps, worst \(worst) ms, 1 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 95%) | footprint 6116 MB (peak 7305), 2075 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | \(window), 12 pages decompressed\n"
+        }
+        let odd = line("20.0", 90, "8.1 s inactive") + line("0.0", 0, "40.0 s background") + line("30.0", 50, "4.0 s active (ended 0.6 s late)")
+            + line("25.0", 400, "31.0 s mixed")
+        let short = "22:12:57 [sp:AppKit] short window: 0.20 s inactive, 3 frames, worst 999 ms, 1 over 50 ms\n"
+        let summary = DeviceLogs.summarize(line("50.0", 60, "30.1 s active") + odd + short + line("40.0", 70, "30.1 s active"), name: "a.log")
+        XCTAssertTrue(summary.contains("6 stats lines: 45.0 fps average, 40.0 lowest 30 s, worst frame 400 ms, 6 frames over 50 ms"), summary)
+        // Nothing but those: they're all there is to say.
+        XCTAssertTrue(DeviceLogs.summarize(odd, name: "a.log").contains("4 stats lines: 18.8 fps average, 0.0 lowest 30 s"))
+    }
+
     func testNoStatsLines() {
         let summary = DeviceLogs.summarize("10:00:00 started\n", name: "spconsole.1.log")
         XCTAssertTrue(summary.hasPrefix("== spconsole.1.log: 10:00:00 to 10:00:00\n  no stats lines\n"), summary)

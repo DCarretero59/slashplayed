@@ -782,11 +782,11 @@ presents aren't hooked, so FPS displays `-- fps` while memory and thermal state 
 
 ## What limits a frame
 
-`spstats.m` writes three lines every 30 s, always, and one for each gap over 150 ms between presents
+`spstats.m` writes three lines every 30 s, always ([sooner](#a-window-with-an-interruption) when the app is interrupted), and one for each gap over 150 ms between presents
 (`spframe.h` has the arithmetic, `spframe.m` the collecting). The figures here are made up:
 
 ```
-[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal
+[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | 30.1 s active, 5210 pages decompressed
 [sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | gaps: gpu busy 9, main busy 44, main waiting 7
 [sp:AppKit] memory parts: footprint 6207 MB | graphics 2411 (compressed 3), internal 3650, compressed 140, purgeable in use 12 | not in it: external 260, reusable 9
 [sp:AppKit] gap: 237 ms, main busy | gpu 12, main cpu 221, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
@@ -831,6 +831,24 @@ A frame that misses 16.7 ms on a 60 Hz display is shown for 33.3, so a steady 34
 half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
+
+### A window with an interruption
+
+A stats window ends when the app goes inactive (Control Center, a call, the app switcher), to the background, or comes
+back, so none mixes play with an interruption. It ends with its length and mode: `active`, `inactive`, `background`, or
+`mixed`, when the app changed more than once before the stats thread, which has the lowest priority, got to run. `(ended
+0.8 s late)` is how much of the next mode is in it, when that's half a second or more. Under a second there's no rate to
+give, only a `short window:` line with the counts. What the system or another app draws shares the GPU, so an
+`inactive` window's GPU time may not be all the game's: compare the `active` ones before and after. The summaries
+(`DeviceLogs.swift`, `pull-logs.sh`) take their fps from `active` windows of 15 s or more.
+
+The rest is what could make the same frame cost more afterwards:
+
+- **`capture`** is the scene's `sceneCaptureState` (recorded or mirrored), **`window`** its size in points, and **`drawable`** the
+  client's, in pixels. They're read at each lifecycle event and window, on the main thread and never in a frame. A change has a
+  `lifecycle: display changed, was …` line.
+- **`pages decompressed`** is the gross count over the window (the first window's is since the app's start). `compressed` in
+  `memory parts:` is only the net.
 
 ### What the footprint is made of
 
