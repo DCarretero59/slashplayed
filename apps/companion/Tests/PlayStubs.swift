@@ -17,7 +17,8 @@ enum Pairing {
     static let devicePath = "Library/sppairing.plist"
 
     /// Lockdown's figure for every device.
-    static func freeSpace(udid: String) -> Int64? { 900_000_000_000 }
+    nonisolated(unsafe) static var space: @Sendable () -> Int64? = { 900_000_000_000 }
+    static func freeSpace(udid: String) -> Int64? { space() }
 
     /// A made-up record, copied as the real one is.
     static func send(to device: Device) async throws -> Int {

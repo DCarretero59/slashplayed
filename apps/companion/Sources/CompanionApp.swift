@@ -383,7 +383,7 @@ struct GamesFooter: View {
                     .help("The \(device.noun) updated itself to this version. Play keeps it there until this Mac has a newer one.")
             }
             if pipeline.pendingFree > 0 {
-                Text("\(bytes(pipeline.pendingFree)) is freed when the client next starts.")
+                Text("\(bytes(pipeline.pendingFree)) is freed when Slashplayed next opens on the \(device.noun).")
             }
             if !missing.isEmpty {
                 let names = missing.map(\.name).joined(separator: " and ")

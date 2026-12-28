@@ -74,7 +74,7 @@ What an answer can't be trusted for costs another question:
 - **A listing of `Library/` cut short.** `devicectl` can leave files out without an error. One that's empty,
   or lacks a file known to be there (the disk image's version, just read or written; then the companion's
   files the listing before had), is asked for again (`Device.library`).
-- **Whether a delete list is waiting.** The launcher takes `Library/spdelete.txt` at its next start, whoever sent
+- **Whether a delete list is waiting.** The launcher takes `Library/spdelete.txt` when the app is next opened, whoever sent
   it and whenever, and a list from before may name an archive the Mac has again. Two listings can both leave
   it out, fetching it fails the same way when it isn't there as for other reasons, and a note on this Mac wouldn't
   know of another Mac's. So the files step doesn't ask: it always sends its own list, empty when there's nothing
@@ -297,6 +297,34 @@ copy then looks the same, or its listing leaves the file out, it sends an empty 
 (`Copy.looksSent`). It's one call more, for such a file alone, or for the one a copy stopped on when the
 device has it or doesn't list it. What it knows is in this Mac's `CopyJournal`, so a companion without it
 (another Mac's, or this one's settings gone) finishing the copy can't tell.
+
+### What the delete list may name
+
+The launcher acts on `Library/spdelete.txt` as soon as the app is opened: before it looks at the copy
+marker, and whether or not a game is started. So the marker protects nothing from it, and a list is only
+ever there when the store beside it can do without everything it names:
+
+- **It goes after the last file and before `done`** (`markDone` in `Pipeline.syncGameFiles`). A copy that
+  stops leaves `copying` and no list of its own.
+- **A list from an earlier sync is emptied before the first file.** It may name an archive this copy
+  sends, and Slashplayed, opened during the copy or after it stopped, would delete it. The device is then
+  listed and planned for again, for what the launcher had deleted by then. This happens only when store
+  files are to go, and the listing shows a list with something in it or the last list this Mac sent named
+  anything (`deleteListSent.<udid>` in the settings: a listing can leave the list out). A Play with
+  nothing to copy makes no extra call, nor does a copy after an empty list. Not covered: another Mac's
+  list that the listing leaves out.
+- **When the copy doesn't fit, nothing of it was copied**, so the store there stays the one the games
+  read. An old index's newer version never went, an archive the Mac's indexes don't use may be used by
+  the device's, and a whole store has archives past a compacted one's last. The list is then empty, in
+  place of any earlier one, but for one case (`Plan.freeable`): the unticked games' archives go, all of
+  them, when the device's indexes are exactly the Mac's, its rows of the ticked games are the same
+  builds, no copy was left unfinished, and the store isn't a compacted one. An index never goes.
+
+The message then says only what does free room (`Pipeline.noRoom`): open Slashplayed and press Play again
+in that one case; or untick the game just added, press Play, and tick it again, since a Play that copies all it
+needs sends the full list. That second one is only said when there are archives to free that way: a compacted
+store is replaced archive by archive, so what an unticked game took there is counted already. `NoRoomTests` runs each against a store whose blocks are looked up through
+the device's own indexes.
 
 ## Addons and profiles sync
 

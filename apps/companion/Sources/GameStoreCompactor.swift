@@ -23,10 +23,11 @@ import Foundation
 /// that doesn't fit that packs everything, as a first build does.
 enum GameStoreCompactor {
     /// Minimum bytes saved before compaction is used automatically over direct archive copying.
-    static let defaultMinSavingsBytes: Int64 = 4_000_000_000
+    /// (A var for the tests.)
+    static var defaultMinSavingsBytes: Int64 = 4_000_000_000
 
     /// Maximum compacted `data.NNN` size (safely below the 30-bit CASC archive offset limit `0x4000_0000`).
-    static let defaultMaxArchiveBytes: Int = 1_073_000_000
+    static var defaultMaxArchiveBytes: Int = 1_073_000_000
 
     /// Free-space safety margin kept on the Mac volume when building the compacted cache.
     static let macFreeMarginBytes: Int64 = 5_000_000_000

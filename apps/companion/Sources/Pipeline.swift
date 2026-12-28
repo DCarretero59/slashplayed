@@ -143,8 +143,8 @@ final class Pipeline {
             ? " A USB 3 cable is fastest for large game copies." : ""
         return "The \(candidate.noun) is connected over Wi-Fi\(times). Connecting it with a USB cable gives a faster, uninterrupted connection.\(usb3)"
     }
-    /// Space the last sync listed for deletion (unticked games' archives, old indexes), freed when the
-    /// client next starts.
+    /// Space the last sync listed for deletion (unticked games' archives, old indexes), freed when
+    /// Slashplayed is next opened there.
     private(set) var pendingFree: Int64 = 0
     /// An action (Play through the game session, a sync, a build, an export) is running. Sparkle holds a
     /// scheduled update prompt until it's false again (Updater).
@@ -1690,7 +1690,23 @@ final class Pipeline {
         // has nothing to do with the install unless there's a copy to finish, and says what failed.
         // Asked after the plan, so a write while it was made counts too. What the wait lets finish changes the
         // plan, so it's made again, and looked at the same way.
-        var planned = try await planGameFiles(flavors, copy: asked, forceCopy: forceCopy, packAll: packAll)
+        func makePlan() async throws -> Result<GameFiles.Plan, Error> {
+            let planned = try await planGameFiles(flavors, copy: asked, forceCopy: forceCopy, packAll: packAll)
+            guard (try? planned.get())?.listWaits == true else { return planned }
+            // Slashplayed, opened on the device now or once some files are there, would delete what an earlier sync
+            // listed, though this one may need it or have just sent it. Then again, for what it did delete.
+            do {
+                try await GameFiles.sendDeletions([], to: device)
+            } catch let e as CancellationError {
+                throw e
+            } catch {
+                throw fail(.files, error)
+            }
+            pendingFree = 0
+            listed = nil
+            return try await planGameFiles(flavors, copy: asked, forceCopy: forceCopy, packAll: packAll)
+        }
+        var planned = try await makePlan()
         // One that found the store changing is always made again, even if it's just gone quiet.
         while planned.isStillChanging || ((try? planned.get())?.usesMacData ?? asked) && GameFiles.recentWrite() != nil {
             while let write = GameFiles.recentWrite() {
@@ -1701,7 +1717,7 @@ final class Pipeline {
             // Minutes on, a client may run again.
             listed = nil
             try await stopClient()
-            planned = try await planGameFiles(flavors, copy: asked, forceCopy: forceCopy, packAll: packAll)
+            planned = try await makePlan()
         }
         let plan: GameFiles.Plan
         do {
@@ -1715,11 +1731,15 @@ final class Pipeline {
         // Confirmed user-facing files carried across replan passes and through finalization so a drop
         // during markDone or sendDeletions never loses earlier passes' progress.
         var finalized = confirmed
-        // After the copies, so the indexes that replace the deleted ones are on the device.
-        func sendDeletions() async throws {
+        // After the copies, so the indexes that replace the deleted ones are on the device, and before `done`: a stop
+        // in between can't leave a store that's said to be done with an older list. `notCopied`: nothing goes, so
+        // only what the store that's there can do without (Plan.freeable).
+        func sendDeletions(notCopied: Bool = false) async throws {
+            let (indexes, indexBytes) = notCopied ? ([], 0) : (plan.staleIndexes, plan.staleIndexBytes)
+            let (archives, archiveBytes) = notCopied ? (plan.freeable, plan.freeableBytes) : (plan.unusedArchives, plan.unusedArchiveBytes)
             do {
                 // Always (GameFiles.sendDeletions). The plan's listing is still good for the login files after it.
-                try await GameFiles.sendDeletions(plan.deletions, to: device)
+                try await GameFiles.sendDeletions(indexes + archives, to: device)
             } catch let e as CancellationError {
                 throw e
             } catch {
@@ -1728,22 +1748,22 @@ final class Pipeline {
                     completedFiles: finalized.count, completedBytes: finalized.bytes)
                 throw fail(.files, error, detail: message, progress: finalized.isEmpty ? nil : 1.0)
             }
-            if !plan.staleIndexes.isEmpty {
-                appendLog("[companion] \(SetupStatus.count(plan.staleIndexes.count, "old index file")) (\(Self.bytes(plan.staleIndexBytes))) \(plan.staleIndexes.count == 1 ? "is" : "are") deleted when the client next starts")
+            if !indexes.isEmpty {
+                appendLog("[companion] \(SetupStatus.count(indexes.count, "old index file")) (\(Self.bytes(indexBytes))) \(indexes.count == 1 ? "is" : "are") deleted when Slashplayed next opens there")
             }
-            if !plan.unusedArchives.isEmpty {
-                appendLog("[companion] \(SetupStatus.count(plan.unusedArchives.count, "archive")) no ticked game uses (\(Self.bytes(plan.unusedArchiveBytes))) \(plan.unusedArchives.count == 1 ? "is" : "are") deleted when the client next starts: \(plan.unusedArchives.map { $0.split(separator: "/").last! }.joined(separator: " "))")
+            if !archives.isEmpty {
+                appendLog("[companion] \(SetupStatus.count(archives.count, "archive")) no ticked game uses (\(Self.bytes(archiveBytes))) \(archives.count == 1 ? "is" : "are") deleted when Slashplayed next opens there: \(archives.map { $0.split(separator: "/").last! }.joined(separator: " "))")
             }
-            pendingFree = plan.staleIndexBytes + plan.unusedArchiveBytes
+            pendingFree = indexBytes + archiveBytes
         }
         if plan.keptArchives {
             appendLog("[companion] \(device.missingFlavors.map(\.name).joined(separator: ", ")) isn't installed on this Mac, so no unused archives are deleted")
         }
         let deleting = [
             plan.staleIndexes.isEmpty ? nil
-                : "\(SetupStatus.count(plan.staleIndexes.count, "old index file")) (\(Self.bytes(plan.staleIndexBytes))) \(plan.staleIndexes.count == 1 ? "is" : "are") removed when the client next starts.",
+                : "\(SetupStatus.count(plan.staleIndexes.count, "old index file")) (\(Self.bytes(plan.staleIndexBytes))) \(plan.staleIndexes.count == 1 ? "is" : "are") removed when Slashplayed next opens there.",
             plan.unusedArchives.isEmpty ? nil
-                : "\(Self.bytes(plan.unusedArchiveBytes)) of game data no ticked game uses (\(SetupStatus.count(plan.unusedArchives.count, "archive"))) is freed when the client next starts.",
+                : "\(Self.bytes(plan.unusedArchiveBytes)) of game data no ticked game uses (\(SetupStatus.count(plan.unusedArchives.count, "archive"))) is freed when Slashplayed next opens there.",
         ].compactMap { $0 }.joined(separator: "\n")
         // Why a copy left the store as it was: the device's client keeps it up to date itself.
         let names = { (products: [String]) in
@@ -1785,7 +1805,7 @@ final class Pipeline {
             return try await syncGameFiles(flavors, copy: asked, pass: pass, confirmed: confirmed,
                                            priorDuration: priorDuration, forceCopy: forceCopy, packAll: true)
         }
-        try await checkSpace(plan, send: sendDeletions)
+        try await checkSpace(plan) { try await sendDeletions(notCopied: true) }
         let journalStore = GameFiles.CopyJournal.Store(udid: device.udid)
         func replanForBattleNet(_ diff: GameFiles.Transfer.SnapshotDiff, duration: TimeInterval) async throws {
             let stale = diff.all
@@ -1805,6 +1825,8 @@ final class Pipeline {
         // Revalidates the store snapshot off the main actor before EVERY attempt (including retries
         // after drop backoff) so a Battle.net change during backoff replans instead of writing `done`.
         func markDone(extraCopied: [GameFiles.Transfer.WatchedSource]) async throws -> GameFiles.Transfer.SnapshotDiff? {
+            // Always, whatever is copied: it replaces the last one.
+            try await sendDeletions()
             guard let done = plan.markDone else { return nil }
             let markDevice = device
             listed = nil
@@ -1830,7 +1852,6 @@ final class Pipeline {
             if let stale = try await markDone(extraCopied: []) {
                 return try await replanForBattleNet(stale, duration: priorDuration)
             }
-            try await sendDeletions()
             // Clear any leftover journal only when a store sync is confirmed up to date (never when
             // copying was skipped or the store was kept while an earlier copy may still be unfinished).
             if copy && !plan.unfinished && plan.storeKept == nil {
@@ -1921,7 +1942,6 @@ final class Pipeline {
         if let stale = try await markDone(extraCopied: result.copiedWatched) {
             return try await replanForBattleNet(stale, duration: totalDuration)
         }
-        try await sendDeletions()
         if copy && !plan.unfinished && plan.storeKept == nil {
             journalStore.clear()
         }
@@ -2052,8 +2072,10 @@ final class Pipeline {
     }
 
     /// Stops a sync whose copies need more than the device has free (Device.freeSpaceNow; for the headset,
-    /// when the client last started; less a margin, for what's changed since), rather than fill the device partway through. The deletions are
-    /// still sent, so the next client start frees what they hold.
+    /// when the client last started; less a margin, for what's changed since), rather than fill the device partway through.
+    /// Of the deletions only what the store that's there can do without is sent (Plan.freeable), mostly nothing: the
+    /// launcher acts on the list though nothing was copied. They all used to be, so a patch that didn't fit had the
+    /// device's only indexes deleted.
     private func checkSpace(_ plan: GameFiles.Plan, send sendDeletions: () async throws -> Void) async throws {
         let growth = plan.copyGrowth
         guard growth > 0 else { return }
@@ -2065,12 +2087,22 @@ final class Pipeline {
         freeSpaces[device.udid] = free
         guard growth > free.bytes - Self.deviceFreeMargin else { return }
         try await sendDeletions()
-        let games = device.flavors.map(\.name).joined(separator: " + ")
-        var message = "\(games) needs \(Self.bytes(growth)) more on the \(device.name), but it has \(free.text). Untick a game in Settings > Games, or free space on the \(device.noun)."
-        if plan.unusedArchiveBytes > 0 {
-            message += " The \(Self.bytes(plan.unusedArchiveBytes)) of games you unticked is only freed when the client next starts: untick the new game for now, play once, then tick it again."
+        throw StepFailure(.files, Self.noRoom(plan, for: device, growth: growth, free: free.text))
+    }
+
+    /// What to do about a copy that doesn't fit, only what frees the room: a game's files go once a Play without it
+    /// went through, or at once when that's safe (Plan.freeable), and in both cases when Slashplayed is next opened.
+    static func noRoom(_ plan: GameFiles.Plan, for device: Device, growth: Int64, free: String) -> String {
+        let noun = device.noun, games = device.flavors
+        let needs = "\(games.map(\.name).joined(separator: " + ")) needs \(bytes(growth)) more on the \(device.name), but it has \(free). "
+        if !plan.freeable.isEmpty {
+            return needs + "The \(bytes(plan.freeableBytes)) of games you unticked is freed when Slashplayed next opens there: open it on the \(noun), then press Play here again. If it still doesn't fit, free space on the \(noun)."
         }
-        throw StepFailure(.files, message)
+        let kept = plan.unusedArchives.isEmpty ? ""
+            // Which game is new can't be told: a game that was copied and never played looks the same.
+            : games.count > 1 ? " To use the \(bytes(plan.unusedArchiveBytes)) of games you unticked: untick the game you just added too and press Play, which frees that as Slashplayed opens on the \(noun), then tick the game again."
+            : " What games you unticked still take there is freed only after this copy."
+        return needs + "Free space on the \(noun)" + (games.count > 1 ? ", or untick a game in Settings > Games." : ".") + kept
     }
 
     /// With copying off, the files are each game's build files, not game data: the title says
