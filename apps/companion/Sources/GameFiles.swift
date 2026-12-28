@@ -677,10 +677,17 @@ enum GameFiles {
     /// Sent with nothing to delete too: whether an older one is there can't be asked. devicectl leaves files out of
     /// a listing without an error, a fetch fails the same way for a file that isn't there as for others, and the list
     /// may be another Mac's.
+    /// A list that names anything goes after an empty one. devicectl skips a copy whose size and date (in whole
+    /// seconds) match the file there, and reports success: an older list as long as this one, with its date, stayed,
+    /// and the launcher deleted what that one named. An empty list is never as long as one that isn't, so neither
+    /// copy is skipped over a list that names other files. The first is done, its retries too, before the second
+    /// starts, and a stop in between leaves a list that deletes nothing.
     static func sendDeletions(_ paths: [String], to device: Device) async throws {
-        let url = try staging("spdelete.txt")
-        try paths.map { $0 + "\n" }.joined().write(to: url, atomically: true, encoding: .utf8)
-        try await device.copy(url, to: deleteList)
+        let list = try staging("spdelete.txt"), empty = try staging("spdelete-empty.txt")
+        try paths.map { $0 + "\n" }.joined().write(to: list, atomically: true, encoding: .utf8)
+        try Data().write(to: empty, options: .atomic)
+        try await device.copy(empty, to: deleteList)
+        if !paths.isEmpty { try await device.copy(list, to: deleteList) }
     }
 
     /// The data.NNN archives the flavors' current builds use (GameStore; reads every index, a few seconds).
