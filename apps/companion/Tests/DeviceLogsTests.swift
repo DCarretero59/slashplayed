@@ -43,6 +43,22 @@ final class DeviceLogsTests: XCTestCase {
         XCTAssertTrue(summary.contains("footprint peak 7305 MB, least left 2075 MB, thermal nominal"), summary)
     }
 
+    /// The "memory parts" lines (shims/system/spmemory.h) change nothing in the summary but the last lines.
+    func testTheMemoryLinesLeaveTheFiguresAlone() {
+        let stats = "22:12:56 [sp:AppKit] stats: 36.1 fps, worst 618 ms, 24 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 95%) | footprint 6116 MB (peak 7305), 2075 MB left | thermal nominal\n"
+        let start = """
+            22:12:20 [sp:System] memory parts, client loaded (52 MB of code): footprint 9999 MB | graphics 0 (compressed 0), internal 53, compressed 0, purgeable in use 0 | not in it: external 0, reusable 0
+            22:12:21 [sp:System] memory parts, client's code rewritten: footprint 9999 MB | graphics 0 (compressed 0), internal 105, compressed 0, purgeable in use 0 | not in it: external 0, reusable 0
+
+            """
+        let every = "22:12:56 [sp:AppKit] memory parts: footprint 9999 MB | graphics 1785 (compressed 5), internal 2400, compressed 100, purgeable in use 0 | not in it: external 300, reusable 7\n"
+        let figures = { (log: String) in
+            DeviceLogs.summarize("22:12:20 started\n" + log + "22:12:59 end\n", name: "spconsole.log").components(separatedBy: "  last lines:")[0]
+        }
+        XCTAssertEqual(figures(start + stats + every), figures(stats))
+        XCTAssertTrue(figures(stats).contains("footprint peak 7305 MB, least left 2075 MB"), figures(stats))
+    }
+
     func testNoStatsLines() {
         let summary = DeviceLogs.summarize("10:00:00 started\n", name: "spconsole.1.log")
         XCTAssertTrue(summary.hasPrefix("== spconsole.1.log: 10:00:00 to 10:00:00\n  no stats lines\n"), summary)

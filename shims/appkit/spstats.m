@@ -1,11 +1,12 @@
 // Play-session stats for triage. #included in the generated libspAppKit.m (gen_stubs.py
 // EXTRA_INCLUDES), before sphover.m, whose present hooks call sp_stats_frame.
 //
-// Every 30 s two lines. "stats:": frames presented and the worst gap between two, how many gaps ran over
+// Every 30 s three lines. "stats:": frames presented and the worst gap between two, how many gaps ran over
 // 50 ms, how busy the GPU was and its time per frame, CPU (100 = one core, and the busiest three threads
 // over the window), the footprint jetsam counts (and its peak), what's left before the app's limit, and the
-// thermal state. "frames:" (spframe.h, facts from spframe.m): what a frame's time went to. A gap over
-// 150 ms gets a "gap:" line of its own, up to 5 s later. How to read them: docs/internals/shims.md.
+// thermal state. "frames:" (spframe.h, facts from spframe.m): what a frame's time went to. "memory
+// parts:" (../system/spmemory.h): what the footprint is made of. A gap over 150 ms gets a "gap:" line of its
+// own, up to 5 s later. How to read them: docs/internals/shims.md.
 // Lifecycle changes (scene activation, background, memory warnings, thermal and low-power
 // changes) are logged as they happen. With SP_HOVER_OFF=1 the presents aren't hooked and fps reads 0.
 #import <Metal/Metal.h>
@@ -14,6 +15,7 @@
 #include <time.h>
 
 #include "spframe.m"
+#include "../system/spmemory.h"
 
 extern size_t os_proc_available_memory(void);
 
@@ -64,6 +66,15 @@ static NSString *sp_stats_state(void) {
     return [NSString stringWithFormat:@"footprint %llu MB (peak %llu), %zu MB left | thermal %s%s%@",
         vm.phys_footprint >> 20, vm.ledger_phys_footprint_peak >> 20, os_proc_available_memory() >> 20,
         sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "", cap_str];
+}
+
+// What the footprint is made of. On sp_stats_watch's thread only: nothing here waits for a lock the client takes.
+static void sp_stats_memory(void) {
+    task_vm_info_data_t vm;
+    char line[320];
+    if (!spm_read(&vm)) return;
+    spm_text(&vm, "", line, sizeof line);
+    sp_stats_say(line);
 }
 
 static void sp_stats_line(double secs, spf_window *w) {
@@ -143,6 +154,7 @@ static void *sp_stats_watch(void *unused) {
         @autoreleasepool {
             sp_thermal_poll();
             sp_stats_line((now - last) / 1e9, &w);
+            sp_stats_memory();
         }
         last = now;
     }
