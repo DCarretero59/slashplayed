@@ -204,6 +204,13 @@ like one packed whole, and like the Mac's own:
   file's size and date are in `ready.json`, and the indexes are hashed again), other games, an older
   format, a volume without clones, or any error on the way.
 
+The archives are written in chunks of 16 MB (`Disk.chunkBytes`): one is written and hashed while the next is
+read, given its new headers, and checked over every core, with blocks that are next to each other in the Mac's
+store read in one go. So a build holds two chunks in memory (more only for a block larger than one, 152 MB at
+most on one install), whatever the store's size, and packing takes about as long as copying the same bytes.
+Each chunk has its own autorelease pool: without one, what `FileHandle` read stayed in memory until the build
+was done, about a gigabyte for each one packed.
+
 The new build is written beside the last one and renamed into place, with its bytes on the disk first, and the
 last one is deleted after that. Only when there's no room for both is it deleted before (which leaves as much
 room as a rebuild always had), and not at all when that wouldn't be enough either. If the Mac's indexes

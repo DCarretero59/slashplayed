@@ -18,8 +18,11 @@ final class GameStoreStableTests: XCTestCase {
     @discardableResult
     private func build(_ products: [String] = [SyntheticGameStore.forever], in cache: URL? = nil, margin: Int64 = -1,
                        packAll: Bool = false, disk: Compactor.Disk = .init()) throws -> Compactor.Result {
-        try Compactor.prepare(root: mac.root, products: products, cacheBase: cache ?? self.cache, maxArchiveBytes: cap,
-                              minFreeMarginBytes: margin, packAll: packAll, disk: disk)
+        // A few writes to an archive, as a real one has, so the steps between them are tried too.
+        var disk = disk
+        disk.chunkBytes = 60_000
+        return try Compactor.prepare(root: mac.root, products: products, cacheBase: cache ?? self.cache, maxArchiveBytes: cap,
+                                     minFreeMarginBytes: margin, packAll: packAll, disk: disk)
     }
 
     private func device(_ name: String = "device") throws -> FakeDevice { try FakeDevice(root: dir.appending(path: name)) }
@@ -408,14 +411,21 @@ final class GameStoreStableTests: XCTestCase {
     func testACancelledTask() async throws {
         try build()
         try mac.patch(bytes: 5_000)
-        let (root, cache, cap) = (mac.root, cache!, cap)
+        let (root, cache, cap) = (mac.root, cache!, cap), writes = Locked(0)
         let task = Task.detached {
-            withUnsafeCurrentTask { $0?.cancel() }
+            var disk = Compactor.Disk()
+            disk.chunkBytes = 20_000
+            disk.willChange = { if $0.hasPrefix("write data.") { withUnsafeCurrentTask { $0?.cancel() } } }
+            disk.write = { handle, bytes in
+                writes.withLock { $0 += 1 }
+                try handle.write(contentsOf: bytes)
+            }
             _ = try GameStoreCompactor.prepare(root: root, products: [SyntheticGameStore.forever], cacheBase: cache,
-                                               maxArchiveBytes: cap, minFreeMarginBytes: -1)
+                                               maxArchiveBytes: cap, minFreeMarginBytes: -1, packAll: true, disk: disk)
         }
         let result = await task.result
         XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(writes.value, 1)
         XCTAssertGreaterThan(try build().keptArchives, 0)
     }
 
@@ -436,6 +446,33 @@ final class GameStoreStableTests: XCTestCase {
                 try FileManager.default.removeItem(at: work)
             }
         }
+    }
+
+    /// The write itself failing, while the next chunk is being read: half of it is there, and the build isn't.
+    func testAWriteThatFailsHalfway() throws {
+        try smallPatchedStore()
+        let writes = try steps(packAll: true).filter { $0.hasPrefix("write data.") }.count
+        XCTAssertGreaterThan(writes, 6)
+        for n in 0..<writes {
+            let work = try copyOfCache("half-\(n)"), done = Locked(0)
+            var disk = Compactor.Disk()
+            disk.write = { handle, bytes in
+                let at = done.withLock { $0 += 1; return $0 - 1 }
+                guard at == n else { return try handle.write(contentsOf: bytes) }
+                try handle.write(contentsOf: UnsafeRawBufferPointer(rebasing: bytes[..<(bytes.count / 2)]))
+                throw POSIXError(.ENOSPC)
+            }
+            let r = try build(in: work, packAll: true, disk: disk)
+            XCTAssertGreaterThan(done.value, n + 1)
+            try assertGood(r, "write \(n)")
+            try FileManager.default.removeItem(at: work)
+        }
+        // One that isn't for space ends the build, with the last one still there.
+        let before = try FileManager.default.contentsOfDirectory(atPath: cache.path)
+        var disk = Compactor.Disk()
+        disk.write = { _, _ in throw POSIXError(.EIO) }
+        XCTAssertThrowsError(try build(packAll: true, disk: disk)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EIO, "\($0)") }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), before)
     }
 
     /// A disk that stays full, with less than a build held by the last one: it fails, and the last build stays.
