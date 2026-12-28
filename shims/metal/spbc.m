@@ -174,32 +174,49 @@ NS_RETURNS_RETAINED static id sp_bc_view_swizzle(id self, SEL _cmd, MTLPixelForm
     return sp_bc_tag(sp_bc_view_swizzle_orig(self, _cmd, sp_bc_view_format(self, f), type, levels, slices, swizzle), f);
 }
 
+static void sp_bc_no_memory(void) { sp_stub_log("bc: no memory for an upload's texels, skipped: its texture stays as it was"); }
+
+// The part of an upload that's inside the texture's mip level. A BC upload may come in whole blocks, 4x4 texels
+// into a mip of 2x2 or 1x1, which a BC texture takes (Metal's validation too, in replaceRegion:) and an
+// uncompressed one doesn't: it ends up with other texels.
+static MTLSize sp_bc_clip(id<MTLTexture> tex, NSUInteger level, MTLOrigin o, MTLSize size) {
+    NSUInteger w = MAX(tex.width >> level, 1), h = MAX(tex.height >> level, 1);
+    if (o.x < w) size.width = MIN(size.width, w - o.x);
+    if (o.y < h) size.height = MIN(size.height, h - o.y);
+    return size;
+}
+
 // ---- uploads and readback through the texture
-static void sp_bc_replace(id<MTLTexture> tex, MTLRegion r, const void *bytes, NSUInteger bpr, NSUInteger bpi,
-                          void (^orig)(const void *, NSUInteger, NSUInteger)) {
+static void sp_bc_replace(id<MTLTexture> tex, MTLRegion r, NSUInteger level, const void *bytes, NSUInteger bpr,
+                          NSUInteger bpi, void (^orig)(MTLRegion, const void *, NSUInteger, NSUInteger)) {
     MTLPixelFormat bc = sp_bc_of(tex);
-    if (!bc) return orig(bytes, bpr, bpi);
+    if (!bc) return orig(r, bytes, bpr, bpi);
+    r.size = sp_bc_clip(tex, level, r.origin, r.size);
     size_t ts = sp_bc_stored_size(tex.pixelFormat), dbpr = r.size.width * ts, dbpi = dbpr * r.size.height;
     uint8_t *dst = calloc(dbpi, r.size.depth);
-    if (dst && sp_bc_decode(bc, tex.pixelFormat, bytes, bpr, bpi, dst, dbpr, dbpi, r.size))
-        orig(dst, dbpr, r.size.depth > 1 ? dbpi : 0);
+    if (!dst) sp_bc_no_memory();
+    else if (sp_bc_decode(bc, tex.pixelFormat, bytes, bpr, bpi, dst, dbpr, dbpi, r.size))
+        orig(r, dst, dbpr, r.size.depth > 1 ? dbpi : 0);
     free(dst);
 }
 static void (*sp_bc_replace_slice_orig)(id, SEL, MTLRegion, NSUInteger, NSUInteger, const void *, NSUInteger, NSUInteger);
+static void sp_bc_replace_slice(id, SEL, MTLRegion, NSUInteger, NSUInteger, const void *, NSUInteger, NSUInteger);
 static void (*sp_bc_replace_region_orig)(id, SEL, MTLRegion, NSUInteger, const void *, NSUInteger);
 static void sp_bc_replace_region(id self, SEL _cmd, MTLRegion r, NSUInteger level, const void *bytes, NSUInteger bpr) {
     if (!sp_bc_of(self)) return sp_bc_replace_region_orig(self, _cmd, r, level, bytes, bpr);
     // Metal's own version of this calls the slice one, which is hooked too and would decode the texels
-    // again as if they were blocks: so the texels go to that one's original.
-    sp_bc_replace(self, r, bytes, bpr, 0, ^(const void *b, NSUInteger p, NSUInteger i) {
-        sp_bc_replace_slice_orig(self, @selector(replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:),
-                                 r, level, 0, b, p, i);
+    // again as if they were blocks: so the texels go to that one's original, if it's this texture's.
+    SEL slice = @selector(replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:);
+    BOOL hooked = class_getMethodImplementation(object_getClass(self), slice) == (IMP)sp_bc_replace_slice;
+    sp_bc_replace(self, r, level, bytes, bpr, 0, ^(MTLRegion c, const void *b, NSUInteger p, NSUInteger i) {
+        if (hooked) sp_bc_replace_slice_orig(self, slice, c, level, 0, b, p, i);
+        else sp_bc_replace_region_orig(self, _cmd, c, level, b, p);
     });
 }
 static void sp_bc_replace_slice(id self, SEL _cmd, MTLRegion r, NSUInteger level, NSUInteger slice, const void *bytes,
                                 NSUInteger bpr, NSUInteger bpi) {
-    sp_bc_replace(self, r, bytes, bpr, bpi, ^(const void *b, NSUInteger p, NSUInteger i) {
-        sp_bc_replace_slice_orig(self, _cmd, r, level, slice, b, p, i);
+    sp_bc_replace(self, r, level, bytes, bpr, bpi, ^(MTLRegion c, const void *b, NSUInteger p, NSUInteger i) {
+        sp_bc_replace_slice_orig(self, _cmd, c, level, slice, b, p, i);
     });
 }
 static void (*sp_bc_get_orig)(id, SEL, void *, NSUInteger, MTLRegion, NSUInteger);
@@ -255,15 +272,15 @@ static void sp_bc_fill(SPBCPending *p) {
 
 // Room for p's texels among its command buffer's (c is locked): in the current chunk, or in a new one, each twice
 // the last up to 4 MB, so what a command buffer leaves unused stays in proportion to what it uses. A copy larger
-// than the new chunk would be gets a buffer of its own.
+// than the new chunk would be, or for which there's no memory for one, gets a buffer of its own; dst stays nil
+// when there's no memory for that either.
 static void sp_bc_place(SPBCCopies *c, SPBCPending *p, id<MTLDevice> dev, NSUInteger length) {
     NSUInteger at = (c->used + 255) & ~255ul;  // more than any texel, and no cache line in two copies
     if (!c->chunk || at + length > c->chunk.length) {
-        BOOL own = length > c->next;
-        id<MTLBuffer> b = [dev newBufferWithLength:own ? length : c->next options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = length > c->next ? nil : [dev newBufferWithLength:c->next options:MTLResourceStorageModeShared];
         if (c->next < 4 << 20) c->next *= 2;
-        if (own) {
-            p->dst = b;
+        if (!b) {
+            p->dst = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
             return;
         }
         c->chunk = b, at = 0;
@@ -272,13 +289,16 @@ static void sp_bc_place(SPBCCopies *c, SPBCPending *p, id<MTLDevice> dev, NSUInt
     c->used = at + length;
 }
 
-// The buffer to copy from instead, and the bytes per row and image to copy with; nil when the
-// destination isn't a fallback texture. Its caller's own, so the buffer never waits on an autorelease pool either.
+// The buffer to copy from instead, and the size, and bytes per row and image, to copy with; nil when the
+// destination isn't a fallback texture. Without a dst there was no memory for one, and the copy is skipped: Metal
+// crashes on a nil buffer. Its caller's own, so the buffer never waits on an autorelease pool either.
 NS_RETURNS_RETAINED static SPBCPending *sp_bc_blit(id encoder, id<MTLBuffer> src, NSUInteger offset, NSUInteger bpr,
-                                                   NSUInteger bpi, MTLSize size, id<MTLTexture> tex) {
+                                                   NSUInteger bpi, MTLSize size, id<MTLTexture> tex,
+                                                   NSUInteger level, MTLOrigin origin) {
     MTLPixelFormat bc = sp_bc_of(tex);
     if (!bc) return nil;
     SPBCPending *p = [SPBCPending new];
+    size = sp_bc_clip(tex, level, origin, size);
     p->src = src, p->offset = offset, p->bpr = bpr, p->bpi = bpi, p->size = size, p->bc = bc;
     p->stored = tex.pixelFormat;
     p->dbpr = size.width * sp_bc_stored_size(p->stored);
@@ -288,6 +308,7 @@ NS_RETURNS_RETAINED static SPBCPending *sp_bc_blit(id encoder, id<MTLBuffer> src
     SPBCCopies *copies = cb ? objc_getAssociatedObject(cb, sp_bc_pending_key) : nil;
     if (!copies) {  // no command buffer known: decode now, and keep the buffer a while for the GPU
         p->dst = [tex.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        if (!p->dst) return sp_bc_no_memory(), p;
         sp_bc_fill(p);
         id<MTLBuffer> keep = p->dst;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ (void)keep; });
@@ -295,15 +316,17 @@ NS_RETURNS_RETAINED static SPBCPending *sp_bc_blit(id encoder, id<MTLBuffer> src
     }
     @synchronized (copies) {
         sp_bc_place(copies, p, tex.device, length);
-        [copies->pending addObject:p];
+        if (p->dst) [copies->pending addObject:p];
     }
+    if (!p->dst) sp_bc_no_memory();
     return p;
 }
 static void (*sp_bc_copy_orig)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
 static void sp_bc_copy(id self, SEL _cmd, id src, NSUInteger offset, NSUInteger bpr, NSUInteger bpi, MTLSize size,
                        id tex, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
-    SPBCPending *p = sp_bc_blit(self, src, offset, bpr, bpi, size, tex);
-    if (p) sp_bc_copy_orig(self, _cmd, p->dst, p->dstOffset, p->dbpr, size.depth > 1 ? p->dbpi : 0, size, tex, slice,
+    SPBCPending *p = sp_bc_blit(self, src, offset, bpr, bpi, size, tex, level, origin);
+    if (p && !p->dst) return;
+    if (p) sp_bc_copy_orig(self, _cmd, p->dst, p->dstOffset, p->dbpr, size.depth > 1 ? p->dbpi : 0, p->size, tex, slice,
                             level, origin);
     else sp_bc_copy_orig(self, _cmd, src, offset, bpr, bpi, size, tex, slice, level, origin);
 }
@@ -311,8 +334,9 @@ static void (*sp_bc_copy_opt_orig)(id, SEL, id, NSUInteger, NSUInteger, NSUInteg
                                    MTLOrigin, MTLBlitOption);
 static void sp_bc_copy_opt(id self, SEL _cmd, id src, NSUInteger offset, NSUInteger bpr, NSUInteger bpi, MTLSize size,
                            id tex, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
-    SPBCPending *p = sp_bc_blit(self, src, offset, bpr, bpi, size, tex);
-    if (p) sp_bc_copy_opt_orig(self, _cmd, p->dst, p->dstOffset, p->dbpr, size.depth > 1 ? p->dbpi : 0, size, tex, slice,
+    SPBCPending *p = sp_bc_blit(self, src, offset, bpr, bpi, size, tex, level, origin);
+    if (p && !p->dst) return;
+    if (p) sp_bc_copy_opt_orig(self, _cmd, p->dst, p->dstOffset, p->dbpr, size.depth > 1 ? p->dbpi : 0, p->size, tex, slice,
                                level, origin, options);
     else sp_bc_copy_opt_orig(self, _cmd, src, offset, bpr, bpi, size, tex, slice, level, origin, options);
 }

@@ -368,6 +368,10 @@ uploads on the CPU (`spbcdecode.c`):
   than decoding a small texture. None passes from one command buffer to another, so there's nothing to hand
   back, lock between threads, or free when memory runs low, and no bytes the GPU may still be reading are
   written again.
+  Without memory for a shared buffer, a copy gets one of its own; without memory for that either, the upload is
+  skipped and logged (`bc: no memory`), as Metal crashes on a copy from a nil buffer. An upload in whole blocks
+  into a mip of 2x2 or 1x1, which a BC texture takes, is clipped to the mip: `replaceRegion:` left other texels
+  in the uncompressed one.
 - **Decoding.** `spbcdecode.c` is written in NEON: a block's palette is computed once, and a table lookup
   turns a row or two of indices into texels at a time. The shims build at `-O1`, where a `memcpy` whose size
   isn't known at compile time is a call; one per texel made it several times slower.

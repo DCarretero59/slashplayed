@@ -7,6 +7,7 @@
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
+#include <sys/mman.h>
 static void sp_stub_log(const char *what) { NSLog(@"%s", what); }  // libspMetal.m's, which includes spbc.m
 #pragma clang diagnostic ignored "-Wcomma"  // a, b, c on one line, as spbc.m writes them
 #pragma clang diagnostic push
@@ -73,8 +74,13 @@ enum { nformats = sizeof formats / sizeof *formats };
 }
 @property MTLPixelFormat pixelFormat;
 @property id device;
+@property NSUInteger width, height;
 @end
 @implementation BCFakeTexture
+- (instancetype)init {
+    if ((self = [super init])) uploads = [NSMutableArray array], _width = _height = 1 << 14;
+    return self;
+}
 // As Metal's does, the region version calls the slice one.
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr {
     [(id<MTLTexture>)self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:bpr bytesPerImage:0];
@@ -82,6 +88,17 @@ enum { nformats = sizeof formats / sizeof *formats };
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
           bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
     [uploads addObject:[NSData dataWithBytes:bytes length:bpr * r.size.height]];
+}
+@end
+
+// A texture whose class has a slice version of its own, which the shim's hook on the other class doesn't reach.
+@interface BCOtherTexture : BCFakeTexture
+@end
+@implementation BCOtherTexture
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
+          bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
+    [uploads addObject:[NSMutableData dataWithBytes:bytes length:bpr * r.size.height]];
+    [uploads addObject:[@"its own" dataUsingEncoding:NSUTF8StringEncoding]];
 }
 @end
 
@@ -103,9 +120,12 @@ static _Atomic uint64_t bufferBytes;  // allocated, ever
 @end
 
 @interface BCFakeDevice : NSObject
+@property NSUInteger limit;  // no memory for a buffer longer than this
 @end
 @implementation BCFakeDevice
+- (instancetype)init { return self = [super init], _limit = NSUIntegerMax, self; }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    if (length > self.limit) return nil;
     BCFakeBuffer *b = [BCFakeBuffer new];
     b.data = [NSMutableData dataWithLength:length];
     bufferBytes += length;
@@ -125,6 +145,7 @@ typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, leng
 - (void)copyFromBuffer:(id)b sourceOffset:(NSUInteger)offset sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
             sourceSize:(MTLSize)size toTexture:(id)t destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)origin {
+    if (!b) [NSException raise:NSInvalidArgumentException format:@"a copy from no buffer"];  // Metal crashes
     GPUCopy c = {b, offset, bpr * size.height, slice};
     @synchronized (copies) { [copies appendBytes:&c length:sizeof c]; }
 }
@@ -158,6 +179,29 @@ typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, leng
 }
 @end
 
+static void asBC(BCFakeTexture *t, MTLPixelFormat bc, MTLPixelFormat stored) {
+    SPBCTexture *info = [SPBCTexture new];
+    info->bc = bc;
+    t.pixelFormat = stored;
+    objc_setAssociatedObject(t, sp_bc_key, info, OBJC_ASSOCIATION_RETAIN);
+}
+
+static BCFakeBuffer *source(uint64_t seed) {
+    BCFakeBuffer *b = [BCFakeBuffer new];
+    b.data = [NSMutableData dataWithLength:32 * 32 * 16 + 4096];
+    uint8_t *p = b.data.mutableBytes;
+    for (size_t i = 0; i < b.data.length; i++) p[i] = (uint8_t)((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+    return b;
+}
+
+static size_t pages(size_t n) { return (n + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE; }
+static uint8_t *guarded(size_t n) {
+    uint8_t *p = mmap(NULL, pages(n) + PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (p == MAP_FAILED || mprotect(p + pages(n), PAGE_SIZE, PROT_NONE)) abort();
+    return p + pages(n) - n;
+}
+static void unguard(uint8_t *p, size_t n) { munmap(p + n - pages(n), pages(n) + PAGE_SIZE); }
+
 @interface BCDecodeTests : XCTestCase
 @end
 
@@ -172,13 +216,14 @@ typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, leng
 }
 
 // Decodes a random region both ways and compares all of dst, padding included. The buffers end at the
-// region's last byte, so a sanitizer sees a read or write past it.
+// region's last byte, against a page nothing may touch, so a read or write past it crashes. That leaves them at
+// any alignment.
 - (BOOL)checkFormat:(int)f width:(size_t)w height:(size_t)h depth:(size_t)d {
     size_t block = formats[f].block, texel = formats[f].texel, brow = (w + 3) / 4 * block, brows = (h + 3) / 4;
     size_t sbpr = brow + (self.random % 2 ? self.random % 40 : 0), sbpi = sbpr * brows + self.random % 30;
     size_t dbpr = w * texel + (self.random % 2 ? self.random % 40 : 0), dbpi = dbpr * h + self.random % 30;
     size_t slen = (d - 1) * sbpi + (brows - 1) * sbpr + brow, dlen = (d - 1) * dbpi + (h - 1) * dbpr + w * texel;
-    uint8_t *src = malloc(slen), *got = malloc(dlen), *want = malloc(dlen);
+    uint8_t *src = guarded(slen), *got = guarded(dlen), *want = malloc(dlen);
     for (size_t i = 0; i < slen; i++) src[i] = (uint8_t)self.random;
     for (size_t i = 0; i + 3 < slen; i += 8)  // equal endpoints, and -128, which random bytes seldom give
         if (self.random % 8 == 0) src[i + 1] = src[i] = src[i + 2] = src[i + 3] = self.random % 2 ? 0x80 : src[i];
@@ -194,7 +239,7 @@ typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, leng
             }
     sp_bc_decode_region(formats[f].bc, formats[f].pack16, src, sbpr, sbpi, got, dbpr, dbpi, w, h, d);
     BOOL same = !memcmp(got, want, dlen);
-    free(src), free(got), free(want);
+    unguard(src, slen), unguard(got, dlen), free(want);
     return same;
 }
 
@@ -261,13 +306,8 @@ typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, leng
     MTLRegion r = MTLRegionMake2D(0, 0, 8, 7);
     for (int bc = 0; bc < 2; bc++) {
         BCFakeTexture *fake = [BCFakeTexture new];
-        fake->uploads = [NSMutableArray array];
         fake.pixelFormat = MTLPixelFormatBGR5A1Unorm;
-        if (bc) {
-            SPBCTexture *info = [SPBCTexture new];
-            info->bc = MTLPixelFormatBC1_RGBA;
-            objc_setAssociatedObject(fake, sp_bc_key, info, OBJC_ASSOCIATION_RETAIN);
-        }
+        if (bc) asBC(fake, MTLPixelFormatBC1_RGBA, MTLPixelFormatBGR5A1Unorm);
         id<MTLTexture> tex = (id<MTLTexture>)fake;
         const void *bytes = bc ? blocks : want;
         NSUInteger bpr = 16;  // a row of 2 blocks, or of 8 texels
@@ -275,6 +315,42 @@ typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, leng
         [tex replaceRegion:r mipmapLevel:0 slice:0 withBytes:bytes bytesPerRow:bpr bytesPerImage:0];
         NSData *texels = [NSData dataWithBytes:want length:sizeof want];
         XCTAssertEqualObjects(fake->uploads, (@[ texels, texels ]), @"BC %d", bc);
+    }
+    BCOtherTexture *other = [BCOtherTexture new];
+    asBC(other, MTLPixelFormatBC1_RGBA, MTLPixelFormatBGR5A1Unorm);
+    [(id<MTLTexture>)other replaceRegion:r mipmapLevel:0 withBytes:blocks bytesPerRow:16];
+    XCTAssertEqualObjects(other->uploads, (@[ [NSData dataWithBytes:want length:sizeof want],
+                                              [@"its own" dataUsingEncoding:NSUTF8StringEncoding] ]));
+}
+
+/// A whole block for a mip of 2x2 or 1x1, or past the edge of one that isn't a multiple of 4: only the texels
+/// the mip has are uploaded, by each of the ways there are.
+- (void)testWholeBlocksAreClippedToTheMip {
+    SP_BC_HOOK(BCFakeTexture.class, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", sp_bc_replace_region);
+    SP_BC_HOOK(BCFakeTexture.class, "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", sp_bc_replace_slice);
+    [self hookBlits];
+    const struct { NSUInteger level, x, y, w, h; } c[] = {{0, 16, 4, 2, 4}, {1, 8, 0, 1, 4}, {2, 0, 0, 4, 2}, {3, 0, 0, 2, 1}, {4, 0, 0, 1, 1}};
+    BCFakeBuffer *src = source(3);
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {  // of an 18x10 texture
+        BCFakeTexture *t = [BCFakeTexture new];
+        asBC(t, MTLPixelFormatBC3_RGBA, MTLPixelFormatRGBA8Unorm);
+        t.device = [BCFakeDevice new], t.width = 18, t.height = 10;
+        id<MTLTexture> tex = (id<MTLTexture>)t;
+        MTLRegion r = MTLRegionMake2D(c[i].x, c[i].y, 4, 4);
+        uint8_t want[64];
+        sp_bc_decode_region(134, 0, src.contents, 16, 0, want, c[i].w * 4, 0, c[i].w, c[i].h, 1);
+        NSData *texels = [NSData dataWithBytes:want length:c[i].w * c[i].h * 4];
+        [tex replaceRegion:r mipmapLevel:c[i].level withBytes:src.contents bytesPerRow:16];
+        [tex replaceRegion:r mipmapLevel:c[i].level slice:0 withBytes:src.contents bytesPerRow:16 bytesPerImage:0];
+        XCTAssertEqualObjects(t->uploads, (@[ texels, texels ]), @"level %lu", (unsigned long)c[i].level);
+        BCFakeCommandBuffer *cb = [BCFakeCommandBuffer new];
+        [[(id<MTLCommandBuffer>)cb blitCommandEncoder] copyFromBuffer:(id<MTLBuffer>)src sourceOffset:0 sourceBytesPerRow:16
+            sourceBytesPerImage:0 sourceSize:r.size toTexture:tex destinationSlice:0 destinationLevel:c[i].level destinationOrigin:r.origin];
+        [(id<MTLCommandBuffer>)cb commit];
+        const GPUCopy *g = cb->copies.bytes;
+        XCTAssertEqual(g->length, texels.length);
+        XCTAssertFalse(memcmp((uint8_t *)g->from.contents + g->offset, want, texels.length));
+        [cb finish:MTLCommandBufferStatusCompleted];
     }
 }
 
@@ -321,21 +397,10 @@ typedef struct { __unsafe_unretained BCFakeBuffer *from; NSUInteger offset, leng
 
 // ---- where the copies' texels go: the blit hooks from end to end, with BC3 of 1 to 128 texels across
 
-static BCFakeBuffer *source(uint64_t seed) {
-    BCFakeBuffer *b = [BCFakeBuffer new];
-    b.data = [NSMutableData dataWithLength:32 * 32 * 16 + 4096];
-    uint8_t *p = b.data.mutableBytes;
-    for (size_t i = 0; i < b.data.length; i++) p[i] = (uint8_t)((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 56);
-    return b;
-}
-
 static id<MTLTexture> bc3Texture(void) {
     BCFakeTexture *t = [BCFakeTexture new];
-    t.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    asBC(t, MTLPixelFormatBC3_RGBA, MTLPixelFormatRGBA8Unorm);
     t.device = [BCFakeDevice new];
-    SPBCTexture *info = [SPBCTexture new];
-    info->bc = MTLPixelFormatBC3_RGBA;
-    objc_setAssociatedObject(t, sp_bc_key, info, OBJC_ASSOCIATION_RETAIN);
     return (id<MTLTexture>)t;
 }
 
@@ -433,6 +498,32 @@ static NSUInteger wrongCopies(BCFakeCommandBuffer *cb, BCFakeBuffer *src) {
         }
         @autoreleasepool { [cbs removeAllObjects]; }
         XCTAssertEqual(buffers, before, @"the one never committed");
+    }
+}
+
+/// No memory for a shared buffer: each copy gets one of its own. None for that either: the copy is skipped, the
+/// others go on, and nothing is copied from a buffer that isn't there.
+- (void)testNoMemoryForBuffers {
+    [self hookBlits];
+    int before = buffers;
+    const NSUInteger limits[] = {200 << 10, 64 << 10, (64 << 10) - 1, 1000, 0};
+    for (size_t n = 0; n < sizeof limits / sizeof *limits; n++) @autoreleasepool {
+        BCFakeBuffer *src = source(n);
+        id<MTLTexture> tex = bc3Texture();
+        ((BCFakeDevice *)((BCFakeTexture *)tex).device).limit = limits[n];
+        BCFakeCommandBuffer *cb = [BCFakeCommandBuffer new];
+        id<MTLBlitCommandEncoder> e = [(id<MTLCommandBuffer>)cb blitCommandEncoder];
+        NSUInteger fit = 0;
+        for (NSUInteger i = 0; i < 100; i++) {
+            MTLSize s = sizeOfCopy(i);
+            fit += MAX(s.width * s.height * 4, 16) <= limits[n];
+            encode(e, src, tex, i);
+        }
+        [(id<MTLCommandBuffer>)cb commit];
+        XCTAssertEqual(cb->copies.length / sizeof(GPUCopy), fit);
+        XCTAssertEqual(wrongCopies(cb, src), 0u);
+        [cb finish:MTLCommandBufferStatusCompleted];
+        XCTAssertEqual(buffers, before + 1);
     }
 }
 
