@@ -402,8 +402,8 @@ final class PlayTests: PlayHarness {
         where every || n % 5 == 0 && text == texts[n / 5 % 2] {
             try putPhoneBack()
             try fail(n...(n + 500), text)
-            // Without the device from its first call, Play waits for it.
-            if n == 1 { try fail(1...1, text) }
+            // Without the device from its first question, or the one that proves it's still there, Play waits for it.
+            if n <= 2 { try fail(n...n, text) }
             _ = try await play()
             let next = try await play()
             XCTAssertNil(next.failure, "\(text) at \(whole.calls[n - 1])")
