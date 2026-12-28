@@ -57,6 +57,8 @@
 # loads it, instead of copying it first; ab: on and off in turn, with both's GPU time in the log (scripts/depthdraw.py).
 # SP_HITCH_STACKS=<ms> has the AppKit shim (shims/appkit/sphitch.m) log what the main thread was doing in each
 # frame longer than that (1: 80 ms, at least 50), as "hitch:" records with stacks in Documents/spconsole.log.
+# SP_MEMORY_TAGS=<seconds> has the AppKit shim (shims/system/spmemtags.h) log once, that long after the game's first
+# frame (1: 240 s), how much memory it has of each kind; <seconds>,malloc: and how much of malloc's is in use.
 set -e
 cd "$(dirname "$0")"
 . ../../scripts/platform.sh
@@ -86,6 +88,7 @@ fi
 [ -n "$SP_GPU_DUMP" ] && export DEVICECTL_CHILD_SP_GPU_DUMP=$SP_GPU_DUMP
 [ -n "$SP_DEPTH_DRAW" ] && export DEVICECTL_CHILD_SP_DEPTH_DRAW=$SP_DEPTH_DRAW
 [ -n "$SP_HITCH_STACKS" ] && export DEVICECTL_CHILD_SP_HITCH_STACKS=$SP_HITCH_STACKS
+[ -n "$SP_MEMORY_TAGS" ] && export DEVICECTL_CHILD_SP_MEMORY_TAGS=$SP_MEMORY_TAGS
 [ -n "$SP_AUDIO_DIAG" ] && export DEVICECTL_CHILD_SP_AUDIO_DIAG=$SP_AUDIO_DIAG
 [ -n "$SP_AUDIO_RATE" ] && export DEVICECTL_CHILD_SP_AUDIO_RATE=$SP_AUDIO_RATE
 [ -n "$SP_AUDIO_BUFFER_FRAMES" ] && export DEVICECTL_CHILD_SP_AUDIO_BUFFER_FRAMES=$SP_AUDIO_BUFFER_FRAMES

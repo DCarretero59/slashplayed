@@ -3,6 +3,16 @@ import XCTest
 /// The "memory parts" lines (shims/system/spmemory.h): the line's text, and the two libspSystem writes at a game's
 /// start, with the real library and a client of our own (shims/system/test/memory.c).
 final class MemoryPartsTests: XCTestCase {
+    /// SP_MEMORY_TAGS (shims/system/spmemtags.h): known memory under known tags, once, and only when asked.
+    func testTheTags() throws {
+        let tool = FileManager.default.temporaryDirectory.appending(path: "sp-memtags-\(getpid())").path
+        defer { try? FileManager.default.removeItem(atPath: tool) }
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-O1", ClientAssemblyTests.repo.appending(path: "shims/system/test/memtags.c").path,
+                             "-o", tool], mergingStderr: true)
+        try TestShell.check(tool, [])
+    }
+
     func testTheStartsLines() throws {
         let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-memory-\(getpid())")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)

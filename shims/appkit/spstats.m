@@ -15,7 +15,7 @@
 #include <time.h>
 
 #include "spframe.m"
-#include "../system/spmemory.h"
+#include "../system/spmemtags.h"
 
 extern size_t os_proc_available_memory(void);
 
@@ -68,13 +68,10 @@ static NSString *sp_stats_state(void) {
         sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "", cap_str];
 }
 
-// What the footprint is made of. On sp_stats_watch's thread only: nothing here waits for a lock the client takes.
+// What the footprint is made of. On sp_stats_watch's thread only: nothing here waits for a lock the client takes,
+// but for the look SP_MEMORY_TAGS asks for (spmemtags.h).
 static void sp_stats_memory(void) {
-    task_vm_info_data_t vm;
-    char line[320];
-    if (!spm_read(&vm)) return;
-    spm_text(&vm, "", line, sizeof line);
-    sp_stats_say(line);
+    spm_window(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed), sp_stats_say);
 }
 
 static void sp_stats_line(double secs, spf_window *w) {
