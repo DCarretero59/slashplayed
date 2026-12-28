@@ -42,7 +42,7 @@ use x509_cert::{
 use zeroize::Zeroizing;
 
 use crate::{
-    flow::{CertLimit, Frontend},
+    flow::{CertLimit, Event, Frontend},
     keystore, profile,
 };
 
@@ -313,13 +313,17 @@ pub fn revocable(certs: &[DevelopmentCertificate]) -> Vec<&DevelopmentCertificat
     v
 }
 
+fn cert_name(c: &DevelopmentCertificate) -> &str {
+    c.machine_name.as_deref().or(c.name.as_deref()).unwrap_or("unnamed")
+}
+
 /// The team's certificates as Apple names them (the machine each was made for) and when each runs out, for
 /// the person freeing a slot. Names only: nothing here identifies a key.
 pub fn describe(certs: &[DevelopmentCertificate]) -> String {
     certs
         .iter()
         .map(|c| {
-            let name = c.machine_name.as_deref().or(c.name.as_deref()).unwrap_or("unnamed");
+            let name = cert_name(c);
             match c.expiration_date {
                 Some(d) => format!("\"{name}\", until {}", &d.to_xml_format()[..10]),
                 None => format!("\"{name}\""),
@@ -366,6 +370,10 @@ pub async fn identity(
     match session.submit_development_csr(team, request.clone(), MACHINE_NAME.into(), None).await {
         Ok(r) => r,
         Err(e) if developer_code(&e) == Some(MAX_CERTS) => {
+            // Another tool's certificate goes by its computer's name or the person's ("Alex's MacBook Pro").
+            for c in certs.iter().filter(|c| !OUR_NAMES.contains(&cert_name(c))) {
+                ui.report(Event::Name { name: cert_name(c).into(), instead: "another tool's".into() });
+            }
             // Without a stored key, this computer can't find its certificate again next run, so it would hit
             // the limit every run and keep revoking: possibly another computer's certificate, which stops
             // Slashplayed opening on that one's device. So it asks first. With a stored key this happens at

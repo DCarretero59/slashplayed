@@ -346,6 +346,14 @@ jobs:
         working-directory: apps/companion-rs
         run: cargo test --locked
 
+      # spapple (apps/client/spapple), the launcher's Apple sign-in and renewal, is a static library for the
+      # devices, but its logic builds and tests on Linux too, with the same pinned Rust. The companion jobs
+      # only build it for the devices. Linux only: one run is enough, and it has its own target/.
+      - name: Test spapple
+        if: runner.os == 'Linux'
+        working-directory: apps/client/spapple
+        run: cargo test --locked
+
       - name: Build slashplayed-companion
         working-directory: apps/companion-rs
         env:

@@ -47,6 +47,11 @@ final class DiagnosticsTests: XCTestCase {
         try write("account details", "device/app/Documents/_classic_era_/Logs/Client.log")
         try write("account details", "device/app/Documents/_classic_era_/Errors/report.txt")
         try write("== spconsole.log: 12:00:00 to 12:01:00\n", "device/summary.txt")
+        // The signing renewal's record goes in, from Library as well as Documents (the rest of Library stays out).
+        try write("failed 2026-12-23T05:00:00Z\n", "device/app/Library/sprenew.txt")
+        try write("2026-12-22T05:00:00Z failed until=2026-12-23T05:00:00Z before=2026-12-23T05:00:00Z reason=timeout\n",
+                  "device/app/Documents/sprenew.log")
+        try write("other", "device/app/Library/spsigner.json")
         // The token export, in its own folder and loose in the logs under its name.
         let plist = try PropertyListSerialization.data(fromPropertyList: prefs, format: .xml, options: 0)
         try write(plist, "sptoken/spnetbattle.plist")
@@ -57,7 +62,7 @@ final class DiagnosticsTests: XCTestCase {
         let exported = try Diagnostics.export(.init(
             logs: dir.appending(path: "logs"), deviceLogs: dir.appending(path: "device"),
             versions: "Slashplayed Companion 0.1 (1)\nGame install: \(path)", summary: "Steps:\n  failed: The client stopped",
-            secrets: secrets, excluded: [dir.appending(path: "sptoken"), dir.appending(path: "device/app/Library")],
+            secrets: secrets, excluded: [dir.appending(path: "sptoken"), dir.appending(path: "device/app/Library/spnetbattle.plist")],
             output: zip))
 
         // Unzipped, no byte of the token or the path is anywhere, as is or escaped or base64.
@@ -66,7 +71,8 @@ final class DiagnosticsTests: XCTestCase {
         let root = out.appending(path: "Slashplayed-Diagnostics-test")
         let files = Diagnostics.regularFiles(in: root, recursive: true).map(\.path)
         XCTAssertEqual(files, ["companion/companion.txt", "companion/console.txt",
-                               "device/app/Documents/spconsole.1.log", "device/summary.txt",
+                               "device/app/Documents/spconsole.1.log", "device/app/Documents/sprenew.log",
+                               "device/app/Library/sprenew.txt", "device/summary.txt",
                                "device/system/JetsamEvent-2026-10-16.bin", "device/system/slashplayed-2026-10-16.ips",
                                "summary.txt", "versions.txt"])
         let forbidden = [token, path, path.replacingOccurrences(of: "/", with: "\\/"), Data(token.utf8).base64EncodedString()]

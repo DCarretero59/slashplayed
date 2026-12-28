@@ -283,17 +283,17 @@ final class StartScreenStatusTests: XCTestCase {
         XCTAssertEqual(expiredToken.detailText, "Manage in Settings")
         XCTAssertEqual(expiredToken.tone, .urgent)
 
-        // A token that expires before the 3-day renewal window begins must not promise auto-renewal.
+        // A token that expires before the 5-day renewal window begins must not promise auto-renewal.
         let tokenExpiresBeforeWindow = SPStartScreenStatus.formatSigning(
-            expiry: now.addingTimeInterval(5 * 86_400),
+            expiry: now.addingTimeInterval(7 * 86_400),
             now: now,
             profileTTLDays: 7,
             appleTokenExpiry: now.addingTimeInterval(1 * 86_400)
         )
-        XCTAssertEqual(tokenExpiresBeforeWindow.badgeText, "Signing: 5 days left")
+        XCTAssertEqual(tokenExpiresBeforeWindow.badgeText, "Signing: 7 days left")
         XCTAssertFalse(tokenExpiresBeforeWindow.badgeText.contains("Auto-renews"))
 
-        // A token that remains valid past the 3-day window opening does show auto-renewal.
+        // A token that remains valid past the 5-day window opening does show auto-renewal.
         let tokenValidPastWindow = SPStartScreenStatus.formatSigning(
             expiry: now.addingTimeInterval(5 * 86_400),
             now: now,
@@ -367,7 +367,7 @@ final class StartScreenStatusTests: XCTestCase {
             ))
         }
 
-        // Within 3 days (or unknown signing expiry), any strictly future token is valid.
+        // Within 5 days (or unknown signing expiry), any strictly future token is valid.
         XCTAssertTrue(SPStartScreenStatus.isAppleTokenValidForRenewal(
             signingExpiry: now.addingTimeInterval(2 * 86_400),
             now: now,
@@ -379,13 +379,13 @@ final class StartScreenStatusTests: XCTestCase {
             appleTokenExpiry: now.addingTimeInterval(60)
         ))
 
-        // Beyond 3 days (5 days remaining -> 3-day renewal window opens in 2 days): must outlast 2 days.
-        let fiveDays = now.addingTimeInterval(5 * 86_400)
+        // Beyond 5 days (7 days remaining -> 5-day renewal window opens in 2 days): must outlast 2 days.
+        let sevenDays = now.addingTimeInterval(7 * 86_400)
         XCTAssertFalse(SPStartScreenStatus.isAppleTokenValidForRenewal(
-            signingExpiry: fiveDays, now: now, appleTokenExpiry: now.addingTimeInterval(2 * 86_400)
+            signingExpiry: sevenDays, now: now, appleTokenExpiry: now.addingTimeInterval(2 * 86_400)
         ))
         XCTAssertTrue(SPStartScreenStatus.isAppleTokenValidForRenewal(
-            signingExpiry: fiveDays, now: now, appleTokenExpiry: now.addingTimeInterval(2 * 86_400 + 1)
+            signingExpiry: sevenDays, now: now, appleTokenExpiry: now.addingTimeInterval(2 * 86_400 + 1)
         ))
 
         // Non-finite intervals always fail closed.
@@ -508,7 +508,7 @@ final class StartScreenStatusTests: XCTestCase {
         XCTAssertTrue(settingsRefused.footerText.contains("Apple no longer takes"))
 
         let settingsBeforeWindow = SPStartScreenStatus.formatSigningSettings(
-            signingExpiry: fiveDays, now: now, appleTokenExpiry: now.addingTimeInterval(86_400)
+            signingExpiry: now.addingTimeInterval(7 * 86_400), now: now, appleTokenExpiry: now.addingTimeInterval(86_400)
         )
         XCTAssertEqual(settingsBeforeWindow.outcome, .tokenExpiresBeforeWindow)
         XCTAssertTrue(settingsBeforeWindow.showsSignInButton)
@@ -541,7 +541,6 @@ final class StartScreenStatusTests: XCTestCase {
     func testStartScreenRenewalNoteReconcilesWithSharedOutcome() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let twoDays = now.addingTimeInterval(2 * 86_400)
-        let fiveDays = now.addingTimeInterval(5 * 86_400)
         let validToken = now.addingTimeInterval(30 * 86_400)
         let expiredToken = now.addingTimeInterval(-60)
 
@@ -580,7 +579,7 @@ final class StartScreenStatusTests: XCTestCase {
 
         // Recorded failure + token expires before renewal window: overrides stale retry note and offers Sign In.
         let badgeFailedBeforeWindow = SPStartScreenStatus.formatSigning(
-            expiry: fiveDays, now: now, profileTTLDays: 7, appleTokenExpiry: now.addingTimeInterval(86_400), lastRenewalFailed: true
+            expiry: now.addingTimeInterval(7 * 86_400), now: now, profileTTLDays: 7, appleTokenExpiry: now.addingTimeInterval(86_400), lastRenewalFailed: true
         )
         let resolvedFailedBeforeWindow = SPStartScreenStatus.resolveStartScreenNote(
             legacyNote: legacyFailedNote, legacyOffersSignIn: false, lastRenewalFailed: true, signing: badgeFailedBeforeWindow
@@ -712,7 +711,7 @@ final class StartScreenStatusTests: XCTestCase {
         XCTAssertEqual(freeFiveDaysAutoRenew.urgency, .soon)
         XCTAssertTrue(freeFiveDaysAutoRenew.showsBadge)
         XCTAssertEqual(freeFiveDaysAutoRenew.badgeText, "Signing: 5 days left · Auto-renews")
-        XCTAssertEqual(freeFiveDaysAutoRenew.detailText, "Auto-renews when under 3 days remain")
+        XCTAssertEqual(freeFiveDaysAutoRenew.detailText, "Renews on next game launch")
         XCTAssertEqual(freeFiveDaysAutoRenew.tone, .neutral)
 
         let freeFiveDaysRenewFailed = SPStartScreenStatus.formatSigning(

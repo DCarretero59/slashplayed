@@ -1,0 +1,147 @@
+import XCTest
+
+/// The launcher's whole wait for the loopback VPN (apps/client/spvpn.m's sp_vpn_wait), against a made-up device
+/// (apps/client/vpntest/wait.m). Each state is run twice: with Slashplayed's own VPN used last, when it may be
+/// started before the first connect has failed, and without, when everything waits for that. Whatever goes wrong,
+/// the first must come out as the second: the same end and screens, no other VPN turned off that wasn't, no more
+/// starts, and no later.
+final class VPNWaitTests: XCTestCase {
+    /// The states, and whether the start is tried early in each.
+    static let states: [(name: String, keys: String, early: Bool)] = [
+        ("off", "own=off", true),
+        ("off, slow to connect", "own=off start=2", true),
+        ("off, the first start never connects", "own=off failing=1", true),
+        ("off, no start connects", "own=off failing=9", true),
+        ("off, on but answers nothing", "own=off stays_dead=1 max=12", true),
+        ("off, on but refused (cellular data)", "own=off refuse=1 max=12", true),
+        ("off, and leaving the app while it starts", "own=off start=1 suspend=0.6 suspended=5", true),
+        ("off, and leaving the app before it's looked at", "own=off load=0.5 suspend=0.4 suspended=4", false),
+        ("off, another turned on after leaving the app", "own=off load=0.5 suspend=0.4 suspended=4 other=vpn other_at=3 max=16", false),
+        ("off, a slow phone", "own=off load=1 start=1.5 uikit=0.3", true),
+        ("off, a very slow phone", "own=off load=4", false),
+        ("off, UIKit slow to come up", "own=off uikit=1", true),
+        ("off, another comes up while UIKit does", "own=off uikit=1 other=vpn other_at=0.6 max=16", false),
+        ("off, disabled while UIKit comes up", "own=off uikit=1 disabled_at=0.6 other=vpn other_at=2 max=16", false),
+        ("off, disabled just before the start", "own=off refused_until=2", true),
+        ("off, disabled before the start for one still connecting", "own=off refused=1 other=vpn other_at=1.5 max=16", true),
+        ("off, disabled while it's looked at", "own=off load=0.3 disabled_at=0.1 other=vpn other_at=1 max=16", false),
+        ("off, no network", "own=off unreachable=1", false),
+        ("set up, not enabled", "own=off enabled=0", false),
+        ("not enabled, another on", "own=off enabled=0 other=vpn max=16", false),
+        ("not enabled, another connecting by itself", "own=off enabled=0 other=vpn other_at=1 max=16", false),
+        ("not enabled, another that shows nowhere", "own=off enabled=0 other=vpn hidden=1", false),
+        ("not enabled, another loopback on", "own=off enabled=0 other=loop", false),
+        ("not enabled, another loopback comes up", "own=off enabled=0 other=loop other_at=1", false),
+        ("enabled, another on", "own=off other=vpn max=16", false),
+        ("enabled, another loopback that shows nowhere", "own=off other=loop hidden=1", false),
+        ("the person chose their own", "own=off sp_vpn_mine=1 max=8", false),
+        ("the person chose their own, another loopback comes up", "own=off sp_vpn_mine=1 enabled=0 other=loop other_at=5", false),
+        ("the person didn't allow it", "own=off sp_vpn_declined=1 max=8", false),
+        ("deleted in Settings", "own=none", false),
+        ("deleted in Settings, not allowed again", "own=none dont_allow=1 max=8", false),
+        ("on", "own=on", false),
+        ("on, refused", "own=on refuse=1 max=8", false),
+        ("on, but answers nothing", "own=dead", false),
+        ("connecting by itself", "own=connecting", false),
+        ("disconnecting", "own=disconnecting", false),
+        ("a free team's app", "free=1 max=8", false),
+        ("a free team's app with LocalDevVPN", "free=1 localdevvpn=1 other=loop other_at=5", false),
+    ]
+
+    struct Run {
+        let log: String
+        let end: String, seconds: Double, starts: Int, turnedOff: Int, used: Bool
+        /// The screen, in order, with no times.
+        let shown: [String]
+        /// When the screen went up.
+        let screen: Double?
+        /// How long until the person sees something: the game going on, or the screen.
+        var wait: Double { screen ?? seconds }
+
+        init(_ log: String) throws {
+            self.log = log
+            let lines = log.split(separator: "\n").map(String.init)
+            let last = try XCTUnwrap(lines.last?.split(separator: " ").map(String.init), "no output")
+            guard last.count == 6, last[0] == "END" else { throw Failure("the wait didn't end: \(log)") }
+            (end, seconds, starts, turnedOff, used) = (last[1], Double(last[2])!, Int(last[3])!, Int(last[4])!, last[5] == "1")
+            let after = lines.map { $0.split(separator: " ", maxSplits: 1).last.map(String.init) ?? "" }
+            shown = after.filter { $0.hasPrefix("SHOW") || $0.hasPrefix("SCREEN") || $0.hasPrefix("OPEN") }
+            screen = lines.first { $0.hasSuffix(" SCREEN") }.flatMap { Double($0.split(separator: " ")[0]) }
+        }
+    }
+
+    private static let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-vpnwait-\(getpid())")
+    private static let tool = Result {
+        // In an app, for its bundle ID and the tunnel's extension.
+        let contents = scratch.appending(path: "wait.app/Contents"), tool = contents.appending(path: "MacOS/wait")
+        for dir in ["MacOS", "PlugIns/SPTunnel.appex"] {
+            try FileManager.default.createDirectory(at: contents.appending(path: dir), withIntermediateDirectories: true)
+        }
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "test.vpnwait", "CFBundleExecutable": "wait"],
+                                           format: .xml, options: 0).write(to: contents.appending(path: "Info.plist"))
+        let sdk = try TestShell.check(ClientAssembly.xcrun, ["--sdk", "macosx", "--show-sdk-path"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-target", "arm64-apple-ios26.0-macabi", "-isysroot", sdk,
+                             "-iframework", sdk + "/System/iOSSupport/System/Library/Frameworks", "-fobjc-arc", "-O1",
+                             "-framework", "UIKit", "-framework", "Foundation", "-framework", "CFNetwork",
+                             "-framework", "NetworkExtension",
+                             ClientAssemblyTests.repo.appending(path: "apps/client/vpntest/wait.m").path, "-o", tool.path],
+                            mergingStderr: true)
+        return tool
+    }
+
+    override class func tearDown() {
+        try? FileManager.default.removeItem(at: scratch)
+        super.tearDown()
+    }
+
+    /// All at once, each on a thread of its own: they mostly sleep.
+    private static func run(_ all: [String]) throws -> [Run] {
+        let tool = try Self.tool.get().path, group = DispatchGroup(), lock = NSLock()
+        var results: [Result<Run, Error>?] = Array(repeating: nil, count: all.count)
+        for (i, keys) in all.enumerated() {
+            group.enter()
+            Thread.detachNewThread {
+                let r = Result { try Run(TestShell.check(tool, keys.split(separator: " ").map(String.init))) }
+                lock.withLock { results[i] = r }
+                group.leave()
+            }
+        }
+        group.wait()
+        return try results.map { try $0!.get() }
+    }
+
+    func testAnEarlyStartNeverComesOutWorse() throws {
+        let runs = try Self.run(Self.states.flatMap { [$0.keys, $0.keys + " sp_vpn_used_own=1"] })
+        for (i, state) in Self.states.enumerated() {
+            let waited = runs[2 * i], r = runs[2 * i + 1], logs = "\(state.name)\n\(waited.log)\n\(r.log)"
+            XCTAssertEqual(r.end, waited.end, logs)
+            XCTAssertEqual(r.shown, waited.shown, logs)
+            XCTAssertLessThanOrEqual(r.turnedOff, waited.turnedOff, logs)
+            // A start refused on the spot isn't one that could get in the way of the next.
+            XCTAssertLessThanOrEqual(r.starts, waited.starts + (state.keys.contains("refused") ? 1 : 0), logs)
+            XCTAssertLessThan(r.wait, waited.wait + 1.5, logs)
+            XCTAssertFalse(waited.log.contains("starting it now"), logs)
+            XCTAssertEqual(r.log.contains("starting it now"), state.early, logs)
+        }
+        // And it's the point: sooner when it's Slashplayed's own that's off.
+        XCTAssertLessThan(runs[1].wait, 2, runs[1].log)
+        XCTAssertGreaterThan(runs[0].wait, 2.9, runs[0].log)
+    }
+
+    /// Another loopback answers the pending connect while Slashplayed's is starting: that one is kept.
+    func testAnotherThatAnswersIsKept() throws {
+        let r = try Self.run(["own=off start=6 wakes=0.6 sp_vpn_used_own=1"])[0]
+        XCTAssertEqual(r.end, "other", r.log)
+        XCTAssertTrue(r.log.contains("stopping Slashplayed's"), r.log)
+        XCTAssertFalse(r.used, r.log)
+    }
+
+    /// Whose VPN the last connect went through is learned from Slashplayed's address being up, both ways.
+    func testWhoseWasUsedIsRemembered() throws {
+        let r = try Self.run(["own=on", "own=off enabled=0 other=loop sp_vpn_used_own=1", "own=off sp_vpn_mine=1 sp_vpn_used_own=1 max=5",
+                              "free=1 other=loop"])
+        XCTAssertEqual(r.map(\.used), [true, false, true, false])
+    }
+}

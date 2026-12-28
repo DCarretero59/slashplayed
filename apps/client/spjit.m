@@ -334,13 +334,16 @@ NSString *sp_app_id(void) {
 // latest-expiring first. Nil when the helper couldn't (`*problem` says why, for the person). How the app keeps
 // itself signed with no host: iOS opens an app on any valid installed profile for its App ID, not only the
 // one it embeds (research/isideload, "Profile-only refresh").
-// Only this app's own profiles are installed: one for another App ID is refused here, before the helper.
+// Only this app's own profiles are installed: the app's, its helper's, and its tunnel's (<app>.tunnel, a paid
+// team's own loopback VPN, which sp_profiles_renew renews with the others). One for another App ID is refused
+// here, before the helper. The tunnel's was refused too until 2026-12-23, which failed every renewal of an app
+// that carries the tunnel.
 NSArray<NSDictionary *> *sp_jit_profiles(NSArray<NSData *> *install, void (^pump)(double), NSString **problem) {
-    NSString *app = sp_app_id(), *helper = [app stringByAppendingString:@".helper"];
+    NSString *app = sp_app_id(), *helper = [app stringByAppendingString:@".helper"], *tunnel = [app stringByAppendingString:@".tunnel"];
     if (!app) { *problem = @"Slashplayed couldn't read its own App ID from its signature."; return nil; }
     for (NSData *profile in install) {
         NSString *appid = sp_profile_app_id(profile);
-        if (![appid isEqual:app] && ![appid isEqual:helper]) {
+        if (![appid isEqual:app] && ![appid isEqual:helper] && ![appid isEqual:tunnel]) {
             say([NSString stringWithFormat:@"profiles: refusing one for %@", appid ?: @"no App ID"]);
             *problem = @"Slashplayed was handed a provisioning profile that isn't its own.";
             return nil;

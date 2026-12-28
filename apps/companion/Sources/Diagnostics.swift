@@ -5,7 +5,8 @@ import Foundation
 ///   - companion/: the companion's own logs (companion.txt, build.txt, console*.txt), the top
 ///     of ~/Library/Logs/Slashplayed;
 ///   - device/: from what Pull Device Logs fetches (DeviceLogs), when the device is reachable: the shims'
-///     spconsole*.log, the system's crash, jetsam and resource reports, and its summary.txt. Not the
+///     spconsole*.log, the signing renewal's sprenew.txt and sprenew.log, the system's crash, jetsam and
+///     resource reports, and its summary.txt. Not the
 ///     client's own Logs and Errors folders, which can hold account details (Pull Device Logs keeps them
 ///     on this Mac);
 ///   - versions.txt: the companion, macOS, Xcode, the device's model and OS, each game's version and build;
@@ -154,7 +155,8 @@ enum Diagnostics {
     /// Which of a DeviceLogs pull's files (paths in its folder) go in the zip.
     static func isDeviceFileIncluded(_ path: String) -> Bool {
         path == "summary.txt" || path.hasPrefix("system/") ||
-            path.wholeMatch(of: /app\/Documents\/spconsole[.0-9]*log/) != nil
+            path.wholeMatch(of: /app\/Documents\/spconsole[.0-9]*log/) != nil ||
+            path == "app/Documents/sprenew.log" || path == "app/Library/sprenew.txt"
     }
 
     /// A path (relative) with a hidden component, such as Finder's .DS_Store.

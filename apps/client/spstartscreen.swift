@@ -789,7 +789,7 @@ private final class StartModel: ObservableObject {
         var ttlDays = 0
         var certLimits = ObjCBool(false)
         if let expiry = sp_profile_expiry_details(&ttlDays, &certLimits) {
-            cachedSigning = (expiry: expiry, ttlDays: ttlDays, certLimits: certLimits.boolValue,
+            cachedSigning = (expiry: expiry, ttlDays: ttlDays, certLimits: certLimits.boolValue || sp_profiles_certificate_gone(),
                              tokenExpiry: sp_apple_token_expiry(), needsSignIn: nextSignIn,
                              renewFailed: nextRenewFailed, legacyNote: legacyNote)
             refreshCachedSigning()

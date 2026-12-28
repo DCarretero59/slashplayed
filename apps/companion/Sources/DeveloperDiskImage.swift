@@ -12,6 +12,8 @@ import Foundation
 enum DeveloperDiskImage {
     /// Where the client finds it, in its data container.
     static let deviceDir = "Library/spddi"
+    /// Where Xcode keeps the images on this Mac (a var for the tests).
+    static var images = URL(fileURLWithPath: "/Library/Developer/DeveloperDiskImages")
 
     struct Image {
         /// Xcode's image directory (Restore/ and version.plist).
@@ -25,7 +27,7 @@ enum DeveloperDiskImage {
     /// The image for a device platform (xros, ios) in Xcode's install.
     static func local(platform: String) throws -> Image {
         let (dir, name) = platform == "xros" ? ("xrOS_DDI", "visionOS") : ("iOS_DDI", "iOS")
-        let source = URL(fileURLWithPath: "/Library/Developer/DeveloperDiskImages/\(dir)")
+        let source = images.appending(path: dir)
         guard let version = NSDictionary(contentsOf: source.appending(path: "version.plist")),
               let manifest = NSDictionary(contentsOf: source.appending(path: "Restore/BuildManifest.plist")) as? [String: Any] else {
             throw Failure("Xcode has no developer disk image for \(name) (\(source.path)). In Xcode > Settings > Components, install the \(name) platform.")

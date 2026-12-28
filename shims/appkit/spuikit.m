@@ -501,14 +501,33 @@ __attribute__((visibility("default"))) void sp_uikit_early(double timeout) {
     sp_stub_log(sp_scene_active ? "early UIKit: scene active" : "early UIKit: no active scene yet");
 }
 
-// The launcher's waits on the JIT helper before the client is loaded (apps/client/spjit.m), once
-// sp_uikit_early has run: UIKit keeps running meanwhile, so the scene stays responsive.
+static void sp_wait_over(CFRunLoopTimerRef timer, void *info) {}  // waking the run loop is all it's for
+
+// The launcher's waits before the client is loaded (its screens, the JIT helper, downloads), once
+// sp_uikit_early has run: UIKit keeps running meanwhile, so the scene stays responsive. Always lasts
+// `seconds`: the launcher checks what it waits for between calls, so its step is the longest a flag set on
+// another thread goes unseen.
+// The thread sleeps inside UIKit's run loop until something arrives, never outside it: a run loop turn
+// serves one mach port (a display link, a timer, its own wake-up), so turning it once and sleeping 5 ms outside
+// it left the others waiting, and woke about 170 times a second with nothing to do. The timer ends the last
+// sleep. The clock is the one timers run on, not the time of day, which can be set back mid-wait.
 __attribute__((visibility("default"))) void sp_uikit_wait(double seconds) {
-    CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + seconds;
-    do {
-        sp_uikit_pump(NO);
-        usleep(5000);
-    } while (CFAbsoluteTimeGetCurrent() < end);
+    uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)(MAX(seconds, 0) * 1e9);
+    if (sp_in_uikit) {
+        // Called from UIKit's side (a callback), where the pump returns at once: without a sleep of its own
+        // this would spin.
+        for (uint64_t t; (t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) < end;)
+            usleep((useconds_t)MIN((end - t) / 1000 + 1, 100000));
+        return;
+    }
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + MAX(seconds, 0), 0, 0, 0,
+                                                   sp_wait_over, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    // Fired, the timer is invalid. The clock too, in case other sources keep the loop from getting to the timer.
+    do sp_uikit_pump(YES);
+    while (CFRunLoopTimerIsValid(timer) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < end);
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
 }
 
 // The launcher's error screen, when the JIT helper can't prepare the client (apps/client/launcher.m): the

@@ -3,6 +3,7 @@
 #   - Documents/spconsole*.log: the shims' console, the last 5 launches (spconsole.log is the latest),
 #     each line stamped with the local time. stats: lines every 30 s, lifecycle: lines as they happen.
 #   - Documents/<flavor>/Logs and Errors: the client's own logs and error reports.
+#   - The signing renewal's record: Library/sprenew.txt (the last outcome) and Documents/sprenew.log (each one).
 #   - The system's crash, jetsam and resource reports that mention the app (systemCrashLogs).
 # Output: work/triage/<date-time>/ (newest also at work/triage/latest). SP_FLAVOR picks the flavor
 # folder (scripts/flavor.sh). Needs the headset awake, unlocked and on the network. The companion does
@@ -34,7 +35,8 @@ fetch() {  # fetch <domain args> <source> <dest>
 
 echo "app container:"
 {
-  list $OUT/docs.json Documents/ $APP --subdirectory Documents | /usr/bin/grep -E '^Documents/spconsole[.0-9]*log$' || true
+  list $OUT/docs.json Documents/ $APP --subdirectory Documents | /usr/bin/grep -E '^Documents/(spconsole[.0-9]*log|sprenew\.log)$' || true
+  list $OUT/library.json Library/ $APP --subdirectory Library | /usr/bin/grep -x 'Library/sprenew.txt' || true
   list $OUT/logs.json Documents/$SP_FLAVOR_DIR/Logs/ $APP --subdirectory Documents/$SP_FLAVOR_DIR/Logs --recurse
   list $OUT/errors.json Documents/$SP_FLAVOR_DIR/Errors/ $APP --subdirectory Documents/$SP_FLAVOR_DIR/Errors --recurse
 } | while read -r src; do
@@ -78,5 +80,13 @@ print(f"  footprint peak {peak} MB, least left {left} MB, thermal {therm}")'
   echo "  last lines:"
   tail -5 "$log" | cut -c1-160 | sed 's/^/    /'
 done
+if [ -f $OUT/app/Library/sprenew.txt ]; then
+  echo
+  echo "renewal: $(cat $OUT/app/Library/sprenew.txt)"
+fi
+if [ -f $D/sprenew.log ]; then
+  echo "renewal history (last 10):"
+  tail -10 $D/sprenew.log | sed 's/^/  /'
+fi
 ls $OUT/app/Documents/$SP_FLAVOR_DIR/Errors 2>/dev/null | sed 's/^/client error report: /' || true
 find $OUT/system -type f 2>/dev/null | sed "s|^$OUT/system/|system report: |"

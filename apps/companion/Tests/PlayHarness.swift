@@ -1,0 +1,281 @@
+import XCTest
+
+/// Play as the app runs it (Pipeline), against devices, a Mac install, Xcode's accounts, and Blizzard's
+/// services that are all made up here: folders behind fake-devicectl.py, and BlizzardCDNTests' CDN. Nothing
+/// of this Mac's (its Library, its accounts, a paired device) is read or written, and no Blizzard file.
+@MainActor
+class PlayHarness: XCTestCase {
+    nonisolated static let phone = "FAKE-PHONE", tablet = "FAKE-TABLET"
+    private(set) var root: URL!
+    private(set) var pipeline: Pipeline!
+    private let cdn = BlizzardCDNTests.FakeCDN()
+    private var restore: [() -> Void] = []
+    /// A client that binds (one import), compiled once.
+    private static let clients = Result<[Data], Error> {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "sp-play-clients-\(getpid())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        return try (1...2).map { n in
+            let source = dir.appending(path: "client\(n).c"), out = dir.appending(path: "client\(n)")
+            try "int puts(const char *);\nint main(void) { return puts(\"client \(n)\"); }\n".write(to: source, atomically: true, encoding: .utf8)
+            try TestShell.check(ClientAssembly.xcrun, ["clang", "-arch", "arm64", source.path, "-o", out.path], mergingStderr: true)
+            return try Data(contentsOf: out)
+        }
+    }
+
+    var home: URL { root.appending(path: "devices") }
+    var mac: URL { root.appending(path: "mac") }
+    func device(_ path: String, on udid: String = phone) -> URL { home.appending(path: "\(udid)/data/\(path)") }
+
+    override func setUp() async throws {
+        // By its real path (/private/var), as listing a folder gives it.
+        let temporary = try XCTUnwrap(realpath(NSTemporaryDirectory(), nil))
+        defer { free(temporary) }
+        root = URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        let defaults = UserDefaults.standard, saved = defaults.persistentDomain(forName: domain)
+        restore.append { defaults.setPersistentDomain(saved ?? [:], forName: domain) }
+
+        let fake = home.appending(path: "devicectl")
+        try FileManager.default.copyItem(at: ClientAssemblyTests.repo.appending(path: "apps/companion/Tests/fake-devicectl.py"), to: fake)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        let (xcrun, retryWait, dropWait, log) = (Device.xcrun, Device.retryWait, Device.dropWait, Device.log)
+        restore.append { (Device.xcrun, Device.retryWait, Device.dropWait, Device.log) = (xcrun, retryWait, dropWait, log) }
+        Device.xcrun = fake.path
+        (Device.retryWait, Device.dropWait) = (.milliseconds(1), .milliseconds(1))
+        let (quietPeriod, quietPoll) = (GameFiles.quietPeriod, GameFiles.quietPoll)
+        restore.append { (GameFiles.quietPeriod, GameFiles.quietPoll) = (quietPeriod, quietPoll) }
+        let (resources, library) = (Paths.resources, Paths.userLibrary)
+        restore.append { (Paths.resources, Paths.userLibrary) = (resources, library) }
+        Paths.resources = root.appending(path: "resources")
+        Paths.userLibrary = root.appending(path: "Library")
+        let (images, fetch, assembler, preferences) = (DeveloperDiskImage.images, ClientBuild.fetch, ClientBuild.assembler, Signing.readPreferences)
+        restore.append {
+            (DeveloperDiskImage.images, ClientBuild.fetch, ClientBuild.assembler, Signing.readPreferences) = (images, fetch, assembler, preferences)
+        }
+        // A busy Mac mustn't have an answer run out halfway through a test.
+        let answerAge = Pipeline.answerAge
+        restore.append { Pipeline.answerAge = answerAge }
+        Pipeline.answerAge = 3600
+        let xcodeXcrun = Signing.xcrun
+        restore.append { Signing.xcrun = xcodeXcrun }
+        Signing.xcrun = "/usr/bin/true"
+        DeveloperDiskImage.images = root.appending(path: "images")
+        ClientBuild.fetch = cdn.fetch
+        ClientBuild.assembler = { device, beforeSigning, _ in
+            try await beforeSigning()
+            try Self.writeBuild(device)
+        }
+        Signing.readPreferences = { $0 == "com.apple.dt.Xcode" ? [
+            "DVTDeveloperAccountManagerAppleIDLists": ["IDE.Identifiers.Prod": [["identifier": "made-up"]]],
+            "IDEProvisioningTeamByIdentifier": ["made-up": [["teamID": "ABCDE12345", "teamName": "Made Up", "isFreeProvisioningTeam": false]]],
+        ] : [:] }
+
+        for key in defaults.dictionaryRepresentation().keys where key.contains("FAKE-") || [Pipeline.devicePinKey, Pipeline.lastDeviceKey, "devices"].contains(key) {
+            defaults.removeObject(forKey: key)
+        }
+        defaults.set("ABCDE12345", forKey: Signing.teamKey)
+        defaults.removeObject(forKey: Signing.bundlePrefixKey)
+        defaults.removeObject(forKey: Signing.noTunnelKey)
+        defaults.removeObject(forKey: Signing.enteredTeamKey)
+        defaults.set(mac.path, forKey: Flavor.installRootKey)
+        defaults.set(true, forKey: Device.copyGameFilesSettledKey)
+
+        try write("resources/ios/exports.json", #"{"platform":"ios","libraries":{"/usr/lib/libSystem.B.dylib":{"symbols":["_puts","dyld_stub_binder"]}}}"#)
+        let entries = ["Cryptex1,GenericDmg", "Cryptex1,GenericTrustCache", "Cryptex1,CryptexInfoPlist", "Cryptex1,GenericVolume"]
+        let ddi = root.appending(path: "images/iOS_DDI")
+        for (i, _) in entries.enumerated() { try write("images/iOS_DDI/Restore/file\(i)", "image \(i)") }
+        let manifest: [String: Any] = ["BuildIdentities": [["Info": ["Variant": "Developer Disk Image Cryptex"], "Manifest":
+            Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($1, ["Info": ["Path": "file\($0)"]]) })]]]
+        try (manifest as NSDictionary).write(to: ddi.appending(path: "Restore/BuildManifest.plist"))
+        try (["ProductBuildVersion": "27A1", "BuildVersion": "27A1"] as NSDictionary).write(to: ddi.appending(path: "version.plist"))
+        try write("devices/bundle-id", Signing.bundleID)
+
+        try publish(build: 1)
+        try addDevice(Self.phone, type: "iPhone", model: "iPhone18,1")
+        games([.classicEra])
+        try installOnMac([.classicEra], build: 1)
+        try Self.writeBuild(Device(name: "", udid: "", kind: .iPhone))
+        try await openCompanion()
+    }
+
+    override func tearDown() async throws {
+        pipeline = nil
+        restore.reversed().forEach { $0() }
+        restore = []
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    // MARK: The Mac
+
+    /// The companion opened, and the device found by its 15 s check.
+    func openCompanion() async throws {
+        _ = try await GameInstall.read()
+        pipeline = Pipeline(watching: false)
+        Device.log = { [weak pipeline] line in Task { @MainActor in pipeline?.appendLog(line) } }
+        await pipeline.refreshDevices()
+    }
+
+    func write(_ path: String, _ text: String, age: TimeInterval = 86_400) throws {
+        try write(root.appending(path: path), data: Data(text.utf8), age: age)
+    }
+
+    func write(_ url: URL, data: Data, age: TimeInterval = 86_400) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: (Date().timeIntervalSince1970 - age).rounded())],
+                                              ofItemAtPath: url.path)
+    }
+
+    /// A finished device build, with a year's profile, or one that runs out in `expires`.
+    nonisolated static func writeBuild(_ device: Device, expires: TimeInterval = 365 * 86_400) throws {
+        let profile = try PropertyListSerialization.data(fromPropertyList: ["UUID": UUID().uuidString, "ExpirationDate": Date(timeIntervalSinceNow: expires)],
+                                                         format: .xml, options: 0)
+        try FileManager.default.createDirectory(at: Paths.clientApp(device), withIntermediateDirectories: true)
+        try profile.write(to: Paths.clientApp(device).appending(path: "embedded.mobileprovision"))
+        try "\(Signing.bundleID) \(ClientBuild.resourcesMark(device))".write(to: ClientBuild.buildComplete(device), atomically: true, encoding: .utf8)
+        try UUID().uuidString.write(to: ClientBuild.buildIDFile(device), atomically: true, encoding: .utf8)
+    }
+
+    private var published: [Int: BlizzardCDNTests.Build] = [:]
+    private static let products = Flavor.allCases.filter { $0.clientPath == BlizzardCDNTests.exePath }.map(\.product)
+
+    /// Makes build `n` (1 or 2) Blizzard's current one of the Classic games, in every region.
+    func publish(build n: Int) throws {
+        let build = try published[n] ?? BlizzardCDNTests().addBuild(cdn, seed: UInt32(n), client: try Self.clients.get()[n - 1])
+        published[n] = build
+        for region in ["us", "eu"] {
+            for product in Self.products {
+                let service = "\(region).version.battle.net/v2/products/\(product)/"
+                cdn[service + "versions"] = Data(("Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|KeyRing!HEX:16|BuildId!DEC:4|VersionsName!String:0|ProductConfig!HEX:16\n"
+                    + "\(region)|\(build.buildConfig)|\(build.cdnConfig)||\(n)|1.15.\(n).100|\n").utf8)
+                cdn[service + "cdns"] = Data(("Name!STRING:0|Path!STRING:0|Hosts!STRING:0|Servers!STRING:0|ConfigPath!STRING:0\n"
+                    + "\(region)|tpr/wow|cdn.test|https://cdn.test/|x\n").utf8)
+            }
+        }
+    }
+
+    /// The Mac's install: `games` at build `n` in `region`, with a store of a few files a day old.
+    func installOnMac(_ games: [Flavor], build n: Int, region: String = "us") throws {
+        let build = try XCTUnwrap(published[n])
+        let version = BlizzardCDN.Version(region: region, buildConfig: build.buildConfig, cdnConfig: build.cdnConfig, keyRing: "",
+                                          buildID: "\(n)", versionsName: "1.15.\(n).100", productConfig: "")
+        let rows = games.map { BlizzardCDN.buildInfoLine(product: $0.product, version: version, cdns: .init(path: "p", hosts: "h", servers: "s"),
+                                                         tags: "OSX \(region) enUS text?") }
+        try write("mac/.build.info", GameStore.buildInfoText(rows))
+        for game in games {
+            try write(game.clientExecutable(in: mac), data: Data("client".utf8))
+            try write(mac.appending(path: "\(game.folder)/Logs/a.log"), data: Data("log".utf8), age: 3600)
+        }
+        let config = try XCTUnwrap(cdn["cdn.test/tpr/wow/" + BlizzardCDN.path("config", build.buildConfig)])
+        try write(mac.appending(path: "Data/" + GameFiles.configPath(build.buildConfig)), data: config, age: 90_000)
+        try write("mac/Data/indices/\(String(repeating: "a", count: 32)).index", "cdn index")
+        for name in ["data/data.000", "data/data.001", "data/0000000005.idx", "ecache/0000000005.idx"] {
+            try write("mac/Data/" + name, "build \(n) \(name)", age: n == 1 ? 90_000 : 86_400)
+        }
+    }
+
+    func games(_ flavors: [Flavor], on udid: String = phone) {
+        Device(name: "", udid: udid, kind: .iPhone).setFlavors(flavors)
+    }
+
+    func copying(_ on: Bool) {
+        Device(name: "", udid: Self.phone, kind: .iPhone).setCopiesGameFiles(on)
+    }
+
+    // MARK: The devices
+
+    /// A paired, connected device with the identity file and pairing record, and nothing else.
+    func addDevice(_ udid: String, type: String, model: String) throws {
+        let entry: [String: Any] = [
+            "hardwareProperties": ["platform": "iOS", "deviceType": type, "udid": udid, "productType": model],
+            "connectionProperties": ["pairingState": "paired", "transportType": "wired"], "deviceProperties": ["name": udid, "developerModeStatus": "enabled"]]
+        try write(home.appending(path: "\(udid)/device.json"), data: JSONSerialization.data(withJSONObject: entry))
+        for name in ["spidentity", "sppairing.plist"] { try write(device("Library/" + name, on: udid), data: Data("made up".utf8)) }
+    }
+
+    /// Unplugs a device, or plugs it back in.
+    func setConnected(_ on: Bool, _ udid: String) throws {
+        let (here, away) = (home.appending(path: "\(udid)/device.json"), home.appending(path: "\(udid)/away"))
+        try FileManager.default.moveItem(at: on ? away : here, to: on ? here : away)
+    }
+
+    func runClient() throws { try write(home.appending(path: "\(Self.phone)/pid"), data: Data("4321".utf8)) }
+    var clientRuns: Bool { FileManager.default.fileExists(atPath: home.appending(path: "\(Self.phone)/pid").path) }
+
+    /// Runs `script` (in the devices' folder) just before the next Play's `n`th call.
+    func before(call n: Int, _ script: String) throws { try script.write(to: home.appending(path: "hook-\(n)"), atomically: true, encoding: .utf8) }
+
+    /// Fails the next Play's calls `first` to `last`.
+    func fail(_ calls: ClosedRange<Int>, _ text: String) throws {
+        try "\(calls.lowerBound) \(calls.upperBound) \(text)".write(to: home.appending(path: "fault"), atomically: true, encoding: .utf8)
+    }
+
+    /// Every file on a device as "path: size date text", less what the launcher writes.
+    func files(on udid: String = phone, dates: Bool = false) throws -> [String: String] {
+        let data = home.appending(path: "\(udid)/data").path
+        var out: [String: String] = [:]
+        for path in FileManager.default.enumerator(atPath: data)?.compactMap({ $0 as? String }) ?? [] {
+            let url = URL(fileURLWithPath: data + "/" + path)
+            let v = try url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+            guard v.isRegularFile == true, path != "Library/spfree.txt" else { continue }
+            out[path] = try Data(contentsOf: url).base64EncodedString() + (dates ? " \(Int(v.contentModificationDate!.timeIntervalSince1970))" : "")
+        }
+        return out
+    }
+
+    func text(_ path: String, on udid: String = phone) -> String? { try? String(contentsOf: device(path, on: udid), encoding: .utf8) }
+
+    // MARK: Playing
+
+    struct Played {
+        /// The devicectl calls before the launch, or all of them when it didn't launch.
+        var calls: [String]
+        var launched: Bool
+        var failure: String?
+        var seconds: TimeInterval
+        func count(_ call: String) -> Int { calls.filter { $0 == call }.count }
+    }
+
+    /// Runs an action (Play) to its end: the client starts, and quits at once.
+    @discardableResult
+    func play(_ action: ((Pipeline) -> Void)? = nil, during: (() async throws -> Void)? = nil) async throws -> Played {
+        let log = home.appending(path: "calls.log"), ended = home.appending(path: "ended.log")
+        for url in [log, ended] { try? FileManager.default.removeItem(at: url) }
+        func lines(_ url: URL) -> [String] { ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init) }
+        let start = Date()
+        (action ?? { $0.play() })(pipeline)
+        try await during?()
+        while pipeline.isBusy {
+            guard Date().timeIntervalSince(start) < 180 else { throw Failure("Play is still running: \(pipeline.steps)") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // The free space is read once the client starts, beside the steps: let it finish.
+        let launch = lines(log).firstIndex(of: "process launch")
+        for _ in 0..<400 where lines(ended).count < lines(log).count || launch.map({ !lines(log)[$0...].contains("copy from Library/spfree.txt") }) ?? false {
+            if pipeline.steps.contains(where: { $0.state == .failed }), lines(ended).count == lines(log).count { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let calls = lines(log)
+        for name in try FileManager.default.contentsOfDirectory(atPath: home.path) where name.hasPrefix("hook-") || name == "fault" {
+            try FileManager.default.removeItem(at: home.appending(path: name))
+        }
+        let failed = pipeline.steps.first { $0.state == .failed }
+        return Played(calls: launch.map { Array(calls[..<$0]) } ?? calls, launched: launch != nil,
+                      failure: failed.map { "\($0.title): \($0.detail ?? "")" }, seconds: Date().timeIntervalSince(start))
+    }
+
+    /// A first Play: a device with nothing left to do.
+    func settle() async throws {
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+    }
+
+    /// What a Play wrote to the device.
+    func sent(_ played: Played) throws -> [String] {
+        XCTAssertNil(played.failure)
+        return played.calls.filter { $0.hasPrefix("copy to ") }.map { String($0.dropFirst("copy to ".count)) }
+    }
+}

@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -478,6 +479,9 @@ static void apply_github_api_headers(NSMutableURLRequest *request, SPAddonsExpec
 @property (nonatomic, copy, nullable) NSString *githubToken;
 @property (nonatomic) NSInteger redirects;
 @property (nonatomic, strong) NSMutableData *buffer;
+@property (nonatomic, strong) NSData *body;
+@property (nonatomic) int zipFD;
+@property (nonatomic) NSUInteger received;
 @property (nonatomic, copy, nullable) NSString *problem;
 @property (nonatomic, strong) dispatch_semaphore_t done;
 @end
@@ -542,7 +546,8 @@ didReceiveResponse:(NSURLResponse *)response
         return;
     }
     if (http.statusCode != 200) {
-        self.problem = [NSString stringWithFormat:@"HTTP %ld", (long)http.statusCode];
+        self.problem = ([http.URL.host isEqual:@"api.github.com"] ? sp_github_refusal(http) : nil)
+            ?: [NSString stringWithFormat:@"HTTP %ld", (long)http.statusCode];
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
@@ -557,7 +562,19 @@ didReceiveResponse:(NSURLResponse *)response
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
-    self.buffer = [NSMutableData data];
+    if (self.kind == SPAddonsExpectedKindZip) {
+        // Keep the streaming size and redirect checks, but let the OS evict pages of the packed file.
+        // Unlink it immediately so cancellation or a killed app cannot leave a staged download behind.
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        self.zipFD = open(path.fileSystemRepresentation, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (self.zipFD < 0 || unlink(path.fileSystemRepresentation) != 0) {
+            self.problem = @"couldn’t create a temporary file for the download";
+            completionHandler(NSURLSessionResponseCancel);
+            return;
+        }
+    } else {
+        self.buffer = [NSMutableData data];
+    }
     completionHandler(NSURLSessionResponseAllow);
 }
 
@@ -567,13 +584,29 @@ didReceiveResponse:(NSURLResponse *)response
         [dataTask cancel];
         return;
     }
-    if (data.length > self.maxBytes || self.buffer.length > self.maxBytes - data.length) {
+    if (data.length > self.maxBytes || self.received > self.maxBytes - data.length) {
         self.problem = @"the download exceeds the size limit";
         self.buffer = nil;
         [dataTask cancel];
         return;
     }
-    [self.buffer appendData:data];
+    self.received += data.length;
+    if (self.zipFD < 0) {
+        [self.buffer appendData:data];
+        return;
+    }
+    const uint8_t *bytes = data.bytes;
+    for (NSUInteger left = data.length; left;) {
+        ssize_t n = write(self.zipFD, bytes, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            self.problem = @"couldn’t save the addon download";
+            [dataTask cancel];
+            return;
+        }
+        bytes += n;
+        left -= n;
+    }
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
@@ -585,9 +618,24 @@ didReceiveResponse:(NSURLResponse *)response
     } else if (self.problem) {
         self.buffer = nil;
     }
+    if (self.zipFD >= 0) {
+        if (!self.problem && self.received) {
+            void *bytes = mmap(NULL, self.received, PROT_READ, MAP_PRIVATE, self.zipFD, 0);
+            if (bytes == MAP_FAILED) self.problem = @"couldn’t read the downloaded addon";
+            else self.body = [[NSData alloc] initWithBytesNoCopy:bytes length:self.received deallocator:^(void *p, NSUInteger n) {
+                munmap(p, n);
+            }];
+        }
+        close(self.zipFD);
+        self.zipFD = -1;
+    } else {
+        self.body = self.buffer;
+    }
     dispatch_semaphore_signal(self.done);
 }
 @end
+
+static BOOL is_held(void);
 
 static NSLock *bg_session_lock(void) {
     static NSLock *lock;
@@ -596,12 +644,12 @@ static NSLock *bg_session_lock(void) {
     return lock;
 }
 
-static NSURLSession *bg_active_session;
+static NSMutableSet<NSURLSession *> *bg_sessions;
 static BOOL bg_cancelled;
 
 static NSData *sp_addons_fetch_impl(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
                                     NSURLSessionConfiguration *config, NSString *githubToken,
-                                    BOOL trackAsBackground, NSString **problem) {
+                                    BOOL cancelOnPlay, NSString **problem) {
     if (!sp_addons_url_ok(url, problem)) return nil;
     NSURLSessionConfiguration *cfg = config ? [config copy] : NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.URLCache = nil;
@@ -617,6 +665,7 @@ static NSData *sp_addons_fetch_impl(NSURL *url, SPAddonsExpectedKind kind, NSUIn
     }
     NSString *cleanToken = githubToken.length ? validated_github_token(githubToken, NULL) : nil;
     SPAddonsFetchDelegate *delegate = [SPAddonsFetchDelegate new];
+    delegate.zipFD = -1;
     delegate.originalURL = url;
     delegate.kind = kind;
     delegate.maxBytes = maxBytes;
@@ -631,7 +680,8 @@ static NSData *sp_addons_fetch_impl(NSURL *url, SPAddonsExpectedKind kind, NSUIn
     }
 
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
-    if (trackAsBackground) {
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+    if (cancelOnPlay) {
         [bg_session_lock() lock];
         if (bg_cancelled) {
             [bg_session_lock() unlock];
@@ -639,24 +689,24 @@ static NSData *sp_addons_fetch_impl(NSURL *url, SPAddonsExpectedKind kind, NSUIn
             *problem = @"cancelled: a game started";
             return nil;
         }
-        bg_active_session = session;
+        if (!bg_sessions) bg_sessions = [NSMutableSet set];
+        [bg_sessions addObject:session];
         [bg_session_lock() unlock];
     }
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
     [task resume];
     dispatch_semaphore_wait(delegate.done, DISPATCH_TIME_FOREVER);
-    if (trackAsBackground) {
+    if (cancelOnPlay) {
         [bg_session_lock() lock];
-        if (bg_active_session == session) bg_active_session = nil;
+        [bg_sessions removeObject:session];
         [bg_session_lock() unlock];
     }
     [session invalidateAndCancel];
 
-    if (delegate.problem || !delegate.buffer) {
+    if (delegate.problem || !delegate.body) {
         *problem = delegate.problem ?: @"no response";
         return nil;
     }
-    return delegate.buffer;
+    return delegate.body;
 }
 
 NSData *sp_addons_fetch_with_token(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes,
@@ -687,7 +737,8 @@ static SPAddonsFetch wrap_fetch(SPFetch fetch) {
 
 static SPAddonsFetch live_fetch(void) {
     return ^NSData *(NSURL *url, SPAddonsExpectedKind kind, NSUInteger maxBytes, NSString **problem) {
-        return sp_addons_fetch(url, kind, maxBytes, nil, problem);
+        // Settings downloads also stop if a game starts before they finish.
+        return sp_addons_fetch_impl(url, kind, maxBytes, nil, load_github_token(), YES, problem);
     };
 }
 
@@ -1182,47 +1233,49 @@ BOOL sp_zip_unpack(NSData *zip, NSArray<NSDictionary *> *folders, NSString *into
         [createdDirs addObject:dir];
         NSString *dirPrefix = [[dir stringByStandardizingPath] stringByAppendingString:@"/"];
         NSUInteger files = 0;
+        // A pool per entry: each one's bytes go once they're written, or a big addon's whole unpacked size
+        // stays in memory until the caller's pool drains. What went wrong is made in that pool too, and
+        // *problem doesn't retain it, so it leaves the pool in a strong variable.
+        NSString *why = nil;
         for (SPZipEntry *e in entries) {
-            if (![e.name hasPrefix:path] || e.name.length == path.length) continue;
-            NSString *rel = [e.name substringFromIndex:path.length];
-            NSString *dest = [dir stringByAppendingPathComponent:rel];
-            if (![[dest stringByStandardizingPath] hasPrefix:dirPrefix]) {
-                cleanup();
-                *problem = [NSString stringWithFormat:@"the zip has an unsafe path (%@)", e.name];
-                return NO;
-            }
-            if ([e.name hasSuffix:@"/"]) {
-                if (![fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil]) {
-                    cleanup();
-                    *problem = [@"couldn't make a folder for " stringByAppendingString:e.name];
-                    return NO;
+            if (is_held()) { why = @"a game started"; break; }
+            @autoreleasepool {
+                if (![e.name hasPrefix:path] || e.name.length == path.length) continue;
+                NSString *rel = [e.name substringFromIndex:path.length];
+                NSString *dest = [dir stringByAppendingPathComponent:rel];
+                if (![[dest stringByStandardizingPath] hasPrefix:dirPrefix]) {
+                    why = [NSString stringWithFormat:@"the zip has an unsafe path (%@)", e.name];
+                    break;
                 }
-                continue;
+                if ([e.name hasSuffix:@"/"]) {
+                    if (![fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil]) {
+                        why = [@"couldn't make a folder for " stringByAppendingString:e.name];
+                        break;
+                    }
+                    continue;
+                }
+                if (fileCount >= SPAddonsMaxZipEntries) {
+                    why = @"the zip has too many files";
+                    break;
+                }
+                NSString *bad = nil;
+                NSData *data = zip_data(zip, e, SPAddonsMaxUnpackedBytes - unpackedTotal, &bad);
+                if (!data) { why = bad; break; }
+
+                unpackedTotal += data.length;
+                fileCount++;
+                if (![fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]) {
+                    why = [@"couldn't make a folder for " stringByAppendingString:e.name];
+                    break;
+                }
+                if (!write_file_strict(dest, data)) {
+                    why = [@"couldn't write " stringByAppendingString:e.name];
+                    break;
+                }
+                files++;
             }
-            if (fileCount >= SPAddonsMaxZipEntries) {
-                cleanup();
-                *problem = @"the zip has too many files";
-                return NO;
-            }
-            NSData *data = zip_data(zip, e, SPAddonsMaxUnpackedBytes - unpackedTotal, problem);
-            if (!data) {
-                cleanup();
-                return NO;
-            }
-            unpackedTotal += data.length;
-            fileCount++;
-            if (![fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]) {
-                cleanup();
-                *problem = [@"couldn't make a folder for " stringByAppendingString:e.name];
-                return NO;
-            }
-            if (!write_file_strict(dest, data)) {
-                cleanup();
-                *problem = [@"couldn't write " stringByAppendingString:e.name];
-                return NO;
-            }
-            files++;
         }
+        if (why) { cleanup(); *problem = why; return NO; }
         if (!files) {
             cleanup();
             *problem = [NSString stringWithFormat:@"it has nothing for %@", f[@"name"]];
@@ -1614,6 +1667,69 @@ static NSString *github_repo(NSString *link) {
     return [NSString stringWithFormat:@"%@/%@", owner, name];
 }
 
+// GitHub answers 60 API requests an hour from one address without a key (a household, or a carrier's many
+// phones, shares one), then refuses them with 403 or 429.
+static NSString *const refused_text = @"GitHub answers only so many checks an hour from one network, and this one’s are used up.";
+
+BOOL sp_github_refused(NSString *problem) { return [problem hasPrefix:refused_text]; }
+
+NSString *sp_github_refusal(NSHTTPURLResponse *response) {
+    NSString *after = [response valueForHTTPHeaderField:@"Retry-After"], *reset = [response valueForHTTPHeaderField:@"X-RateLimit-Reset"];
+    BOOL spent = [[response valueForHTTPHeaderField:@"X-RateLimit-Remaining"] isEqual:@"0"];
+    // A 403 alone may be one repository's (taken down, or private), which says nothing about the others.
+    if (response.statusCode != 429 && !(response.statusCode == 403 && (after || spent))) return nil;
+    NSTimeInterval wait = after.doubleValue > 0 ? after.doubleValue : spent ? reset.doubleValue - NSDate.date.timeIntervalSince1970 : 0;
+    if (wait <= 0 || wait > 24 * 3600) return [refused_text stringByAppendingString:@" Try again later."];
+    // The minute after, since the time shown has no seconds.
+    NSString *when = [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSinceNow:wait + 60]
+                                                    dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle];
+    return [refused_text stringByAppendingFormat:@" Try again after %@.", when];
+}
+
+SPFetch sp_github_remember(SPFetch fetch) {
+    NSMutableDictionary<NSURL *, id> *answers = [NSMutableDictionary dictionary];  // the bytes, or why there are none
+    __block NSString *refused = nil;
+    return ^NSData *(NSURL *url, NSRange range, NSString **problem) {
+        BOOL api = [url.host isEqual:@"api.github.com"];
+        @synchronized (answers) {
+            id known = answers[url] ?: (api ? refused : nil);
+            if ([known isKindOfClass:NSString.class]) *problem = known;
+            if (known) return [known isKindOfClass:NSData.class] ? known : nil;
+        }
+        NSString *why = nil;
+        NSData *data = fetch(url, range, &why);
+        @synchronized (answers) {
+            // Not a dropped connection: the next one to ask may get through.
+            if (data || [why hasPrefix:@"HTTP "]) answers[url] = data ?: why;
+            if (api && sp_github_refused(why)) refused = why;
+        }
+        if (!data) *problem = why;
+        return data;
+    };
+}
+
+NSString *sp_github_latest_tag(NSString *repo, SPRedirect redirect, NSString **problem) {
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/latest", repo]];
+    for (int hop = 0; hop < 3; hop++) {  // a renamed repository's goes to its new name's first
+        NSString *to = redirect(url, problem);
+        if (!to) return nil;
+        NSURLComponents *next = [NSURLComponents componentsWithURL:[NSURL URLWithString:to relativeToURL:url] ?: url resolvingAgainstBaseURL:YES];
+        NSArray<NSString *> *path = [next.percentEncodedPath componentsSeparatedByString:@"/"];  // "", owner, name, "releases", …
+        if (![next.scheme isEqual:@"https"] || ![next.host isEqual:@"github.com"] || next.port || next.user || next.password || path.count < 4 ||
+            ![path[3] isEqual:@"releases"])
+            break;  // off GitHub, or a sign-in page
+        if (path.count == 4) { *problem = SPCDNNotFound; return nil; }  // the list: there's no latest release
+        if (path.count == 5 && [path[4] isEqual:@"latest"]) { url = next.URL; continue; }
+        if (path.count < 6 || ![path[4] isEqual:@"tag"]) break;
+        // A tag may have slashes of its own.
+        NSString *tag = [[path subarrayWithRange:NSMakeRange(5, path.count - 5)] componentsJoinedByString:@"/"].stringByRemovingPercentEncoding;
+        if (tag.length) return tag;
+        break;
+    }
+    *problem = @"an unexpected redirect";
+    return nil;
+}
+
 // Validates a GitHub Release asset download URL: public HTTPS on a trusted GitHub release/asset host,
 // or (for private repositories) a GitHub Releases asset API endpoint (/repos/.../releases/assets/<id> or
 // /repositories/<id>/releases/assets/<id>).
@@ -1701,6 +1817,7 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
     if (!repoID) {
         NSURL *repoURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@", repo]];
         NSDictionary *meta = fetch_json(fetch, repoURL, SPAddonsExpectedKindJSON, max_json_bytes, nil, nil, &why);
+        if (sp_github_refused(why)) { *problem = why; return nil; }
         if (![meta isKindOfClass:NSDictionary.class]) {
             if ([why isEqual:SPCDNNotFound]) {
                 *problem = sp_addons_has_github_token()
@@ -1725,6 +1842,7 @@ static NSDictionary *addons_github_ex(NSString *link, NSNumber *pinnedRepoID, NS
 
     NSURL *apiURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repositories/%@/releases/latest", repoID]];
     NSDictionary *release = fetch_json(fetch, apiURL, SPAddonsExpectedKindJSON, max_json_bytes, nil, nil, &why);
+    if (sp_github_refused(why)) { *problem = why; return nil; }
     if (![release isKindOfClass:NSDictionary.class] || ![release[@"assets"] isKindOfClass:NSArray.class]) {
         if ([why isEqual:SPCDNNotFound]) {
             *problem = (isPrivate && !sp_addons_has_github_token())
@@ -1846,57 +1964,24 @@ NSDictionary *sp_addons_github(NSString *link, NSString *flavor, NSDictionary *c
     return addons_github_ex(link, nil, nil, NO, flavor, catalog, wrap_fetch(fetch), problem);
 }
 
-static NSString *addons_check_github(NSString *record, NSString *flavor, SPAddonsFetch fetch) {
-    // Snapshot the recorded GitHub repos under swap_lock(), run network checks outside the lock, then merge
-    // results back under swap_lock() so a concurrent install or removal is never clobbered.
-    [swap_lock() lock];
-    NSArray<NSMutableDictionary *> *snapshot = record_read(record);
-    NSMutableArray<NSDictionary *> *targets = [NSMutableArray array];
-    NSMutableDictionary<NSString *, id> *snapshotRepoIDs = [NSMutableDictionary dictionary];
-    for (NSDictionary *a in snapshot) {
-        if ([a[@"source"] isEqual:@"github"] && [a[@"repo"] isKindOfClass:NSString.class]) {
-            NSMutableDictionary *t = [@{
-                @"id": a[@"id"],
-                @"repo": a[@"repo"],
-                @"version": [a[@"version"] isKindOfClass:NSString.class] ? a[@"version"] : @"",
-                @"sha256": is_sha256(a[@"sha256"]) ? [a[@"sha256"] lowercaseString] : @"",
-            } mutableCopy];
-            NSNumber *repoID = positive_id(a[@"repo_id"]);
-            if (repoID) t[@"repo_id"] = repoID;
-            snapshotRepoIDs[a[@"id"]] = repoID ?: NSNull.null;
-            if ([a[@"pins"] isKindOfClass:NSDictionary.class]) t[@"pins"] = [a[@"pins"] copy];
-            if ([a[@"latest"] isKindOfClass:NSString.class]) t[@"latest"] = a[@"latest"];
-            if ([a[@"digest_mismatch"] isKindOfClass:NSNumber.class] && [a[@"digest_mismatch"] boolValue])
-                t[@"digest_mismatch"] = @YES;
-            if ([a[@"private"] isKindOfClass:NSNumber.class] && [a[@"private"] boolValue])
-                t[@"private"] = @YES;
-            [targets addObject:t];
-        }
-    }
-    [swap_lock() unlock];
+// Cache release metadata for this check and its updates, never zip bytes or private assets.
+static SPAddonsFetch remember_json(SPAddonsFetch fetch) {
+    SPFetch remembered = sp_github_remember(^NSData *(NSURL *url, NSRange range, NSString **why) {
+        return fetch(url, SPAddonsExpectedKindJSON, max_json_bytes, why);
+    });
+    return ^NSData *(NSURL *url, SPAddonsExpectedKind kind, NSUInteger limit, NSString **why) {
+        if (kind == SPAddonsExpectedKindJSON && limit == max_json_bytes && [url.host isEqual:@"api.github.com"])
+            return remembered(url, NSMakeRange(0, 0), why);
+        return fetch(url, kind, limit, why);
+    };
+}
 
-    NSMutableArray *lines = [NSMutableArray array];
-    NSMutableDictionary<NSString *, NSDictionary *> *results = [NSMutableDictionary dictionary];
-    for (NSDictionary *t in targets) {
-        NSString *why = nil;
-        BOOL isPriv = [t[@"private"] isKindOfClass:NSNumber.class] && [t[@"private"] boolValue];
-        NSDictionary *e = addons_github_ex(t[@"repo"], t[@"repo_id"], t[@"id"], isPriv, flavor, nil, fetch, &why);
-        if (!e) {
-            [lines addObject:[NSString stringWithFormat:@"%@: %@", t[@"repo"], why]];
-            continue;
-        }
-        NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
-        NSString *remoteSha = is_sha256(ef[@"sha256"]) ? [ef[@"sha256"] lowercaseString] : nil;
-        NSString *pinnedSha = pinned_sha_for_tag(t, e[@"version"]);
-        BOOL wasMismatch = [t[@"digest_mismatch"] boolValue] && [t[@"latest"] isEqual:e[@"version"]] && !remoteSha;
-        BOOL tampered = (pinnedSha && remoteSha && ![remoteSha isEqual:pinnedSha]) || wasMismatch;
-        [lines addObject:tampered ? [NSString stringWithFormat:@"%@ %@ (SHA-256 changed!)", t[@"repo"], e[@"version"]]
-                                  : [NSString stringWithFormat:@"%@ %@", t[@"repo"], e[@"version"]]];
-        results[t[@"id"]] = e;
-    }
-
+// An install or removal while the network was busy wins. Merge only this release's metadata into
+// the current record, and only for links that still have the same immutable repository ID.
+static void merge_releases(NSString *record, NSDictionary *snapshotRepoIDs, NSDictionary *results) {
     if (results.count) {
         [swap_lock() lock];
+        if (held) { [swap_lock() unlock]; return; }
         NSString *lastTx = nil;
         NSMutableArray<NSMutableDictionary *> *addons = record_read_ex(record, &lastTx, nil);
         BOOL changed = NO;
@@ -1917,6 +2002,7 @@ static NSString *addons_check_github(NSString *record, NSString *flavor, SPAddon
             BOOL preserveMismatch = prevMismatch && [a[@"latest"] isEqual:latestVer] && !latestSha;
             BOOL tampered = (pinnedSha && latestSha && ![latestSha isEqual:pinnedSha]) || preserveMismatch;
             if (![a[@"latest"] isEqual:latestVer]) { a[@"latest"] = latestVer; changed = YES; }
+            if (!ef) continue;  // a redirect confirms only the tag
             if (latestFile) {
                 if (![a[@"latest_file"] isEqual:latestFile]) { a[@"latest_file"] = latestFile; changed = YES; }
             } else if (a[@"latest_file"]) {
@@ -1939,14 +2025,97 @@ static NSString *addons_check_github(NSString *record, NSString *flavor, SPAddon
         if (changed) record_write_tx(record, addons, lastTx);
         [swap_lock() unlock];
     }
-    return lines.count ? [lines componentsJoinedByString:@", "] : @"no GitHub links";
+}
+
+static BOOL github_flag(id value) {
+    return [value isKindOfClass:NSNumber.class] && [value boolValue];
+}
+
+static NSString *check_records(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect,
+                               SPAddonsFetch fetch, NSString **refused) {
+    NSMutableDictionary<NSString *, NSMutableArray<NSArray *> *> *links = [NSMutableDictionary dictionary];
+    NSMutableDictionary *ids = [NSMutableDictionary dictionary], *results = [NSMutableDictionary dictionary];
+    [swap_lock() lock];
+    for (NSString *flavor in records) {
+        ids[flavor] = [NSMutableDictionary dictionary];
+        results[flavor] = [NSMutableDictionary dictionary];
+        for (NSDictionary *a in record_read(records[flavor])) {
+            if (![a[@"source"] isEqual:@"github"] || ![a[@"id"] isKindOfClass:NSString.class]) continue;
+            NSString *repo = github_repo(a[@"repo"]);
+            if (!repo) continue;
+            NSNumber *repoID = positive_id(a[@"repo_id"]);
+            ids[flavor][a[@"id"]] = repoID ?: NSNull.null;
+            NSString *key = repoID.stringValue ?: repo.lowercaseString;
+            if (!links[key]) links[key] = [NSMutableArray array];
+            [links[key] addObject:@[flavor, a, repo]];
+        }
+    }
+    [swap_lock() unlock];
+
+    NSMutableArray *lines = [NSMutableArray array];
+    __block NSString *no = nil;
+    dispatch_queue_t queue = dispatch_queue_create("slashplayed.addons.github", DISPATCH_QUEUE_CONCURRENT);
+    dispatch_semaphore_t room = dispatch_semaphore_create(6);
+    dispatch_group_t group = dispatch_group_create();
+    for (NSString *key in [links.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        dispatch_semaphore_wait(room, DISPATCH_TIME_FOREVER);
+        if (is_held()) { dispatch_semaphore_signal(room); break; }
+        dispatch_group_async(group, queue, ^{
+            @autoreleasepool {
+                // A tag alone cannot detect an asset replaced under the same name. Always fetch
+                // the release for a pinned digest. Never send private repository names to the web probe.
+                BOOL probe = redirect != nil;
+                for (NSArray *link in links[key]) {
+                    NSDictionary *a = link[1];
+                    if (github_flag(a[@"private"]) || github_flag(a[@"digest_mismatch"]) ||
+                        is_sha256(a[@"sha256"]) || is_sha256(a[@"latest_sha256"]) || a[@"pins"])
+                        probe = NO;
+                }
+                NSString *unsaid = nil;
+                NSString *tag = probe ? sp_github_latest_tag(links[key][0][2], redirect, &unsaid) : nil;
+                for (NSArray *link in links[key]) {
+                    if (is_held()) break;
+                    NSString *flavor = link[0], *repo = link[2], *why = nil;
+                    NSDictionary *a = link[1], *e = nil;
+                    if (tag && [tag isEqual:a[@"latest"] ?: a[@"version"]]) {
+                        e = @{@"version": tag};
+                    } else if ([unsaid hasPrefix:NSURLErrorDomain]) {
+                        why = [NSString stringWithFormat:@"GitHub didn’t answer (%@)", unsaid];
+                    } else {
+                        e = addons_github_ex(repo, positive_id(a[@"repo_id"]), a[@"id"], github_flag(a[@"private"]),
+                                             flavor, nil, fetch, &why);
+                    }
+                    NSString *version = e[@"version"];
+                    NSString *remoteSha = e[@"file"][@"sha256"];
+                    NSString *pin = version ? pinned_sha_for_tag(a, version) : nil;
+                    BOOL mismatch = (pin && is_sha256(remoteSha) && ![pin isEqual:remoteSha.lowercaseString]) ||
+                        (github_flag(a[@"digest_mismatch"]) && [a[@"latest"] isEqual:version] && !is_sha256(remoteSha));
+                    NSString *line = version ? [NSString stringWithFormat:@"%@ %@%@", repo, version, mismatch ? @" (SHA-256 changed!)" : @""]
+                                             : [NSString stringWithFormat:@"%@: %@", repo, why];
+                    @synchronized (lines) {
+                        if (sp_github_refused(why)) no = why;
+                        if (e) results[flavor][a[@"id"]] = e;
+                        [lines addObject:redirect ? [NSString stringWithFormat:@"%@ %@", flavor, line] : line];
+                    }
+                }
+            }
+            dispatch_semaphore_signal(room);
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    for (NSString *flavor in records) merge_releases(records[flavor], ids[flavor], results[flavor]);
+    if (refused) *refused = no;
+    return lines.count ? [[lines sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "] : @"no GitHub links";
+}
+
+NSString *sp_addons_check_github_records(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect,
+                                         SPFetch fetch, NSString **refused) {
+    return check_records(records, redirect, wrap_fetch(fetch), refused);
 }
 
 NSString *sp_addons_check_github(NSString *record, NSString *flavor, SPFetch fetch) {
-    return addons_check_github(record, flavor, wrap_fetch(fetch));
+    return check_records(@{flavor: record}, nil, wrap_fetch(fetch), NULL);
 }
-
-// ---- staged preview archives (for digestless GitHub releases)
 
 static NSString *safe_staged_path(NSString *staging, id stagedName) {
     if (![staging isKindOfClass:NSString.class] || !staging.length) return nil;
@@ -1969,6 +2138,22 @@ void sp_addons_discard_preview_staged(NSArray<NSDictionary *> *entries, NSString
 }
 
 // ---- installs and removals
+
+void sp_addons_unhold(void) {
+    [bg_session_lock() lock];
+    bg_cancelled = NO;
+    [bg_session_lock() unlock];
+    [swap_lock() lock];
+    held = NO;
+    [swap_lock() unlock];
+}
+
+static BOOL is_held(void) {
+    [swap_lock() lock];
+    BOOL h = held;
+    [swap_lock() unlock];
+    return h;
+}
 
 // Folders another recorded addon (not `ident`) has, as APFS-equivalent keys.
 static NSSet<NSString *> *others_folder_keys(NSArray<NSDictionary *> *addons, NSString *ident) {
@@ -2518,6 +2703,10 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
     if (stagedPath && expectedSha) zip = read_regular_file_capped(stagedPath, SPAddonsMaxZipBytes);
     if (!zip) zip = fetch(url, SPAddonsExpectedKindZip, SPAddonsMaxZipBytes, &why);
     cleanupStaged();
+    if (is_held()) {
+        *problem = [NSString stringWithFormat:@"%@ wasn’t installed: a game started.", name];
+        return nil;
+    }
     if (!zip) { *problem = [NSString stringWithFormat:@"%@ couldn’t be downloaded (%@).", name, why]; return nil; }
     NSString *digest = sha256(zip);
     if ((size && zip.length != size.unsignedLongLongValue) || zip.length > SPAddonsMaxZipBytes ||
@@ -2553,6 +2742,10 @@ static NSString *addons_install(NSDictionary *entry, NSString *flavor, NSDiction
         [fm removeItemAtPath:op error:nil];
         return text;
     };
+    if (is_held()) {
+        *problem = fail([NSString stringWithFormat:@"%@ wasn’t installed: a game started.", name]);
+        return nil;
+    }
     if (!sp_zip_unpack(zip, folders, opNew, &why)) {
         *problem = fail([NSString stringWithFormat:@"%@ can’t be installed: %@.", name, why]);
         return nil;
@@ -3244,6 +3437,64 @@ static dispatch_queue_t addons_queue(void) {
     return q;
 }
 
+@interface SPStay : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation SPStay
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
+}
+@end
+
+// A HEAD request that never follows redirects. Stop waiting when Play starts.
+static NSHTTPURLResponse *github_ask(NSURLSession *session, NSURLRequest *request, NSString **problem) {
+    __block NSURLResponse *response = nil;
+    __block NSError *error = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        response = r; error = e;
+        dispatch_semaphore_signal(done);
+    }];
+    [task resume];
+    while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20)))
+        if (is_held()) [task cancel];
+    if (error || ![response isKindOfClass:NSHTTPURLResponse.class]) {
+        *problem = [NSString stringWithFormat:@"%@ %ld", error.domain, (long)error.code];
+        return nil;
+    }
+    return (NSHTTPURLResponse *)response;
+}
+
+static NSURLSessionConfiguration *github_config(void) {
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.timeoutIntervalForRequest = 30;
+    config.waitsForConnectivity = NO;
+    return config;
+}
+
+// Where github.com sends a request, not followed.
+static SPRedirect github_redirect(BOOL background) {
+    static NSURLSession *foreground, *limited;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *cfg = github_config();
+        foreground = [NSURLSession sessionWithConfiguration:cfg delegate:[SPStay new] delegateQueue:nil];
+        cfg.allowsExpensiveNetworkAccess = NO;
+        cfg.allowsConstrainedNetworkAccess = NO;
+        limited = [NSURLSession sessionWithConfiguration:cfg delegate:[SPStay new] delegateQueue:nil];
+    });
+    NSURLSession *session = background ? limited : foreground;
+    return ^NSString *(NSURL *url, NSString **problem) {
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+        request.HTTPMethod = @"HEAD";
+        NSString *why = nil;
+        NSHTTPURLResponse *r = github_ask(session, request, &why);
+        NSString *to = r.statusCode >= 300 && r.statusCode < 400 ? [r valueForHTTPHeaderField:@"Location"] : nil;
+        if (!to) *problem = r ? [NSString stringWithFormat:@"HTTP %ld", (long)r.statusCode] : why;
+        return to;
+    };
+}
+
 NSDictionary *sp_addons_cached_catalog(void) {
     NSString *problem = nil;
     return sp_addons_catalog([NSData dataWithContentsOfFile:catalog_path()], &problem);
@@ -3296,13 +3547,13 @@ void sp_addons_set_auto(BOOL on) {
     say([@"update automatically: " stringByAppendingString:on ? @"on" : @"off"]);
 }
 
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *problem)) {
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *problem, NSString *refused)) {
     dispatch_async(addons_queue(), ^{
         SPAddonsFetch fetch = live_fetch();
-        NSString *problem = nil;
+        NSString *problem = nil, *refused = nil;
         refresh_catalog(fetch, &problem);
-        say([NSString stringWithFormat:@"%@ github: %@", flavor, addons_check_github(record_path(flavor), flavor, fetch)]);
-        dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
+        say([NSString stringWithFormat:@"%@ github: %@", flavor, check_records(@{flavor: record_path(flavor)}, github_redirect(NO), remember_json(fetch), &refused)]);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(problem, refused); });
     });
 }
 
@@ -3336,10 +3587,12 @@ void sp_addons_install_entries(NSString *flavor, NSArray<NSDictionary *> *entrie
         NSDictionary *catalog = sp_addons_cached_catalog();
         NSMutableArray<NSString *> *problems = [NSMutableArray array];
         for (NSDictionary *e in pinned) {
-            NSString *why = nil;
-            NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, nil, &why);
-            say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
-            if (!line && why) [problems addObject:why];
+            @autoreleasepool {
+                NSString *why = nil;
+                NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, nil, &why);
+                say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+                if (!line && why) [problems addObject:why];
+            }
         }
         NSString *problem = problems.count ? [problems componentsJoinedByString:@"\n\n"] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
@@ -3361,10 +3614,12 @@ void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void 
                                                staging_path(), fetch, NO, problems);
         }
         for (NSDictionary *e in install) {
-            NSString *why = nil;
-            NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, nil, &why);
-            say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
-            if (!line && why) [problems addObject:why];
+            @autoreleasepool {
+                NSString *why = nil;
+                NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch, nil, &why);
+                say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+                if (!line && why) [problems addObject:why];
+            }
         }
         if (problems.count) problem = [problems componentsJoinedByString:@"\n\n"];
         dispatch_async(dispatch_get_main_queue(), ^{ done(problem); });
@@ -3395,40 +3650,44 @@ void sp_addons_background(NSArray<NSString *> *flavors) {
             return;
         }
         if (!shouldCheck || !sp_addons_auto()) return;
-        SPAddonsFetch fetch = background_fetch();
+        SPAddonsFetch fetch = remember_json(background_fetch());
         NSString *problem = nil;
         NSDictionary *catalog = refresh_catalog(fetch, &problem);
         if (!catalog) { say([@"check: " stringByAppendingString:problem]); return; }
-        [defaults setObject:NSDate.date forKey:@"sp_addons_checked"];
         say([NSString stringWithFormat:@"check: catalog of %@, %lu addons; %lu games with addons Slashplayed installed",
                                        catalog[@"generated"], (unsigned long)[catalog[@"addons"] count], (unsigned long)games.count]);
+        if (is_held()) { say(@"check: stopped, a game started"); return; }
+        NSMutableDictionary<NSString *, NSString *> *records = [NSMutableDictionary dictionary];
+        for (NSString *flavor in games) records[flavor] = record_path(flavor);
+        say([@"github: " stringByAppendingString:check_records(records, github_redirect(YES), fetch, NULL)]);
         for (NSString *flavor in games) {
-            if (!sp_addons_auto()) return;
-            say([NSString stringWithFormat:@"%@ github: %@", flavor, addons_check_github(record_path(flavor), flavor, fetch)]);
+            if (is_held() || !sp_addons_auto()) return;
             NSMutableArray *problems = [NSMutableArray array];
             NSArray *pending = updates_for(flavor, catalog, game_path(flavor), record_path(flavor), fetch, nil, YES, problems);
             for (NSString *p in problems) say([NSString stringWithFormat:@"%@: %@", flavor, p]);
             say([NSString stringWithFormat:@"%@: %lu with updates", flavor, (unsigned long)pending.count]);
             for (NSDictionary *e in pending) {
-                if (!sp_addons_auto()) return;
-                NSString *why = nil;
-                NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch,
-                                                ^BOOL { return sp_addons_auto(); }, &why);
-                say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+                if (is_held() || !sp_addons_auto()) return;
+                @autoreleasepool {
+                    NSString *why = nil;
+                    NSString *line = addons_install(e, flavor, catalog, game_path(flavor), record_path(flavor), staging_path(), fetch,
+                                                    ^BOOL { return sp_addons_auto(); }, &why);
+                    say([NSString stringWithFormat:@"%@: %@", flavor, line ?: why]);
+                }
             }
         }
+        if (!is_held() && sp_addons_auto()) [defaults setObject:NSDate.date forKey:@"sp_addons_checked"];
     });
 }
 
 void sp_addons_hold(void) {
-    // Cancel any in-flight automatic background download immediately so launching a game never
-    // competes with orphaned addon transfers over cellular.
+    // All in-flight requests from the addons queue stop when the game starts.
     [bg_session_lock() lock];
     bg_cancelled = YES;
-    NSURLSession *activeBg = bg_active_session;
-    bg_active_session = nil;
+    NSSet *active = [bg_sessions copy];
+    [bg_sessions removeAllObjects];
     [bg_session_lock() unlock];
-    if (activeBg) [activeBg invalidateAndCancel];
+    for (NSURLSession *session in active) [session invalidateAndCancel];
 
     [swap_lock() lock];
     if (!held) {

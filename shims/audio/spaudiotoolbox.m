@@ -354,6 +354,11 @@ static _Atomic thread_act_t sp_audio_thread;
 static _Atomic uint64_t sp_callback_entered;  // mach time, 0 when not in a callback
 static mach_timebase_info_data_t sp_audio_tb;
 
+// Poll closely during startup and for 10 seconds after a slow callback.
+enum { SP_SLOW_CALLBACK_MS = 12, SP_WATCH_CLOSELY_S = 10, SP_WATCH_US = 2000, SP_WATCH_IDLE_US = 100000 };
+
+static _Atomic uint64_t sp_callback_slow;
+
 static void sp_log_audio_stack(double ms) {
     thread_act_t thread = atomic_load_explicit(&sp_audio_thread, memory_order_acquire);
     if (!thread) return;
@@ -397,11 +402,13 @@ static void *sp_callback_watch(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     uint64_t sampled = 0;
     for (int samples = 0; samples < 6;) {
-        usleep(10000);
-        uint64_t entered = atomic_load_explicit(&sp_callback_entered, memory_order_acquire);
+        uint64_t slow = sp_callback_slow;  // read before the clock, so the difference can't be negative
+        double since = (mach_absolute_time() - slow) * sp_audio_tb.numer / sp_audio_tb.denom / 1e9;
+        usleep(since < SP_WATCH_CLOSELY_S ? SP_WATCH_US : SP_WATCH_IDLE_US);
+        uint64_t entered = sp_callback_entered;
         if (!entered || entered == sampled) continue;
         double ms = (mach_absolute_time() - entered) * sp_audio_tb.numer / sp_audio_tb.denom / 1e6;
-        if (ms < 12) continue;
+        if (ms < SP_SLOW_CALLBACK_MS) continue;
         sampled = entered;
         samples++;
         sp_log_audio_stack(ms);
@@ -415,6 +422,7 @@ static void sp_audio_start_diag_watcher(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         mach_timebase_info(&sp_audio_tb);
+        sp_callback_slow = mach_absolute_time();
         pthread_t watcher;
         if (pthread_create(&watcher, NULL, sp_callback_watch, NULL) == 0)
             pthread_detach(watcher);
@@ -430,6 +438,7 @@ static SPStatus sp_watched_render(void *refCon, uint32_t *flags, const void *ts,
     SPRenderCallback *cb = refCon;
     static long k;  // callbacks so far (one IO thread calls this)
     static uint64_t last_log, worst, cpu_ns;
+    static _Atomic uint64_t slow_ticks;
     static float peak;
     if (k == 0) {
         thread_act_t expected = MACH_PORT_NULL;
@@ -437,6 +446,7 @@ static SPStatus sp_watched_render(void *refCon, uint32_t *flags, const void *ts,
         if (!atomic_compare_exchange_strong_explicit(&sp_audio_thread, &expected, self_port,
                                                      memory_order_release, memory_order_relaxed))
             mach_port_deallocate(mach_task_self(), self_port);
+        slow_ticks = SP_SLOW_CALLBACK_MS * 1000000ull * sp_audio_tb.denom / sp_audio_tb.numer;
     }
     uint64_t t0 = mach_absolute_time(), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     atomic_store_explicit(&sp_callback_entered, t0, memory_order_release);
@@ -445,6 +455,7 @@ static SPStatus sp_watched_render(void *refCon, uint32_t *flags, const void *ts,
     uint64_t t1 = mach_absolute_time();
     cpu_ns += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0;
     if (t1 - t0 > worst) worst = t1 - t0;
+    if (t1 - t0 > slow_ticks) sp_callback_slow = t1;
     const struct { uint32_t n, pad, channels, bytes; const float *data; } *list = buffers;  // float32, as set
     if (st == 0 && list && list->n && list->data)
         for (uint32_t i = 0; i < list->bytes / sizeof(float); i++) peak = fmaxf(peak, fabsf(list->data[i]));
