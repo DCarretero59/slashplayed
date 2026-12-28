@@ -480,6 +480,38 @@ uploads on the CPU (`spbcdecode.c`):
   world on 8 GB devices is past a 6 GB device's limit even with BC, so Retail and Forever are out of reach
   on every 6 GB device, A16 included.
 
+### What a frame asks of the GPU
+
+`SP_GPU_DUMP=<seconds>` (off by default) has `shims/metal/spgpudump.m` write two whole frames down, that often, at
+most 20 times a launch: every command buffer and encoder in the order the GPU gets them, with attachments (size,
+format, load, store, resolve), draws, dispatches (threadgroups and their size), copies (what, how large), pipeline
+changes, the textures it reads and writes by small numbers, and what became of each stored target: read, loaded,
+overwritten, freed, or unused for the 60 frames after. Each dispatch has a line with every texture and buffer its
+pipeline uses (size, format, and level as bound; read or written, which its reflection says), and each resource
+says which pass wrote it and which read it next. Pipelines have the label and function names the client gave
+them, so a log with a dump isn't for publishing; no shader or content is in it. Each encoder's GPU time
+comes from a counter sample buffer at stage boundaries, given to Metal in a copy of the client's pass descriptor
+(`SP_GPU_DUMP=60,notimes` leaves descriptors alone). It also logs, once each, what the client asks the device can
+do, with the answer.
+
+Off, it's one `getenv`, and nothing is hooked. `apps/client/run.sh` passes it on. For an ordinary install, start
+the companion with it, `open --env DEVICECTL_CHILD_SP_GPU_DUMP=60 -a "Slashplayed Companion"`, and use its Play: the
+companion's `devicectl` inherits it. Any later launch without it, from the home screen too, has it off. Then, on a
+pulled console log:
+
+```sh
+scripts/gpudump.py <spconsole.log> [--dump N] [--trace <folder of an Instruments trace's CSVs>]
+```
+
+It prints GPU ms by pass, load and store traffic, and suspects: targets stored and never read, passes split in two,
+loads of what's drawn over, usage flags that can turn compression off, copies whose source could be read
+in place. Then the costliest compute pass and the render pass before it in full (or `--pass F2B3E14`), and which
+passes after it need nothing it made. A suspect is a place to look, not a proof: the dump doesn't see blending, draws inside indirect command
+buffers, or a texture reached through a heap or an argument buffer with no `useResource`; its last line counts those.
+Metal is never called with the dump's lock held: it may ask the device a question inside, and those are hooked.
+The companion's `GpuDumpTests` draw the same frames with and without it, through every kind of pass, and
+compare the pixels.
+
 ## iPad
 
 iPadOS behaves like visionOS for everything on this page and in [Running the client](loading.md) (TXM and

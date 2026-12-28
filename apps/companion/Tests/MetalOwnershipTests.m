@@ -11,6 +11,14 @@
 #define SPBCTexture SPOwnershipBCTexture
 #define SPBCPending SPOwnershipBCPending
 #define SPBCCopies SPOwnershipBCCopies
+// And spgpudump.m's, for GpuDumpTests.
+#define SPDTex SPOwnershipDTex
+#define SPDLife SPOwnershipDLife
+#define SPDEnc SPOwnershipDEnc
+#define SPDBuf SPOwnershipDBuf
+#define SPDChain SPOwnershipDChain
+#define SPDBound SPOwnershipDBound
+#define SPDPso SPOwnershipDPso
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcomma"            // a, b, c on one line, as spbc.m writes them
 #pragma clang diagnostic ignored "-Wunused-function"  // what only the client's calls use

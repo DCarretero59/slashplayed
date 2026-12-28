@@ -144,6 +144,8 @@ static id sp_nextDrawable(id self, SEL _cmd) {
 
 // BC textures on a GPU without them (shims/metal/spbc.m, #included below).
 static void sp_bc_install(id<MTLDevice> dev);
+// SP_GPU_DUMP: what whole frames ask of the GPU (shims/metal/spgpudump.m, #included below).
+static void spd_install(id<MTLDevice> dev);
 
 static void sp_add_device_props(id dev) {
     static dispatch_once_t once;
@@ -169,6 +171,7 @@ static void sp_add_device_props(id dev) {
         for (size_t i = 0; i < sizeof props / sizeof *props; i++)
             if (![dev respondsToSelector:sel_registerName(props[i].sel)])
                 class_addMethod(c, sel_registerName(props[i].sel), props[i].imp, props[i].types);
+        spd_install(dev);
     });
 }
 
@@ -187,3 +190,4 @@ void sp_MTLRemoveDeviceObserver(id observer) __asm__("_MTLRemoveDeviceObserver")
 void sp_MTLRemoveDeviceObserver(id observer) {}
 
 #include "../metal/spbc.m"
+#include "../metal/spgpudump.m"
