@@ -28,6 +28,21 @@ enum GameFiles {
         var reason: Reason = .missing
         /// Modification date of `source` when planned, so Transfer can detect same-path replacements mid-copy.
         var sourceDate: Date? = nil
+        /// A store file the device has an old copy of that `devicectl` takes for this one (the same size and second):
+        /// it would skip this copy, so an empty file goes first (send).
+        var looksSent = false
+    }
+
+    /// Sends a planned file. An empty one is another size than any, so the file after it isn't skipped. A stop
+    /// between the two leaves what any stop in a copy does: the copy marker says `copying`, so the launcher won't
+    /// load a game over it, and the next Play sends the file, its size being wrong.
+    static func send(_ file: Copy, _ copy: (URL) async throws -> Void) async throws {
+        if file.looksSent {
+            let empty = try staging("empty")
+            try Data().write(to: empty)
+            try await copy(empty)
+        }
+        try await copy(file.source)
     }
 
     /// Why a file is copied: the device has none, its copy is another size, or (a file not named by its
@@ -297,19 +312,23 @@ enum GameFiles {
                 : onDevice[destination]
             guard considered.insert(destination).inserted, let info = attributes(source) else { return }
             let reason: Reason
+            var looksSent = false
             if let why = whyCopy(have: have, source: info, sizeOnly: sizeOnly) {
                 reason = why
             } else if forceCopy.contains(destination) || savedJournal.dirty.contains(destination) {
-                reason = .date(device: have?.date ?? info.date)
+                (reason, looksSent) = (.date(device: have?.date ?? info.date), true)
             } else if !sizeOnly, !isVolatileSource(destination),
                       let sent = savedJournal.copiedStamps[destination],
                       (info.size != sent.size || info.date != sent.date) {
-                reason = .date(device: sent.date)
+                (reason, looksSent) = (.date(device: sent.date), true)
             } else {
                 return
             }
-            copies.append(Copy(source: source, destination: destination, size: info.size,
-                               replacing: have?.size ?? 0, reason: reason, sourceDate: info.date))
+            var copy = Copy(source: source, destination: destination, size: info.size,
+                            replacing: have?.size ?? 0, reason: reason, sourceDate: info.date)
+            // Only the store's: the copy marker covers those, and nothing else would be left empty by a stop.
+            copy.looksSent = looksSent && isStore(copy)
+            copies.append(copy)
         }
         let current = flavors.filter { !newer.contains($0.product) }
         // The configs the builds' rows name, from Blizzard: named by their content, so one the device
