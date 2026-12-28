@@ -169,6 +169,8 @@ static id sp_nextDrawable(id self, SEL _cmd) {
 static void sp_bc_install(id<MTLDevice> dev);
 // SP_GPU_DUMP: what whole frames ask of the GPU (shims/metal/spgpudump.m, #included below).
 static void spd_install(id<MTLDevice> dev);
+// SP_DEPTH_DRAW: a depth copy drawn by the pass that uses it (shims/metal/spdepthdraw.m, #included below).
+static void spdd_install(id<MTLDevice> dev);
 
 static void sp_add_device_props(id dev) {
     static dispatch_once_t once;
@@ -196,6 +198,7 @@ static void sp_add_device_props(id dev) {
             if (![dev respondsToSelector:sel_registerName(props[i].sel)])
                 class_addMethod(c, sel_registerName(props[i].sel), props[i].imp, props[i].types);
         spd_install(dev);
+        spdd_install(dev);  // after the dump: it sees what's encoded, not what was asked for
     });
 }
 
@@ -215,3 +218,4 @@ void sp_MTLRemoveDeviceObserver(id observer) {}
 
 #include "../metal/spbc.m"
 #include "../metal/spgpudump.m"
+#include "../metal/spdepthdraw.m"
