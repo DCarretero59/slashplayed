@@ -601,12 +601,14 @@ the costliest compute pass and the render pass before it in full (or `--pass F2B
 nothing it made. Last, over every dump in the log: each dispatch's cost, the split frames less the control ones of the
 same dump, and each pass by thermal state, the ones that grew most first. Whole frames are compared only if no other
 frame ran beside them: after a late one, two or more overlap, and each looks longer than it is. The report names the
-ones it left out (it can't see the frame before a dump's first). A suspect is a place to look, not a proof: the dump
-doesn't see blending, draws inside indirect command buffers, or a texture reached through a heap or an argument buffer
-with no `useResource`; its last line counts those. Metal is never called with the dump's lock held: it may ask the
-device a question inside, and those are hooked. The companion's `GpuDumpTests` draw the same frames with and without
-it, through every kind of pass, and compare the pixels; the same of split encoders with every kind of binding, and by
-the timestamps that the ordered ones do wait.
+ones it left out (it can't see the frame before a dump's first). iOS also changes the GPU's clock, so a frame's ms
+don't measure its work: beside each frame's time is that of the single triangles that every frame has and that ran
+alone, and only the quotient compares two frames. A suspect is a place to look, not a proof: the dump doesn't see
+blending, draws inside indirect command buffers, or a texture reached through a heap or an argument buffer with no
+`useResource`; its last line counts those. Metal is never called with the dump's lock held: it may ask the device a
+question inside, and those are hooked. The companion's `GpuDumpTests` draw the same frames with and without it, through
+every kind of pass, and compare the pixels; the same of split encoders with every kind of binding, and by the
+timestamps that the ordered ones do wait.
 
 ### A depth copy, drawn (SP_DEPTH_DRAW)
 

@@ -1058,6 +1058,25 @@ static NSArray *cases(void) {
     [self want:@"4 frames ran beside another one \\(F2, F3, F4, F5 of dump 1\\): left out here"];
 }
 
+// The same work takes longer at a lower clock. Draws that are the same in every frame, and ran alone, show it.
+- (void)testFixedDrawsShowTheClock {
+    NSMutableArray *all = [NSMutableArray array];
+    // sig cc is a fixed draw, dd one that compute ran beside in one frame, ee one that isn't a single triangle.
+    [all addObjectsFromArray:@[ @"dump 1 begin at=60.0 thermal=0 full=0 split=1",
+        @"shape cc render F2B0E1 sig=cc draws=1 inst=1 vtx=3 c0=T1.0.0:f80:192x128:clear<-:store", @"shape dd render F2B0E2 sig=dd draws=1 inst=1 vtx=3 c0=T1.0.0:f115:192x128:clear<-:store",
+        @"shape ee render F2B0E0 sig=ee draws=7 inst=7 vtx=3 c0=T1.0.0:f115:192x128:clear<-:store",
+        @"frame F2 kind=control", @"times F2B0 gpu=0.000-1.000 E0=r:ee:F0.000-8.000 E1=r:cc:F8.000-10.000 E2=r:dd:F10.000-11.000 E3=c:bb:C10.000-12.000",
+        @"frame F3 kind=ordered", @"times F3B0 gpu=0.000-1.000 E0=r:ee:F20.000-26.000 E1=r:cc:F26.000-27.000 E2=r:dd:F27.000-28.000 E3=c:bb:C28.000-29.000",
+        @"dump 1 end" ]];
+    lines = all;
+    NSString *report = [self read:@[]];
+    [lines setArray:@[ report ]];
+    [self want:@"the GPU's clock, by 1 draws "];
+    [self want:@"dump 1:  F2 control 12\\.000 / 2\\.000 = 6\\.00   F3 ordered 9\\.000 / 1\\.000 = 9\\.00\n"];
+    // Busy it was 3 ms less; at one clock it's 1.5 times the work.
+    [self want:@"ordered less control, by dump: -3\\.000 [^\n]*\n +at one clock: 4\\.500 "];
+}
+
 // When the dumps come: 45 minutes, closer together as the heat changes, and never without end.
 - (void)testPlan {
     for (int s = 0; s < 3; s++) {
