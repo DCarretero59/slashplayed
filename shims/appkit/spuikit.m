@@ -10,10 +10,16 @@
 #import <UIKit/UIKit.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <objc/message.h>
 #include <pthread.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // libspSystem's dladdr, which also names the frames of a client dyld didn't load (sp_set_client); the
 // plain one without it.
@@ -74,6 +80,22 @@ static UIViewController *sp_make_root_view_controller(void);  // spevent.m: its 
 static void sp_loading_attach(void);  // sploading.m
 static void sp_window_scene_connected(void);  // spwindow.m
 static void sp_scene_connect_late(void);
+static void sp_gpu_enter_background(void);  // spgpu.m
+static void sp_gpu_enter_foreground(void);  // spgpu.m
+static BOOL sp_gpu_is_paused(void);  // spgpu.m
+static NSUInteger sp_gpu_release_completed(void);  // spgpu.m
+
+// Lightweight memory pressure relief safe to call on sceneWillResignActive: and memory warnings
+// without pausing GPU submissions or blocking the main run loop: releases completed command buffers
+// and asks libmalloc to return empty magazines before iOS enforces the tighter background ceiling.
+static void sp_memory_pressure_relief(const char *why) {
+    NSUInteger freed = sp_gpu_release_completed();
+    size_t relieved = malloc_zone_pressure_relief(NULL, 0);
+    if (freed || relieved >= (1024u * 1024u)) {
+        sp_stub_log([NSString stringWithFormat:@"memory: relief (%s): released %lu completed CBs, %zu KB malloc",
+                     why, (unsigned long)freed, relieved >> 10].UTF8String);
+    }
+}
 
 @interface SPSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @end
@@ -104,8 +126,20 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
     [app endBackgroundTask:sp_bg_task];
     sp_bg_task_running = NO;
 }
+// Reclaim completed GPU command buffers and empty malloc magazines right as the scene resigns
+// active — before iOS drops the process from the foreground to the tighter background Jetsam limit —
+// while keeping the full Metal pause/drain in sceneDidEnterBackground: so temporary interruptions
+// (Control Center, paste prompts) never stall the main loop.
+- (void)sceneWillResignActive:(UIScene *)scene {
+    (void)scene;
+    sp_memory_pressure_relief("scene will resign active");
+}
 // The scene delegate gets these: a scene-based app's delegate isn't sent applicationDidEnterBackground:.
 - (void)sceneDidEnterBackground:(UIScene *)scene {
+    // Pause Metal submissions and drain in-flight GPU work before returning so the ~26 s
+    // background task can hold the network connection without triggering iOS background GPU
+    // rejection (kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted) and DeviceLost.
+    sp_gpu_enter_background();
     UIApplication *app = UIApplication.sharedApplication;
     if (sp_bg_task_running) return;
     sp_bg_task = [app beginBackgroundTaskWithName:@"sp keep connection" expirationHandler:^{
@@ -117,8 +151,10 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 }
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     sp_scene_active = YES;
+    sp_gpu_enter_foreground();
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene {
+    sp_gpu_enter_foreground();
     sp_bg_task_end(UIApplication.sharedApplication, "back in the foreground");
 }
 @end
@@ -140,8 +176,11 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 @end
 
 // Back to the client whenever the main run loop is about to sleep: it has handled what was pending.
+// While the GPU is paused for backgrounding, keep the main thread in UIKit's run loop so the
+// client cannot deadlock waiting on a parked render worker and sceneWillEnterForeground: arrives
+// immediately on resume.
 static void sp_before_waiting(CFRunLoopObserverRef obs, CFRunLoopActivity activity, void *info) {
-    if (sp_in_uikit) sp_switch_to(NO);
+    if (sp_in_uikit && !sp_gpu_is_paused()) sp_switch_to(NO);
 }
 
 // The Battle.net launcher's account timestamp in net.battle (a timestamp, never a credential), or "(none)".
@@ -153,30 +192,187 @@ static void sp_log_account_ts(void) {
     if (ts) CFRelease(ts);
 }
 
+// Zeroes an already-open regular credential descriptor in place (best effort). Returns YES only if
+// overwrite and fsync succeeded (or the file was empty).
+static BOOL sp_zero_fd(int fd, const struct stat *st) {
+    if (!S_ISREG(st->st_mode)) return YES;
+    if (st->st_size < 0 || st->st_size > (1 << 20)) return NO;
+    if (st->st_size == 0) return YES;
+    static const char zeros[4096];
+    for (off_t off = 0; off < st->st_size;) {
+        size_t chunk = (size_t)MIN((off_t)sizeof zeros, st->st_size - off);
+        ssize_t w = pwrite(fd, zeros, chunk, off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return NO;
+        off += w;
+    }
+    return fsync(fd) == 0;
+}
+
+// Zeroes a regular credential file in place (best effort) before unlinking it, refusing symlinks.
+// Returns YES only if overwrite (when regular), fsync, and unlink all succeeded (or the file was absent).
+static BOOL sp_wipe_file(const char *path) {
+    BOOL wiped = YES;
+    int fd = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) wiped = NO;
+        else if (!sp_zero_fd(fd, &st)) wiped = NO;
+        close(fd);
+    } else if (errno != ENOENT && errno != ELOOP) {
+        wiped = NO;
+    }
+    if (unlink(path) != 0 && errno != ENOENT) wiped = NO;
+    return wiped;
+}
+
+// Reads a regular file from an already-open verified descriptor; zeroes stack buffer on every path.
+static NSMutableData *sp_read_fd(int fd, const struct stat *st, size_t maxBytes, int *errOut) {
+    if (!S_ISREG(st->st_mode) || st->st_size < 0 || (uint64_t)st->st_size > maxBytes) {
+        if (errOut) *errOut = EFTYPE;
+        return nil;
+    }
+    NSMutableData *out = [NSMutableData dataWithCapacity:(NSUInteger)st->st_size];
+    uint8_t buf[4096];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            int e = errno;
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = e;
+            return nil;
+        }
+        if (n == 0) break;
+        if (out.length + (NSUInteger)n > maxBytes) {
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = EFBIG;
+            return nil;
+        }
+        [out appendBytes:buf length:(NSUInteger)n];
+    }
+    memset_s(buf, sizeof buf, 0, sizeof buf);
+    if (errOut) *errOut = 0;
+    return out;
+}
+
 // The companion moves the Battle.net launch credentials to the device as
 // <container>/Library/spnetbattle.plist (the Mac's net.battle prefs; values are never read). Copying
 // it over Library/Preferences/net.battle.plist isn't reliable: cfprefsd may keep serving the domain it
-// cached, i.e. stale ones. So its keys go into the domain through CFPreferences, and the file is deleted.
-// The launcher calls this just before it loads the client (apps/client/launcher.m), once it has decided
-// on the token, not UIKit's start: on iOS UIKit starts before that decision (and on visionOS for the
-// pairing and LocalDevVPN screens), and an import there deleted the file the launcher then looked for,
-// so the launch signed in with the saved sign-in instead.
-__attribute__((visibility("default"))) void sp_net_battle_import(void) {
+// cached, i.e. stale ones. So this atomically claims the staged file under a private per-process name
+// (preventing any race with a newly pushed replacement), imports its keys through CFPreferences, hardens
+// net.battle.plist (0600 + best-effort backup exclusion), and only after sync succeeds zeroes and unlinks
+// the claimed file. If sync fails, restores the claimed file (unless a newer upload already arrived).
+// Returns YES only if a valid plist was imported and CFPreferencesAppSynchronize succeeded.
+__attribute__((visibility("default"))) BOOL sp_net_battle_import(void) {
     const char *home = getenv("HOME");
-    if (!home) return;
-    NSString *path = [NSString stringWithFormat:@"%s/Library/spnetbattle.plist", home];
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
-    if (!d) {
-        fprintf(stderr, "[sp:AppKit] no Library/spnetbattle.plist to import\n");
-        return;
+    if (!home) return NO;
+    NSString *src = [NSString stringWithFormat:@"%s/Library/spnetbattle.plist", home];
+    NSString *claimed = [NSString stringWithFormat:@"%s/Library/spnetbattle.importing.%d", home, (int)getpid()];
+    const char *sp = src.fileSystemRepresentation;
+    const char *cp = claimed.fileSystemRepresentation;
+    // Refuse to claim a symlink: check lstat first, then atomically rename into private claimed path.
+    struct stat lst;
+    if (lstat(sp, &lst) != 0) {
+        if (errno == ENOENT) fprintf(stderr, "[sp:AppKit] no Library/spnetbattle.plist to import\n");
+        else fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist couldn't be accessed (errno %d)\n", errno);
+        return NO;
+    }
+    if (!S_ISREG(lst.st_mode)) {
+        BOOL wiped = sp_wipe_file(sp);
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist wasn't a regular file; %s\n",
+                wiped ? "wiped" : "wipe incomplete");
+        return NO;
+    }
+    sp_wipe_file(cp);
+    if (rename(sp, cp) != 0) {
+        fprintf(stderr, "[sp:AppKit] couldn't claim Library/spnetbattle.plist (errno %d)\n", errno);
+        return NO;
+    }
+    BOOL writable = YES;
+    int fd = open(cp, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 && (errno == EACCES || errno == EROFS)) {
+        writable = NO;
+        fd = open(cp, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    }
+    if (fd < 0) {
+        int err = errno;
+        if (err == EPERM || err == EACCES) {
+            if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+            fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist couldn't be read (errno %d); left in place\n", err);
+            return NO;
+        }
+        BOOL wiped = sp_wipe_file(cp);
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist was unreadable (errno %d); %s\n",
+                err, wiped ? "wiped" : "wipe incomplete");
+        return NO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist fstat failed (errno %d)\n", err);
+        return NO;
+    }
+    int err = 0;
+    NSMutableData *raw = sp_read_fd(fd, &st, 1 << 20, &err);
+    if (!raw) {
+        if (err != EFTYPE && err != EFBIG && err != ELOOP) {
+            close(fd);
+            if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+            fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist read error (errno %d); left in place\n", err);
+            return NO;
+        }
+        BOOL wiped = writable ? sp_zero_fd(fd, &st) : NO;
+        close(fd);
+        if (unlink(cp) != 0 && errno != ENOENT) wiped = NO;
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist was unreadable (errno %d); %s\n",
+                err, wiped ? "wiped" : "wipe incomplete");
+        return NO;
+    }
+    id parsed = [NSPropertyListSerialization propertyListWithData:raw options:NSPropertyListImmutable format:NULL error:nil];
+    if (raw.length) memset_s(raw.mutableBytes, raw.length, 0, raw.length);
+    NSDictionary *d = [parsed isKindOfClass:NSDictionary.class] ? (NSDictionary *)parsed : nil;
+    if (!d.count) {
+        BOOL wiped = writable ? sp_zero_fd(fd, &st) : NO;
+        close(fd);
+        if (unlink(cp) != 0 && errno != ENOENT) wiped = NO;
+        fprintf(stderr, "[sp:AppKit] Library/spnetbattle.plist was invalid; %s\n",
+                wiped ? "wiped" : "wipe incomplete");
+        return NO;
     }
     for (NSString *key in d)
         CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)d[key], CFSTR("net.battle"));
     Boolean ok = CFPreferencesAppSynchronize(CFSTR("net.battle"));
-    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-    fprintf(stderr, "[sp:AppKit] imported %lu keys from Library/spnetbattle.plist into net.battle (sync %d)\n",
-            (unsigned long)d.count, ok);
+    if (ok) {
+        NSString *prefs = [NSString stringWithFormat:@"%s/Library/Preferences/net.battle.plist", home];
+        int pfd = open(prefs.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (pfd >= 0) {
+            struct stat pst;
+            if (fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode)) {
+                fchmod(pfd, 0600);
+                [[NSURL fileURLWithPath:prefs] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+            }
+            close(pfd);
+        }
+        BOOL wiped = writable ? sp_zero_fd(fd, &st) : NO;
+        close(fd);
+        if (unlink(cp) != 0 && errno != ENOENT) wiped = NO;
+        fprintf(stderr, "[sp:AppKit] imported %lu keys from Library/spnetbattle.plist into net.battle (sync 1, %s)\n",
+                (unsigned long)d.count, wiped ? "wiped" : "wipe incomplete");
+        sp_log_account_ts();
+        return YES;
+    }
+    close(fd);
+    // Sync failed: restore for Retry Launch unless a newer upload has already arrived at Library/spnetbattle.plist.
+    if (renamex_np(cp, sp, RENAME_EXCL) != 0) sp_wipe_file(cp);
+    fprintf(stderr, "[sp:AppKit] failed to sync %lu keys from Library/spnetbattle.plist into net.battle; left in place\n",
+            (unsigned long)d.count);
     sp_log_account_ts();
+    return NO;
 }
 
 // The command line's option names, and whether the Battle.net launcher's prefs domain (net.battle in the
@@ -206,14 +402,19 @@ static void sp_uikit_main(void) {
 static _Atomic uint64_t sp_pumps;
 
 static void *sp_stall_watch(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     thread_act_t main_thread = (thread_act_t)(uintptr_t)arg;
     uint64_t last = 0;
     for (;;) {
         sleep(3);
         // Before the client has an NSApp (UIKit started early, sp_uikit_early) it isn't pumping yet,
-        // and may be stopped in the debugger's prepare: leave it alone.
-        if (!sp_NSApp) continue;
-        uint64_t now = sp_pumps;
+        // and may be stopped in the debugger's prepare: leave it alone. Likewise while the GPU is
+        // intentionally paused in the background.
+        if (!sp_NSApp || sp_gpu_is_paused()) {
+            last = atomic_load_explicit(&sp_pumps, memory_order_relaxed);
+            continue;
+        }
+        uint64_t now = atomic_load_explicit(&sp_pumps, memory_order_relaxed);
         if (now != last) {
             last = now;
             continue;
@@ -227,7 +428,7 @@ static void *sp_stall_watch(void *arg) {
             pcs[n++] = (uintptr_t)arm_thread_state64_get_pc(st);
             pcs[n++] = (uintptr_t)arm_thread_state64_get_lr(st);
             uintptr_t *fp = (uintptr_t *)arm_thread_state64_get_fp(st);
-            for (; fp && n < 64 && !((uintptr_t)fp & 7); fp = (uintptr_t *)fp[0]) {
+            while (fp && n < 64 && !((uintptr_t)fp & 7)) {
                 vm_size_t got;
                 uintptr_t frame[2];
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof frame, (vm_address_t)frame, &got))
@@ -235,19 +436,22 @@ static void *sp_stall_watch(void *arg) {
                 if (!frame[1]) break;
                 pcs[n++] = frame[1];
                 if (frame[0] <= (uintptr_t)fp) break;
+                fp = (uintptr_t *)frame[0];
             }
         }
         thread_resume(main_thread);
-        NSMutableString *msg = [NSMutableString stringWithFormat:@"main thread hasn't pumped events for 3 s:"];
-        for (int i = 0; i < n; i++) {
-            Dl_info info;
-            if (sp_frame_dladdr((void *)pcs[i], &info) && info.dli_fname)
-                [msg appendFormat:@"\n    %2d %s+0x%lx (%s)", i, strrchr(info.dli_fname, '/') + 1,
-                                  pcs[i] - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?"];
-            else
-                [msg appendFormat:@"\n    %2d 0x%lx", i, pcs[i]];
+        @autoreleasepool {
+            NSMutableString *msg = [NSMutableString stringWithFormat:@"main thread hasn't pumped events for 3 s:"];
+            for (int i = 0; i < n; i++) {
+                Dl_info info;
+                if (sp_frame_dladdr((void *)pcs[i], &info) && info.dli_fname)
+                    [msg appendFormat:@"\n    %2d %s+0x%lx (%s)", i, strrchr(info.dli_fname, '/') + 1,
+                                      pcs[i] - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?"];
+                else
+                    [msg appendFormat:@"\n    %2d 0x%lx", i, pcs[i]];
+            }
+            sp_stub_log(msg.UTF8String);
         }
-        sp_stub_log(msg.UTF8String);
     }
     return NULL;
 }
@@ -267,7 +471,8 @@ static void sp_uikit_start(void) {
     sp_uikit_ctx.lr = (uint64_t)sp_uikit_main;
     sp_uikit_ctx.fp = 0;  // end of the frame chain, for unwinders
     pthread_t watcher;
-    pthread_create(&watcher, NULL, sp_stall_watch, (void *)(uintptr_t)mach_thread_self());
+    if (pthread_create(&watcher, NULL, sp_stall_watch, (void *)(uintptr_t)mach_thread_self()) == 0)
+        pthread_detach(watcher);
     sp_stats_start();
     sp_switch_to(YES);
 }
@@ -276,7 +481,7 @@ static void sp_uikit_start(void) {
 // arrives; without, it's woken so it doesn't.
 static void sp_uikit_pump(BOOL wait) {
     if (sp_in_uikit) return;
-    sp_pumps++;
+    atomic_fetch_add_explicit(&sp_pumps, 1, memory_order_relaxed);
     if (!wait) CFRunLoopWakeUp(CFRunLoopGetMain());
     sp_switch_to(YES);
 }
@@ -372,6 +577,7 @@ __attribute__((visibility("default"), noreturn)) void sp_uikit_fail(const char *
 // Looked up in the main executable, which a dev harness without it doesn't have.
 static int sp_terminate_reply = -1;  // -1 while no Later reply is pending
 static void sp_terminate_now(NSApplication *app, id delegate) {
+    sp_gpu_enter_foreground();
     NSNotification *n = [NSNotification notificationWithName:@"NSApplicationWillTerminateNotification" object:app];
     SEL will = sel_registerName("applicationWillTerminate:");
     if ([delegate respondsToSelector:will]) {

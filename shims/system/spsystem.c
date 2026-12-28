@@ -37,6 +37,8 @@
 #include <sys/mman.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/sysctl.h>
@@ -48,6 +50,7 @@
 #include <TargetConditionals.h>
 #include <time.h>
 #include <unistd.h>
+#include "spnet_tune.h"
 
 #define PAGE 0x4000
 
@@ -86,9 +89,13 @@ static void find_text(const struct mach_header *h, intptr_t slide) {
 // For the other shims' caller offsets.
 __attribute__((visibility("default"))) uintptr_t sp_client_text(void) { return text; }
 
+static void ensure_redirect(void);
+
 // The client, from the loader that maps it (apps/client/spguest.c), before its first call into a shim. Its
 // __TEXT was prepared before the loader copied it in, and `alias` is the RW alias it copied through, so
-// sp_mprotect has nothing to prepare and sp_memcpy writes there.
+// sp_mprotect has nothing to prepare and sp_memcpy writes there. Also initializes path/login redirection
+// now (after the launcher has set $SP_SYSTEM_FLAVOR and $SP_LOGIN_FILE and before guest linking runs), so
+// even a first lookup through openat/lstat/fstatat/faccessat or an early link failure sees the login state.
 static const char *client_name;  // for crash reports, which list only dyld's images otherwise
 __attribute__((visibility("default"))) void sp_set_client(const struct mach_header *h, intptr_t slide, const char *name,
                                                           uintptr_t alias) {
@@ -96,6 +103,7 @@ __attribute__((visibility("default"))) void sp_set_client(const struct mach_head
     text_w = alias;
     client_name = name;
     vlog("client image %p (not dyld's), __TEXT %p+0x%lx, alias %p\n", (void *)h, (void *)text, text_len, (void *)alias);
+    ensure_redirect();
 }
 
 // dladdr that also knows that client: dyld's dladdr has no image for its frames, so stall stacks, crash
@@ -220,6 +228,8 @@ static char from[PATH_MAX], bundle[PATH_MAX], to[PATH_MAX];
 static size_t from_len, bundle_len;
 
 static void login_setup(void);
+static const char *login_target(void);
+static void atexit_register_login(void);
 
 static void init_redirect(void) {
     const char *env = getenv("SP_SYSTEM_ROOT");
@@ -246,9 +256,35 @@ static void init_redirect(void) {
     login_setup();
 }
 
-static const char *redirect(const char *p, char *buf) {
+static _Atomic int redirect_ready = 0;
+
+static void ensure_redirect(void) {
+    if (__builtin_expect(atomic_load_explicit(&redirect_ready, memory_order_acquire) != 0, 1)) return;
     static dispatch_once_t once;
     dispatch_once_f(&once, NULL, (void (*)(void *))init_redirect);
+    atomic_store_explicit(&redirect_ready, 1, memory_order_release);
+}
+
+// Registers the process-exit scrub once: when launched via spguest, armed explicitly by sp_login_arm_exit()
+// strictly after every guest C++ static initializer finishes (before main) so LIFO atexit runs before
+// guest static-initializer destructors (and exit/_exit hooks also scrub before any atexit handler runs);
+// when used standalone without sp_set_client, armed on first redirected call.
+static void ensure_login_atexit(void) {
+    if (!login_target()[0]) return;
+    static dispatch_once_t once;
+    dispatch_once_f(&once, NULL, (void (*)(void *))atexit_register_login);
+}
+
+// Called by spguest_run right after the guest's C++ static initializers complete and before main(), so
+// login_at_exit is guaranteed to register strictly after any destructor registered during initialization.
+__attribute__((visibility("default"))) void sp_login_arm_exit(void) {
+    ensure_redirect();
+    ensure_login_atexit();
+}
+
+static const char *redirect(const char *p, char *buf) {
+    ensure_redirect();
+    if (!client_name) ensure_login_atexit();
     if (!from_len || !p || strncmp(p, from, from_len) || (p[from_len] && p[from_len] != '/')) return p;
     if (!strncmp(p, bundle, bundle_len) && (!p[bundle_len] || p[bundle_len] == '/')) return p;
     snprintf(buf, PATH_MAX, "%s%s", to, p + from_len);
@@ -266,13 +302,22 @@ static const char *redirect(const char *p, char *buf) {
 static char agent_dat[PATH_MAX];
 
 static void *agent_serve(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     int ls = (int)(intptr_t)arg;
     ssize_t (*rd)(int, void *, size_t) = real("read");
     ssize_t (*wr)(int, const void *, size_t) = real("write");
     int (*cl)(int) = real("close");
+    int (*sso)(int, int, int, const void *, socklen_t) = real("setsockopt");
     for (unsigned n = 0;; n++) {
         int c = accept(ls, NULL, NULL);
-        if (c < 0) continue;
+        if (c < 0) {
+            if (errno != EINTR) usleep(10000);
+            continue;
+        }
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        if (sso) sso(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+#endif
         char req[2048];
         ssize_t len = rd(c, req, sizeof req - 1);
         if (len > 0 && n < 3) {  // the request line, for the first few
@@ -328,26 +373,30 @@ static const char *agent_redirect(const char *p) {
 #endif
 
 // login.txt (apps/client/splogin.m): the launcher writes it just before the client loads, with the
-// Battle.net email and password, and the client never deletes it. So the shim does, zeroed first (best
-// effort: flash storage may keep the old blocks), at whichever comes first: the client's close of it (the
-// same second it read it), or the process's exit. The exit matters because a client that quits before it
-// reads the file (a damaged install's dialog, exit 255 a few seconds in) never opens it, and each such
-// launch used to leave one behind. Only the install root's login.txt, found by the open file's path, so a
-// relative open after chdir counts too. Its contents are never read here, and nothing about them (not even
-// the size) is logged. A signal or SIGKILL ends the process with no exit to hook: the launcher deletes any
-// leftover, every game's, at its next start (sp_login_clear).
+// Battle.net email and password, and the client never deletes it. On device, splogin.m writes it outside
+// file-shared Documents/ (in Library/splogin/<flavor>/login.txt, protected and backup-excluded) and passes
+// its path in $SP_LOGIN_FILE; the shim redirects the client's read-only lookups of <install root>/login.txt
+// there and zeroes/unlinks it at whichever comes first: the client's close of it (the same second it read
+// it), or the process's exit. The exit matters because a client that quits before it reads the file (a
+// damaged install's dialog, exit 255 a few seconds in) never opens it, and each such launch used to leave
+// one behind. Only the install root's login.txt, found by the open file's path, so a relative open after
+// chdir counts too. Its contents are never read here, and nothing about them (not even the size) is logged.
+// A signal or SIGKILL ends the process with no exit to hook: the launcher deletes any leftover, every
+// game's, at its next start (sp_login_clear).
 //
 // Once deleted, each time the client looks for it again is logged too (opens, failed ones included, and
-// stat and access, with their *at forms): the client was seen to open it once per launch, but only on
-// logins without a captcha, and a captcha that fails even when answered right (BLZ51914400) is what an
-// emptied file gave (docs/research.md). Only the call, how long after the delete, and its result.
-static char login_txt[PATH_MAX];  // the real path of <install root>/login.txt, once redirecting
+// stat, lstat, access, fstatat, and faccessat whatever they answer): the client was seen to open it once
+// per launch, but only on logins without a captcha, and a captcha that fails even when answered right
+// (BLZ51914400) is what an emptied file gave (docs/research.md). Only the call, how long after the delete,
+// and its result.
+static char login_txt[PATH_MAX];   // the real path of <install root>/login.txt, once redirecting
+static char login_real[PATH_MAX];  // private backing path ($SP_LOGIN_FILE), when kept outside Documents/
 static _Atomic int login_fd = -1;
 static FILE *_Atomic login_file;
 static _Atomic uint64_t login_deleted_at;  // CLOCK_UPTIME_RAW ns of the shim's delete; 0 before it
-// Set while a delete is under way or done, so the close and the exits after it don't zero or unlink twice
-// (and log once). Cleared again when a delete fails, so a later exit tries again.
-static atomic_flag login_done = ATOMIC_FLAG_INIT;
+// 0 = idle/retryable, 1 = scrub in progress, 2 = scrubbed (or ENOENT). Normal callers wait while 1 so an
+// exit()/_exit() on another thread can't terminate the process before zeroing and unlinking finish.
+static _Atomic int login_state = 0;
 // The real calls the delete makes, looked up while the shim learns the install root, not at the delete:
 // the crash path (crash_end) runs it with every other thread suspended, maybe one inside dyld holding its
 // lock, which a lookup (dlopen, dlsym) would wait on forever. fstat and fsync aren't wrapped here, so they
@@ -359,13 +408,15 @@ static int (*login_unlink)(const char *);
 static char *(*login_realpath)(const char *, char *);
 
 static void login_at_exit(void);
+static void atexit_register_login(void) { atexit(login_at_exit); }
 
-// From init_redirect, once, the first time the client's calls are redirected: after the launcher wrote the
-// file and set $SP_SYSTEM_FLAVOR, so the root is the right game's. The launcher itself loads this library
-// at its start, long before, and its own exits (a launch that stops before the client loads) are the
-// launcher's to clean up after, so the exit hook goes in only here. Registered this late, it also runs
-// before the handlers the client registered while it loaded (atexit runs them last in, first out), so one
-// of the client's C++ destructors crashing at exit can't skip it.
+static const char *login_target(void) { return login_real[0] ? login_real : login_txt; }
+
+// From init_redirect, once (called by sp_set_client right after the launcher wrote login.txt and set
+// $SP_SYSTEM_FLAVOR / $SP_LOGIN_FILE, before guest linking). The exit hook itself is registered separately
+// once guest static initializers finish (sp_login_arm_exit from spguest_run, or on first redirected call if
+// called standalone) so LIFO atexit runs before client C++ destructors; post-write link failures before
+// main are scrubbed directly by the launcher (launcher.m).
 static void login_setup(void) {
     char root[PATH_MAX];
     login_realpath = real("realpath$DARWIN_EXTSN");
@@ -375,40 +426,107 @@ static void login_setup(void) {
     login_close = real("close");
     login_unlink = real("unlink");
     snprintf(login_txt, sizeof login_txt, "%s/login.txt", root);
-    atexit(login_at_exit);
+    const char *priv = getenv("SP_LOGIN_FILE");
+    if (priv && priv[0]) {
+        // Resolve the parent directory so /var -> /private/var matches F_GETPATH, while preserving the final
+        // component unchanged so O_NOFOLLOW still refuses a final-component symlink.
+        const char *slash = strrchr(priv, '/');
+        if (slash && slash > priv && (size_t)(slash - priv) < PATH_MAX) {
+            char dir[PATH_MAX], real_dir[PATH_MAX];
+            size_t dlen = (size_t)(slash - priv);
+            memcpy(dir, priv, dlen);
+            dir[dlen] = 0;
+            if (login_realpath(dir, real_dir))
+                snprintf(login_real, sizeof login_real, "%s/%s", real_dir, slash + 1);
+            else
+                strlcpy(login_real, priv, sizeof login_real);
+        } else {
+            strlcpy(login_real, priv, sizeof login_real);
+        }
+    }
 }
 
-// Zeroes and deletes login.txt. 0 when this call deleted it; an errno when it couldn't (ENOENT: there was
-// none: a launch with a relayed token writes none); -1 when there's nothing to do (not redirecting, or
-// already deleted). Async-signal-safe apart from the vlog its callers add, for crash_end.
-static int login_scrub(void) {
-    if (!login_txt[0] || atomic_flag_test_and_set(&login_done)) return -1;
-    int fd = login_open(login_txt, O_WRONLY | O_NOFOLLOW);
+// Async-signal-safe zero + fsync + unlink of `target`. Sets *unlinked = 1 when the entry was removed (or
+// already absent). Returns 0 only when overwrite (if regular), fsync, and unlink all succeeded; otherwise
+// returns an errno (ENOENT if absent, or the overwrite/fsync/unlink failure errno).
+static int login_scrub_do(const char *target, int *unlinked) {
+    int wipe_err = 0;
+    int fd = login_open(target, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (1 << 16)) {
-            char zeros[1024] = {0};
-            for (off_t left = st.st_size; left > 0; left -= sizeof zeros)
-                login_write(fd, zeros, left < (off_t)sizeof zeros ? (size_t)left : sizeof zeros);
-            fsync(fd);
+        if (fstat(fd, &st) != 0) {
+            wipe_err = errno ? errno : EIO;
+        } else if (S_ISREG(st.st_mode)) {
+            if (st.st_size < 0 || st.st_size > (1 << 16)) {
+                wipe_err = EFBIG;
+            } else if (st.st_size > 0) {
+                char zeros[1024] = {0};
+                for (off_t left = st.st_size; left > 0;) {
+                    size_t chunk = left < (off_t)sizeof zeros ? (size_t)left : sizeof zeros;
+                    ssize_t w = login_write(fd, zeros, chunk);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { wipe_err = (w < 0 && errno) ? errno : EIO; break; }
+                    left -= w;
+                }
+                if (fsync(fd) != 0 && !wipe_err) wipe_err = errno ? errno : EIO;
+            }
         }
         login_close(fd);
+    } else if (errno != ENOENT && errno != ELOOP) {
+        wipe_err = errno;
     }
-    if (login_unlink(login_txt) == 0) {
+    if (login_unlink(target) == 0) {
         login_deleted_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);  // a commpage read: fine in crash_end
-        return 0;
+        if (unlinked) *unlinked = 1;
+        return wipe_err;
     }
-    int e = errno;
-    if (e != ENOENT) atomic_flag_clear(&login_done);
+    int uerr = errno;
+    if (uerr == ENOENT && unlinked) *unlinked = 1;
+    return uerr;
+}
+
+// Zeroes and deletes login.txt. 0 when this call cleanly zeroed and deleted it; an errno when overwrite,
+// fsync, or unlink failed (ENOENT: there was none: a launch with a relayed token writes none); -1 when
+// there's nothing to do (not redirecting, or already deleted). When `crashing` is non-zero (crash_end,
+// where other threads may be suspended mid-scrub), never waits on another thread and runs the
+// async-signal-safe scrub directly.
+static int login_scrub(int crashing) {
+    const char *target = login_target();
+    if (!target[0]) return -1;
+    if (crashing) {
+        if (atomic_load(&login_state) == 2) return -1;
+        int unlinked = 0;
+        int e = login_scrub_do(target, &unlinked);
+        if (unlinked) atomic_store(&login_state, 2);
+        return e;
+    }
+    for (int waits = 0; waits < 2000; waits++) {
+        int expected = 0;
+        if (atomic_compare_exchange_strong(&login_state, &expected, 1)) {
+            int unlinked = 0;
+            int e = login_scrub_do(target, &unlinked);
+            atomic_store(&login_state, unlinked ? 2 : 0);
+            return e;
+        }
+        if (expected == 2) return -1;
+        // Another thread is scrubbing now; wait for it to finish before returning (e.g. to _exit()).
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+        nanosleep(&ts, NULL);
+    }
+    // Bounded wait expired (another thread stalled mid-scrub); scrub directly so exit never leaves the file.
+    int unlinked = 0;
+    int e = login_scrub_do(target, &unlinked);
+    if (unlinked) atomic_store(&login_state, 2);
     return e;
 }
 
 static int is_login(const char *path, int fd) {
-    if (fd < 0 || !path || !login_txt[0]) return 0;  // login_txt: set by redirect(), which the caller ran
+    const char *target = login_target();
+    if (fd < 0 || !path || !target[0]) return 0;  // login_txt/login_real: set by redirect(), which the caller ran
     const char *base = strrchr(path, '/');
     if (strcmp(base ? base + 1 : path, "login.txt")) return 0;
     char p[PATH_MAX];
-    return ((int (*)(int, int, ...))real("fcntl"))(fd, F_GETPATH, p) == 0 && !strcmp(p, login_txt);
+    return ((int (*)(int, int, ...))real("fcntl"))(fd, F_GETPATH, p) == 0 && !strcmp(p, target);
 }
 
 static double login_since_delete(void) {
@@ -421,9 +539,10 @@ static void login_opened(const char *how) {
 }
 
 // Whether `path`, relative to `dirfd` as the *at calls take it, names the install root's login.txt. The
-// file is gone, so there's no F_GETPATH of it (is_login): its folder is resolved instead, which a relative
-// path after chdir needs too.
+// file may be gone or redirected to Library/, so its folder is resolved instead, which a relative path
+// after chdir needs too.
 static int login_names(int dirfd, const char *path) {
+    if (!login_txt[0] || !path) return 0;
     const char *base = strrchr(path, '/');
     if (strcmp(base ? base + 1 : path, "login.txt")) return 0;
     char dir[PATH_MAX], real_dir[PATH_MAX], p[PATH_MAX];
@@ -442,8 +561,8 @@ static int login_names(int dirfd, const char *path) {
 }
 
 // After the delete, each time the client looks for the file again: a failed open or fopen (a successful
-// one is login_opened's), and stat, access, fstatat, and faccessat whatever they answer, so a repro with
-// none of these lines shows the client never looked. `found`: the call succeeded; `e`: its errno, which
+// one is login_opened's), and stat, lstat, access, fstatat, and faccessat whatever they answer, so a repro
+// with none of these lines shows the client never looked. `found`: the call succeeded; `e`: its errno, which
 // the caller has again afterwards. The first 20 only, should the client poll for it.
 static void login_again(int dirfd, const char *path, const char *how, int found, int e) {
     if (login_deleted_at && path && login_names(dirfd, path)) {
@@ -462,7 +581,7 @@ static void login_again(int dirfd, const char *path, const char *how, int found,
 }
 
 static void login_closed(void) {
-    int e = login_scrub();
+    int e = login_scrub(0);
     if (e == 0) vlog("login.txt: the client closed it; deleted\n");
     else if (e > 0 && e != ENOENT) vlog("login.txt: the client closed it; couldn't delete it: %s\n", strerror(e));
 }
@@ -470,7 +589,7 @@ static void login_closed(void) {
 // At the client's exit, _exit, or _Exit (EXIT_CALL), and at any exit of the process (atexit). Silent when
 // there was nothing to delete, the usual case: the close got there first.
 static void login_exiting(const char *how) {
-    int e = login_scrub();
+    int e = login_scrub(0);
     if (e == 0) vlog("login.txt: still there at %s; deleted\n", how);
     else if (e > 0 && e != ENOENT) vlog("login.txt: still there at %s; couldn't delete it: %s\n", how, strerror(e));
 }
@@ -492,13 +611,52 @@ int sp_open(const char *path, int flags, ...) {
 #if !TARGET_OS_OSX
     if (path) path = agent_redirect(path);
 #endif
-    int r = fn(path, flags, mode);
+    const char *actual = path;
+    int readonly = (flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
+    if (readonly && login_real[0] && login_names(AT_FDCWD, path)) actual = login_real;
+    int r = fn(actual, flags, mode);
     TRACE("open(\"%s\", 0x%x) = %d %s", path, flags, r, ERR(r < 0));
-    if (is_login(path, r)) {
+    if (is_login(actual, r)) {
         login_fd = r;
         login_opened("open");
     } else if (r < 0) {
         login_again(AT_FDCWD, path, "open", 0, errno);
+    }
+    return r;
+}
+
+int sp_openat(int dirfd, const char *path, int flags, ...) __asm__("_openat");
+int sp_openat(int dirfd, const char *path, int flags, ...) {
+    REAL(int (*)(int, const char *, int, ...), "openat");
+    int mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+    int use_dirfd = dirfd;
+    const char *actual = path;
+    char b[PATH_MAX];
+    int ready = atomic_load_explicit(&redirect_ready, memory_order_acquire);
+    if (!ready && (getenv("SP_SYSTEM_FLAVOR") || getenv("SP_SYSTEM_ROOT"))) {
+        ensure_redirect();
+        ready = 1;
+    }
+    if (ready && !client_name) ensure_login_atexit();
+    const char *rp = (ready && login_txt[0] && path) ? redirect(path, b) : path;
+    int readonly = (flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
+    if (ready && readonly && login_real[0] && login_names(dirfd, rp)) {
+        use_dirfd = AT_FDCWD;
+        actual = login_real;
+    }
+    int r = fn(use_dirfd, actual, flags, mode);
+    if (is_login(actual, r)) {
+        login_fd = r;
+        login_opened("openat");
+    } else if (r < 0 && login_deleted_at && path) {
+        int e = errno;
+        login_again(dirfd, redirect(path, b), "openat", 0, e);
     }
     return r;
 }
@@ -509,9 +667,12 @@ int sp_open(const char *path, int flags, ...) {
         REAL(FILE * (*)(const char *, const char *), sym); \
         char b[PATH_MAX]; \
         path = redirect(path, b); \
-        FILE *r = fn(path, mode); \
+        const char *actual = path; \
+        if (login_real[0] && mode && mode[0] == 'r' && !strchr(mode, '+') && login_names(AT_FDCWD, path)) \
+            actual = login_real; \
+        FILE *r = fn(actual, mode); \
         TRACE("fopen(\"%s\", \"%s\") = %p %s", path, mode, r, ERR(!r)); \
-        if (r && is_login(path, fileno(r))) { \
+        if (r && is_login(actual, fileno(r))) { \
             login_file = r; \
             login_opened("fopen"); \
         } else if (!r) { \
@@ -532,15 +693,16 @@ int sp_fclose(FILE *f) {
     return r;
 }
 
-// Calls taking one path and returning int. LOOKS: 1 for a call that looks for a file (login_again); ARGS:
-// the parameters after the path; CALL: those names.
+// Calls taking one path and returning int. LOOKS: 1 for a read-only call that looks for a file (redirects
+// login.txt to $SP_LOGIN_FILE and logs login_again); ARGS: the parameters after the path; CALL: those names.
 #define PATH_CALL(name, LOOKS, ARGS, CALL, fmt, ...) \
     int sp_##name(const char *p ARGS) __asm__("_" #name); \
     int sp_##name(const char *p ARGS) { \
         REAL(int (*)(const char *p ARGS), #name); \
         char b[PATH_MAX]; \
         p = redirect(p, b); \
-        int r = fn(p CALL); \
+        const char *actual = (LOOKS && login_real[0] && login_names(AT_FDCWD, p)) ? login_real : p; \
+        int r = fn(actual CALL); \
         TRACE(#name "(\"%s\"" fmt ") = %d %s", p, ##__VA_ARGS__, r, ERR(r < 0)); \
         if (LOOKS) login_again(AT_FDCWD, p, #name, r == 0, errno); \
         return r; \
@@ -553,17 +715,50 @@ PATH_CALL(chdir, 0, , , "")
 PATH_CALL(unlink, 0, , , "")
 PATH_CALL(rmdir, 0, , , "")
 
-// fstatat and faccessat only pass through, unredirected, as they did when the re-export answered them:
-// they're here for login_again alone. The redirect is for the comparison, and only once the file is
-// deleted, so these never set up the redirect before the client's first redirected call does.
+// lstat passes through unredirected for non-login paths (preserving original behavior), redirecting only
+// login.txt when $SP_LOGIN_FILE is active and logging login_again after deletion.
+int sp_lstat(const char *p, struct stat *st) __asm__("_lstat");
+int sp_lstat(const char *p, struct stat *st) {
+    REAL(int (*)(const char *, struct stat *), "lstat");
+    const char *actual = p;
+    char b[PATH_MAX];
+    int ready = atomic_load_explicit(&redirect_ready, memory_order_acquire);
+    if (!ready && (getenv("SP_SYSTEM_FLAVOR") || getenv("SP_SYSTEM_ROOT"))) {
+        ensure_redirect();
+        ready = 1;
+    }
+    if (ready && !client_name) ensure_login_atexit();
+    if (ready && login_real[0] && p && login_names(AT_FDCWD, redirect(p, b))) actual = login_real;
+    int r = fn(actual, st);
+    if (login_deleted_at && p) {
+        int e = errno;
+        login_again(AT_FDCWD, redirect(p, b), "lstat", r == 0, e);
+    }
+    return r;
+}
+
+// fstatat and faccessat pass through unredirected except for login.txt (when $SP_LOGIN_FILE is active) and
+// login_again after the delete: initializes redirection only once the launcher has set the flavor/root.
 #define AT_CALL(name, ARGS, CALL) \
     int sp_##name(int fd, const char *p ARGS, int flag) __asm__("_" #name); \
     int sp_##name(int fd, const char *p ARGS, int flag) { \
         REAL(int (*)(int, const char *p ARGS, int), #name); \
-        int r = fn(fd, p CALL, flag); \
+        int use_fd = fd; \
+        const char *actual = p; \
+        char b[PATH_MAX]; \
+        int ready = atomic_load_explicit(&redirect_ready, memory_order_acquire); \
+        if (!ready && (getenv("SP_SYSTEM_FLAVOR") || getenv("SP_SYSTEM_ROOT"))) { \
+            ensure_redirect(); \
+            ready = 1; \
+        } \
+        if (ready && !client_name) ensure_login_atexit(); \
+        if (ready && login_real[0] && p && login_names(fd, redirect(p, b))) { \
+            use_fd = AT_FDCWD; \
+            actual = login_real; \
+        } \
+        int r = fn(use_fd, actual CALL, flag); \
         if (login_deleted_at && p) { \
             int e = errno; \
-            char b[PATH_MAX]; \
             login_again(fd, redirect(p, b), #name, r == 0, e); \
         } \
         return r; \
@@ -605,7 +800,8 @@ char *sp_realpath(const char *path, char *out) {
     REAL(char *(*)(const char *, char *), "realpath$DARWIN_EXTSN");
     char b[PATH_MAX];
     path = redirect(path, b);
-    char *r = fn(path, out);
+    const char *actual = (login_real[0] && login_names(AT_FDCWD, path)) ? login_real : path;
+    char *r = fn(actual, out);
     TRACE("realpath(\"%s\") = \"%s\" %s", path, r ? r : "(null)", ERR(!r));
     return r;
 }
@@ -797,14 +993,398 @@ static const char *sa_str(const struct sockaddr *sa, char *buf, size_t len) {
     return buf;
 }
 
+// ---- Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi/cellular handoff recovery.
+// Disabled via SP_NET_TUNE=0 for clean A/B benchmarking. Never alters wire formats or client-visible
+// errno, and never logs hostnames or IP addresses (scrub line).
+#if !TARGET_OS_OSX
+static pthread_mutex_t sp_net_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sp_net_cond = PTHREAD_COND_INITIALIZER;
+static sp_net_addr_tag sp_net_hosts[SP_NET_HOST_CACHE];
+static uint32_t sp_net_host_cursor;
+static sp_net_sock_entry sp_net_socks[SP_NET_MAX_SOCKETS];
+static int sp_net_sock_count;
+static _Atomic uint8_t sp_net_tracked_fd[1024];  // fast lock-free filter for sp_close()
+static _Atomic int sp_net_watch_started;
+// Live network path state pushed from the launcher's nw_path_monitor (spvpn.m):
+// -1 = unknown/standalone, 0 = Wi-Fi/wired, 1 = cellular/hotspot.
+static _Atomic int sp_net_path_cellular = -1;
+static _Atomic uint32_t sp_net_path_gen;
+
+static bool sp_net_tuning_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char *env = getenv("SP_NET_TUNE");
+    v = (env && strcmp(env, "0") == 0) ? 0 : 1;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v != 0;
+}
+
+// Default: auto-switch bulk rLEDBAT on cellular/hotspot only and leave Wi-Fi bulk at full speed.
+// Set SP_NET_CELLULAR_ONLY=0 to force rLEDBAT bulk throttling on Wi-Fi too (e.g. for lab A/B tests).
+static bool sp_net_force_always_bulk(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char *env = getenv("SP_NET_CELLULAR_ONLY");
+    v = (env && strcmp(env, "0") == 0) ? 1 : 0;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v != 0;
+}
+
+// Exported to the launcher's continuous nw_path_monitor (spvpn.m): pushes live cellular/Wi-Fi state
+// and wakes sp_net_watch immediately so bulk sockets promote/demote live and handoff checks start at once.
+__attribute__((visibility("default")))
+void sp_net_set_path_state(int on_cellular, uint32_t path_gen) {
+    int norm = on_cellular < 0 ? -1 : (on_cellular ? 1 : 0);
+    atomic_store_explicit(&sp_net_path_cellular, norm, memory_order_release);
+    atomic_store_explicit(&sp_net_path_gen, path_gen, memory_order_release);
+    if (atomic_load_explicit(&sp_net_watch_started, memory_order_acquire)) {
+        pthread_mutex_lock(&sp_net_lock);
+        pthread_cond_signal(&sp_net_cond);
+        pthread_mutex_unlock(&sp_net_lock);
+    }
+}
+
+static const char *sp_net_bulk_hosts_env(void) {
+    static const char *val;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ val = getenv("SP_NET_BULK_HOSTS"); });
+    return val;
+}
+
+static uint64_t sp_net_now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void sp_net_record_gai(const char *host, const struct addrinfo *res) {
+    if (!sp_net_tuning_enabled() || !host || !res) return;
+    const char *bulk_csv = sp_net_bulk_hosts_env();
+    if (!bulk_csv || !bulk_csv[0]) return;
+    bool is_bulk = sp_net_host_matches_list(host, bulk_csv);
+    pthread_mutex_lock(&sp_net_lock);
+    for (const struct addrinfo *a = res; a; a = a->ai_next) {
+        uint8_t fam = 0, bytes[16];
+        if (sp_net_sockaddr_bytes(a->ai_addr, &fam, bytes, NULL) &&
+            !sp_net_addr_is_local_special(fam, bytes)) {
+            sp_net_tag_record(sp_net_hosts, &sp_net_host_cursor, fam, bytes, is_bulk);
+        }
+    }
+    pthread_mutex_unlock(&sp_net_lock);
+}
+
+static bool sp_net_addr_in_ifaddrs(uint8_t family, const uint8_t addr[16], const struct ifaddrs *ifa) {
+    for (const struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+        uint8_t fam = 0, cur[16];
+        if (sp_net_sockaddr_bytes(p->ifa_addr, &fam, cur, NULL) &&
+            sp_net_addr_equal(family, addr, fam, cur)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fallback cellular detection when running standalone without the launcher's nw_path_monitor:
+// true when a non-loopback cellular baseband interface (pdp_ip*) is up and no en* Wi-Fi/wired IP is up.
+static bool sp_net_ifaddrs_is_cellular_only(const struct ifaddrs *ifa) {
+    bool has_cell = false, has_en = false;
+    for (const struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || !p->ifa_name || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (p->ifa_addr->sa_family != AF_INET && p->ifa_addr->sa_family != AF_INET6) continue;
+        if (sp_net_iface_is_cellular(p->ifa_name)) has_cell = true;
+        else if (strncmp(p->ifa_name, "en", 2) == 0) has_en = true;
+    }
+    return has_cell && !has_en;
+}
+
+static bool sp_net_socks_init;
+
+static void sp_net_init_table_locked(void) {
+    if (sp_net_socks_init) return;
+    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) sp_net_socks[i].fd = -1;
+    sp_net_socks_init = true;
+}
+
+static void sp_net_wait_cond_locked(int wait_ms) {
+    if (wait_ms == 0) return;
+    if (wait_ms < 0) {
+        pthread_cond_wait(&sp_net_cond, &sp_net_lock);
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += wait_ms / 1000;
+    ts.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&sp_net_cond, &sp_net_lock, &ts);
+}
+
+static void *sp_net_watch(void *unused) {
+    (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    int (*real_sso)(int, int, int, const void *, socklen_t) = real("setsockopt");
+    int (*real_gso)(int, int, int, void *, socklen_t *) = real("getsockopt");
+    int (*real_gsn)(int, struct sockaddr *, socklen_t *) = real("getsockname");
+    int (*real_sh)(int, int) = real("shutdown");
+
+    uint32_t seen_gen = atomic_load_explicit(&sp_net_path_gen, memory_order_acquire);
+    uint64_t handoff_until_ns = 0;
+    bool force_always = sp_net_force_always_bulk();
+
+    for (;;) {
+        uint64_t pre_ns = sp_net_now_ns();
+        int cur_cell = atomic_load_explicit(&sp_net_path_cellular, memory_order_acquire);
+        uint32_t cur_gen = atomic_load_explicit(&sp_net_path_gen, memory_order_acquire);
+        bool path_dirty = (cur_gen != seen_gen);
+
+        pthread_mutex_lock(&sp_net_lock);
+        sp_net_init_table_locked();
+        bool need_local = false, any_missing = false, any_has_local = false;
+        for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+            const sp_net_sock_entry *e = &sp_net_socks[i];
+            if (e->fd < 0) continue;
+            if (!e->is_bulk && !e->has_local) need_local = true;
+            if (!e->is_bulk && e->has_local && !e->shutdown_sent) any_has_local = true;
+            if (e->missing_since_ns != 0 && !e->shutdown_sent) any_missing = true;
+        }
+        bool in_handoff = (handoff_until_ns > pre_ns);
+        int wait_ms = sp_net_watch_next_wait_ms(sp_net_sock_count, cur_cell, force_always,
+                                                need_local, any_missing, in_handoff, path_dirty);
+        if (wait_ms != 0) sp_net_wait_cond_locked(wait_ms);
+        int active_after = sp_net_sock_count;
+        pthread_mutex_unlock(&sp_net_lock);
+
+        uint64_t now_ns = sp_net_now_ns();
+        cur_cell = atomic_load_explicit(&sp_net_path_cellular, memory_order_acquire);
+        cur_gen = atomic_load_explicit(&sp_net_path_gen, memory_order_acquire);
+        if (cur_gen != seen_gen) {
+            seen_gen = cur_gen;
+            handoff_until_ns = now_ns + SP_NET_HANDOFF_WINDOW_NS;
+            in_handoff = true;
+        } else {
+            in_handoff = (handoff_until_ns > now_ns);
+        }
+        if (active_after == 0) continue;
+
+        bool need_ifa = (cur_cell < 0) || (any_has_local && (in_handoff || any_missing || cur_cell != 0));
+        struct ifaddrs *ifa = NULL;
+        bool have_ifa = need_ifa && (getifaddrs(&ifa) == 0);
+        bool iface_cell = (cur_cell < 0 && have_ifa) ? sp_net_ifaddrs_is_cellular_only(ifa) : false;
+        bool throttle_bulk = sp_net_should_throttle_bulk(cur_cell, force_always, iface_cell);
+
+        pthread_mutex_lock(&sp_net_lock);
+        sp_net_init_table_locked();
+        for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+            sp_net_sock_entry *e = &sp_net_socks[i];
+            if (e->fd < 0) continue;
+
+            // Lazily capture bound local IP once the non-blocking connect has chosen an interface.
+            if (!e->has_local && real_gsn) {
+                struct sockaddr_storage ss;
+                socklen_t sl = sizeof ss;
+                uint8_t lfam = 0, lbytes[16];
+                if (real_gsn(e->fd, (struct sockaddr *)&ss, &sl) == 0 &&
+                    sp_net_sockaddr_bytes((const struct sockaddr *)&ss, &lfam, lbytes, NULL) &&
+                    !sp_net_addr_is_unspecified(lfam, lbytes) &&
+                    !sp_net_addr_is_local_special(lfam, lbytes)) {
+                    e->family = lfam;
+                    memcpy(e->local_addr, lbytes, 16);
+                    e->has_local = 1;
+                }
+            }
+
+            // Live cellular <-> Wi-Fi bulk download QoS switching:
+            // - On cellular (or SP_NET_CELLULAR_ONLY=0): classify port 80/443 streams >= 1 MiB as bulk
+            //   and apply NET_SERVICE_TYPE_BK so XNU's receive-side LEDBAT caps queueing to <= 40 ms
+            //   whenever interactive game traffic is active.
+            // - On Wi-Fi: promote any previously demoted bulk socket back to NET_SERVICE_TYPE_BE live.
+#if defined(TCP_CONNECTION_INFO) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_BK)
+            if (throttle_bulk) {
+                if (!e->is_bulk && (e->remote_port == 80 || e->remote_port == 443) && real_gso) {
+                    struct tcp_connection_info info;
+                    socklen_t ilen = sizeof info;
+                    if (real_gso(e->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &ilen) == 0 &&
+                        info.tcpi_rxbytes >= SP_NET_BULK_RX_THRESHOLD) {
+                        e->is_bulk = 1;
+                    }
+                }
+                if (e->is_bulk && !e->bulk_applied && real_sso) {
+                    int bk = NET_SERVICE_TYPE_BK;
+                    if (real_sso(e->fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &bk, sizeof bk) == 0) {
+                        e->bulk_applied = 1;
+                        vlog("net: demoted bulk stream (port %u) to background QoS (%s)\n",
+                             (unsigned)e->remote_port, force_always ? "forced" : "cellular");
+                    }
+                }
+            } else if (e->is_bulk && e->bulk_applied && real_sso) {
+#ifdef NET_SERVICE_TYPE_BE
+                int be = NET_SERVICE_TYPE_BE;
+#else
+                int be = 0;
+#endif
+                if (real_sso(e->fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &be, sizeof be) == 0) {
+                    e->bulk_applied = 0;
+                    vlog("net: restored bulk stream (port %u) to normal QoS (wifi)\n",
+                         (unsigned)e->remote_port);
+                }
+            }
+#endif
+
+            // Wi-Fi <-> cellular handoff zombie recovery: when an interactive socket's bound source
+            // IP vanishes from active interfaces for >= 8 s, shut it down so the client reconnects
+            // promptly on the new interface instead of waiting minutes for the dead IP to return.
+            if (have_ifa && !e->is_bulk && e->has_local && !e->shutdown_sent && real_sh) {
+                bool present = sp_net_addr_in_ifaddrs(e->family, e->local_addr, ifa);
+                if (sp_net_check_addr_loss(e, present, now_ns, SP_NET_HANDOFF_GRACE_NS)) {
+                    real_sh(e->fd, SHUT_RDWR);
+                    vlog("net: source interface address lost >8s, closed orphaned socket (port %u)\n",
+                         (unsigned)e->remote_port);
+                }
+            }
+        }
+        pthread_mutex_unlock(&sp_net_lock);
+        if (have_ifa) freeifaddrs(ifa);
+    }
+    return NULL;
+}
+
+static void sp_net_ensure_watch(void) {
+    if (atomic_load_explicit(&sp_net_watch_started, memory_order_acquire)) return;
+    if (atomic_exchange_explicit(&sp_net_watch_started, 1, memory_order_acq_rel) != 0) return;
+    pthread_mutex_lock(&sp_net_lock);
+    sp_net_init_table_locked();
+    pthread_mutex_unlock(&sp_net_lock);
+    pthread_t t;
+    if (pthread_create(&t, NULL, sp_net_watch, NULL) == 0) pthread_detach(t);
+}
+
+static void sp_net_tune_and_track(int fd, const struct sockaddr *sa) {
+    if (!sp_net_tuning_enabled() || fd < 0 || !sa) return;
+    int saved_errno = errno;
+    uint8_t fam = 0, bytes[16];
+    uint16_t port = 0;
+    if (!sp_net_sockaddr_bytes(sa, &fam, bytes, &port) || sp_net_addr_is_local_special(fam, bytes)) {
+        errno = saved_errno;
+        return;
+    }
+    int (*real_gso)(int, int, int, void *, socklen_t *) = real("getsockopt");
+    int (*real_sso)(int, int, int, const void *, socklen_t) = real("setsockopt");
+    if (!real_gso || !real_sso) { errno = saved_errno; return; }
+    int stype = 0;
+    socklen_t slen = sizeof stype;
+    if (real_gso(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_STREAM) {
+        errno = saved_errno;
+        return;
+    }
+
+    sp_net_ensure_watch();
+    int cur_cell = atomic_load_explicit(&sp_net_path_cellular, memory_order_acquire);
+    bool throttle_now = sp_net_should_throttle_bulk(cur_cell, sp_net_force_always_bulk(), false);
+
+    pthread_mutex_lock(&sp_net_lock);
+    sp_net_init_table_locked();
+    // Avoid re-tuning if the client polls connect() repeatedly on a non-blocking socket.
+    int slot = -1, free_slot = -1;
+    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+        if (sp_net_socks[i].fd == fd) { slot = i; break; }
+        if (free_slot < 0 && sp_net_socks[i].fd < 0) free_slot = i;
+    }
+    if (slot >= 0) {
+        pthread_mutex_unlock(&sp_net_lock);
+        errno = saved_errno;
+        return;
+    }
+    bool is_bulk = sp_net_tag_is_bulk(sp_net_hosts, fam, bytes);
+    bool apply_bk = is_bulk && throttle_now;
+    if (free_slot >= 0) {
+        sp_net_sock_entry *e = &sp_net_socks[free_slot];
+        memset(e, 0, sizeof *e);
+        e->fd = fd;
+        e->remote_port = port;
+        e->family = fam;
+        e->is_bulk = is_bulk ? 1 : 0;
+        e->bulk_applied = apply_bk ? 1 : 0;
+        sp_net_sock_count++;
+        if (fd < 1024) atomic_store_explicit(&sp_net_tracked_fd[fd], 1, memory_order_release);
+        pthread_cond_signal(&sp_net_cond);
+    }
+    pthread_mutex_unlock(&sp_net_lock);
+
+    if (is_bulk) {
+        if (apply_bk) {
+#if defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_BK)
+            int bk = NET_SERVICE_TYPE_BK;
+            real_sso(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &bk, sizeof bk);
+#endif
+        }
+    } else {
+        int on = 1;
+        real_sso(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+        if (port != 80 && port != 443) {
+#if defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_RD)
+            int rd = NET_SERVICE_TYPE_RD;
+            real_sso(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &rd, sizeof rd);
+#endif
+            real_sso(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+#ifdef TCP_KEEPALIVE
+            int idle = SP_NET_KEEPIDLE_SEC;
+            real_sso(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof idle);
+#endif
+#ifdef TCP_KEEPINTVL
+            int intvl = SP_NET_KEEPINTVL_SEC;
+            real_sso(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#endif
+#ifdef TCP_KEEPCNT
+            int cnt = SP_NET_KEEPCNT;
+            real_sso(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+        }
+    }
+    errno = saved_errno;
+}
+
+// Closes a tracked socket while holding sp_net_lock so the OS cannot reuse the fd while
+// sp_net_watch holds sp_net_lock for getsockname/setsockopt/shutdown.
+static int sp_net_close_if_tracked(int fd, int (*real_close)(int)) {
+    if (fd < 0) return real_close(fd);
+    bool maybe = (fd >= 1024)
+                 ? (atomic_load_explicit(&sp_net_watch_started, memory_order_acquire) != 0)
+                 : (atomic_load_explicit(&sp_net_tracked_fd[fd], memory_order_acquire) != 0);
+    if (!maybe) return real_close(fd);
+    pthread_mutex_lock(&sp_net_lock);
+    sp_net_init_table_locked();
+    for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
+        if (sp_net_socks[i].fd == fd) {
+            sp_net_socks[i].fd = -1;
+            if (sp_net_sock_count > 0) sp_net_sock_count--;
+            break;
+        }
+    }
+    if (fd < 1024) atomic_store_explicit(&sp_net_tracked_fd[fd], 0, memory_order_release);
+    int r = real_close(fd);
+    pthread_mutex_unlock(&sp_net_lock);
+    return r;
+}
+#endif
+
 int sp_getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints, struct addrinfo **res)
     __asm__("_getaddrinfo");
 int sp_getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints, struct addrinfo **res) {
     REAL(int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **), "getaddrinfo");
     int r = fn(host, serv, hints, res);
-    char a[80] = "";
-    if (!r && res && *res) sa_str((*res)->ai_addr, a, sizeof a);
-    TRACE("getaddrinfo(\"%s\", \"%s\") = %d %s %s", host ?: "", serv ?: "", r, r ? gai_strerror(r) : "ok", a);
+#if !TARGET_OS_OSX
+    if (r == 0 && res && *res) sp_net_record_gai(host, *res);
+#endif
+    if (__builtin_expect(tracing, 0)) {
+        char a[80] = "";
+        if (!r && res && *res) sa_str((*res)->ai_addr, a, sizeof a);
+        TRACE("getaddrinfo(\"%s\", \"%s\") = %d %s %s", host ?: "", serv ?: "", r, r ? gai_strerror(r) : "ok", a);
+    }
     return r;
 }
 
@@ -821,10 +1401,15 @@ static int watching(int fd) {
 int sp_connect(int fd, const struct sockaddr *sa, socklen_t len) __asm__("_connect");
 int sp_connect(int fd, const struct sockaddr *sa, socklen_t len) {
     REAL(int (*)(int, const struct sockaddr *, socklen_t), "connect");
+#if !TARGET_OS_OSX
+    sp_net_tune_and_track(fd, sa);
+#endif
     int r = fn(fd, sa, len);
-    char a[80];
-    TRACE("connect(%d, %s) = %d %s", fd, sa_str(sa, a, sizeof a), r, ERR(r < 0));
-    if (fd >= 0 && fd < 1024) watched[fd] = WATCH_CALLS;
+    if (__builtin_expect(tracing, 0)) {
+        char a[80];
+        TRACE("connect(%d, %s) = %d %s", fd, sa_str(sa, a, sizeof a), r, ERR(r < 0));
+        if (fd >= 0 && fd < 1024) watched[fd] = WATCH_CALLS;
+    }
     return r;
 }
 
@@ -833,10 +1418,13 @@ int sp_setsockopt(int fd, int level, int name, const void *val, socklen_t len) _
 int sp_setsockopt(int fd, int level, int name, const void *val, socklen_t len) {
     REAL(int (*)(int, int, int, const void *, socklen_t), "setsockopt");
     int r = fn(fd, level, name, val, len);
-    static _Atomic int n;
-    if (n++ < 100)
-        TRACE("setsockopt(%d, 0x%x, 0x%x, %d bytes: %d) = %d %s", fd, level, name, len,
-              val && len >= 4 ? *(const int *)val : -1, r, ERR(r < 0));
+    if (__builtin_expect(tracing, 0)) {
+        static _Atomic int n;
+        if (atomic_load_explicit(&n, memory_order_relaxed) < 100 &&
+            atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) < 100)
+            TRACE("setsockopt(%d, 0x%x, 0x%x, %d bytes: %d) = %d %s", fd, level, name, len,
+                  val && len >= 4 ? *(const int *)val : -1, r, ERR(r < 0));
+    }
     return r;
 }
 
@@ -924,7 +1512,11 @@ int sp_close(int fd) {
     int w = watching(fd);
     int login = fd;
     int was = fd >= 0 && atomic_compare_exchange_strong(&login_fd, &login, -1);
+#if !TARGET_OS_OSX
+    int r = sp_net_close_if_tracked(fd, fn);
+#else
     int r = fn(fd);
+#endif
     if (was) login_closed();
     if (w) {
         TRACE("close(%d) = %d %s", fd, r, ERR(r < 0));
@@ -1200,12 +1792,12 @@ static void crash_stack(thread_act_t t) {
 }
 
 static void *crash_end(void *arg) {
-    sleep(10);
-    // A crash before the client read login.txt would leave it: no exit, so no atexit. Errno as a number,
-    // since strerror isn't safe here.
-    int e = login_scrub();
+    // Scrub login.txt immediately rather than waiting for the crash reporting delay: a crash before the
+    // client read login.txt has no atexit. Errno as a number, since strerror isn't safe here.
+    int e = login_scrub(1);
     if (e == 0) crash_say("[sp:System] crash: login.txt was still there; deleted\n");
     else if (e > 0 && e != ENOENT) crash_say("[sp:System] crash: login.txt was still there; couldn't delete it: errno %d\n", e);
+    sleep(10);
     crash_say("[sp:System] crash: ending the process\n");
     REAL(void (*)(int), "_exit");
     fn(1);
@@ -1367,17 +1959,23 @@ extern size_t os_proc_available_memory(void);
 
 static void *memory_watch(void *unused) {
     (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     uint64_t last = 0;
+    int stable_ticks = 0;
     for (;;) {
         task_vm_info_data_t vm;
         mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS &&
             (vm.phys_footprint > last + (128 << 20) || vm.phys_footprint + (128 << 20) < last)) {
             last = vm.phys_footprint;
+            stable_ticks = 0;
             vlog("memory: footprint %llu MB, %zu MB available\n", vm.phys_footprint >> 20,
                  os_proc_available_memory() >> 20);
+        } else if (stable_ticks < 10) {
+            stable_ticks++;
         }
-        sleep(1);
+        // Poll every 1 s during loading / active footprint swings, relaxing to 5 s once steady.
+        sleep(stable_ticks >= 10 ? 5 : 1);
     }
 }
 

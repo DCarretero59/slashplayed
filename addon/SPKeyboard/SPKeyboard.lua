@@ -16,6 +16,8 @@ local N_BLOCKS = 320
 local FRAME_BYTES = 120  -- N_BLOCKS * 3 / 8
 local PAYLOAD_BYTES = FRAME_BYTES - 7
 local STRIP_PIXELS = 3
+local EMPTY_MSG = string.char(0, 0)
+local POW2 = { 128, 64, 32, 16, 8, 4, 2, 1 }
 
 local floor, max, min = math.floor, math.max, math.min
 
@@ -26,18 +28,35 @@ strip:EnableMouse(false)
 strip:SetPoint("BOTTOMLEFT")
 strip:SetPoint("BOTTOMRIGHT")
 
+-- Most neighbors have the same color (with no box focused nearly every block is black), so a run of them is
+-- one texture, the run's first block's, stretched over it, and the others' are hidden: about 14 for the game
+-- to draw every frame rather than 320. The runs meet edge to edge and never overlap, so the pixels are the
+-- same as with a texture a block, whatever the world draws behind and however far the UI is faded (two
+-- layers, the lit blocks over one black texture, would blend differently in a fade).
 local blocks = {}
+local blockColors = {}  -- each block's color now
+local runColors = {}    -- the color its texture was last given
+local runLengths = {}   -- how many blocks its texture covers; 0 while it's hidden
 for i = 1, N_BLOCKS do
     local t = strip:CreateTexture(nil, "OVERLAY")
     t:SetColorTexture(0, 0, 0, 1)
+    if i > 1 then t:Hide() end
     blocks[i] = t
+    blockColors[i] = 0
+    runColors[i] = 0
+    runLengths[i] = i == 1 and N_BLOCKS or 0
 end
 
 local laidOutWidth, laidOutHeight
+local layoutElapsed = 0
 local function layout()
     local _, physH = GetPhysicalScreenSize()
-    local height = STRIP_PIXELS * 768 / physH / UIParent:GetEffectiveScale()
+    if not physH or physH <= 0 then return end
+    local scale = UIParent:GetEffectiveScale()
+    if not scale or scale <= 0 then return end
     local width = strip:GetWidth()
+    if not width or width <= 0 then return end
+    local height = STRIP_PIXELS * 768 / physH / scale
     if width == laidOutWidth and height == laidOutHeight then return end
     laidOutWidth, laidOutHeight = width, height
     strip:SetHeight(height)
@@ -45,8 +64,15 @@ local function layout()
         local t = blocks[i]
         t:ClearAllPoints()
         t:SetPoint("BOTTOMLEFT", strip, "BOTTOMLEFT", width * (i - 1) / N_BLOCKS, 0)
-        t:SetSize(width / N_BLOCKS, height)
+        t:SetSize(width * max(1, runLengths[i]) / N_BLOCKS, height)
     end
+end
+
+layout()
+if strip.RegisterEvent then
+    strip:RegisterEvent("DISPLAY_SIZE_CHANGED")
+    strip:RegisterEvent("UI_SCALE_CHANGED")
+    strip:SetScript("OnEvent", layout)
 end
 
 -- Every edit box's SetFocus, through the method table they share, taken from the chat box (a new edit
@@ -66,17 +92,16 @@ end
 
 -- The message: no rects, or the focused box's, in screen fractions (origin bottom left). A forbidden or
 -- hidden box (a secure frame's) can't be measured, so it's reported as none.
-local function scan()
-    local f = GetCurrentKeyBoardFocus and GetCurrentKeyBoardFocus()
-    if not f or (f.IsForbidden and f:IsForbidden()) or not f:IsVisible() then return string.char(0, 0) end
+local function scanFocused(f)
+    if (f.IsForbidden and f:IsForbidden()) or not f:IsVisible() then return EMPTY_MSG end
     local l, b, w, h = f:GetRect()
-    if not l then return string.char(0, 0) end
+    if not l then return EMPTY_MSG end
     local sw = UIParent:GetWidth() * UIParent:GetEffectiveScale()
     local sh = UIParent:GetHeight() * UIParent:GetEffectiveScale()
     local s = f:GetEffectiveScale()
     l, b = max(l * s, 0), max(b * s, 0)
     local r, t = min(l + w * s, sw), min(b + h * s, sh)
-    if r <= l or t <= b then return string.char(0, 0) end
+    if r <= l or t <= b then return EMPTY_MSG end
     local x, y = quantize(l / sw), quantize(b / sh)
     local qw, qh = quantize((r - l) / sw), quantize((t - b) / sh)
     return string.char(0, 1, floor(x / 16), x % 16 * 16 + floor(y / 256), y % 256,
@@ -113,23 +138,63 @@ end
 
 local function showChunk(bytes)
     local bit = 0  -- index into the frame's bits, most significant first
-    local function nextBit()
-        local byte = bytes[floor(bit / 8) + 1]
-        local v = floor(byte / 2 ^ (7 - bit % 8)) % 2
-        bit = bit + 1
-        return v
-    end
+    local changed = false
     for i = 1, N_BLOCKS do
-        local r, g, b = nextBit(), nextBit(), nextBit()
-        blocks[i]:SetColorTexture(r, g, b, 1)
+        local b1 = bit
+        local r = floor(bytes[floor(b1 / 8) + 1] / POW2[(b1 % 8) + 1]) % 2
+        local b2 = b1 + 1
+        local g = floor(bytes[floor(b2 / 8) + 1] / POW2[(b2 % 8) + 1]) % 2
+        local b3 = b1 + 2
+        local b = floor(bytes[floor(b3 / 8) + 1] / POW2[(b3 % 8) + 1]) % 2
+        bit = b1 + 3
+        local packed = r * 4 + g * 2 + b
+        if blockColors[i] ~= packed then
+            blockColors[i] = packed
+            changed = true
+        end
+    end
+    if not changed then return end
+    local i = 1
+    while i <= N_BLOCKS do
+        local packed, last = blockColors[i], i
+        while last < N_BLOCKS and blockColors[last + 1] == packed do
+            last = last + 1
+            if runLengths[last] ~= 0 then
+                runLengths[last] = 0
+                blocks[last]:Hide()
+            end
+        end
+        local t, length = blocks[i], last - i + 1
+        if runColors[i] ~= packed then
+            runColors[i] = packed
+            t:SetColorTexture(floor(packed / 4), floor(packed / 2) % 2, packed % 2, 1)
+        end
+        if runLengths[i] ~= length then
+            -- Before the first layout there's no size to give: layout gives every texture its own.
+            if laidOutWidth then t:SetSize(laidOutWidth * length / N_BLOCKS, laidOutHeight) end
+            if runLengths[i] == 0 then t:Show() end
+            runLengths[i] = length
+        end
+        i = last + 1
     end
 end
 
--- Every frame: asking for the focus is cheap, and the keyboard should follow it at once. The strip
--- changes only when the message does.
-strip:SetScript("OnUpdate", function()
-    layout()
-    local ok, msg = pcall(scan)
+-- Every frame: unfocused gameplay fast-paths with zero pcall, zero string allocations, and zero
+-- geometry queries; layout updates immediately on events and re-checks at 4 Hz (and until first
+-- non-zero layout) so a stale/zero load-time UI scale always self-heals without waiting for an event.
+strip:SetScript("OnUpdate", function(_, elapsed)
+    layoutElapsed = layoutElapsed + (elapsed or 0)
+    if not laidOutWidth or layoutElapsed >= 0.25 then
+        layoutElapsed = 0
+        layout()
+    end
+    local f = GetCurrentKeyBoardFocus and GetCurrentKeyBoardFocus()
+    local ok, msg
+    if not f then
+        ok, msg = true, EMPTY_MSG
+    else
+        ok, msg = pcall(scanFocused, f)
+    end
     if ok and msg ~= message then
         message = msg
         seq = (seq + 1) % 256

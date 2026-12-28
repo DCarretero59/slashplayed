@@ -37,6 +37,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -48,6 +49,7 @@
 #import <Security/Security.h>
 #import "spaddons.h"  // sp_addons_background, sp_addons_hold
 #import "spcdn.h"  // sp_table_row, sp_build_info_for_image, sp_flavor_info, sp_slice_retire
+#import "spconfig.h"  // per-game Gamepad Mode and Graphics Preset (Settings)
 
 static void say(NSString *s) {
     fprintf(stderr, "[sp:launch] %s\n", s.UTF8String);
@@ -56,6 +58,8 @@ static void say(NSString *s) {
 void sp_launch_say(NSString *s) { say(s); }  // spjit.m, sppair.m, and spvpn.m log through it
 NSString *sp_jit_attach(void (^pump)(double));  // spjit.m
 void sp_net_wait(void (^pump)(double), NSString *region);  // spvpn.m
+void sp_net_monitor_start(void);  // spvpn.m
+BOOL sp_net_is_cellular_now(void);  // spvpn.m
 NSArray<NSDictionary *> *sp_jit_profiles(NSArray<NSData *> *install, void (^pump)(double), NSString **problem);  // spjit.m
 NSString *sp_apple_token_import(void);  // spapple.m
 NSString *sp_apple_token_describe(void);  // spapple.m
@@ -204,31 +208,39 @@ static void write_free_space(void) {
 
 // Settings in the game's Config.wtf (`SET name "value"` lines): each of `cvars` ({name, value}) the file
 // doesn't have is added. A value the game or a person set stays. Makes the file (and WTF/) if there's none.
-// The names it set, empty for none; nil if it couldn't write the file. (The region's three are
-// sp_config_with_region's: game_region.)
+// Uses spconfig's rooted O_NOFOLLOW atomic transaction so symlinks, non-UTF-8 bytes, and BOMs are handled
+// safely and an unreadable Config.wtf is never overwritten as empty. The names it set, empty for none; nil
+// if it couldn't read or write the file. (The region's three are sp_config_with_region's: game_region.)
 static NSArray<NSString *> *config_seed(NSString *flavor, NSArray<NSArray<NSString *> *> *cvars) {
-    NSString *wtf = [NSHomeDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Documents/_%@_/WTF", flavor]];
-    NSString *config = [wtf stringByAppendingPathComponent:@"Config.wtf"];
-    NSString *text = [NSString stringWithContentsOfFile:config encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    NSMutableArray<NSString *> *added = [NSMutableArray array];
-    for (NSArray<NSString *> *cvar in cvars) {
-        NSString *line = [NSString stringWithFormat:@"SET %@ \"%@\"", cvar[0], cvar[1]];
-        if ([text rangeOfString:[NSString stringWithFormat:@"SET %@ ", cvar[0]] options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
-        if (text.length && ![text hasSuffix:@"\n"]) text = [text stringByAppendingString:@"\n"];
-        text = [text stringByAppendingFormat:@"%@\n", line];
-        [added addObject:cvar[0]];
-    }
-    if (!added.count) return added;
-    [NSFileManager.defaultManager createDirectoryAtPath:wtf withIntermediateDirectories:YES attributes:nil error:nil];
-    return [text writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil] ? added : nil;
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    __block NSArray<NSString *> *added = @[];
+    NSString *problem = nil;
+    BOOL ok = sp_config_transform_in_root(docs, flavor, ^NSString *(NSString *text, BOOL existed, BOOL *writeOut) {
+        (void)existed;
+        NSMutableArray<NSString *> *nowAdded = [NSMutableArray array];
+        NSString *out = text ?: @"";
+        for (NSArray<NSString *> *cvar in cvars) {
+            NSString *line = [NSString stringWithFormat:@"SET %@ \"%@\"", cvar[0], cvar[1]];
+            if ([out rangeOfString:[NSString stringWithFormat:@"SET %@ ", cvar[0]] options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
+            if (out.length && ![out hasSuffix:@"\n"]) out = [out stringByAppendingString:@"\n"];
+            out = [out stringByAppendingFormat:@"%@\n", line];
+            [nowAdded addObject:cvar[0]];
+        }
+        added = [nowAdded copy];
+        *writeOut = (nowAdded.count > 0);
+        return out;
+    }, &problem);
+    if (!ok && problem) say([NSString stringWithFormat:@"config seed %@: %@", flavor, problem]);
+    return ok ? added : nil;
 }
 
 // An iPhone renders at 2x by default (spwindow.m), for a readable UI; the game's own render scale at 50%
-// keeps the 3D world near 1x's GPU cost. Set once per flavor, only if Config.wtf doesn't have it, so a
-// change in the game's settings sticks (the game drops the line again when it's set back to 100%, which
-// is why it's once: Library/sprenderscale-<flavor> records it). Not when the backing scale is below 2
-// (Settings > Display, or SP_SCALE): the AppKit shim's sp_backing_scale says which, so the precedence is
-// in one place. On iOS that library is already loaded (sp_launch_uikit).
+// keeps the 3D world near 1x's GPU cost. Set once per flavor, only if Config.wtf doesn't have RenderScale
+// and doesn't already match a graphics preset (such as High with default RenderScale omitted), so a change
+// in Settings or the game sticks (the game drops the line again when it's set back to 100%, which is why
+// it's once: Library/sprenderscale-<flavor> records it). Not when the backing scale is below 2 (Settings >
+// Display, or SP_SCALE): the AppKit shim's sp_backing_scale says which, so the precedence is in one place.
+// On iOS that library is already loaded (sp_launch_uikit).
 static void default_render_scale(NSString *flavor) {
     if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
     NSString *appkit = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libspAppKit.dylib"];
@@ -242,19 +254,14 @@ static void default_render_scale(NSString *flavor) {
     NSString *home = NSHomeDirectory();
     NSString *mark = [home stringByAppendingPathComponent:[@"Library/sprenderscale-" stringByAppendingString:flavor]];
     if ([NSFileManager.defaultManager fileExistsAtPath:mark]) return;
-    NSString *wtf = [home stringByAppendingPathComponent:[NSString stringWithFormat:@"Documents/_%@_/WTF", flavor]];
-    NSString *config = [wtf stringByAppendingPathComponent:@"Config.wtf"];
-    NSString *text = [NSString stringWithContentsOfFile:config encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    if ([text rangeOfString:@"SET renderScale " options:NSCaseInsensitiveSearch].location == NSNotFound) {
-        if (text.length && ![text hasSuffix:@"\n"]) text = [text stringByAppendingString:@"\n"];
-        text = [text stringByAppendingString:@"SET renderScale \"0.5\"\n"];
-        [NSFileManager.defaultManager createDirectoryAtPath:wtf withIntermediateDirectories:YES attributes:nil error:nil];
-        if (![text writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
-            say(@"couldn't set the game's render scale to 50%");
-            return;
-        }
-        say(@"set the game's render scale to 50% (first run on this iPhone)");
+    NSString *docs = [home stringByAppendingPathComponent:@"Documents"];
+    BOOL seeded = NO;
+    NSString *problem = nil;
+    if (!sp_config_seed_default_renderscale_in_root(docs, flavor, &seeded, &problem)) {
+        say([NSString stringWithFormat:@"couldn't set the game's render scale to 50%% (%@)", problem ?: @"unknown"]);
+        return;
     }
+    if (seeded) say(@"set the game's render scale to 50% (first run on this iPhone)");
     [@"" writeToFile:mark atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -430,18 +437,23 @@ static void region_sync(NSString *flavor, NSDictionary<NSString *, NSString *> *
 // Europe signed in to the Americas, where the account may have no game (likely issue #94's "no active
 // account"). Not a Mac game whose row and stamp say no region ("default"): nothing says the portal is wrong.
 static void game_region(NSString *flavor, NSDictionary<NSString *, NSString *> *choice) {
-    NSString *wtf = home_path([NSString stringWithFormat:@"Documents/_%@_/WTF", flavor]);
-    NSString *config = [wtf stringByAppendingPathComponent:@"Config.wtf"];
-    NSArray<NSString *> *set = nil;
-    NSString *text = sp_config_with_region(read_text(config), choice, &set);
-    if (!set.count) return;
-    [NSFileManager.defaultManager createDirectoryAtPath:wtf withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![text writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil])
-        say(@"region: couldn't write Config.wtf; the game may ask for a region it can't show, and exit");
-    else
+    __block NSArray<NSString *> *set = @[];
+    NSString *problem = nil;
+    BOOL ok = sp_config_transform_in_root(home_path(@"Documents"), flavor, ^NSString *(NSString *text, BOOL existed, BOOL *writeOut) {
+        NSArray<NSString *> *changed = nil;
+        NSString *next = sp_config_with_region(existed ? text : nil, choice, &changed);
+        set = changed ?: @[];
+        *writeOut = (set.count > 0);
+        return next;
+    }, &problem);
+    if (!ok) {
+        say([NSString stringWithFormat:@"region: couldn't update Config.wtf (%@); the game may ask for a region it can't show, and exit",
+                                       problem ?: @"unknown"]);
+    } else if (set.count) {
         say([NSString stringWithFormat:@"region: set %@ in Config.wtf (%@, text %@, speech %@, from %@)",
                                        [set componentsJoinedByString:@", "], choice[@"Region"], choice[@"Text"], choice[@"Speech"],
                                        choice[@"Source"]]);
+    }
 }
 
 // The stamp beside a client image (spbuild-<flavor>), its product's row; nil without one or without its Build Key.
@@ -546,20 +558,114 @@ static void retire_caught_up(NSString *flavor, NSDictionary<NSString *, NSString
 // every start where there is any: updates and installs on the device sign nothing now. Not Library/spidentity,
 // the small identity file login needs from the Mac. Names only in the log, never what they held. Kept for two
 // releases after 1.5, then removed with the files' names.
-// A credential's file overwritten with zeros, then deleted (CLAUDE.md: "zeroed and deleted"), as spsign.m did for
-// the pushed .p12 and its password. Whether there was one.
-static BOOL wipe(NSString *path) {
-    int fd = open(path.fileSystemRepresentation, O_WRONLY);
-    if (fd < 0) return NO;
+// Reads a regular file via O_NOFOLLOW | O_NONBLOCK without TOCTOU; sets *errOut on failure (0 on success).
+NSMutableData *sp_read_regular_file(NSString *path, size_t maxBytes, int *errOut) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) { if (errOut) *errOut = errno; return nil; }
     struct stat st;
-    if (!fstat(fd, &st)) {
-        static const char zero[4096];
-        for (off_t o = 0; o < st.st_size; o += sizeof zero) pwrite(fd, zero, (size_t)MIN((off_t)sizeof zero, st.st_size - o), o);
-        fsync(fd);
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        if (errOut) *errOut = e;
+        return nil;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > maxBytes) {
+        close(fd);
+        if (errOut) *errOut = EFTYPE;
+        return nil;
+    }
+    NSMutableData *out = [NSMutableData dataWithCapacity:(NSUInteger)st.st_size];
+    uint8_t buf[4096];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            int e = errno;
+            close(fd);
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = e;
+            return nil;
+        }
+        if (n == 0) break;
+        if (out.length + (NSUInteger)n > maxBytes) {
+            close(fd);
+            memset_s(buf, sizeof buf, 0, sizeof buf);
+            if (out.length) memset_s(out.mutableBytes, out.length, 0, out.length);
+            if (errOut) *errOut = EFBIG;
+            return nil;
+        }
+        [out appendBytes:buf length:(NSUInteger)n];
+    }
+    memset_s(buf, sizeof buf, 0, sizeof buf);
+    close(fd);
+    if (errOut) *errOut = 0;
+    return out;
+}
+
+// A credential's file overwritten with zeros, then deleted (CLAUDE.md: "zeroed and deleted"), refusing to
+// follow symlinks (symlinks are still unlinked without touching their target). Returns YES if an entry
+// existed at `path`; if `wipedOut` is non-NULL, sets it to YES only if overwrite, fsync, and unlink all
+// completed cleanly.
+BOOL sp_wipe_file(NSString *path, BOOL *wipedOut) {
+    const char *p = path.fileSystemRepresentation;
+    struct stat lst;
+    if (lstat(p, &lst) != 0) {
+        if (wipedOut) *wipedOut = (errno == ENOENT);
+        return NO;
+    }
+    BOOL ok = YES;
+    int fail_err = 0;
+    if (S_ISREG(lst.st_mode)) {
+        int fd = open(p, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) != 0) {
+                ok = NO; fail_err = errno;
+            } else if (S_ISREG(st.st_mode)) {
+                if (st.st_size < 0 || st.st_size > (1 << 20)) {
+                    ok = NO; fail_err = EFBIG;
+                } else if (st.st_size > 0) {
+                    static const char zero[4096];
+                    for (off_t o = 0; o < st.st_size;) {
+                        size_t chunk = (size_t)MIN((off_t)sizeof zero, st.st_size - o);
+                        ssize_t w = pwrite(fd, zero, chunk, o);
+                        if (w < 0 && errno == EINTR) continue;
+                        if (w <= 0) { ok = NO; fail_err = (w < 0 && errno) ? errno : EIO; break; }
+                        o += w;
+                    }
+                    if (fsync(fd) != 0) { ok = NO; if (!fail_err) fail_err = errno; }
+                }
+            }
+            close(fd);
+        } else if (errno != ENOENT && errno != ELOOP) {
+            ok = NO; fail_err = errno;
+        }
+    }
+    if (unlink(p) != 0 && errno != ENOENT) { ok = NO; if (!fail_err) fail_err = errno; }
+    if (!ok) errno = fail_err ?: EIO;
+    if (wipedOut) *wipedOut = ok;
+    return YES;
+}
+
+// Hardens a credential file on device through an O_NOFOLLOW descriptor (no path TOCTOU): 0600 permissions,
+// optional Data Protection class (1 = Class A Complete, 3 = Class C CompleteUntilFirstUserAuthentication,
+// 0 = leave unchanged), and best-effort backup exclusion (cfprefsd may rewrite prefs files atomically).
+void sp_protect_credential_file(NSString *path, int protectionClass) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        fchmod(fd, 0600);
+#if !TARGET_OS_OSX
+        if (protectionClass > 0 && fcntl(fd, F_SETPROTECTIONCLASS, protectionClass) < 0) {
+            say([NSString stringWithFormat:@"protect: couldn't set class %d on %@ (errno %d)",
+                                           protectionClass, path.lastPathComponent, errno]);
+        }
+#endif
+        [[NSURL fileURLWithPath:path] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     }
     close(fd);
-    unlink(path.fileSystemRepresentation);
-    return YES;
 }
 
 static void forget_identity(void) {
@@ -571,7 +677,8 @@ static void forget_identity(void) {
     // The .p12 and its password are zeroed first; the rest (the identity's description, the forget request, its
     // profile) are no secret.
     for (NSString *name in @[@"spidentity.p12", @"spidentity.pass"])
-        if (wipe(home_path([@"Library" stringByAppendingPathComponent:name]))) [gone addObject:[@"Library/" stringByAppendingString:name]];
+        if (sp_wipe_file(home_path([@"Library" stringByAppendingPathComponent:name]), NULL))
+            [gone addObject:[@"Library/" stringByAppendingString:name]];
     for (NSString *name in @[@"spidentity.txt", @"spidentity.forget", @"spprofile.mobileprovision"])
         if ([NSFileManager.defaultManager removeItemAtPath:home_path([@"Library" stringByAppendingPathComponent:name]) error:nil])
             [gone addObject:[@"Library/" stringByAppendingString:name]];
@@ -598,21 +705,153 @@ BOOL sp_game_has_image(NSString *flavor) { return client_build(flavor) || data_b
 // launch (default_render_scale, skip_intro). WTF/Account/ (keybindings, macros, addons' SavedVariables) is
 // kept. A line for the log.
 NSString *sp_game_reset(NSString *flavor) {
-    NSString *home = NSHomeDirectory();
-    NSArray<NSString *> *paths = @[
-        [home stringByAppendingPathComponent:[NSString stringWithFormat:@"Documents/_%@_/WTF/Config.wtf", flavor]],
-        [home stringByAppendingPathComponent:[@"Library/sprenderscale-" stringByAppendingString:flavor]],
-    ];
+    if (!flavor_entry(flavor)) return [NSString stringWithFormat:@"reset %@: unknown game", flavor];
     NSMutableArray<NSString *> *deleted = [NSMutableArray array], *failed = [NSMutableArray array];
-    for (NSString *path in paths) {
-        if (![NSFileManager.defaultManager fileExistsAtPath:path]) continue;
-        NSError *error = nil;
-        if ([NSFileManager.defaultManager removeItemAtPath:path error:&error]) [deleted addObject:path.lastPathComponent];
-        else [failed addObject:[NSString stringWithFormat:@"%@ (%@)", path.lastPathComponent, error.localizedDescription]];
+    BOOL removedConfig = NO;
+    NSString *problem = nil;
+    if (sp_config_remove_in_root(home_path(@"Documents"), flavor, &removedConfig, &problem)) {
+        if (removedConfig) [deleted addObject:@"Config.wtf"];
+    } else {
+        [failed addObject:[NSString stringWithFormat:@"Config.wtf (%@)", problem ?: @"unknown"]];
     }
+    NSString *mark = home_path([@"Library/sprenderscale-" stringByAppendingString:flavor]);
+    if ([NSFileManager.defaultManager fileExistsAtPath:mark]) {
+        NSError *error = nil;
+        if ([NSFileManager.defaultManager removeItemAtPath:mark error:&error]) [deleted addObject:mark.lastPathComponent];
+        else [failed addObject:[NSString stringWithFormat:@"%@ (%@)", mark.lastPathComponent, error.localizedDescription]];
+    }
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"sp_fast_loading_mode_" stringByAppendingString:flavor]];
     if (failed.count) return [NSString stringWithFormat:@"reset %@: couldn't delete %@", flavor, [failed componentsJoinedByString:@", "]];
     return [NSString stringWithFormat:@"reset %@ (Settings): deleted %@; WTF/Account kept", flavor,
                                       deleted.count ? [deleted componentsJoinedByString:@" and "] : @"nothing (already the defaults)"];
+}
+
+// Per-game WTF/Config.wtf Gamepad Mode and Graphics Preset (spsettings.swift -> spconfig.m).
+// Privacy (CLAUDE.md): logs only the flavor, action, and generic error category — never any
+// Config.wtf content or non-allowlisted CVar values.
+static NSString *config_user_error(NSString *problem, BOOL writing) {
+    if ([problem rangeOfString:@"symbolic link"].location != NSNotFound) {
+        return writing ? @"Couldn’t update Config.wtf because the file or folder is a link."
+                       : @"Couldn’t read Config.wtf because the file or folder is a link.";
+    }
+    return writing ? @"Couldn’t update Config.wtf. Check the game’s WTF folder in Files."
+                   : @"Couldn’t read Config.wtf. Check the game’s WTF folder in Files.";
+}
+
+NSString *sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraphicsPreset *preset) {
+    *gamepad = NO;
+    *preset = SPGraphicsPresetCustom;
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (!sp_config_read_state_in_root(home_path(@"Documents"), flavor, gamepad, preset, &problem)) {
+        return config_user_error(problem ?: @"", NO);
+    }
+    return nil;
+}
+
+NSString *sp_game_set_gamepad(NSString *flavor, BOOL enabled) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (sp_config_set_gamepad_in_root(home_path(@"Documents"), flavor, enabled, &problem)) {
+        say([NSString stringWithFormat:@"gamepad %@ (Settings): %@", flavor, enabled ? @"on" : @"off"]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"gamepad %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
+}
+
+NSString *sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    if (preset == SPGraphicsPresetCustom) return nil;
+    NSString *problem = nil;
+    if (sp_config_apply_preset_in_root(home_path(@"Documents"), flavor, preset, &problem)) {
+        // Record the render-scale marker so first-run iPhone seeding never overrides a chosen preset
+        // (even after WoW omits a default 1.0 RenderScale on exit). Reset Game Settings clears it.
+        if (![@"" writeToFile:home_path([@"Library/sprenderscale-" stringByAppendingString:flavor])
+                   atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+            say([NSString stringWithFormat:@"graphics %@ (Settings): couldn't write Library/sprenderscale-%@", flavor, flavor]);
+        }
+        say([NSString stringWithFormat:@"graphics %@ (Settings): %@", flavor, sp_graphics_preset_slug(preset)]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"graphics %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
+}
+
+NSString *sp_game_network_read(NSString *flavor, BOOL *fastLoading, BOOL *ipv6) {
+    *fastLoading = NO;
+    *ipv6 = NO;
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (!sp_config_read_network_state_in_root(home_path(@"Documents"), flavor, fastLoading, ipv6, &problem)) {
+        return config_user_error(problem ?: @"", NO);
+    }
+    return nil;
+}
+
+static NSString *fast_loading_mode_key(NSString *flavor) {
+    return [@"sp_fast_loading_mode_" stringByAppendingString:flavor];
+}
+
+// Per-game Fast Loading mode: "on" (default: defers non-critical preloading on both Wi-Fi and
+// cellular to cut ~1.5 GB of peak zoning RAM and stay well under iOS's background Jetsam ceiling),
+// "auto" (enabled on cellular/hotspot, restored on Wi-Fi), or "off" (always off).
+NSString *sp_game_fast_loading_mode(NSString *flavor, BOOL configFastLoading) {
+    (void)configFastLoading;
+    if (!flavor_entry(flavor)) return @"on";
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:fast_loading_mode_key(flavor)];
+    if ([saved isEqualToString:@"on"] || [saved isEqualToString:@"auto"] || [saved isEqualToString:@"off"])
+        return saved;
+    return @"on";
+}
+
+NSString *sp_game_set_fast_loading_mode(NSString *flavor, NSString *mode) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *norm = ([mode isEqualToString:@"auto"] || [mode isEqualToString:@"off"]) ? mode : @"on";
+    BOOL enabled = [norm isEqualToString:@"on"] ? YES
+                 : [norm isEqualToString:@"off"] ? NO
+                 : sp_net_is_cellular_now();
+    NSString *problem = nil;
+    if (sp_config_set_fast_loading_in_root(home_path(@"Documents"), flavor, enabled, &problem)) {
+        [NSUserDefaults.standardUserDefaults setObject:norm forKey:fast_loading_mode_key(flavor)];
+        say([NSString stringWithFormat:@"fast loading %@ (Settings): %@ (config %@)",
+                                       flavor, norm, enabled ? @"on" : @"off"]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"fast loading %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
+}
+
+// Reconciles worldPreloadNonCritical right before WoW starts (after sp_net_wait finishes and any
+// Airplane Mode / VPN toggle settles) for all modes ("on", "auto", "off"), writing Config.wtf only
+// when the on-disk state differs.
+static void apply_fast_loading_mode(NSString *flavor) {
+    BOOL curFast = NO, curIPv6 = NO;
+    NSString *problem = nil;
+    if (!sp_config_read_network_state_in_root(home_path(@"Documents"), flavor, &curFast, &curIPv6, &problem)) return;
+    NSString *mode = sp_game_fast_loading_mode(flavor, curFast);
+    BOOL want = [mode isEqualToString:@"on"] ? YES
+              : [mode isEqualToString:@"off"] ? NO
+              : sp_net_is_cellular_now();
+    if (curFast == want) return;
+    if (sp_config_set_fast_loading_in_root(home_path(@"Documents"), flavor, want, &problem)) {
+        say([NSString stringWithFormat:@"fast loading %@ (%@): %@ (%@)",
+                                       flavor, mode, want ? @"on" : @"off",
+                                       [mode isEqualToString:@"auto"] ? (want ? @"cellular" : @"wifi") : @"policy"]);
+    } else {
+        say([NSString stringWithFormat:@"fast loading %@ (%@): failed (%@)", flavor, mode, problem ?: @"unknown"]);
+    }
+}
+
+NSString *sp_game_set_ipv6(NSString *flavor, BOOL enabled) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (sp_config_set_ipv6_in_root(home_path(@"Documents"), flavor, enabled, &problem)) {
+        say([NSString stringWithFormat:@"ipv6 %@ (Settings): %@", flavor, enabled ? @"on" : @"off"]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"ipv6 %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
 }
 
 // As Battle.net launches each flavor, less the launch credentials it adds (flavors.plist).
@@ -684,12 +923,27 @@ int main(int argc, char **argv) {
     // and only the client is bound to it.
     NSString *sys = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libspSystem.dylib"];
     if (!dlopen(sys.fileSystemRepresentation, RTLD_NOW)) say([NSString stringWithFormat:@"no console log: %s", dlerror()]);
+    sp_net_monitor_start();
     delete_listed();
     write_free_space();
     forget_identity();
     NSString *appleToken = sp_apple_token_import();
     if (appleToken) say(appleToken);
     say(sp_apple_token_describe());
+    // Files pushed over AFC/devicectl arrive without backup exclusion or Data Protection class attributes;
+    // harden them as soon as the app starts (before the start screen sits idle), and wipe any abandoned
+    // spnetbattle.importing.* file from an interrupted crash. Pairing and relayed token files use Class C
+    // (3 = CompleteUntilFirstUserAuthentication) so locked-device Mac launches and sp_relaunch keep working
+    // after first unlock; login.txt uses Class A (1 = Complete) in splogin.m.
+    NSString *libDir = home_path(@"Library");
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:libDir error:nil]) {
+        if ([name hasPrefix:@"spnetbattle.importing."]) {
+            sp_wipe_file([libDir stringByAppendingPathComponent:name], NULL);
+        }
+    }
+    sp_protect_credential_file(home_path(@"Library/sppairing.plist"), 3);
+    sp_protect_credential_file(home_path(@"Library/spnetbattle.plist"), 3);
+    sp_protect_credential_file(home_path(@"Library/Preferences/net.battle.plist"), 0);
     say(sp_signer_record());
     NSString *dir = NSBundle.mainBundle.bundlePath;
     // The games: every one flavors.plist lists, in its order (the start screen's, and its first is the
@@ -744,9 +998,6 @@ int main(int argc, char **argv) {
     // load that would fail anyway: a new OS that took one away says so now.
     NSString *hooks = sp_guest_hooks_problem();
     if (hooks) fail_launch(hooks);
-    // An addon install the app was closed in the middle of is undone, on every launch: the game, or the start
-    // screen's Settings, must not see half of it.
-    sp_addons_settle();
     // The addons' check (spaddons.m), in the background while the start screen waits: a launch that names a
     // game has no start screen to wait on, so it doesn't run then.
     if (!NSProcessInfo.processInfo.environment[@"SP_LAUNCH_FLAVOR"].length) sp_addons_background(flavors);
@@ -814,13 +1065,58 @@ int main(int argc, char **argv) {
         if (now != stamp) stamp = image_build(library, flavor);
     }
     // A Battle.net launcher token the companion relayed (Play with My Mac's Battle.net) and the client
-    // hasn't imported yet: just before the client loads, the AppKit shim imports it into net.battle and
-    // deletes the file (sp_net_battle_import, below). Only here, not when UIKit starts (on iOS that's
-    // before this check), so the file is still there to see. Not -launcherlogin, which every launch carries
-    // now (launch_arguments). One left by a launch that stopped before the client loaded is the next
-    // launch's too (Retry Launch counts on that), and then it's gone, so it outlives at most one launch.
-    BOOL token = [NSFileManager.defaultManager fileExistsAtPath:
-                  [NSHomeDirectory() stringByAppendingPathComponent:@"Library/spnetbattle.plist"]];
+    // hasn't imported yet: check file type, size, and plist header bytes only (without deserializing or
+    // reading any credential values, per CLAUDE.md) so a corrupt/symlink file is wiped and never suppresses
+    // standalone sign-in, while EPERM/EACCES prompts to unlock and transient read errors leave the file intact.
+    // Just before the client loads, the AppKit shim claims, imports, and wipes the file after sync.
+    NSString *tokenPath = home_path(@"Library/spnetbattle.plist");
+    BOOL token = NO;
+    int tfd = open(tokenPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (tfd >= 0) {
+        struct stat tst;
+        uint8_t hdr[64] = {0};
+        ssize_t n = 0;
+        BOOL badFile = NO;
+        if (fstat(tfd, &tst) != 0) {
+            say([NSString stringWithFormat:@"login: couldn't stat Library/spnetbattle.plist (errno %d)", errno]);
+        } else if (!S_ISREG(tst.st_mode) || tst.st_size <= 0 || tst.st_size > (1 << 20)) {
+            badFile = YES;
+        } else {
+            do { n = read(tfd, hdr, sizeof hdr); } while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                // Skip leading ASCII whitespace/UTF-8 BOM when checking XML plist header.
+                size_t i = (n >= 3 && hdr[0] == 0xEF && hdr[1] == 0xBB && hdr[2] == 0xBF) ? 3 : 0;
+                while (i < (size_t)n && (hdr[i] == ' ' || hdr[i] == '\t' || hdr[i] == '\r' || hdr[i] == '\n')) i++;
+                BOOL isBinaryPlist = (n >= 6 && memcmp(hdr, "bplist", 6) == 0);
+                BOOL isXmlPlist = (i + 5 <= (size_t)n && memcmp(hdr + i, "<?xml", 5) == 0) ||
+                                  (i + 6 <= (size_t)n && memcmp(hdr + i, "<plist", 6) == 0);
+                if (isBinaryPlist || isXmlPlist) token = YES;
+                else badFile = YES;
+            } else if (n == 0) {
+                badFile = YES;
+            } else {
+                say([NSString stringWithFormat:@"login: transient read error on Library/spnetbattle.plist (errno %d)", errno]);
+            }
+        }
+        memset_s(hdr, sizeof hdr, 0, sizeof hdr);
+        close(tfd);
+        if (badFile) {
+            BOOL wiped = NO;
+            sp_wipe_file(tokenPath, &wiped);
+            say([NSString stringWithFormat:@"login: Library/spnetbattle.plist wasn't a valid plist file; %s",
+                                           wiped ? "wiped" : "wipe incomplete"]);
+        }
+    } else if (errno == EPERM || errno == EACCES) {
+        fail_launch([NSString stringWithFormat:@"Unlock this %@, then open Slashplayed again.", sp_device_noun()]);
+    } else if (errno == ELOOP || errno == EFTYPE || errno == EFBIG) {
+        int err = errno;
+        BOOL wiped = NO;
+        sp_wipe_file(tokenPath, &wiped);
+        say([NSString stringWithFormat:@"login: Library/spnetbattle.plist wasn't usable (errno %d); %s",
+                                       err, wiped ? "wiped" : "wipe incomplete"]);
+    } else if (errno != ENOENT) {
+        say([NSString stringWithFormat:@"login: couldn't open Library/spnetbattle.plist (errno %d); left in place", errno]);
+    }
 
     setenv("SP_SYSTEM_FLAVOR", [NSString stringWithFormat:@"_%@_", flavor].UTF8String, 1);
     NSString *appkit = [dir stringByAppendingPathComponent:@"Frameworks/libspAppKit.dylib"];
@@ -851,9 +1147,13 @@ int main(int argc, char **argv) {
     if (loading) loading(sp_flavor_name(flavor).UTF8String);
     else say([NSString stringWithFormat:@"no loading screen: %s", dlerror()]);
     if (token) {
-        void (*import)(void) = ak ? (void (*)(void))dlsym(ak, "sp_net_battle_import") : NULL;
-        if (import) import();
-        else say([NSString stringWithFormat:@"login: can't import the relayed token: %s", dlerror()]);
+        BOOL (*import)(void) = ak ? (BOOL (*)(void))dlsym(ak, "sp_net_battle_import") : NULL;
+        if (!import) {
+            say([NSString stringWithFormat:@"login: can't import the relayed token: %s", dlerror()]);
+            fail_launch(@"Slashplayed couldn't import Battle.net's sign-in token. Try Play with My Mac's Battle.net again.");
+        } else if (!import()) {
+            fail_launch(@"Slashplayed couldn't finish importing Battle.net's sign-in token. Try Play with My Mac's Battle.net again.");
+        }
     }
     // The WoW account to sign in to: Settings' choice for this game, over the Mac's that a relayed token just
     // brought; with none, the Mac's, else none, so the game asks (splogin.m).
@@ -872,12 +1172,16 @@ int main(int argc, char **argv) {
     // (the libSystem shim's delete is set up by the client's first call). On failure sp_login_write says so; the
     // token or the game's login screen is left.
     NSString *region = choice[@"Region"];
+    __block BOOL wroteLogin = NO;
     int status = sp_guest_main(library, argc, argv, ^{
         sp_net_wait(pump, region);
-        if (login) sp_login_write(flavor, login);
+        apply_fast_loading_mode(flavor);
+        if (login) wroteLogin = sp_login_write(flavor, login);
     }, &problem);
-    // A load that failed before the wait never wrote the sign-in: its bytes are zeroed here instead.
-    if (login) [login resetBytesInRange:NSMakeRange(0, login.length)];
+    // A load that failed before the wait never wrote the sign-in: its bytes are zeroed here instead. If
+    // login.txt was written and guest linking or execution returned early, scrub any leftover now.
+    if (login && login.length) memset_s(login.mutableBytes, login.length, 0, login.length);
+    if (wroteLogin) sp_login_clear(@[flavor]);
     if (problem)
         fail_launch([NSString stringWithFormat:@"%@ %@ couldn't be loaded on this %@: %@.", sp_flavor_name(flavor), stamp[@"Version"],
                                                sp_device_noun(), problem]);

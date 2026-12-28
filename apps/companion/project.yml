@@ -5,12 +5,13 @@ options:
   deploymentTarget:
     macOS: "15.0"
 packages:
-  # Sparkle 2 for the companion's own updates. Pinned exactly: the setup below (non-sandboxed, so no XPC
-  # services or entitlements; hardened runtime) follows this version's docs. Re-read
+  # Sparkle 2 for the companion's own updates. Pinned by immutable commit SHA (tag 2.10.0) so a moved tag
+  # cannot alter the binary artifact or sign_update in release builds. The setup below (non-sandboxed, so no
+  # XPC services or entitlements; hardened runtime) follows this version's docs. Re-read
   # sparkle-project.org/documentation before bumping.
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
-    exactVersion: 2.10.0
+    revision: eef1a539a373c1f1a320624b1130fc5de7b2e100 # 2.10.0
 targets:
   SPCompanion:
     type: application
@@ -130,6 +131,7 @@ targets:
     sources:
       - Tests
       - Sources/AboutLinks.swift
+      - Sources/AddonSync.swift
       - Sources/BindCheck.swift
       - Sources/BlizzardCDN.swift
       - Sources/ClientAssembly.swift
@@ -144,6 +146,7 @@ targets:
       - Sources/GameFiles.swift
       - Sources/GameInstall.swift
       - Sources/GameStore.swift
+      - Sources/GameStoreCompactor.swift
       - Sources/Pipeline.swift
       - Sources/SetupStatus.swift
       - Sources/Shell.swift
@@ -151,16 +154,25 @@ targets:
       - Sources/TokenRelay.swift
       - Sources/UpdateGate.swift
       - Sources/USBLink.swift
+      # The launcher's start-screen status formatting (Foundation only), tested in StartScreenStatusTests.
+      - ../client/spstartstatus.swift
       # The launcher's CDN client and bind check (Foundation only), tested against BlizzardCDN and BindCheck,
-      # its addon manager, and the VPN wait's connects.
+      # its addon manager, the VPN wait and its per-game Config.wtf CVar manager.
       - ../client/spaddons.m
       - ../client/spbind.m
       - ../client/spcdn.m
       - ../client/spconnect.m
+      - ../client/spconfig.m
+      # The on-screen keyboard's paste sanitization and key queue (Foundation only), tested in KeyboardPasteTests.
+      - ../../shims/appkit/spkeyboardpaste.m
       # spguest's own check of a client file, which spcdn.m's sp_slice_problem runs (the loader itself, and
       # its thread-local trampoline it links, are guesttest's to run).
       - ../client/spguest.c
       - ../client/spguest_tlv.S
+      # Frame-rate cap and Thermal Saver policy shared by the AppKit shim and launcher Settings.
+      - ../../shims/appkit/spthermal_policy.c
+      # Opt-in Performance Overlay formatting and severity mapping shared by the AppKit shim and launcher Settings.
+      - ../../shims/appkit/sphud_format.c
       - path: ../client/flavors.plist
         buildPhase: resources
       - path: ../client/devices.plist

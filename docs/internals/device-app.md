@@ -43,6 +43,11 @@ holds up the launch:
   data, so it would wait on its download bar forever.
 - **Retail's Screen Narrator question**, answered only for a run nobody watches (`SP_SKIP_INTRO=1`, the
   companion's `-skip-intro`).
+- **Gamepad Mode and Graphics Preset**, changed on demand from Settings ([below](#the-start-screen-and-settings);
+  `apps/client/spconfig.m`). All launcher-owned `Config.wtf` updates (`game_region`, `skip_intro`,
+  `default_render_scale`) and `Reset Game Settings` share `spconfig.m`'s rooted `O_NOFOLLOW` atomic file
+  I/O, preserving UTF-8 BOMs and non-UTF-8 bytes and refusing symlinks or unreadable files rather than
+  overwriting them as empty.
 
 Each client carries its build in a file beside it, `spbuild-<flavor>` next to `wow-<flavor>`: the build
 columns of the game's `.build.info` row (`Product`, `Branch`, `Build Key`, `Version`), as a one-row table
@@ -77,9 +82,39 @@ screen.
 ### The start screen and Settings
 
 Every launch that doesn't name a game (a launch from the home screen) opens on the start screen
-(`spstart.m`, its screen in SwiftUI, `spstartscreen.swift`): the app icon's medallion and a framed
+(`spstart.m`, its screen in SwiftUI, `spstartscreen.swift`, with pure Foundation status formatting in
+`spstartstatus.swift`): the app icon's medallion and a framed
 button per game in `flavors.plist`'s order, all drawn in code (**Install <game>** for one the device
-has nothing of yet, [below](#installing-a-game-on-the-device)). Its face is Goodmountain, which the app
+has nothing of yet, [below](#installing-a-game-on-the-device)). Below the `SLASHPLAYED` mark, status pills
+show:
+
+- **Connected controller and battery:** `StartModel` observes `GCControllerDidConnectNotification`,
+  `GCControllerDidDisconnectNotification`, and `GCControllerDidBecomeCurrentNotification`, plus live
+  `GCDeviceBattery` updates via KVO and a local-only 5 s in-memory refresh while a controller is
+  connected. Observation runs only while the start screen is visible and the app is active: timers and
+  probes pause on deactivation or backgrounding, and all observers and timers tear down on game pick,
+  disappear, and deinit. Input element handlers and wireless discovery are never touched, so nothing leaks
+  into the game session.
+- **LocalDevVPN readiness (iPhone and iPad):** `spvpn.m`'s `sp_vpn_probe_start` runs a single bounded
+  one-shot TCP connect to the current loopback endpoint (`10.7.0.1:<port>`) off the main thread when the
+  start screen appears and when the app becomes active. It never polls in the background, never browses
+  Bonjour, and skips probing when `sp_traced()` is set; `sp_vpn_probe_cancel` aborts any in-flight probe on
+  deactivation, backgrounding, or dismiss. A refused connect shows that LocalDevVPN is on without assuming
+  cellular data, leaving alternate-port lookup to `sp_vpn_wait` at game launch. When off, **Open
+  LocalDevVPN** opens `localdevvpn://enable?scheme=slashplayed` via `sp_vpn_open_app` and notes how to open
+  or install LocalDevVPN if `openURL` returns `NO`.
+- **Signing-profile expiry countdown:** reads the effective expiry, limiting profile TTL, and whether the
+  signing certificate itself caps expiry from `spapple.m`'s `sp_profile_expiry_details`, along with
+  `sp_apple_token_expiry` and `sp_profiles_renew_failed` (never exposing team IDs, certificate hashes, or
+  account identifiers). Both the start screen and **Settings > Signing** share
+  `SPStartScreenStatus`'s renewal outcome so neither screen promises auto-renewal when signing has expired,
+  the certificate caps expiry, the last renewal failed, or the Apple token is refused, expired, or expires
+  before the next 5-day window; **Settings > Signing** keeps **Sign In to Apple…** and **Forget Apple
+  Token** tied to token presence and validity and refreshes on foreground activation. The start-screen
+  badge appears at `<= 7` days for free teams or `<= 30` days for paid teams, opens Settings scrolled
+  directly to Signing, and ticks across hour, day, token-expiry, and expiry boundaries while visible.
+
+The start screen's face is Goodmountain, which the app
 ships unmodified with its license (`scripts/fetch-font.sh`; it's never committed). The gear opens
 Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one for iOS and visionOS.
 [The guide](../guide.md#settings) lists what's in it. What's behind it:
@@ -91,9 +126,27 @@ Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one 
   game asks); [the shims page](shims.md#sandbox-redirects) says how it reaches the client. Forget My Sign-In
   forgets every game's.
 - **Scale** is the backing scale for every launch on this device ([Render
-  scale](shims.md#window-screen-and-scene-tracking)).
+  scale](shims.md#window-screen-and-scene-tracking)). On iPhone and iPad, Display also offers **Frame
+  Rate** (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz displays and iPhone; Unlimited, 60, 40, or 30 fps
+  on 120 Hz ProMotion iPads), **Thermal Saver** (`sp_thermal_saver`, off by default), and **Performance
+  Overlay** (`sp_perf_hud`, off by default): Frame Rate and Thermal Saver pace Metal presentation without
+  changing backing scale or input geometry, and Performance Overlay shows live FPS, active cap, memory
+  use, and thermal state in a non-interactive top pill ([Heat](shims.md#heat)).
 - **Each game's section** names where its client came from, from `spsource-<flavor>` (a client with no
-  word reads as the device's own), and its **Region** ([A game's region](#a-games-region)).
+  word reads as the device's own), and its **Region** ([A game's region](#a-games-region)). For each
+  installed game it also offers **Gamepad Mode** (`GamePadEnable`) and **Graphics Preset** (**Battery /
+  Handheld**, **Balanced**, **High**, or **Custom** when current CVars do not match a preset), backed by
+  `apps/client/spconfig.h`/`.m` (Foundation only, tested in `ConfigPresetsTests`). Only the explicit
+  allowlist (`GamePadEnable`, `graphicsQuality`, `RenderScale`, `graphicsShadowQuality`,
+  `graphicsLiquidDetail`, `graphicsParticleDensity`, `graphicsViewDistance`, `graphicsEnvironmentDetail`,
+  `graphicsGroundClutter`, and `MSAAQuality`) is inspected or updated; comments, unrelated CVars, UTF-8
+  BOMs, line endings, and ordering stay intact, reads never create or modify `Config.wtf`, writes refuse
+  symlinks (`O_NOFOLLOW`), enforce the 1 MiB file-size cap on both reads and writes, and replace
+  `Config.wtf` atomically via a sibling temp file, `fsync`, and atomic `renameatx_np(RENAME_EXCL)` on
+  creation or best-effort pre-rename snapshot verification with retry before `renameat` on updates.
+  Flavor-aware detection accounts for each engine's compiled-in CVar defaults (including Forever's
+  `GamePadEnable` default of `1` and graphics defaults, and Classic's omission of `graphicsViewDistance`).
+  Logs record only the flavor, the preset or toggle state, and a generic failure category on error.
 - **Reset Game Settings** deletes the game's `WTF/Config.wtf` and `Library/sprenderscale-<flavor>`, so the
   next start seeds them as on a first launch (the region and languages too); `WTF/Account/` (keybindings,
   macros, addons' saved settings) is kept.
@@ -103,8 +156,9 @@ Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one 
 `LSSupportsOpeningDocumentsInPlace`, so all of `Documents/` shows in the Files app too. Open in Files
 opens the game's folder, `Documents/_<flavor>_/`, with its `shareddocuments://` URL (the folder's path),
 or `Documents/` before the game's first start makes the folder. That exposes `Data/` (a deleted archive
-or index leaves the store unreadable: "installation is damaged") and, for the moments it exists, the
-game's `login.txt`; both were weighed and accepted: the files are the person's own, on their own device.
+or index leaves the store unreadable: "installation is damaged"), which was weighed and accepted since the
+files are the person's own, on their own device; `login.txt` is kept outside `Documents/` in a private,
+backup-excluded folder under `Library/splogin/` and redirected for the client by `libspSystem`.
 
 The forget and the reset act at the tap, after a confirmation whose default is Cancel.
 
@@ -210,14 +264,15 @@ team, free ones included. The chain, all in the launcher, runs between the build
    against the key that names it; about 45 MB, 3 s on an iPhone on Wi-Fi), the sibling `/cdns` table
    giving the servers. On cellular, a hotspot, or Low Data Mode it asks first. The slice's chunks go to
    disk as they arrive: each is held until it's whole, checked against its MD5, inflated, and written to
-   `<flavor>.arm64.part`, which is flushed and renamed to `<flavor>.arm64` only once every chunk is in. A
+   `<flavor>.arm64.<random>.part`, which is flushed and renamed to `<flavor>.arm64` only once every chunk is in. A
    request that drops, brings wrong bytes, or gets less than it asked for is followed by one from the first
    chunk not written yet, on the next server in turn; three tries in a row (or one per server) with no new
-   chunk end the download, as does a full disk at once. There's no limit on the whole download, only 20 s
-   without data and 10 minutes without a finished chunk, so a slow network takes longer instead of failing.
+   chunk end the download, as does a full disk at once. A request ends after 20 s without data or 10 minutes
+   without a finished chunk, and the download after 30 minutes (time suspended aside), which takes about
+   0.2 Mbit/s: the screen has no button meanwhile, and Play Anyway comes after it.
    It runs off the main thread, which keeps the screen going. Going on is only within one launch: a
-   `.part` is always started new, deleted on a failure, and one a closed launch left is deleted at the next
-   start (`sp_slice_parts_clear`). The slice stays in
+   `.part` is always started new, under a name of its own, and deleted on a failure. The next start deletes
+   one a closed launch left, with any slice whose stamp is gone (`sp_slice_parts_clear`). The slice stays in
    `Library/spslice/<flavor>.arm64` with its own stamp, written once the slice is whole, so a later launch
    for the same build doesn't fetch it again. The game then runs in this same process, called from a
    `main()` whose autorelease pool never drains, so what the fetch leaves is in the game's footprint:
@@ -277,7 +332,7 @@ What the device holds for it, all in the app's container:
 | What | Where | Written by | Gone when |
 |---|---|---|---|
 | A game's client | `Library/spgames/wow-<flavor>`, its stamp `spbuild-<flavor>`, its `.build.info` row `spbuildinfo-<flavor>`, and `spsource-<flavor>` | the companion's copy (`mac`), Update (`updated`), or an install (`installed`) | a newer build's replaces it, or it isn't a client spguest can load |
-| A newer build's slice | `Library/spslice/<flavor>.arm64`, `spbuild-<flavor>` (`<flavor>.arm64.part` during the download) | the patch check | Update takes it, or the client catches up with it |
+| A newer build's slice | `Library/spslice/<flavor>.arm64`, `spbuild-<flavor>` (`<flavor>.arm64.<random>.part` during the download) | the patch check | Update takes it, or the client catches up with it |
 | A region picked on the device | `Library/sppickedregion-<flavor>` | Settings' Region only | Settings' Follow Mac or Automatic (it outlives the client, so an install again keeps it) |
 | The Mac's region for a game | `Library/spmacregion-<flavor>` | the companion, at a Play that finds the device's is another | the next such Play's replaces it |
 | The locales a build ships | `Library/spgames/spshipped-<flavor>` | an install or Update | the next install or Update's replaces it |
@@ -367,34 +422,74 @@ the rebuild the companion's resources digest asks for (`ClientBuild`).
 **Addons people install** (`spaddons.m`, Foundation only and tested in the companion's `AddonsTests`; its
 Settings pages are `spaddonsscreen.swift`). There's no key and no partner: the catalog,
 [paulstraw/slashplayed-addons](https://github.com/paulstraw/slashplayed-addons), is a JSON index rebuilt
-hourly on Pages that names each addon's file where its author publishes it (a GitHub release, Tukui,
+hourly on Pages that names each addon's file where its author publishes it (a GitHub release, Tukui, or
 WoWInterface), its size, SHA-256, games, folders (zip path prefixes to `AddOns/<name>`), and requirements.
-The device downloads the author's file and checks it against the index before unpacking anything. A GitHub
-link not in the catalog installs the repo's latest release: the zip `release.json` (the BigWigs packager's)
-names for the game, else its one zip, checked against the asset's digest and the catalog's Interface range
-for the game. The zip reader is our own over zlib: it refuses absolute paths, `..`, backslashes, symlinks,
-zip64, encryption, other compression methods, and a folder named twice, and checks each entry's size and CRC.
-Each folder is unpacked under `Library/spaddons-staging/` and swapped into `AddOns/` in one
-`renamex_np(RENAME_SWAP)`. An install is all or nothing: what it's about to change, and the record as it was,
-go into `.swap.json` in its staging folder before the first swap, and deleting that file is what makes it done.
-A step that fails undoes the ones before it, and `sp_addons_settle`, at every start before any game, undoes one
-the app was closed in the middle of. The update is then offered again.
-`Library/spaddons-<flavor>.json` records what Slashplayed installed (id, version, source, file, SHA-256,
-folders, requirements); only those folders are ever updated or removed, never SPMovie, SPHover, or
-SPKeyboard, and a folder added by hand only when the person taps Update on a catalog addon that has it.
-Every operation runs on one serial queue. The start screen starts a check in the background (at most every
-3 hours: the catalog, GitHub links' latest releases, and with Update Automatically on, the updates),
-and once a game is picked `sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on. It
-stops the rest too: the download under way is canceled, nothing more is fetched or unpacked, and the 3 hours
-are taken back, so what's left is done at the next start. They start before the updates, so one that takes the
-app down with it isn't tried at every start. An addon's file is downloaded to a temporary file and mapped, and
-its files are inflated a piece at a time, so updating many addons, or a big one, takes a few MB of memory rather
-than the size of everything unpacked.
-GitHub's API answers 60 requests an hour from one address without a key, so a link's latest tag comes from
-where `github.com/<owner>/<repo>/releases/latest` redirects (`sp_github_latest_tag`, which reads the redirect
-without following it and stays on github.com), six repositories at once and each once for every game. The API
-is asked only about a tag that isn't the one recorded, since its answer says whether the release has a file for
-the game, or when the redirect can't tell; one operation asks it for each repository once. When it refuses,
-Settings says so and when to try again. Any other answer that isn't sure (a sign-in page, a repository that's
-gone, a `release.json` that can't be read) is neither no update nor a guess at a zip: Settings names the addons
-it couldn't check.
+Every addon fetch uses an ephemeral `URLSession` delegate (`sp_addons_fetch`) that requires syntactically valid
+non-local ASCII DNS HTTPS URLs on port 443 with no credentials, percent-encoded hosts, local/internal suffixes,
+or literal IPs, bounds redirects to at most 5 hops within explicit allowed hosts (exact host for
+`api.github.com`, `paulstraw.github.io`, and general hosts; trusted GitHub release asset hosts for GitHub
+downloads; and explicit `*.wowinterface.com` / `*.tukui.org` provider subdomains), checks `Content-Type` headers
+before buffering, and enforces streaming byte limits. Catalog entries are allowlisted to catalog schema fields (stripping internal keys, deduplicating IDs, and
+rejecting IDs with whitespace, control characters, or `:` so the `github:`, `hand:`, and `folder:` namespaces
+cannot be claimed) and require a valid 64-hex SHA-256, and the device checks each download against its
+expected size and SHA-256 before unpacking anything. Cross-source replacement (a catalog entry overwriting a
+GitHub-pinned record or vice versa) is refused. A GitHub link not in the catalog resolves the repository's
+immutable numeric ID via `/repos/<owner>/<repo>` and fetches `/repositories/<id>/releases/latest`: `release.json`
+(the BigWigs packager's, strictly type-checked and verified against its GitHub release digest and size when
+present, failing closed on errors), else its one zip, checked against its GitHub download host, API `digest`
+(`sha256:...`, failing closed on empty or malformed digests), and the catalog's Interface range for the game.
+Installs, dependency batches (`install-batch`), and updates preview the resolved repository, release tag, asset
+name, and full SHA-256 (`sp_addons_preview`, staging and hashing digestless GitHub releases in
+`Library/spaddons-staging/` before confirmation so approval always binds to immutable bytes), then install the
+exact pinned entry dictionaries (`sp_addons_install_entries`) without re-querying `/releases/latest`, verifying
+update intent against concurrent removals or changes. Once a GitHub addon is installed, its immutable `repo_id`
+and per-tag SHA-256 `pins` are stored in `Library/spaddons-<flavor>.json`; subsequent checks query
+`/repositories/<repo_id>/releases/latest` directly, `sp_addons_check_github` flags mutated current or historical
+tag digests (`digest_mismatch`, preserved even if the API later omits `digest`) without offering an update,
+automatic background updates skip legacy records without a pinned `repo_id` and GitHub releases without a
+published API SHA-256 until confirmed in Settings, legacy GitHub records preserve their record ID across repo
+renames when binding `repo_id`, and `sp_addons_install` refuses mismatched `repo_id` or pinned tag digests
+before downloading or unpacking. The zip reader is our own over zlib: it refuses packed archives over 100 MB,
+archives with more than 16,384 entries, entries over 64 MB, unpacked totals over 256 MB, trailing data after EOCD,
+absolute paths, `..`, backslashes, control characters, and NUL bytes, paths nested past 32 levels,
+APFS-equivalent duplicate or conflicting paths (case-folded and canonically decomposed), overlapping or
+out-of-bounds local records, local/central header or flag mismatches, invalid data descriptors, symlinks (Unix,
+macOS, or DOS-tagged) and special files, zip64 (including extra-field ID `0x0001`), encryption, and other
+compression methods; it streams deflate in 16 KB chunks against the declared and remaining unpacked budget,
+requires complete consumption of the compressed span (`avail_in == 0`), checks each entry's CRC, and writes files
+with `O_NOFOLLOW | O_EXCL`. Under `swap_lock()`, installs refuse APFS-equivalent collisions with folders owned by other recorded addons
+(and unowned hand-added folders unless each exact folder was approved during an interactive catalog preview),
+unpack into `staging/<tx>/new/` and retire dropped folders (including case-only renames on case-sensitive
+APFS, without touching unapproved hand-added case variants) into `staging/<tx>/retired/`, and persist a
+write-ahead plan journal (`staging/journal-<tx>.json`) with container-relative paths and each folder's
+persistent APFS inode (`st_ino`, verified on the same mounted volume) before performing any
+`renamex_np(RENAME_SWAP)` or `rename`. Removals (`sp_addons_remove`) use the same write-ahead journal, and
+`Library/spaddons-<flavor>.json` records each transaction's `last_tx` commit marker atomically. Any swap,
+retirement, manifest-write failure, or interrupted launch (`sp_addons_recover_staging`, also called
+synchronously by `sp_addons_hold` before a game reads `AddOns/`) rebuilds paths relative to the current
+container (surviving iOS app-update container moves) and idempotently rolls back uncommitted plans by inode
+identity (or rolls forward already-committed transactions); if rollback cannot finish, the record JSON is
+corrupt, or a journal's base `last_tx` was superseded, recovery leaves `AddOns/` untouched, preserves the
+backups and journal, and blocks further addon writes to that game until resolved (with a confirmed **Discard
+Stuck Backups…** option in Settings > Addons if recovery stays stuck).
+`Library/spaddons-<flavor>.json` records what Slashplayed installed (`id`, `version`, `tag`, `source`,
+`repo`, `repo_id`, `file`, `sha256`, `digest_source`, `pins`, `tx`, `folders`, `requires`, and latest release
+metadata) alongside `last_tx`; only those folders are ever updated or removed, never SPMovie, SPHover, or
+SPKeyboard, and a folder added by hand only when the person approves replacing it on a catalog install or
+update. The addons queue serializes installs and removals. Update Automatically is off by default; when it's on and at
+least one game has addons Slashplayed installed, the start screen runs a check in the background (at most every
+3 hours: the catalog, GitHub links' latest releases, and the updates). Once a game is picked, `sp_addons_hold`
+reconciles any pending staging journals and stops any further swap under `swap_lock()`, since the game reads
+`AddOns/` from then on.
+
+The check runs up to six repository queries in parallel. It reuses release metadata across games and
+checks pinned digests even on unchanged tags. For older public links without digest pins it can confirm
+an unchanged tag with a HEAD request to github.com, whose redirect counts only when it's to that repository's
+own release. Private links always use the API. When GitHub refuses more requests, Settings shows the limit and
+when to retry; when it gives no answer to trust about an addon (a sign-in page, a repository gone, a
+`release.json` that can't be read), Settings names the addon rather than showing no update. Each of GitHub's
+answers gets at most 30 seconds. Starting a game cancels background requests and leaves an interrupted check
+eligible for the next launch. The 3 hours start before the updates, so one that takes the app down with it isn't
+tried again at every start. The downloader maps the packed
+zip from a temporary file. Extraction releases each file after writing it, and batch updates release
+each addon's data before processing the next.

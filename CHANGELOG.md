@@ -6,8 +6,89 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Companion's **Copy Game Files from This Mac** now automatically compacts shared CASC game stores when
+  copying a subset of your Mac's installed games (enabled by default under **Settings > Games**, e.g.,
+  repacking Forever alone to ~51 GB instead of ~147 GB shared with Retail) and caches the compacted store
+  across devices and resumes so your device holds 100% of its game files offline without unused games.
+- Private GitHub addon repositories now work with **Add from GitHub…** via an optional read-only **GitHub
+  Access Token…** saved only in the device's keychain (sent strictly to `api.github.com` and stripped before
+  asset redirects). Multi-zip GitHub releases without `release.json` also skip auxiliary `-upgrade.zip`
+  archives when a single primary zip is present, and adding a GitHub repository can adopt an existing
+  hand-added folder of the same name after preview confirmation.
+- Slashplayed's start screen now shows at-a-glance launch readiness below the logo: your connected
+  controller's name, battery level, and charging state; LocalDevVPN readiness on iPhone and iPad, with a
+  quick **Open LocalDevVPN** button when it's off; and a signing-expiry countdown badge (always shown on a
+  7-day free Apple ID, and within 30 days of expiry on a paid team), tapping through to **Settings >
+  Signing**.
+- Settings > Addons now shows each installed addon's repository, asset name, and fingerprint, previews
+  the release, asset, and SHA-256 fingerprint before installing or updating, and warns if a GitHub
+  release's file changes after you installed it.
+- On iPhone and iPad, **Settings > Display** adds an opt-in **Performance Overlay** toggle (off by
+  default) that shows a compact pill at the top of the screen with live frame rate, active frame-rate
+  or Thermal Saver cap, memory use, and a color-coded thermal indicator while playing.
+- On iPhone and iPad, **Settings > Display** adds a **Frame Rate** cap (Unlimited or 30 fps on 60 Hz
+  screens and iPhone; Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads) and an opt-in **Thermal
+  Saver** toggle to reduce heat and GPU throttling during long sessions. Unlimited with Thermal Saver off
+  remains the default; with Thermal Saver on, Slashplayed steps the frame rate down to 30 fps when the
+  device gets hot (20 fps if critical) and steps back up once it cools.
+- Each installed game in Slashplayed's Settings on the device now has a **Gamepad Mode** toggle, a
+  **Graphics Preset** picker (**Battery / Handheld**, **Cool 60 (Endurance)**, **Balanced**, and **High**,
+  or **Custom** when customized), and two independent cellular/memory network controls — **Fast Loading**
+  (**Always On** by default to defer non-critical world preloading, speed up zoning, and trim peak RAM
+  below iOS's background memory limit, plus **Auto (Cellular)** and **Off**) and **Prefer IPv6** (prefers
+  native IPv6 on carrier networks when available) — that safely update `WTF/Config.wtf` (including
+  Secondary Lighting, Global Illumination, shadows, SSAO, compute and depth effects, 8x anisotropic
+  filtering, FSR 1.0 upscaling and sharpening, CMAA2 anti-aliasing, and triple buffering) while leaving
+  your other settings untouched, so you no longer have to hand-edit `Config.wtf` in Files. Changes apply
+  the next time the game starts and can still be adjusted in the game.
+- On iPhone and iPad, **Settings > Touch** adds a **Touch Response** picker (**Standard**,
+  **Responsive**, or **Instant**) so you can cut up to 50 ms of single-finger tap and drag delay
+  (resolving immediately on drag in Responsive or synchronously in Instant) while keeping two- and
+  three-finger gestures working.
+- On an iPad or iPhone, the on-screen keyboard's bar now has a **Paste** button beside **Done**, so
+  you can paste an authenticator code, chat text, or a single-line macro straight into the focused
+  box (line breaks become spaces). Pasting from another app may ask first unless **Paste from Other
+  Apps** is set to **Allow** in Settings > Slashplayed.
+- On an iPad or iPhone, the two-finger touch menu (hold two fingers still for a moment, then lift)
+  now includes **Center Cursor** to recenter the virtual cursor inside the game view (useful when
+  switching between touch and gamepad, or resetting a drifted cursor until a mouse pointer next
+  moves) and a **Display** submenu to switch **Frame Rate** or toggle **Thermal Saver** live
+  mid-session without quitting the game (changes save to Settings too).
+- On an iPad or iPhone, **Paste** in the two-finger touch menu now shares its prompt-free clipboard
+  read with the on-screen keyboard bar's **Paste** button (avoiding a second Allow Paste prompt for
+  the same copy) and avoids pasting into a text box that just closed.
+- The Battle.net sign-in screen now notes how to paste an authenticator code, manage a saved
+  sign-in in Settings, or use **Play with My Mac's Battle.net** instead.
+- Over Wi-Fi, the Mac companion now shows in-place retry progress when the connection drops during a file
+  listing, app install, launch, or game-file copy. On an iPad or iPhone, repeated drops suggest plugging
+  in a USB cable (clearing the hint once USB is detected). If a multi-file copy stops partway, it reports
+  how many files and bytes finished; they aren't copied again when you press Play.
+- In the Mac companion, **Device > Sync Addons & Profiles…** delta-syncs `Interface/AddOns/` and
+  `SavedVariables/*.lua` from your Mac (or a chosen folder) to a paired iPad, iPhone, or Vision Pro,
+  leaving Slashplayed's built-in `SPKeyboard`, `SPMovie`, and `SPHover` addons, `Config.wtf`, `.bak`
+  backups, and credentials untouched. You can also pull a timestamped `SavedVariables` snapshot to your
+  Mac or mirror `SavedVariables` between two paired devices, with an optional **Keep destination UI
+  scale** toggle that preserves `EllesmereUIDB.ppUIScale` and `ppUIScaleAuto` on the target device.
+
 ### Changed
 
+- **Settings > Signing** now checks your saved Apple token's expiry, signing-certificate limits, and
+  recorded renewal failures, keeping **Sign In to Apple…** available and showing matching guidance when a
+  token has expired, expires before the next 5-day renewal window, or cannot extend an expiring signing
+  certificate.
+- Addon downloads are checked more strictly before installing: a file that doesn't match its published
+  fingerprint, a republished GitHub release, a replaced GitHub repository, an unexpected redirect or
+  response type, an unsafe zip, or a folder conflict with another addon is refused, and failed updates
+  roll back (keeping staging backups if a restore can't finish).
+- Addons' **Update Automatically** setting now defaults to off so remote addon updates run only when you
+  opt in (Settings > Addons).
+- Standalone Battle.net sign-in no longer places `login.txt` in the Files-visible `Documents/` folder: it
+  is kept in private, backup-excluded app storage until the game reads and deletes it.
+- On-device Apple sign-in and the Windows/Linux companion now require a reachable `https://` anisette
+  server (not localhost or loopback) for on-device profile renewals, and skip pushing a device token when
+  a local server is used.
 - **Play** in the Mac companion gets to the game sooner when your device is already up to date: it asks the
   device about half as many questions first.
 - With **Copy Game Files from This Mac** on, **Play** no longer waits up to 2 minutes for Battle.net to finish
@@ -25,6 +106,42 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- Pausing and switching away from Slashplayed (for example, to reply to a message) no longer triggers
+  background Metal GPU rejection errors (`DeviceLost`), asset flickering, or a missing UI on return:
+  the AppKit shim now flushes deferred frame-paced drawables, drains in-flight command buffers before
+  entering the background, parks worker GPU submissions while backgrounded, and resumes cleanly in
+  the foreground.
+- Improved cellular gameplay resilience and local touch responsiveness: in-game bulk downloads are
+  automatically demoted to background receive-side LEDBAT traffic while on cellular or Personal Hotspot
+  (preventing downloads from starving gameplay on 1-bar cellular) and automatically restored to normal
+  full-speed priority live when returning to Wi-Fi, with zero background polling wakeups on steady Wi-Fi;
+  interactive sockets enable low-latency delivery and cellular-safe keepalives; Wi-Fi-to-cellular network
+  switches detect lost source addresses after an 8-second grace period so stalled connections reconnect
+  in ~8–10 seconds instead of hanging for minutes; background automatic addon updates stay off cellular
+  and Low Data Mode and cancel immediately when you tap Play; launch connectivity checks now use
+  non-blocking parallel IPv6/IPv4 probing with instant **Start Anyway** cancellation; and touch input
+  fixes a restricted-mask UIKit event starvation path and prevents second-finger mouselook drags from
+  falsely opening the two-finger edit menu.
+- Reduced Metal, audio, memory, and CPU overhead for longer, cooler 60 fps sessions on iPhone and iPad:
+  removed the always-on 500 Hz audio diagnostic polling thread and real-time sample-rate conversion
+  (configuring 48 kHz audio and 1024-frame IO buffers before RemoteIO initializes and pausing audio in
+  the background); selected per-drawable 3-row blit vs. tile-memory strip reads in `sphover` and
+  replaced the full-frame vertical `contentsRect` crop with a thin bottom cover view for pixel-exact 1:1
+  UI and direct scanout; moved foreground Metal GPU gating onto a lock-free atomic fast path with early
+  completed-buffer and malloc pressure relief on scene deactivation and memory warnings; cached iPhone
+  scene geometry; and eliminated per-event input, cursor, idle tracing, TLS `-9803` log spam, and
+  unnecessary `SPKeyboard` / `SPHover` addon polling overhead.
+
+- Sign-in details and temporary Battle.net token files are no longer left behind on the device or Mac if
+  the game crashes, quits early, or fails to start, and staged credentials stay out of logs and diagnostics
+  exports.
+- Anisette provisioning and Apple sign-in network calls now time out cleanly instead of hanging or spinning
+  when a server stalls or closes early, and SMS 2FA error details no longer include raw Apple response text.
+- Fullwidth punctuation and digits, halfwidth katakana, and CJK compatibility characters typed on a
+  hardware or on-screen keyboard, or pasted, now reach the game's text box instead of being dropped.
+- Game-file copies now detect when Battle.net modifies, removes, or adds store files while a copy or drop
+  retry is underway (including across an interrupted Play), re-planning before marking the copy finished
+  instead of leaving a half-updated store on the device.
 - After a game patch, **Play** in the Mac companion sometimes left the game's old version details
   (`.build.info`) on the device, though it had sent the new game. It now always replaces them.
 - On an iPhone or iPad with an A15 or A16 chip, textures the game is done with can no longer be left in
@@ -33,14 +150,18 @@ All notable changes to Slashplayed are documented here. The format is based on
   starts with more memory free. The download used to keep up to about 200 MB of it until you closed the game.
 - When the network drops while your device downloads a game's new version, the download goes on from where it
   stopped instead of starting over, and it no longer gives up after three drops.
-- On a slow connection (below about 0.6 Mbit/s), your device can now finish downloading a game's new version.
+- On a slow connection (about 0.2 to 0.6 Mbit/s), your device can now finish downloading a game's new version.
   It used to stop after 10 minutes and start over.
-- Updating many addons at once, or a very big one, no longer takes hundreds of MB of memory on your device.
+- Updating addons frees each unpacked file’s memory as soon as it’s written.
 - Starting a game while its addons are updating now stops the downloads, instead of letting them run on into
   the game. The updates left are picked up the next time you open Slashplayed, where before they could wait up
   to 3 hours.
-- Checking addons you added from GitHub is faster when you have several, and no longer runs into GitHub's hourly
-  limit just by looking for updates. If GitHub does refuse, Settings now says so and when to try again, instead
+- When GitHub gives no clear answer about an addon you added from it, Settings > Addons now names the addon it
+  couldn't check, instead of looking as if there's no update.
+- An automatic addon update that makes Slashplayed quit is no longer tried again every time you open it, only
+  after 3 hours.
+- Checking addons you added from GitHub is faster when you have several, and reuses release details
+  across games. If GitHub does refuse, Settings now says so and when to try again, instead
   of leaving updates out without a word.
 - On Vision Pro, the highlights on what you look at no longer stop following a very busy screen, one with
   hundreds of buttons that keep moving or changing.
@@ -50,11 +171,6 @@ All notable changes to Slashplayed are documented here. The format is based on
   needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in.
 - The Windows and Linux companion's window uses less of the processor while it installs or waits for your
   device, which can take minutes.
-- Closing Slashplayed while it updates an addon can no longer leave part of the new version mixed with the old
-  one: the next time you open it, the old version is whole again, and the update is offered again. The same goes
-  for an update that fails partway, as when your device is full.
-- When GitHub gives no clear answer about an addon you added from it, Settings now names the addon it couldn't
-  check, and Slashplayed no longer guesses which of a release's files is for your game.
 
 ## [1.15.1] - 2026-12-26
 

@@ -186,8 +186,9 @@ NS_RETURNS_RETAINED static id sp_newLibraryWithData(id self, SEL _cmd, dispatch_
     __attribute__((objc_precise_lifetime)) dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
     const uint8_t *b = p;
     if (n >= 16 && !memcmp(b, "MTLB", 4) && (b[5] & 0x80) && b[6] == 2 && b[7] == 0 && b[8] < 6 && b[9] == 0) {
-        static int retagged;
-        if (retagged++ == 0)
+        static _Atomic int retagged;
+        if (atomic_load_explicit(&retagged, memory_order_relaxed) == 0 &&
+            atomic_fetch_add_explicit(&retagged, 1, memory_order_relaxed) == 0)
             sp_stub_log([NSString stringWithFormat:@"newLibraryWithData: clearing macOS flag of v2.%d metallib (%zu bytes)", b[8], n].UTF8String);
         uint8_t *copy = malloc(n);
         memcpy(copy, b, n);
@@ -209,9 +210,11 @@ static id (*sp_nextDrawable_orig)(id, SEL);
 static id sp_nextDrawable(id self, SEL _cmd) {
     static _Atomic uint64_t frames;
     static CGSize last;
-    uint64_t n = ++frames;
+    static SEL drawable_size_sel;
+    if (!drawable_size_sel) drawable_size_sel = sel_registerName("drawableSize");
+    uint64_t n = atomic_fetch_add_explicit(&frames, 1, memory_order_relaxed) + 1;
     id d = sp_nextDrawable_orig(self, _cmd);
-    CGSize size = ((CGSize (*)(id, SEL))objc_msgSend)(self, sel_registerName("drawableSize"));
+    CGSize size = ((CGSize (*)(id, SEL))objc_msgSend)(self, drawable_size_sel);
     BOOL changed = n > 1 && (size.width != last.width || size.height != last.height);
     last = size;
     if (n == 1 || n % 600 == 0 || changed) {
@@ -324,11 +327,13 @@ int32_t sp_UCKeyTranslate(const void *layout, uint16_t key, uint16_t action, uin
 # Hand-written source files #included at the end of a generated shim: library -> paths in the repo.
 EXTRA_INCLUDES = {
     # UIKit app and scene, sharing the main thread with the client's loop; window geometry over it;
-    # bitmap/image/cursor objects for the client's cursor images; input events from UIKit; play-session
-    # stats; the loading screen until the client's first frame; look highlights; the clipboard; touchpad
-    # swipes as F16-F19; the on-screen keyboard.
+    # bitmap/image/cursor objects for the client's cursor images; input events from UIKit; frame-rate
+    # pacing and Thermal Saver; play-session stats; the loading screen until the client's first frame;
+    # opt-in performance and thermal HUD overlay; look highlights; the clipboard; touchpad swipes as
+    # F16-F19; the on-screen keyboard.
     "AppKit": ["shims/appkit/spuikit.m", "shims/appkit/spwindow.m", "shims/appkit/spimage.m",
-               "shims/appkit/spevent.m", "shims/appkit/spstats.m", "shims/appkit/sploading.m",
+               "shims/appkit/spevent.m", "shims/appkit/spthermal.m", "shims/appkit/spgpu.m",
+               "shims/appkit/spstats.m", "shims/appkit/sploading.m", "shims/appkit/sphud.m",
                "shims/appkit/sphover.m", "shims/appkit/spclipboard.m", "shims/appkit/sptouchpad.m",
                "shims/appkit/spkeyboard.m"],
     # Audio: the client's HAL and AudioUnit calls, logged on their way to the real libraries.
@@ -395,8 +400,10 @@ static unsigned long sp_client_base(void) {{
 #define SP_CALLER ((unsigned long)__builtin_return_address(0) - sp_client_base())
 
 #define SP_LOG_ONCE(what) do {{ \\
-    static atomic_flag once = ATOMIC_FLAG_INIT; \\
-    if (!atomic_flag_test_and_set(&once)) sp_stub_log(what); \\
+    static _Atomic int sp_once_; \\
+    if (!atomic_load_explicit(&sp_once_, memory_order_relaxed) && \\
+        !atomic_exchange_explicit(&sp_once_, 1, memory_order_relaxed)) \\
+        sp_stub_log(what); \\
 }} while (0)
 
 // Catch-all for stubbed classes: log every selector once (per class), then return zero/nil.

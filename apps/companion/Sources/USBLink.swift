@@ -5,7 +5,7 @@ import IOKit
 /// game files runs at the link's speed: the rc9 run copied Classic Era (33.26 GB) to the iPhone 16 Pro in
 /// 17 minutes, ~32 MB/s, over the USB 2 cable that comes in the box (IOKit's Device Speed 2), though the
 /// iPhone does 10 Gbit/s with a USB 3 cable. Nothing here is logged but the speed.
-struct USBLink: Equatable {
+struct USBLink: Equatable, Sendable {
     /// IOUSBHostDevice's "Device Speed": 0 low, 1 full, 2 high (USB 2, 480 Mbit/s), 3 SuperSpeed (USB 3,
     /// 5 Gbit/s), 4 and up SuperSpeed+ (10 Gbit/s and more; a T7 SSD on the main Mac reads 4).
     let speed: Int
@@ -74,6 +74,24 @@ struct USBLink: Equatable {
     /// What the main window and a copy's progress say about it.
     static let slowCableLine = "This cable is USB 2; a USB 3 cable copies game files several times faster."
 
+    /// How many wireless drops on an iPad or iPhone before the companion suggests plugging in a USB cable:
+    /// one transient drop that recovers on its own stays quiet; repeated drops (or an exhausted call) show
+    /// the hint.
+    static let wirelessDropHintThreshold = 2
+
+    /// Whether to suggest connecting a USB cable after wireless drops: only an iPad or iPhone (the headset
+    /// has no USB data link), not currently on USB (`link == nil`), once drops have repeated or exhausted a
+    /// call. Plugging in a USB cable hides the hint once the companion detects the USB link.
+    static func shouldSuggestUSB(_ link: USBLink?, kind: Device.Kind, wirelessDrops: Int, exhausted: Bool = false) -> Bool {
+        guard kind != .headset, link == nil else { return false }
+        return exhausted || wirelessDrops >= wirelessDropHintThreshold
+    }
+
+    /// Non-intrusive main-window and setup hint when an iPad or iPhone drops repeatedly over Wi-Fi.
+    static func wirelessDropHintLine(noun: String) -> String {
+        "The \(noun)'s Wi-Fi connection keeps dropping; connect it with a USB cable for faster, uninterrupted transfers."
+    }
+
     /// Every USB device's serial number and speed, from IOKit's IOUSBHostDevice entries.
     private static func usbDevices() -> [(serial: String, speed: Int)] {
         var iterator: io_iterator_t = 0
@@ -92,5 +110,142 @@ struct USBLink: Equatable {
             devices.append((serial, speed))
         }
         return devices
+    }
+}
+
+/// Tracks transient devicectl drops per device across file listings, app installs, launches, and copies
+/// so repeated Wi-Fi drops on an iPad or iPhone surface a USB cable hint without bleeding state across
+/// devices, and tracks overlapping retry operations by `operationID` so parallel calls don't clobber each
+/// other's retry status.
+struct WirelessDropTracker: Equatable, Sendable {
+    struct State: Equatable, Sendable {
+        /// Drops observed on a wireless iPad or iPhone during the current or last action.
+        var wirelessDrops = 0
+        /// Whether any wireless call exhausted all retries during the current or last action.
+        var wirelessExhausted = false
+        /// Operations currently waiting to retry, ordered by most recent update.
+        var activeRetries: [Device.DropEvent] = []
+        /// Operations that have reached a terminal phase or were cleared when an action ended, preventing
+        /// any late out-of-order `.retrying` event from resurrecting them into `activeRetries`.
+        var blockedRetryOperations: Set<UUID> = []
+        /// Operations whose `.exhausted` event has already been counted, kept separate from
+        /// `blockedRetryOperations` so `clearActiveRetries` at action end never drops a queued `.exhausted`.
+        var countedExhaustedOperations: Set<UUID> = []
+        /// The most recently updated active retry for this device, if any.
+        var activeRetry: Device.DropEvent? { activeRetries.last }
+    }
+
+    private(set) var states: [String: State] = [:]
+
+    /// Records a drop lifecycle event for `event.udid`. `usbLink` is the live USB link for that device at
+    /// the time of the event (nil means wireless). Recovery and post-drop aborts remove only the matching
+    /// `operationID` without counting as another drop. A late `.retrying` for an already-finished or
+    /// cleared `operationID` is ignored so terminal operations cannot be resurrected out of order.
+    @discardableResult
+    mutating func record(_ event: Device.DropEvent, usbLink: USBLink?) -> State {
+        var state = states[event.udid] ?? State()
+        switch event.phase {
+        case .retrying:
+            guard !state.blockedRetryOperations.contains(event.operationID) else {
+                states[event.udid] = state
+                return state
+            }
+            if event.kind != .headset && usbLink == nil {
+                state.wirelessDrops += 1
+            }
+            state.activeRetries.removeAll { $0.operationID == event.operationID }
+            state.activeRetries.append(event)
+        case .recovered, .aborted:
+            state.blockedRetryOperations.insert(event.operationID)
+            state.activeRetries.removeAll { $0.operationID == event.operationID }
+        case .exhausted:
+            state.blockedRetryOperations.insert(event.operationID)
+            if state.countedExhaustedOperations.insert(event.operationID).inserted,
+               event.kind != .headset && usbLink == nil {
+                state.wirelessDrops += 1
+                state.wirelessExhausted = true
+            }
+            state.activeRetries.removeAll { $0.operationID == event.operationID }
+        }
+        states[event.udid] = state
+        return state
+    }
+
+    /// Clears all active retry entries (e.g., when an action ends or is cancelled) while keeping the
+    /// action's wireless drop count so the USB hint remains visible until USB connects or a new action starts.
+    mutating func clearActiveRetries(for udid: String) {
+        guard var state = states[udid] else { return }
+        for entry in state.activeRetries { state.blockedRetryOperations.insert(entry.operationID) }
+        state.activeRetries.removeAll()
+        states[udid] = state
+    }
+
+    /// Called when a device's USB link changes: detecting a USB cable clears prior wireless drop counts
+    /// so the USB hint disappears and starts fresh if the cable is later unplugged.
+    mutating func usbLinkChanged(_ link: USBLink?, for udid: String) {
+        guard link != nil else { return }
+        states[udid]?.wirelessDrops = 0
+        states[udid]?.wirelessExhausted = false
+    }
+
+    /// Resets tracking for `udid` at the start of a new action or launch retry.
+    mutating func reset(for udid: String) {
+        states[udid] = nil
+    }
+
+    func state(for udid: String) -> State {
+        states[udid] ?? State()
+    }
+
+    /// Whether the companion should show the USB cable hint for `device` given its current `usbLink`.
+    func shouldSuggestUSB(for device: Device, usbLink: USBLink?) -> Bool {
+        let s = state(for: device.udid)
+        return USBLink.shouldSuggestUSB(usbLink, kind: device.kind,
+                                        wirelessDrops: s.wirelessDrops, exhausted: s.wirelessExhausted)
+    }
+}
+
+/// Temporarily overlays an active step's detail with retry status while one or more devicectl calls are
+/// retrying drops, restoring the step's original detail once the last active retry clears without
+/// clobbering any newer detail written by the pipeline.
+struct StepRetryOverlay<StepID: Equatable>: Equatable {
+    enum Update: Equatable {
+        case set(String?)
+    }
+
+    private(set) var step: StepID?
+    private(set) var savedDetail: String?
+    private(set) var shownDetail: String?
+
+    /// Reconciles `activeStep` with the device's current `activeRetryDetail`. Returns `.set(newDetail)`
+    /// when the caller should update the step's detail, or `nil` when no change should be made.
+    mutating func sync(activeStep: StepID, currentDetail: String?, activeRetryDetail: String?) -> Update? {
+        if let retryText = activeRetryDetail {
+            if step != activeStep {
+                step = activeStep
+                savedDetail = currentDetail
+            }
+            shownDetail = retryText
+            return .set(retryText)
+        }
+        guard step == activeStep else {
+            clear()
+            return nil
+        }
+        let shouldRestore = currentDetail == shownDetail
+        let restore = savedDetail
+        clear()
+        return shouldRestore ? .set(restore) : nil
+    }
+
+    /// Drops saved state when the pipeline explicitly updates `id`'s state or detail.
+    mutating func stepUpdated(_ id: StepID) {
+        if step == id { clear() }
+    }
+
+    mutating func clear() {
+        step = nil
+        savedDetail = nil
+        shownDetail = nil
     }
 }
