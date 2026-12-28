@@ -1634,7 +1634,8 @@ final class Pipeline {
     private func syncGameFiles(_ flavors: [Flavor], copy asked: Bool, pass: Int = 1,
                                confirmed: GameFiles.Transfer.ConfirmedLedger = .init(),
                                priorDuration: TimeInterval = 0,
-                               forceCopy: Set<String> = []) async throws {
+                               forceCopy: Set<String> = [],
+                               packAll: Bool = false) async throws {
         set(.files, .active, title: "Checking game files…")
         // A copy reads the install throughout; a drive that doesn't answer now is said now, not left to hang.
         if asked && pass == 1 { _ = try await readInstall(for: .files, fix: copyFix) }
@@ -1653,6 +1654,8 @@ final class Pipeline {
         set(.files, .active, title: "Checking game files…",
             detail: asked ? "Comparing the \(device.noun)'s files with the Mac's." : "Getting the game's build files from Blizzard.")
         let plan: GameFiles.Plan
+        /// Blocks the compacted store no longer uses, kept so the archives they're in aren't sent again.
+        var unusedStoreBytes: Int64 = 0
         do {
             // The rows and configs of the builds the device's clients are (onDevice), for the games whose
             // client is Blizzard's current build (the check's, the one copyGameClients copies); any other
@@ -1688,7 +1691,7 @@ final class Pipeline {
                             let noun = device.noun
                             do {
                                 let compacted = try await Task.detached {
-                                    try GameStoreCompactor.prepare(root: root, products: products) { progress in
+                                    try GameStoreCompactor.prepare(root: root, products: products, packAll: packAll) { progress in
                                         Task { @MainActor in
                                             let detail = "\(Self.bytes(progress.bytesWritten)) of \(Self.bytes(progress.totalBytes)) — repacking only \(gameNames) so nothing has to stream on the \(noun)"
                                             self.set(.files, .active, title: "Compacting \(gameNames) game files…",
@@ -1697,9 +1700,16 @@ final class Pipeline {
                                     }
                                 }.value
                                 compactedDataDir = compacted.dataDir
-                                appendLog("[companion] \(compacted.fromCache ? "reused cached" : "built") compacted store for \(gameNames): \(SetupStatus.count(compacted.archiveCount, "archive")), \(Self.bytes(compacted.totalBytes)) (saved \(Self.bytes(analysis.savingsBytes)))")
+                                unusedStoreBytes = compacted.unusedBytes
+                                appendLog("[companion] \(compacted.fromCache ? "reused cached" : "built") compacted store for \(gameNames): \(SetupStatus.count(compacted.archiveCount, "archive"))\(compacted.keptArchives > 0 ? " (\(compacted.keptArchives) kept from the last one)" : ""), \(Self.bytes(compacted.totalBytes)) (saved \(Self.bytes(analysis.savingsBytes)))")
+                                if compacted.damagedBlocks > 0 {
+                                    appendLog("[companion] \(SetupStatus.count(compacted.damagedBlocks, "block")) of it didn't match \(compacted.damagedBlocks == 1 ? "its" : "their") checksum on this Mac, and went as \(compacted.damagedBlocks == 1 ? "it is" : "they are"): Battle.net's Scan and Repair fixes that")
+                                }
                             } catch let e as CancellationError {
                                 throw e
+                            } catch is GameStoreCompactor.StillChanging {
+                                // The Mac's own archives, still being written, would fare no better.
+                                throw StepFailure(.files, Self.stillChanging)
                             } catch {
                                 appendLog("[companion] compaction skipped (\(error.localizedDescription)); falling back to uncompacted Mac archives")
                             }
@@ -1793,6 +1803,13 @@ final class Pipeline {
         let streaming = copy ? nil : "The game fetches the rest of its data from Blizzard on the \(device.noun) as it needs it."
         let notes = [finishing, kept ?? streaming, deleting.isEmpty ? nil : deleting].compactMap { $0 }.joined(separator: "\n")
         let deletingDetail = notes.isEmpty ? nil : notes
+        if unusedStoreBytes > 0, plan.storeKept == nil, try await !hasSpace(for: plan) {
+            // They take room this device doesn't have: the same games with everything packed again, as every
+            // rebuild was before any archives were kept, and the space checked for that.
+            appendLog("[companion] the \(device.noun) has no room for the \(Self.bytes(unusedStoreBytes)) of unused blocks in the compacted store, so it's packed again")
+            return try await syncGameFiles(flavors, copy: asked, pass: pass, confirmed: confirmed,
+                                           priorDuration: priorDuration, forceCopy: forceCopy, packAll: true)
+        }
         try await checkSpace(plan, send: sendDeletions)
         let journalStore = GameFiles.CopyJournal.Store(udid: device.udid)
         func replanForBattleNet(_ diff: GameFiles.Transfer.SnapshotDiff, duration: TimeInterval) async throws {
@@ -1800,7 +1817,7 @@ final class Pipeline {
             appendLog("[companion] \(SetupStatus.count(stale.count, "file")) changed, added, or went from the Mac during the copy (Battle.net updated them): \(stale.map { $0.split(separator: "/").last! }.joined(separator: " "))")
             finalized.invalidate(diff.gone + diff.changed)
             guard pass < 3 else {
-                let base = "Battle.net kept changing the game files during the copy. Wait for it to finish updating, then press Play again."
+                let base = Self.stillChanging
                 let note = GameFiles.Transfer.completedSummaryNote(completedFiles: finalized.count, completedBytes: finalized.bytes)
                 throw StepFailure(.files, note.map { "\(base) \($0)" } ?? base)
             }
@@ -1936,6 +1953,18 @@ final class Pipeline {
         await refreshFreeSpace()
     }
 
+    private static let stillChanging = "Battle.net kept changing the game files during the copy. Wait for it to finish updating, then press Play again."
+
+    /// Left free on a device whatever is copied, for what changed since its free space was read.
+    private static let deviceFreeMargin: Int64 = 2_000_000_000
+
+    /// Whether the plan's copies fit on the device, as checkSpace counts it (yes when its free space isn't known).
+    private func hasSpace(for plan: GameFiles.Plan) async throws -> Bool {
+        guard plan.copyGrowth > 0, let free = await device.freeSpaceNow() else { return true }
+        try Task.checkCancellation()
+        return plan.copyGrowth <= free.bytes - Self.deviceFreeMargin
+    }
+
     /// Stops a sync whose copies need more than the device has free (Device.freeSpaceNow; for the headset,
     /// when the client last started; less a margin, for what's changed since), rather than fill the device partway through. The deletions are
     /// still sent, so the next client start frees what they hold.
@@ -1948,8 +1977,7 @@ final class Pipeline {
             return
         }
         freeSpaces[device.udid] = free
-        let margin: Int64 = 2_000_000_000
-        guard growth > free.bytes - margin else { return }
+        guard growth > free.bytes - Self.deviceFreeMargin else { return }
         try await sendDeletions()
         let games = device.flavors.map(\.name).joined(separator: " + ")
         var message = "\(games) needs \(Self.bytes(growth)) more on the \(device.name), but it has \(free.text). Untick a game in Settings > Games, or free space on the \(device.noun)."
