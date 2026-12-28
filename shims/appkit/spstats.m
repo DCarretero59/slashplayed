@@ -22,11 +22,17 @@ static void sp_stats_say(const char *s) {
 }
 
 static _Atomic uint64_t sp_stats_frames, sp_stats_slow, sp_stats_worst_ns, sp_stats_last_ns;
+#if !TARGET_OS_VISION
+// Monotonic presented-frame counter shared with sphud.m (~1 Hz deltas without extra per-frame work).
+static uint64_t sp_stats_read_total_frames(void) {
+    return atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
+}
+#endif
 
 static void sp_stats_frame(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t last = atomic_exchange(&sp_stats_last_ns, now);
-    sp_stats_frames++;
+    atomic_fetch_add_explicit(&sp_stats_frames, 1, memory_order_relaxed);
     if (!last) return;
     uint64_t gap = now - last;
     if (gap > 50000000) sp_stats_slow++;
@@ -35,24 +41,21 @@ static void sp_stats_frame(void) {
 }
 
 static _Atomic uint64_t sp_stats_gpu_ns, sp_stats_cbs;
-static void (*sp_stats_commit_orig)(id, SEL);
 
-static void sp_stats_commit(id<MTLCommandBuffer> cb, SEL _cmd) {
+// Sample GPU timing on an unbiased 1-in-16 Fibonacci-hashed subset of command buffers (~62
+// callbacks/s instead of ~1,000/s) to cut completion-handler allocations and IOGPU callback
+// wakeups by ~94% without phase-locking onto fixed per-frame command-buffer positions. Called from
+// spgpu.m's commit hook.
+static void sp_stats_record_commit(id<MTLCommandBuffer> cb) {
+    uint64_t n = atomic_fetch_add_explicit(&sp_stats_cbs, 1, memory_order_relaxed);
+    if (!sp_stats_should_sample_cb(n)) return;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         CFTimeInterval t = done.GPUEndTime - done.GPUStartTime;
-        if (t > 0 && t < 10) sp_stats_gpu_ns += (uint64_t)(t * 1e9);
-        sp_stats_cbs++;
+        if (t > 0 && t < 10)
+            atomic_fetch_add_explicit(&sp_stats_gpu_ns,
+                                      (uint64_t)(t * 1e9) * SP_STATS_GPU_SAMPLE_STRIDE,
+                                      memory_order_relaxed);
     }];
-    sp_stats_commit_orig(cb, _cmd);
-}
-
-// Called from sp_hover_attach with the device's command buffer class, the same one the client's are.
-static void sp_stats_hook_gpu(Class c) {
-    static BOOL done;
-    Method m = done ? NULL : class_getInstanceMethod(c, @selector(commit));
-    if (!m) return;
-    done = YES;
-    sp_stats_commit_orig = (void *)method_setImplementation(m, (IMP)sp_stats_commit);
 }
 
 // CPU use of the process (100 = one core), and its busiest three threads, from the scheduler's
@@ -96,18 +99,26 @@ static const char *sp_stats_thermal(void) {
     return "?";
 }
 
-// Footprint (and its peak), what's left before the limit, thermal state.
+// Footprint (and its peak), what's left before the limit, thermal state, and active frame-rate cap.
 static NSString *sp_stats_state(void) {
     task_vm_info_data_t vm;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) != KERN_SUCCESS) memset(&vm, 0, sizeof vm);
-    return [NSString stringWithFormat:@"footprint %llu MB (peak %llu), %zu MB left | thermal %s%s",
+    int cap = sp_thermal_current_effective_fps();
+    NSString *cap_str = cap > 0 ? [NSString stringWithFormat:@", cap %d fps", cap] : @"";
+    return [NSString stringWithFormat:@"footprint %llu MB (peak %llu), %zu MB left | thermal %s%s%@",
         vm.phys_footprint >> 20, vm.ledger_phys_footprint_peak >> 20, os_proc_available_memory() >> 20,
-        sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : ""];
+        sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "", cap_str];
 }
 
 static void sp_stats_line(double secs) {
-    uint64_t frames = atomic_exchange(&sp_stats_frames, 0), slow = atomic_exchange(&sp_stats_slow, 0);
+    // Only called on sp_stats_watch's single thread; compute delta from the monotonic counter so
+    // sphud.m can sample the same counter independently with zero extra per-frame atomic writes.
+    static uint64_t last_frames;
+    uint64_t total_frames = atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
+    uint64_t frames = total_frames - last_frames;
+    last_frames = total_frames;
+    uint64_t slow = atomic_exchange(&sp_stats_slow, 0);
     uint64_t worst = atomic_exchange(&sp_stats_worst_ns, 0);
     uint64_t gpu = atomic_exchange(&sp_stats_gpu_ns, 0), cbs = atomic_exchange(&sp_stats_cbs, 0);
     sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | gpu %.0f%% (%.1f ms/frame, "
@@ -135,11 +146,15 @@ static NSString *sp_stats_scenes(void) {
 
 static void *sp_stats_watch(void *unused) {
     (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     uint64_t last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (;;) {
         sleep(30);
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        @autoreleasepool { sp_stats_line((now - last) / 1e9); }
+        @autoreleasepool {
+            sp_thermal_poll();
+            sp_stats_line((now - last) / 1e9);
+        }
         last = now;
     }
     return NULL;
@@ -149,6 +164,8 @@ static void sp_stats_start(void) {
     static BOOL started;
     if (started) return;
     started = YES;
+    // Apple requires reading thermalState before registering for NSProcessInfoThermalStateDidChangeNotification.
+    (void)NSProcessInfo.processInfo.thermalState;
     pthread_t t;
     pthread_create(&t, NULL, sp_stats_watch, NULL);
     pthread_detach(t);
@@ -174,6 +191,9 @@ static void sp_stats_start(void) {
         NSString *what = events[name];
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
+            if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
+            if ([name isEqual:UIApplicationDidReceiveMemoryWarningNotification])
+                sp_memory_pressure_relief("memory warning");
             sp_stats_say([NSString stringWithFormat:@"lifecycle: %@ | %@%@", what, sp_stats_state(),
                          [thermal containsObject:name] ? @"" : sp_stats_scenes()].UTF8String);
         }];

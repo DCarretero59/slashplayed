@@ -403,10 +403,13 @@ Usually a signing problem (see [Apple account and team](#apple-account-and-team)
 
 ### "Lost the connection to the headset" (or iPad, or iPhone)
 
-The connection over Wi-Fi was cut off four times in a row, during the install, a copy, or the launch.
+The connection was cut off repeatedly during the install, a copy, or the launch.
 A headset that isn't worn drops its connection to the Mac every minute or so, and the companion already
-waits for it to come back and tries again. Put the headset on, or keep the iPad or iPhone unlocked (or
-connect it with a USB cable), and press **Play** again.
+waits for it to come back and tries again. When an iPad or iPhone drops repeatedly over Wi-Fi, the
+companion shows retry progress in place and suggests plugging in a USB cable (the hint clears once USB is
+detected). Put the headset on, or keep the iPad or iPhone unlocked (or connect it with a USB cable), and
+press **Play** again: if a game-file copy stopped partway, already-copied files stay on the device and
+aren't copied again.
 
 ### "Slashplayed isn't installed on the iPad" (or iPhone, or headset)
 
@@ -625,7 +628,8 @@ jetsam reports). Export Diagnostics and file a bug if it repeats.
 - **Stuck at the authenticator prompt**: the game asks for the code in its own window. On an iPad or
   iPhone, tap the box, then the keyboard button in the top right corner (or hold two fingers still on
   the game for a moment, lift them, and tap **Keyboard**); on a Vision Pro, connect a hardware
-  keyboard. Type the code and press Return.
+  keyboard. Type the code, or tap **Paste** beside **Done** above the on-screen keyboard to paste a
+  copied code, and press Return.
 - **"Unlock this iPad/iPhone, then open Slashplayed again"**: the saved sign-in is in the keychain,
   which can't be read while the device is locked (a launch from the companion with the device asleep).
 - **Using the Mac's Battle.net instead**: **Play with My Mac's Battle.net** in the menu by Play signs
@@ -641,11 +645,22 @@ jetsam reports). Export Diagnostics and file a bug if it repeats.
 ### Heat
 
 Heat is the main limit on session length. On the Vision Pro the device reaches a `serious` thermal
-state after a few minutes to about a quarter of an hour, depending on the game, settings and how
-cool it started; on the iPad the game runs
-uncapped by default, at 120 fps, and long sessions get hot. Retail on an M2 iPad reaches
+state after a few minutes to about a quarter of an hour, depending on the game, settings, and how
+cool it started; on the iPad and iPhone the game runs
+uncapped by default, and long sessions get hot. Retail on an M2 iPad reaches
 `serious` within minutes and gets a memory warning, though the system doesn't stop it. What helps:
 
+- On an iPhone or iPad, set **Frame Rate** (30 fps on iPhone and 60 Hz iPads; 60, 40, or 30 fps on
+  120 Hz ProMotion iPads) or turn on **Thermal Saver** in Slashplayed's Settings (the start screen's
+  gear, Display) or live mid-session from the two-finger touch menu's **Display** submenu. Capping
+  presentation speed gives the GPU idle time between frames; Thermal Saver
+  steps down automatically to 30 fps when the device gets hot (20 fps if critical), then steps back up
+  once it cools.
+- Per game in Slashplayed's Settings, pick a lighter **Graphics Preset** (**Battery / Handheld** or
+  **Balanced**) to dial back shadows, water, particles, view distance, clutter, MSAA, and render scale
+  without editing `WTF/Config.wtf` by hand; changes apply the next time the game starts and can still be
+  adjusted in the game (if you enabled separate Raid and Battleground graphics settings in the game,
+  those still apply in raids and battlegrounds).
 - Scale **1x** in the app's Settings on the device (the start screen's gear, Display; Automatic's
   choice, except on an iPhone) cuts GPU work a
   lot, though measurements show it doesn't delay heat much on the headset. An iPhone defaults to 2x,
@@ -690,8 +705,12 @@ Touch and a hardware keyboard work without AssistiveTouch.
 On an iPad or iPhone with no hardware keyboard connected, the on-screen keyboard comes up when one of
 the game's text boxes takes focus: tap chat's speech bubble and choose **Say** (or another channel), or
 open any box the game puts up. It goes away when the box closes, such as when Return sends a chat line,
-and **Done** above it closes it any time. On an iPhone the game zooms onto the box while you type and
-goes back when the keyboard closes; taps land on what you see. The keyboard's microphone key dictates.
+and **Done** above it closes it any time. **Paste** beside **Done** reads your clipboard on tap and
+types the text into the focused box (leading and trailing spaces are trimmed, line breaks become
+spaces, and text caps at up to 256 characters; pasting from another app may ask first unless **Paste from
+Other Apps** is set to **Allow** in Settings > Slashplayed). On an iPhone the game zooms onto the box
+while you type and goes back when the keyboard closes; taps land on what you see. The keyboard's
+microphone key dictates.
 
 To open chat without the speech bubble, or to bring the keyboard back after **Done**, hold two fingers
 still on the game for a moment and lift them, then tap **Keyboard** in the menu that opens. With no box
@@ -705,7 +724,11 @@ retyped there, and languages that compose their characters (Japanese, Chinese, K
 only once each word is chosen.
 
 The same menu has **Paste**: copy the text in another app, open the game's text box, hold two fingers
-still on it for a moment, lift them, and tap **Paste**. **Copy** copies what's selected in the box.
+still on it for a moment, lift them, and tap **Paste** (pasting through this menu doesn't ask first,
+and keeps that copy ready if you tap **Paste** above the on-screen keyboard without asking a second
+time). **Copy** copies what's selected in the box, **Center Cursor** recenters the virtual cursor
+inside the game view until a mouse pointer next moves, and **Display** changes **Frame Rate** and
+**Thermal Saver** live mid-session.
 
 A Vision Pro has no on-screen keyboard in the game: chat, and an authenticator's code at sign-in, need a
 hardware keyboard there. (Slashplayed's own screens, such as the sign-in screen, do get the on-screen

@@ -5,7 +5,10 @@
 // (spcdn.m), and the credential rules (CLAUDE.md) are kept where they're already kept (splogin.m).
 // Swift only shows what these return.
 #import <UIKit/UIKit.h>
+#import "spconfig.h"  // Per-game Gamepad Mode and Graphics Preset (spsettings.swift)
 #import "splogo.h"  // the start screen's logo (spstartscreen.swift)
+#import "../../shims/appkit/spthermal.h"  // Display > Frame Rate and Thermal Saver keys and normalization
+#import "../../shims/appkit/sphud.h"      // Display > Performance Overlay key
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -19,6 +22,17 @@ NSDictionary<NSString *, NSString *> *_Nullable sp_game_build(NSString *flavor, 
 // the start screen offers to install.
 BOOL sp_game_has_image(NSString *flavor);
 NSString *sp_game_reset(NSString *flavor);
+// Per-game WTF/Config.wtf Gamepad Mode and Graphics Preset (spconfig.m). Reads never create or modify
+// Config.wtf; setters write atomically, refuse symlinks, log only the flavor, preset/toggle name, and
+// a generic failure category on error (never account or unrelated Config.wtf values), and return nil
+// on success or a user-facing error.
+NSString *_Nullable sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraphicsPreset *preset);
+NSString *_Nullable sp_game_set_gamepad(NSString *flavor, BOOL enabled);
+NSString *_Nullable sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset);
+NSString *_Nullable sp_game_network_read(NSString *flavor, BOOL *fastLoading, BOOL *ipv6);
+NSString *sp_game_fast_loading_mode(NSString *flavor, BOOL configFastLoading);
+NSString *_Nullable sp_game_set_fast_loading_mode(NSString *flavor, NSString *mode);
+NSString *_Nullable sp_game_set_ipv6(NSString *flavor, BOOL enabled);
 // The game's region and languages (spcdn.h's sp_game_region: Region, Text, Speech, Source, Default, Mac).
 NSDictionary<NSString *, NSString *> *sp_game_region_now(NSString *flavor);
 // Settings' Region: `region` saved as the pick, or "" to delete it (Follow Mac, or Automatic), applied from the
@@ -29,31 +43,44 @@ NSArray<NSString *> *sp_regions(void);
 NSString *sp_region_name(NSString *region);
 
 // spapple.m. The renewal's word for the start screen (sp_profiles_note: nil when there's nothing to say), when
-// the app stops opening (sp_profile_expiry, nil when it can't tell), and Settings' Forget Apple Token: whether
-// there's a token and forgetting it (a line for the log). Never the token or anything in it.
+// the app stops opening (sp_profile_expiry_details, nil when it can't tell, plus limiting profile TTL and
+// whether the signing certificate caps expiry), and the saved Apple token's stated expiry and forget action
+// (a line for the log). Never the token, team ID, certificate hash, or anything personal.
 NSString *_Nullable sp_profiles_note(void);
-NSDate *_Nullable sp_profile_expiry(void);
-BOOL sp_apple_token_present(void);
+NSDate *_Nullable sp_profile_expiry_details(NSInteger *_Nullable ttlDaysOut, BOOL *_Nullable certLimitsOut);
+NSDate *_Nullable sp_apple_token_expiry(void);
 NSString *sp_apple_token_forget(void);
 // spapple.m. Whether the start screen's note offers the Apple sign-in (the last renewal had no token it could
-// use), whether the last renewal found the app's certificate no longer on the team (only the companion signs it
-// again then), and the sign-in's screen, to present full screen: `done` gets whether a token was kept, once
-// it's gone.
+// use), whether the last renewal failed (so the signing badge doesn't promise auto-renewal), whether the certificate is gone,
+// and the sign-in's
+// screen, to present full screen: `done` gets whether a token was kept, once it's gone.
 BOOL sp_profiles_need_signin(void);
+BOOL sp_profiles_renew_failed(void);
 BOOL sp_profiles_certificate_gone(void);
 UIViewController *sp_apple_signin(void (^done)(BOOL signedIn));
 
 // spaddons.m (spaddons.h says more): Settings' Addons pages. Each game's rows and the catalog's addons for it
-// (dictionaries: sp_addons_list's and sp_addons_offered's), its AddOns folder, the catalog's refresh, an
-// action ("install", "update", "remove", "link", "update-all") on the addons' queue, and the "Update Automatically"
-// switch. `done` comes on the main queue, with what went wrong, if anything.
+// (dictionaries: sp_addons_list's and sp_addons_offered's), its AddOns folder, the catalog's refresh, preview
+// and pinned install of resolved entries, an action ("install", "install-batch", "update", "remove", "link",
+// "update-all") on the addons' queue, and the "Update Automatically" switch. `done` comes on the main queue,
+// with what went wrong, if anything.
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor);
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
 void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable refused));
+void sp_addons_preview(NSString *flavor, NSString *action, NSString *argument,
+                       void (^done)(NSArray<NSDictionary *> *_Nullable entries, NSString *_Nullable problem));
+void sp_addons_install_entries(NSString *flavor, NSArray<NSDictionary *> *entries,
+                               void (^done)(NSString *_Nullable problem));
+void sp_addons_discard_preview(NSArray<NSDictionary *> *entries);
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *_Nullable problem));
+BOOL sp_addons_has_stuck_recovery(NSString *flavor);
+void sp_addons_clear_stuck_recovery(NSString *flavor, void (^done)(void));
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
+BOOL sp_addons_has_github_token(void);
+NSString *_Nullable sp_addons_set_github_token(NSString *token);
+BOOL sp_addons_clear_github_token(void);
 
 // spvpn.m: the tunnel interfaces of the VPNs connected now (the Settings drill `vpn-choice` logs them).
 NSArray<NSString *> *sp_vpn_others(void);
@@ -62,6 +89,12 @@ NSArray<NSString *> *sp_vpn_others(void);
 // runs it as a game's Exit Game does), which hands it to the JIT helper and returns: the caller then exits.
 NSString *sp_device_noun(void);
 void sp_relaunch(void);
+
+// spvpn.m: one-shot LocalDevVPN readiness probe (no polling, no Bonjour), cancellation when the start screen
+// dismisses, and opening LocalDevVPN via its verified enable URL (completion says whether it opened).
+void sp_vpn_probe_start(void (^done)(int err));
+void sp_vpn_probe_cancel(void);
+void sp_vpn_open_app(void (^done)(BOOL opened));
 
 // splogin.m. The email is the one sign-in value that leaves it, for Show Email: never logged.
 BOOL sp_login_saved(void);

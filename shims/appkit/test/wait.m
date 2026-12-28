@@ -31,6 +31,11 @@ static int toy_main(int argc, char **argv, NSString *principal, NSString *delega
 #undef UIApplicationMain
 #undef NSApplication
 #undef NSAlert
+// This harness has no scene or GPU work. Model a foreground app throughout the wait.
+static void sp_gpu_enter_background(void) {}
+static void sp_gpu_enter_foreground(void) {}
+static BOOL sp_gpu_is_paused(void) { return NO; }
+static NSUInteger sp_gpu_release_completed(void) { return 0; }
 static void sp_stats_start(void) {}
 static void sp_loading_attach(void) {}
 static void sp_window_scene_connected(void) {}

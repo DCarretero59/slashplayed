@@ -7,7 +7,7 @@
 #include "spaudiolog.h"
 #include <CoreFoundation/CoreFoundation.h>
 
-static _Atomic uint32_t sp_buffer_frames = 512;  // 'fsiz': the client sets it, RemoteIO ignores it
+static _Atomic uint32_t sp_buffer_frames = 0;  // 'fsiz': 0 uses sp_audio_preferred_buffer_frames()
 
 enum {
     SP_DEVICE = 44,  // the ID visionOS's HAL used for its default device
@@ -41,14 +41,16 @@ static SPStatus sp_property(uint32_t sel, unsigned char input, uint32_t *size, v
                                           kCFStringEncodingUTF8);
         len = sizeof v.str;
         break;
-    case 'nsrt':  // nominal sample rate
-        v.f64 = SP_CLIENT_RATE;
+    case 'nsrt':  // nominal sample rate (matches hardware route so RemoteIO avoids software SRC)
+        v.f64 = sp_audio_client_rate();
         len = 8;
         break;
-    case 'fsiz':  // buffer frame size
-        v.u32 = sp_buffer_frames;
+    case 'fsiz': {  // buffer frame size
+        uint32_t frames = atomic_load_explicit(&sp_buffer_frames, memory_order_relaxed);
+        v.u32 = frames ? frames : sp_audio_preferred_buffer_frames();
         len = 4;
         break;
+    }
     case 'fsz#':  // buffer frame size range (AudioValueRange), as a Mac's built-in output
         memcpy(v.words, (double[2]){15, 4096}, 16);
         len = 16;

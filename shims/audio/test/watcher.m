@@ -70,6 +70,7 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     captured = tmpfile();
     dup2(fileno(captured), STDERR_FILENO);
+    sp_audio_start_diag_watcher();
     play(20);
     CHECK(polls_close > 0 && polls_idle == 0, "the first seconds aren't watched closely");
     go_quiet();

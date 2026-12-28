@@ -136,13 +136,17 @@ typedef struct {
 static const uint64_t max_chunk = 256u << 20;
 // The most of a BLTE header fetched before its MD5 is known: 170,000 chunks' (the clients have 400–470).
 static const NSUInteger max_header = 4u << 20;
-// Tries in a row that bring no new chunk before a slice's download gives up (or one per server, if more), and
-// how long one may go without finishing a chunk while bytes still trickle in (none at all is the session's
-// timeout): about 3 kbit/s for the clients' chunks.
+// Tries in a row that bring no new chunk before a slice's download gives up (or one per server, if more).
 static const NSUInteger max_dry = 3;
-static const uint64_t max_chunk_seconds = 600;
+// How long one try may take over a chunk while bytes still trickle in (none at all is the session's timeout), and
+// all of them over the slice: about 0.2 Mbit/s for the clients'. The person waits on it with no button to
+// press, maybe for a game that would play without it, so it ends no later than three servers' tries used to.
+static const uint64_t max_chunk_seconds = 600, max_seconds = 1800;
+// The most a pause between two pieces counts for: longer than the session's timeout, the app was suspended.
+static const uint64_t max_pause_seconds = 20;
 
 static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC; }
+uint64_t (*sp_cdn_clock)(void) = uptime_seconds;
 
 // The chunks covering `slice` of a file's decoded content, in order, as they come off the network: each is held
 // until it's whole, checked against its MD5, decoded, and its part of the slice written to `fd`. `next` moves
@@ -156,7 +160,8 @@ static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME
     int fd;
     NSString *bad;   // this server's bytes are wrong, or too slow: another try may do
     NSString *stop;  // no try will do: the chunk is the one asked for and can't be used, or the disk refuses it
-    uint64_t since;  // uptime_seconds, when `next` last moved or the request began
+    uint64_t seen;  // sp_cdn_clock when the last piece came, or the download began
+    uint64_t onChunk, inAll;  // the seconds spent on `next` by this request, and on the slice
     NSMutableData *held;  // the chunk under way, so far
 }
 @end
@@ -225,6 +230,10 @@ static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME
 
 // The request's next bytes. NO when it needn't go on: every chunk is written, or `bad` or `stop` says why not.
 - (BOOL)take:(const uint8_t *)p length:(size_t)n {
+    uint64_t now = sp_cdn_clock(), pause = MIN(now - seen, max_pause_seconds);
+    seen = now;
+    onChunk += pause;
+    inAll += pause;
     while (n && next <= last) {
         uint64_t want = chunks[next].encodedEnd - chunks[next].encodedStart;
         size_t some = (size_t)MIN(want - held.length, (uint64_t)n);
@@ -235,9 +244,10 @@ static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME
         if (![self finish]) return NO;
         held.length = 0;
         next++;
-        since = uptime_seconds();
+        onChunk = 0;
     }
-    if (next <= last && uptime_seconds() - since > max_chunk_seconds) {
+    if (next <= last && inAll > max_seconds) return [self stop:@"the download took too long"];
+    if (next <= last && onChunk > max_chunk_seconds) {
         bad = @"the download is too slow";
         return NO;
     }
@@ -439,9 +449,9 @@ static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME
 
 // `slice` of a blob's decoded content, into `output`: the chunks it covers, as one ranged request, or as many as
 // it takes, each going on from the first chunk not written yet, on the next server in turn. It's written beside
-// `output` as <output>.part, always a new file, which takes `output`'s name only once every chunk has been
-// checked and it's all on disk. A failure deletes it and leaves `output` alone; one a killed launch left is
-// never read (sp_slice_parts_clear deletes it).
+// `output` as <output>.<random>.part, always a new file and this download's alone, which takes `output`'s name
+// only once every chunk has been checked and it's all on disk. A failure deletes it and leaves `output` alone;
+// one a killed launch left is never opened (sp_slice_parts_clear deletes it).
 - (BOOL)write:(SPBlob *)blob slice:(NSRange)slice to:(NSString *)output {
     NSData *h = [self header:blob];
     NSData *table = h ? [self chunks:h] : nil;
@@ -467,16 +477,19 @@ static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME
         if (size > max_chunk) return [self fail:@"a BLTE chunk is too big to be the client's"] != nil;
     }
 
-    NSString *part = [output stringByAppendingString:@".part"];
-    unlink(part.fileSystemRepresentation);
     SPSliceWriter *w = [SPSliceWriter new];
     if (!w) return [self fail:@"zlib wouldn't start"] != nil;
-    w->fd = open(part.fileSystemRepresentation, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    char part[PATH_MAX];
+    if (![[output stringByAppendingString:@".XXXXXX.part"] getFileSystemRepresentation:part maxLength:sizeof part])
+        return [self fail:@"couldn't write it (its path is too long)"] != nil;
+    w->fd = mkostemps(part, 5, O_CLOEXEC);
     if (w->fd < 0) return [self fail:[NSString stringWithFormat:@"couldn't write it (errno %d)", errno]] != nil;
+    fchmod(w->fd, 0644);  // as any other file here, not mkostemps's 0600
     w->chunks = c;
     w->next = first;
     w->last = last;
     w->slice = slice;
+    w->seen = sp_cdn_clock();
     NSString *why = nil;
     NSUInteger dry = 0;
     for (NSUInteger at = 0; w->next <= last && !w->stop && dry < MAX(max_dry, self.servers.count); at++) @autoreleasepool {
@@ -486,7 +499,7 @@ static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME
         NSUInteger from = w->next;
         w->held.length = 0;
         w->bad = nil;
-        w->since = uptime_seconds();
+        w->onChunk = 0;
         NSString *problem = nil;
         BOOL whole = self.stream([self.servers[at % self.servers.count] URLByAppendingPathComponent:blob.path],
                                  NSMakeRange(blob.offset + c[from].encodedStart, c[last].encodedEnd - c[from].encodedStart),
@@ -503,10 +516,10 @@ static uint64_t uptime_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME
     if (!why && (fsync(w->fd) || fstat(w->fd, &st) || st.st_size != (off_t)slice.length))
         why = [NSString stringWithFormat:@"couldn't write it (errno %d)", errno];
     close(w->fd);
-    if (!why && rename(part.fileSystemRepresentation, output.fileSystemRepresentation))
+    if (!why && rename(part, output.fileSystemRepresentation))
         why = [NSString stringWithFormat:@"couldn't put it in place (errno %d)", errno];
     if (!why) return YES;
-    unlink(part.fileSystemRepresentation);
+    unlink(part);
     return [self fail:why] != nil;
 }
 
@@ -729,7 +742,11 @@ BOOL sp_cdn_slice(NSArray<NSURL *> *servers, NSString *buildConfig, NSString *cd
 NSString *sp_slice_parts_clear(NSString *dir) {
     NSMutableArray<NSString *> *gone = [NSMutableArray array];
     for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
-        if (![name hasSuffix:@".part"]) continue;
+        // A slice's stamp goes just before the download that replaces it, so one without a stamp is of no use.
+        if ([name hasPrefix:@"spbuild-"]) continue;
+        NSString *stamp = [@"spbuild-" stringByAppendingString:name.stringByDeletingPathExtension];
+        if ([name.pathExtension isEqual:@"arm64"] &&
+            [NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:stamp]]) continue;
         NSString *path = [dir stringByAppendingPathComponent:name];
         unsigned long long size = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileSize;
         if ([NSFileManager.defaultManager removeItemAtPath:path error:nil])
