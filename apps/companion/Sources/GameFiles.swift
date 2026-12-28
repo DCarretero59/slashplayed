@@ -620,8 +620,9 @@ enum GameFiles {
         var plan = Plan(copies: sorted, staleIndexes: stale, staleIndexBytes: bytes(stale),
                     unusedArchives: unused, unusedArchiveBytes: bytes(unused), keptArchives: keptArchives,
                     storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
-                    // Also when nothing of the store is left to copy: a copy stopped after its last file.
-                    markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil,
+                    // Also when nothing of the store is left to copy: a copy stopped after its last file. And always after
+                    // `copying`, which a config or index that's replaced has too, the store sent before or not.
+                    markDone: copyStore && (unfinished || sorted.contains { isStore($0) || $0.destination == copyMarker }) ? try marker(copyMarkerDone) : nil,
                     storeSnapshot: snapshot, again: again)
         let deviceRows = deviceText.flatMap(GameStore.BuildInfo.init)?.byProduct ?? [:]
         if copyStore, !unfinished, !again, activeCompactedDir == nil {
@@ -1040,7 +1041,11 @@ enum GameFiles {
     /// Mac-vs-device timestamp tolerance would otherwise skip.
     struct CopyJournal: Equatable, Sendable {
         /// Sendable handle for loading, saving, and clearing one device's `CopyJournal` in UserDefaults
-        /// (pass an isolated `suiteName` in tests).
+        /// (pass an isolated `suiteName` in tests). What this process saved is kept here too, and read from here:
+        /// UserDefaults can give back what it had before. macOS drops every process's cached preferences whenever it
+        /// puts managed ones together again, and a read then can overtake a write still on its way to cfprefsd (22 ms
+        /// in a trial). A copy of everything again once began from the journal of the one just finished that way, and
+        /// took its files for sent. What's written does arrive, so the next launch reads it from there.
         struct Store: Equatable, Sendable {
             let udid: String
             let suiteName: String?
@@ -1054,17 +1059,26 @@ enum GameFiles {
                 suiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
             }
 
+            private static let saved = Locked<[String: CopyJournal]>([:])
+            private var key: String { "\(suiteName ?? "") \(udid)" }
+
             func load() -> CopyJournal {
-                CopyJournal.load(for: udid, defaults: defaults())
+                Self.saved.withLock { $0[key] ?? CopyJournal.load(for: udid, defaults: defaults()) }
             }
 
             func save(_ journal: CopyJournal) {
-                journal.save(for: udid, defaults: defaults())
+                // In the lock, so the last one saved is the last one written.
+                Self.saved.withLock {
+                    $0[key] = journal
+                    journal.save(for: udid, defaults: defaults())
+                }
             }
 
-            func clear() {
-                CopyJournal.clear(for: udid, defaults: defaults())
-            }
+            /// A copy finished: all but the leftovers goes.
+            func clear() { save(CopyJournal(leftovers: load().leftovers)) }
+
+            /// As after a launch: only what's in UserDefaults is known (for the tests).
+            static func forget() { saved.value = [:] }
         }
 
         /// Exact Mac `(size, date)` copied to the device during an unfinished sync.
@@ -1118,11 +1132,6 @@ enum GameFiles {
             if let data = try? JSONEncoder().encode(stored) {
                 defaults.set(data, forKey: Self.key(for: udid))
             }
-        }
-
-        /// A copy finished: all but the leftovers goes.
-        static func clear(for udid: String, defaults: UserDefaults = .standard) {
-            CopyJournal(leftovers: load(for: udid, defaults: defaults).leftovers).save(for: udid, defaults: defaults)
         }
 
         /// Everything is to go again. One asked for before and not done is carried on with, not begun again.

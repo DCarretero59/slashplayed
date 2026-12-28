@@ -418,6 +418,73 @@ final class CopyAgainTests: PlayHarness {
         XCTAssertEqual(try data(), good)
     }
 
+    /// The settings give back the journal of the last copy, all of it sent, though it's done and cleared: a new one still
+    /// sends everything, and it's in the settings for the next launch.
+    func testSettingsThatReadOld() async throws {
+        try gameWrites()
+        try damageAll()
+        try keepPhone()
+        let calls = try await again().calls, list = try XCTUnwrap(calls.lastIndex(of: Self.sendsList))
+        try damagedAgain()
+        try fail(list...9999, "Something else went wrong")
+        let stopped = try await again()
+        XCTAssertNotNil(stopped.failure)
+        XCTAssertGreaterThan(journal.copiedStamps.count, 6)
+        readOldJournal(true)
+        try damagedAgain()
+        let played = try await again()
+        XCTAssertNil(played.failure)
+        XCTAssertNil(journal.again)
+        try openOnPhone()
+        XCTAssertEqual(try data(), good)
+
+        try damagedAgain()
+        try fail(XCTUnwrap(calls.lastIndex { $0.hasPrefix("copy to Documents/Data/") })...9999, "Something else went wrong")
+        let half = try await again()
+        XCTAssertNotNil(half.failure)
+        let known = journal
+        readOldJournal(false)
+        try await openCompanion()
+        XCTAssertEqual(journal, known)
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertTrue(next.launched)
+        XCTAssertEqual(try data(), good)
+    }
+
+    /// Only an index left to replace, and a listing without the marker: `copying` goes again, and so does `done`.
+    func testDoneFollowsCopyingWithoutTheStore() async throws {
+        let calls = try await again().calls
+        try fail(XCTUnwrap(calls.lastIndex(of: Self.sendsList))...9999, "Something else went wrong")
+        let stopped = try await again()
+        XCTAssertNotNil(stopped.failure)
+        XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying)
+        var left = journal
+        left.markDirty([GameFiles.indexFolder + "/" + String(repeating: "a", count: 32) + ".index"])
+        GameFiles.CopyJournal.Store(udid: Self.phone).save(left)
+        try short(1...9999, "spcopying")
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertTrue(next.launched)
+        XCTAssertEqual(next.count("copy to " + GameFiles.copyMarker), 2)
+        XCTAssertEqual(next.calls.filter { $0.hasPrefix("copy to Documents/Data/data/") }, [])
+        XCTAssertNil(journal.again)
+        XCTAssertEqual(try data(), good)
+    }
+
+    /// What a failure comes with says what was asked of the phone, what the companion logged, and what each knows.
+    func testAFailuresReport() async throws {
+        try damageAll()
+        try fail(20...9999, "Something else went wrong")
+        let stopped = try await again()
+        XCTAssertNotNil(stopped.failure)
+        let text = report()
+        for part in ["== Play 1, ", "20 " + stopped.calls[19], "everything is copied to the iPhone again", "Something else went wrong", "again 1", "sent Documents/Data/",
+                     "== on the phone", "\(archive) ", "Data/data/data.001 "] {
+            XCTAssertTrue(text.contains(part), "\(part): \(text)")
+        }
+    }
+
     func testWhatCountsAsReplaced() {
         let asked = Date(timeIntervalSince1970: 1_800_000_000), old = asked.addingTimeInterval(-90_000), index = "Documents/Data/indices/ab.index"
         let sent = GameFiles.Transfer.Stamp(size: 5, date: old)
