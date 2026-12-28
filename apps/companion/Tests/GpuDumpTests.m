@@ -412,7 +412,7 @@ static void draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id
     // The frame, pass by pass.
     [self want:@"buffer F2B0 queue=\\d+ gpu=\\S+ status=4 encoders=3 waits=0 signals=1\n"];
     [self want:@"blit F2B0E0 .*n=2 ops=copy:U\\d+>T\\d+:192x128x1,fill:U\\d+:256 uploads=1:98304"];
-    [self want:@"compute F2B0E1 .*type=serial uses=T(\\d+):ci<F2B0E0,T(\\d+):co>nobody,U\\d+:ci n=2 ops=groups:24x16x1/8x8x1:P(\\d+),indirect:\\?/8x8x1:P\\3\ndispatch F2B0E1D0 groups:\\S+ t0=T\\1:192x128:f70:mip0/1 t1=T\\2:192x128:f70:mip0/1\ndispatch F2B0E1D1 indirect:\\S+ t0=T\\1:\\S+ t1=T\\2:\\S+\n"];
+    [self want:@"compute F2B0E1 .*type=serial uses=T(\\d+):ci<F2B0E0,T(\\d+):co>nobody,U\\d+:ci n=2 ops=groups:24x16x1/8x8x1:P(\\d+),indirect:\\?/8x8x1:P\\3\ndispatch F2B0E1D0 groups:\\S+ t0=T\\1:192x128x1:f70:mip0/1 t1=T\\2:192x128x1:f70:mip0/1\ndispatch F2B0E1D1 indirect:\\S+ t0=T\\1:\\S+ t1=T\\2:\\S+\n"];
     [self want:@"compute F2B0E2 .*type=concurrent barriers=1 uses=T\\d+:ci,T\\d+:co>F2B2E0\\+F2B3E1\\S* n=1 ops=threads:96x7x1/8x8x1"];
     [self want:@"buffer F2B1 .*encoders=0"];
     [self want:@"buffer F2B2 .*encoders=4 waits=1 signals=1\n"];

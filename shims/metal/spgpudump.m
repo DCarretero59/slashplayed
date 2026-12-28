@@ -139,7 +139,7 @@ typedef struct { uint8_t what, load, store, resolve; uint16_t fmt; uint32_t leve
 enum { SPD_DISPATCH, SPD_DISPATCH_THREADS, SPD_DISPATCH_INDIRECT, SPD_COPY_TT, SPD_COPY_TB, SPD_COPY_BT, SPD_COPY_BB, SPD_FILL, SPD_MIPS, SPD_OPTIMIZE };
 // offset: a buffer's; num 0 with an offset: setBytes of that length. The rest is a texture's as bound, which may be
 // a view of the one the number names: one level of it, or another format.
-typedef struct { uint32_t num, offset, w, h; uint16_t fmt, level, levels; } SPDSlot;
+typedef struct { uint32_t num, offset, w, h, d; uint16_t fmt, level, levels; } SPDSlot;
 typedef struct { uint8_t kind; uint32_t src, dst, pso, a[3], b[3], extra, barriers; uint64_t bytes; SPDSlot *binds; } SPDOp;  // src, dst: tracked, else 0
 
 // What a compute encoder has bound now, by slot: textures, then buffers.
@@ -454,7 +454,7 @@ static void spd_slot(SPDEnc *e, NSUInteger i, id r, BOOL buffer, NSUInteger offs
     *s = (SPDSlot){.num = e->bound->t[i] ? e->bound->t[i]->num : 0, .offset = (uint32_t)offset};
     if (!r || buffer) return;
     id<MTLTexture> t = r;
-    s->w = (uint32_t)t.width; s->h = (uint32_t)t.height; s->fmt = t.pixelFormat;
+    s->w = (uint32_t)t.width; s->h = (uint32_t)t.height; s->d = (uint32_t)MAX(t.depth, t.arrayLength); s->fmt = t.pixelFormat;
     s->level = t.parentRelativeLevel; s->levels = t.mipmapLevelCount;
 }
 
@@ -493,6 +493,7 @@ SPD_VOID(spd_cb_all, (id self, SEL _cmd, SPDIds b, SPDOffs o, NSRange r), (self,
 SPD_VOID(spd_cb_off, (id self, SEL _cmd, NSUInteger o, NSUInteger i), (self, _cmd, o, i), if (e->bound && i < SPD_SLOTS) e->bound->slot[i + SPD_SLOTS].offset = (uint32_t)o)
 SPD_VOID(spd_cbytes, (id self, SEL _cmd, const void *p, NSUInteger n, NSUInteger i), (self, _cmd, p, n, i), spd_slot(e, i, nil, YES, n))
 
+static void spd_name(id p, NSString *label, id<MTLFunction> f, id<MTLFunction> g, MTLComputePipelineReflection *of);
 static void spd_pso(SPDEnc *e, id p, BOOL compute) {
     uint32_t n = spd_number(p, &spd_psos);
     os_unfair_lock_lock(&e->lock);
@@ -502,6 +503,10 @@ static void spd_pso(SPDEnc *e, id p, BOOL compute) {
     if (i == e->npso) { if (i < SPD_PSOS) e->psos[e->npso++] = n; }
     os_unfair_lock_unlock(&e->lock);
     SPDPso *known = objc_getAssociatedObject(p, &spd_pso_key);
+    if (!known && compute) {  // made by a way that isn't hooked: it may have kept its reflection
+        spd_name(p, [p label], nil, nil, [p respondsToSelector:@selector(reflection)] ? [(id<MTLComputePipelineState>)p reflection] : nil);
+        known = objc_getAssociatedObject(p, &spd_pso_key);
+    }
     if (compute) {
         objc_setAssociatedObject(e, &spd_num_key, @(n), OBJC_ASSOCIATION_RETAIN);  // the one in force, for the dispatch
         if (!e->bound) e->bound = [SPDBound new];
@@ -882,7 +887,7 @@ static void spd_write(NSArray<SPDBuf *> *bufs, NSArray<NSNumber *> *starts, NSUI
                 for (int i = 0; i < 2 * SPD_SLOTS; i++) {
                     SPDSlot x = p->binds[i];
                     if (x.num) [l appendFormat:@" %c%d=%c%u", i < SPD_SLOTS ? 't' : 'b', i % SPD_SLOTS, i < SPD_SLOTS ? 'T' : 'U', x.num];
-                    if (x.w) [l appendFormat:@":%ux%u:f%u:mip%u/%u", x.w, x.h, x.fmt, x.level, x.levels];
+                    if (x.w) [l appendFormat:@":%ux%ux%u:f%u:mip%u/%u", x.w, x.h, x.d, x.fmt, x.level, x.levels];
                     if (x.num && x.offset) [l appendFormat:@"+%u", x.offset];
                     else if (x.offset) [l appendFormat:@" b%d=bytes:%u", i % SPD_SLOTS, x.offset];
                 }
