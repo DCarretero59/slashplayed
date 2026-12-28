@@ -142,8 +142,11 @@ enum GameFiles {
 
         /// Whether the delete list is sent: there's something to delete, or the device still has an earlier
         /// list, which has to be replaced so a file the Mac has again is never deleted. The launcher takes
-        /// no list and an empty one the same, so neither is worth a copy.
+        /// no list and an empty one the same, so neither is worth a copy. Sent anyway when the listing may have
+        /// left an earlier list out (Device.library).
         var sendsDeletions = false
+        /// The device's Library (its own files, not its folders'), the last thing asked for the plan.
+        var library: Device.Files = [:]
 
         /// The space the copies take beyond the files they replace.
         var copyGrowth: Int64 { copies.reduce(0) { $0 + max($1.size - $1.replacing, 0) } }
@@ -202,12 +205,22 @@ enum GameFiles {
     /// when there's a game install on the Mac and nothing keeps the store (Plan.unfinished otherwise).
     /// `macInstall` says whether there's one (Pipeline: a time-limited read, GameInstall), asked only then
     /// (readsInstall): without `copy` and an unfinished copy, nothing here touches the Mac's install.
-    /// `library` is the device's Library, listed by the caller since the last write to it (Pipeline.library).
-    static func plan(_ flavors: [Flavor], on device: Device, library: Device.Files, copy asked: Bool, builds: [Build],
+    /// `libraryNames` are files the device's Library had a moment ago, to doubt a listing by (Device.library).
+    static func plan(_ flavors: [Flavor], on device: Device, libraryNames: Set<String>, copy asked: Bool, builds: [Build],
                      clients: [String: String], ahead: [String] = [],
                      macInstall: () async throws -> Bool) async throws -> Plan {
         var onDevice = try await device.files(in: "Documents", recursive: true)
             .reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value }
+        let deviceDate = onDevice["Documents/.build.info"]?.date
+        var deviceText: String?
+        if deviceDate != nil {
+            let url = try staging("device-build-\(device.udid).info")
+            try? FileManager.default.removeItem(at: url)
+            try await Device.retrying { try await device.fetch("Documents/.build.info", to: url) }
+            deviceText = try String(contentsOf: url, encoding: .utf8)
+        }
+        // The last thing asked: the login files go by it too when nothing is sent (Plan.library).
+        let (library, whole) = try await device.library(recursive: false, having: libraryNames)
         for (path, info) in library { onDevice["Library/" + path] = info }
         let unfinished = copyUnfinished(markerSize: onDevice[copyMarker]?.size)
         let copy = copies(asked: asked, unfinished: unfinished,
@@ -219,14 +232,6 @@ enum GameFiles {
                 throw Failure("There's no game install on this Mac to copy game files from (no \(buildInfo.path)).")
             }
             mac = (date, table)
-        }
-        let deviceDate = onDevice["Documents/.build.info"]?.date
-        var deviceText: String?
-        if deviceDate != nil {
-            let url = try staging("device-build-\(device.udid).info")
-            try? FileManager.default.removeItem(at: url)
-            try await Device.retrying { try await device.fetch("Documents/.build.info", to: url) }
-            deviceText = try String(contentsOf: url, encoding: .utf8)
         }
         let merged = builds.isEmpty ? nil
             : GameStore.deviceBuildInfo(mac: GameStore.buildInfoText(builds.map(\.line)), device: deviceText)
@@ -335,7 +340,8 @@ enum GameFiles {
                         markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil)
         plan.usesMacData = !plan.deletions.isEmpty || plan.markDone != nil
             || sorted.contains { $0.source.path.hasPrefix(data.path + "/") || copyStore && $0.destination == "Documents/.build.info" }
-        plan.sendsDeletions = !plan.deletions.isEmpty || (onDevice[deleteList]?.size ?? 0) > 0
+        plan.sendsDeletions = !plan.deletions.isEmpty || (onDevice[deleteList]?.size ?? 0) > 0 || !whole
+        plan.library = library
         return plan
     }
 
@@ -540,8 +546,10 @@ enum GameFiles {
 
     /// Makes sure the device has Library/spidentity, the small identity file login needs from the Mac
     /// (MacIdentity); without it login sits at "Connecting". A new device needs it once. True if it was sent.
-    /// `library` is the device's Library, as plan's.
-    static func sendIdentityIfMissing(to device: Device, library: Device.Files) async throws -> Bool {
+    /// `known` is the device's Library when it was just listed and nothing sent since (Plan.library); else it's
+    /// listed now.
+    static func sendIdentityIfMissing(to device: Device, library known: Device.Files?) async throws -> Bool {
+        let library = if let known { known } else { try await device.files(in: "Library", recursive: false) }
         if library["spidentity"] != nil { return false }
         let out = try staging("spidentity")
         try MacIdentity.contents().write(to: out)

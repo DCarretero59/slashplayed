@@ -4,9 +4,10 @@
 <udid>/data is a device's data container, <udid>/app its app's install number (none: not installed), and
 <udid>/pid a running client. calls.log has a line per call, ended.log one per finished call. hook-<n> is a
 shell script run before the nth call since calls.log was emptied (something changing on the device
-meanwhile). `fault` is "<first> <last> <text>": those calls fail with that text. `latency` is the least
+meanwhile). `short` is "<call> <last call> <what>": those listings succeed with files missing, `what` being
+"none" (no list at all), "empty", or how the paths left out begin. `fault` is "<first> <last> <text>": those calls fail with that text. `latency` is the least
 seconds a call takes."""
-import json, os, shutil, subprocess, sys, time
+import os, sys, time  # nothing more: json or shutil would nearly double a call's time, and there are thousands
 
 start = time.time()
 home = os.path.dirname(os.path.abspath(__file__))
@@ -49,7 +50,8 @@ with open(os.path.join(home, "calls.log"), "a+") as f:
     f.seek(0)
     n = len(f.readlines())
 if os.path.exists(os.path.join(home, f"hook-{n}")):
-    subprocess.run(["/bin/sh", os.path.join(home, f"hook-{n}")], cwd=home, check=True)
+    if os.system(f"cd '{home}' && /bin/sh hook-{n}"):
+        finish(70, "ERROR: hook failed")
 fault = read("fault").split(" ", 2)
 if len(fault) == 3 and int(fault[0]) <= n <= int(fault[1]):
     finish(1, "ERROR: " + fault[2])
@@ -63,8 +65,29 @@ def bundle():
         return f"file:///private/var/containers/Bundle/Application/{f.read().strip()}/Slashplayed.app/"
 
 
+def text(value):
+    """value as JSON: only what's answered here (no control characters)."""
+    if isinstance(value, dict):
+        return "{" + ",".join(text(k) + ":" + text(v) for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(text, value)) + "]"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value) if isinstance(value, int) else '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def result(value):
-    sys.stdout.write(json.dumps({"result": value}))
+    sys.stdout.write(value if isinstance(value, str) else text({"result": value}))
+
+
+def copy(source, to):
+    """The file and its dates."""
+    with open(source, "rb") as f:
+        data = f.read()
+    with open(to, "wb") as f:
+        f.write(data)
+    s = os.stat(source)
+    os.utime(to, ns=(s.st_atime_ns, s.st_mtime_ns))
 
 
 def container():
@@ -72,9 +95,11 @@ def container():
         finish(1, "ERROR: The specified file could not be transferred. (ContainerLookupErrorDomain error -1.)")
 
 
+if verb.startswith("device ") and not os.path.exists(os.path.join(device, "device.json")):
+    finish(1, "ERROR: The device isn't connected.")
 if verb == "list devices":
     devices = [d for d in sorted(os.listdir(home)) if os.path.exists(os.path.join(home, d, "device.json"))]
-    result({"devices": [json.loads(read(d + "/device.json")) for d in devices]})
+    result('{"result":{"devices":[' + ",".join(read(d + "/device.json") for d in devices) + "]}}")
 elif verb == "device info apps":
     apps = [{"bundleIdentifier": "com.apple.Preferences", "defaultApp": True, "removable": False}]
     if os.path.exists(app):
@@ -99,6 +124,12 @@ elif verb == "device info files":
                           "metadata": {"size": s.st_size, "lastModDate": date}})
         if "--recurse" not in options:
             break
+    short = read("short").split(" ", 2)
+    if len(short) == 3 and int(short[0]) <= n <= int(short[1]):
+        files = [] if short[2] == "empty" else [f for f in files if not f["relativePath"].startswith(short[2])]
+        if short[2] == "none":
+            result({})
+            finish(0)
     result({"files": files})
 elif verb == "device copy to":
     container()
@@ -107,13 +138,13 @@ elif verb == "device copy to":
     s = os.stat(source)
     # As devicectl: a destination of the same size and date is left as it is.
     if not os.path.exists(path) or (os.stat(path).st_size, int(os.stat(path).st_mtime)) != (s.st_size, int(s.st_mtime)):
-        shutil.copy2(source, path)
+        copy(source, path)
 elif verb == "device copy from":
     container()
     path = os.path.join(data, options["--source"])
     if not os.path.exists(path):
         finish(1, "ERROR: The specified file could not be transferred. (com.apple.dt.CoreDeviceError error 7000.)")
-    shutil.copy2(path, options["--destination"])
+    copy(path, options["--destination"])
 elif verb == "device install app":
     number = int(read(options["--device"] + "/app") or 0) + 1
     os.makedirs(os.path.join(data, "Library"), exist_ok=True)

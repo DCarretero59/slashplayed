@@ -12,6 +12,8 @@ import Foundation
 enum DeveloperDiskImage {
     /// Where the client finds it, in its data container.
     static let deviceDir = "Library/spddi"
+    /// Its version's file, in Library: there once sendIfNeeded is done.
+    static let versionFile = "spddi/version.txt"
     /// Where Xcode keeps the images on this Mac (a var for the tests).
     static var images = URL(fileURLWithPath: "/Library/Developer/DeveloperDiskImages")
 
