@@ -156,6 +156,20 @@ them:
   missing, another size, or the same size with another date, and the first of each with the device's
   size or date against the Mac's).
 
+When a device holds only some of the Mac's games and that saves 4 GB or more, the archives and indexes
+come from a store of just those games' blocks (`GameStoreCompactor.swift`, in `Paths.compactedStore`)
+instead of the Mac's own. Its files are the only ones in the store the companion makes itself, so it also
+picks their dates, and a sync skips a file whose name, size, and date the device already has. A changed
+file often keeps its size (an index is padded to 64 KiB), so its date comes from its bytes alone
+(`GameStoreCompactor.contentDate`: a second in 2001-2010, one of 2^28, from the file's SHA-256). They
+used to get `.build.info`'s date, and when Battle.net moved blocks without touching that file, some indexes
+or archives were skipped: the copy was marked done over a store with blocks that couldn't be read. The
+dates mean nothing as times; the log shows them as they are. They're all before any `.build.info`, so the
+rule below about indexes the device's client wrote never takes one for its own, and nothing has to be
+remembered: a deleted cache, another device, or a Mac clock that went back gives the same bytes the same
+date. A build from before this (`cacheFormatVersion` 1) is never reused, so the first copy after it sends
+the whole compacted store once, which repairs a device that was left with such a store.
+
 The Mac's build of a game is its row in the install's `.build.info`, or, for an installed game the file
 doesn't list, the build config in `Data/config/` whose `build-uid` is the game's product and whose
 `build-name` names the build of the client in its folder (`GameStore.installTable`). Battle.net can

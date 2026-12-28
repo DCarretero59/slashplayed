@@ -28,7 +28,22 @@ enum GameStoreCompactor {
     static let macFreeMarginBytes: Int64 = 5_000_000_000
 
     private static let archiveHeaderBytes = 16 * 30  // 480 bytes
-    private static let cacheFormatVersion = 1
+    /// 2: the files are dated by their content. Every file of a build from before that has .build.info's date,
+    /// which says nothing about it, so those builds are never reused.
+    private static let cacheFormatVersion = 2
+
+    /// The dates generated files get: one second of these 2^28 for each content (`contentDate`).
+    ///
+    /// A sync skips a file whose name, size, and date the device already has, and a rebuilt file often keeps
+    /// its size (indexes are padded to 64 KiB; a moved block changes no archive's length). Its date has to
+    /// tell the two apart for every version any device may still hold, so it's made from the file's bytes and
+    /// nothing else: no clock, no .build.info (Battle.net moves blocks without touching it), and no record of
+    /// earlier dates, which a deleted cache would lose. Two versions of a file share a date once in 2^28.
+    ///
+    /// They're whole seconds, since a copy may round them, and all in 2001-2010: before any .build.info, as
+    /// an index dated after the device's counts as one the device's own client wrote (GameFiles.plan), and
+    /// before any file of the game's (local v7 stores are newer), so no archive of the Mac's own has one.
+    static let contentDates = Date(timeIntervalSince1970: 1_000_000_000)...Date(timeIntervalSince1970: 1_268_435_455)
 
     /// Blizzard's static 16-entry lookup table for CASC local data header ChecksumB.
     private static let checksumBTable: [UInt32] = [
@@ -221,12 +236,21 @@ enum GameStoreCompactor {
         return UInt32(lane(0)) | (UInt32(lane(1)) << 8) | (UInt32(lane(2)) << 16) | (UInt32(lane(3)) << 24)
     }
 
+    /// The date of a generated file with these bytes (`contentDates`).
+    static func contentDate(_ digest: SHA256.Digest) -> Date {
+        let number = digest.prefix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+        return contentDates.lowerBound.addingTimeInterval(TimeInterval(number >> 4))
+    }
+
     // MARK: Index & Encoding Analysis
 
     /// Reads the newest v7 `.idx` of each bucket `0x00..0x0F`, preserving duplicate entries for
     /// dual-indexed (`pair_30`) blocks.
     static func readFullIndexes(_ root: URL) throws -> FullIndexes {
-        let dir = root.appending(path: "Data/data")
+        try readFullIndexes(in: root.appending(path: "Data/data"))
+    }
+
+    static func readFullIndexes(in dir: URL) throws -> FullIndexes {
         var newest: [Int: (version: Int, name: String)] = [:]
         for name in try FileManager.default.contentsOfDirectory(atPath: dir.path)
             where name.hasSuffix(".idx") && name.count == 14 {
@@ -327,9 +351,6 @@ enum GameStoreCompactor {
             }
         }
 
-        let sourceDate = (try? fm.attributesOfItem(atPath: root.appending(path: ".build.info").path)[.modificationDate] as? Date)
-            ?? Date()
-
         // Sort blocks by (srcArchive, srcOffset) so each source archive is opened once and read sequentially.
         let blocks = collected.blocks.sorted { ($0.srcArchive, $0.srcOffset) < ($1.srcArchive, $1.srcOffset) }
         let totalBlockBytes = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
@@ -343,10 +364,13 @@ enum GameStoreCompactor {
         var writeBuf = Data()
         writeBuf.reserveCapacity(4 << 20)  // 4 MiB buffered output
         var totalOutputBytes: Int64 = 0
+        var dstHash = SHA256()
+        var dates: [String: Date] = [:]  // file name -> contentDate
 
         func flushWriteBuf() throws {
             guard !writeBuf.isEmpty, let h = dstHandle else { return }
             try h.write(contentsOf: writeBuf)
+            dstHash.update(data: writeBuf)
             writeBuf.removeAll(keepingCapacity: true)
         }
 
@@ -354,6 +378,8 @@ enum GameStoreCompactor {
             try flushWriteBuf()
             try dstHandle?.close()
             dstHandle = nil
+            dates[String(format: "data.%03d", dstArch)] = contentDate(dstHash.finalize())
+            dstHash = SHA256()
         }
 
         func openDstArchive(_ index: Int) throws {
@@ -483,13 +509,13 @@ enum GameStoreCompactor {
             let url = outDataDir.appending(path: name)
             try idxData.write(to: url, options: .atomic)
             totalOutputBytes += Int64(idxData.count)
+            dates[name] = contentDate(SHA256.hash(data: idxData))
         }
 
-        // Stamp every generated archive and index with the Mac's .build.info date so interrupted
-        // copies and multi-device syncs match by exact (size, date) without re-sending.
-        for name in try fm.contentsOfDirectory(atPath: outDataDir.path) {
-            try? fm.setAttributes([.modificationDate: sourceDate],
-                                  ofItemAtPath: outDataDir.appending(path: name).path)
+        // Date every generated archive and index by its content, so interrupted copies and several devices
+        // match by exact (size, date) without re-sending, and never match a file that changed.
+        for (name, date) in dates {
+            try fm.setAttributes([.modificationDate: date], ofItemAtPath: outDataDir.appending(path: name).path)
         }
 
         let manifest = ReadyManifest(
