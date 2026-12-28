@@ -134,6 +134,8 @@ static NSString *sp_stats_scenes(void) {
     return out.length ? out : @"\n    no connected scenes";
 }
 
+static BOOL sp_stay_quiet(void);  // spstay.m
+
 static void *sp_stats_watch(void *unused) {
     (void)unused;
     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
@@ -153,8 +155,12 @@ static void *sp_stats_watch(void *unused) {
         uint64_t now = sp_frame_now();
         @autoreleasepool {
             sp_thermal_poll();
-            sp_stats_line((now - last) / 1e9, &w);
-            sp_stats_memory();
+            if (sp_stay_quiet() && atomic_load(&sp_stats_last_ns) < last) {
+                sp_frame_window(0, &w, top);  // away for all of it: no figures, and none carried over
+            } else {
+                sp_stats_line((now - last) / 1e9, &w);
+                sp_stats_memory();
+            }
         }
         last = now;
     }

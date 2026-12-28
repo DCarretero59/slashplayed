@@ -69,6 +69,7 @@ none of them ever reaches a player. Its header says what each does in full.
 | `SP_GPU_DUMP=<seconds>` | Writes down what whole frames ask of the GPU, that often (`1`: every 60 s) for ten dumps, then spread over 45 minutes, and more often after the thermal state changes, into the console log; `60,split` also times each dispatch of short compute encoders; `scripts/gpudump.py` reads it ([the shims](internals/shims.md#what-a-frame-asks-of-the-gpu)). |
 | `SP_DEPTH_DRAW=1\|ab` | An experiment: draws a depth copy in the pass that loads it; `ab` turns it on and off and logs the GPU time of both, for `scripts/depthdraw.py` ([the shims](internals/shims.md#a-depth-copy-drawn-sp_depth_draw)). |
 | `SP_HITCH_STACKS=<ms>` | Logs what the main thread was doing in each frame longer than that (`1`: 80 ms; at least 50), with stacks: for a private log only ([the shims](internals/shims.md#what-a-long-frame-was-doing)). |
+| `SP_STAY_CONNECTED=awake` | An experiment, iPad and iPhone only: keeps the game running for up to 5 minutes while another app is in front, by playing silence, and logs what became of the server connections ([the shims](internals/shims.md#staying-connected-sp_stay_connected)). |
 | `SP_INPUT_LOG_MAX=<n>` | Logs `n` input events (0 for no cap) and every key with what it types: never type a real password on such a run. |
 
 ## After a game patch

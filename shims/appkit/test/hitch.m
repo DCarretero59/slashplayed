@@ -40,6 +40,8 @@ static BOOL sp_gpu_is_paused(void) { return gate_closed; }
 static NSUInteger sp_gpu_release_completed(void) { return 0; }
 static void sp_aside_leave(void) {}
 static void sp_aside_forget(void) {}
+static void sp_stay_scene(spstay_event event) {}
+static BOOL sp_stay_quiet(void) { return NO; }
 static void sp_aside_note_limit(void) {}
 static void sp_loading_attach(void) {}
 static void sp_window_scene_connected(void) {}

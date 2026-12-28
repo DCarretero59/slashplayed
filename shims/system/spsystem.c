@@ -50,6 +50,7 @@
 #include <TargetConditionals.h>
 #include <time.h>
 #include <unistd.h>
+#include "spnet_links.h"
 #include "spnet_tune.h"
 #include "spmemory.h"
 
@@ -1348,6 +1349,8 @@ static void sp_net_tune_and_track(int fd, const struct sockaddr *sa) {
     if (free_slot >= 0) {
         sp_net_sock_entry *e = &sp_net_socks[free_slot];
         memset(e, 0, sizeof *e);
+        static uint32_t connections;
+        e->id = ++connections;
         e->fd = fd;
         e->remote_port = port;
         e->family = fam;
@@ -1392,6 +1395,25 @@ static void sp_net_tune_and_track(int fd, const struct sockaddr *sa) {
     errno = saved_errno;
 }
 
+static bool sp_net_links_asked;  // sp_net_links was: only then is anything below kept
+static sp_net_link sp_net_ended[16];  // the last connections the client closed: how each ended is known only then
+static uint32_t sp_net_ended_count;
+
+static sp_net_link sp_net_link_now(const sp_net_sock_entry *e) {
+    int (*real_gso)(int, int, int, void *, socklen_t *) = real("getsockopt");
+    struct tcp_connection_info info = {0};
+    socklen_t len = sizeof info;
+    int unread = 0;
+    socklen_t ulen = sizeof unread;
+    if (!real_gso || real_gso(e->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len)) info.tcpi_state = 0;
+    if (real_gso) real_gso(e->fd, SOL_SOCKET, SO_NREAD, &unread, &ulen);
+    return (sp_net_link){.id = e->id,
+                         .open = info.tcpi_state == SP_NET_ESTABLISHED && !e->shutdown_sent,
+                         .by_game = sp_net_ended_by_game(info.tcpi_state, e->shutdown_sent),
+                         .web = e->is_bulk || e->remote_port == 80 || e->remote_port == 443,
+                         .in = info.tcpi_rxbytes, .out = info.tcpi_txbytes, .unread = (uint32_t)MAX(unread, 0)};
+}
+
 // Closes a tracked socket while holding sp_net_lock so the OS cannot reuse the fd while
 // sp_net_watch holds sp_net_lock for getsockname/setsockopt/shutdown.
 static int sp_net_close_if_tracked(int fd, int (*real_close)(int)) {
@@ -1404,6 +1426,11 @@ static int sp_net_close_if_tracked(int fd, int (*real_close)(int)) {
     sp_net_init_table_locked();
     for (int i = 0; i < SP_NET_MAX_SOCKETS; i++) {
         if (sp_net_socks[i].fd == fd) {
+            if (sp_net_links_asked) {
+                sp_net_link *ended = &sp_net_ended[sp_net_ended_count++ % 16];
+                *ended = sp_net_link_now(&sp_net_socks[i]);
+                ended->open = false;
+            }
             sp_net_socks[i].fd = -1;
             if (sp_net_sock_count > 0) sp_net_sock_count--;
             break;
@@ -1413,6 +1440,21 @@ static int sp_net_close_if_tracked(int fd, int (*real_close)(int)) {
     int r = real_close(fd);
     pthread_mutex_unlock(&sp_net_lock);
     return r;
+}
+
+// The client's connections now and the last it closed, for the AppKit shim's spstay.m: up to max, and how many
+// there were, or -1 when they aren't tracked (SP_NET_TUNE=0).
+__attribute__((visibility("default"))) int sp_net_links(sp_net_link *out, int max) {
+    if (!sp_net_tuning_enabled()) return -1;
+    int n = 0;
+    pthread_mutex_lock(&sp_net_lock);
+    sp_net_links_asked = true;
+    sp_net_init_table_locked();
+    for (int i = 0; i < SP_NET_MAX_SOCKETS && n < max; i++)
+        if (sp_net_socks[i].fd >= 0) out[n++] = sp_net_link_now(&sp_net_socks[i]);
+    for (uint32_t i = 0; i < MIN(sp_net_ended_count, 16u) && n < max; i++) out[n++] = sp_net_ended[i];
+    pthread_mutex_unlock(&sp_net_lock);
+    return n;
 }
 #endif
 
