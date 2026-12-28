@@ -59,7 +59,7 @@ enum Flavor: String, CaseIterable, Identifiable {
 
     /// The region the game is played in: the patch service's and CDN's region for it (BlizzardCDN), its
     /// image's stamp, and its .build.info row's Branch. The Mac install's Branch for the product when it
-    /// has one, else us, the portal of the first Config.wtf the companion writes (GameFiles).
+    /// has one, else us.
     var region: String { (Self.installRow(product)?["Branch"]).flatMap { $0.isEmpty ? nil : $0.lowercased() } ?? "us" }
 
     /// Its .build.info row's Tags: the platform, region, and locale the client fetches content for. The

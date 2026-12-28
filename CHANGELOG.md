@@ -153,6 +153,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Game-file copies now detect when Battle.net modifies, removes, or adds store files while a copy or drop
   retry is underway (including across an interrupted Play), re-planning before marking the copy finished
   instead of leaving a half-updated store on the device.
+- The Mac companion can no longer replace a game's settings on the device (`Config.wtf`) with a new, nearly
+  empty file, which it could do when the device's list of files came back without that one. The app on the
+  device makes a new game's first settings file itself, in the same region and languages.
 - After a game patch, **Play** in the Mac companion sometimes left the game's old version details
   (`.build.info`) on the device, though it had sent the new game. It now always replaces them.
 - On an iPhone or iPad with an A15 or A16 chip, textures the game is done with can no longer be left in

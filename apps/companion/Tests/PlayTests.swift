@@ -510,6 +510,83 @@ final class PlayTests: PlayHarness {
         XCTAssertEqual(try sent(firstPlay), [])
     }
 
+    // MARK: The player's settings
+
+    /// A listing that leaves out a game's Config.wtf, once or every time, never has it replaced: with copying on and
+    /// off, a patch half written on the Mac, and by the actions that send every game's files.
+    func testAConfigNoListingMentionsIsKept() async throws {
+        let both: [Flavor] = [.classicEra, .anniversary]
+        games(both)
+        try installOnMac(both, build: 1)
+        let mine = "SET portal \"us\"\nSET textLocale \"enUS\"\nSET audioLocale \"enUS\"\nSET graphicsQuality \"7\"\n"
+        for patching in [false, true] {
+            if patching {
+                try publish(build: 2)
+                try write("mac/Data/data/data.001", "half an update", age: 0)
+            }
+            for on in [true, false] {
+                copying(on)
+                try await openCompanion()
+                try await settle()
+                let phone = try XCTUnwrap(pipeline.devices.first { $0.udid == Self.phone })
+                let first = try XCTUnwrap(Self.nothingToDo.firstIndex(of: "info files Documents -r")) + 1
+                let actions: [(String, (Pipeline) -> Void)] = [("Play", { $0.play() }), ("Copy Game Files", { $0.copyGameFiles() }), ("setup", { $0.installForSetup(on: phone) })]
+                for (action, run) in actions where action != "Copy Game Files" || on {
+                    // Its call of a Play with nothing to do is within these whatever the action asks first.
+                    for calls in [first...first + 6, 1...500] {
+                        for game in both { try write(device("Documents/\(game.folder)/WTF/Config.wtf"), data: Data(mine.utf8), age: 60) }
+                        try short(calls, "_")
+                        let played = try await play(run)
+                        let what = "\(action), copying \(on), patching \(patching), calls \(calls)"
+                        XCTAssertNil(played.failure, what)
+                        XCTAssertEqual(played.launched, action == "Play", what)
+                        XCTAssertFalse(played.calls.contains { $0.contains("Config.wtf") }, what)
+                        for game in both { XCTAssertEqual(text("Documents/\(game.folder)/WTF/Config.wtf"), mine, "\(game) \(what)") }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A game new to the device still gets its first Config.wtf in the Mac's region and languages, from the launcher:
+    /// Play sends none, and what it does send makes the launcher write the file the companion used to.
+    func testANewGameGetsItsFirstConfigFromWhatPlaySends() async throws {
+        try keepPhone()
+        for (region, tags, config) in [
+            ("us", "OSX x86_64 US? enUS speech?:OSX x86_64 US? enUS text?", ["us", "enUS", "enUS"]),
+            ("eu", "OSX x86_64 EU? acct-FRA? geoip-FR? frFR speech?:OSX x86_64 EU? acct-FRA? geoip-FR? frFR text?", ["eu", "frFR", "frFR"]),
+            ("eu", "OSX x86_64 EU? deDE speech?:OSX x86_64 EU? enGB text?", ["eu", "enUS", "deDE"]),
+            ("kr", "OSX x86_64 KR?", ["kr", "koKR", "koKR"]),
+            ("tw", "OSX x86_64 TW?", ["tw", "zhTW", "zhTW"]),
+        ] {
+            try installOnMac([.classicEra], build: 1, region: region)
+            let table = try String(contentsOf: mac.appending(path: ".build.info"), encoding: .utf8)
+            try write("mac/.build.info", table.replacingOccurrences(of: "OSX \(region) enUS text?", with: tags))
+            for on in [true, false] {
+                try putPhoneBack()
+                copying(on)
+                try await openCompanion()
+                let played = try await play()
+                let what = "\(tags), copying \(on)"
+                XCTAssertNil(played.failure, what)
+                XCTAssertTrue(played.launched, what)
+                let file = "Documents/\(Flavor.classicEra.folder)/WTF/Config.wtf"
+                XCTAssertNil(text(file), what)
+                // launcher.m's sp_game_region_now and game_region, for a device in another region than the Mac's.
+                let choice = sp_game_region(Flavor.classicEra.product, nil, text("Library/spmacregion-classic_era"), nil, "BR", ["pt-BR"])
+                var problem: NSString?
+                XCTAssertTrue(sp_config_transform_in_root(device("Documents").path, "classic_era", { text, existed, writeOut in
+                    XCTAssertFalse(existed, what)
+                    var set: NSArray?
+                    let next = sp_config_with_region(existed ? text : nil, choice, &set)
+                    writeOut.pointee = ObjCBool((set?.count ?? 0) > 0)
+                    return next
+                }, &problem), "\(what) \(problem ?? "")")
+                XCTAssertEqual(text(file), "SET portal \"\(config[0])\"\nSET textLocale \"\(config[1])\"\nSET audioLocale \"\(config[2])\"\n", what)
+            }
+        }
+    }
+
     // MARK: Failures
 
     /// A Play cut short at any device call, by a failure or a lost connection, leaves a device the next Play

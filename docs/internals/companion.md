@@ -145,10 +145,13 @@ each bucket, so an index one wrote points into archives only it wrote. So the co
 them:
 
 - **Without copying** (the default for a new device, and the only way without a game install on the Mac)
-  it sends `.build.info` and the configs, plus each game's folder (`.flavor.info` and a first
-  `Config.wtf`; the app places the addons, [The addons](device-app.md#the-addons)), and nothing of the
-  store. The first launch from nothing sets itself up and reaches character select in about 2.5 minutes
-  on the iPhone; after that the client fetches what each zone needs as it goes (`docs/research.md`).
+  it sends `.build.info` and the configs, plus each game's `.flavor.info`, and nothing of the store. The
+  app places the addons ([The addons](device-app.md#the-addons)) and makes a missing `Config.wtf` ([One
+  app, every game](device-app.md#one-app-every-game)). The companion never sends that file, with copying
+  or without: a device listing that leaves it out looks like a device without one, and what's sent would
+  replace the player's settings. The first launch from nothing sets itself up and reaches character select
+  in about 2.5 minutes on the iPhone; after that the client fetches what each zone needs as it goes
+  (`docs/research.md`).
 - **With copying**, the store goes whole: every archive and index that differs, archives first and
   `.build.info` last, or none of it. It stays as it is, and the log and the files step say why, when
   the device's `.build.info` has a newer build of any product than its clients (an on-device update
