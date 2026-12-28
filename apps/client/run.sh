@@ -50,6 +50,8 @@
 # it's launched, with no console (screenshot it with devicectl device capture screenshot; the launcher's
 # lines are in Documents/spconsole.log, pull-logs.sh). SP_START_TEXT_SIZE=<XS…XXXL, AX1…AX5> sets the start
 # screen's Dynamic Type size.
+# SP_GPU_DUMP=<seconds> has the Metal shim (shims/metal/spgpudump.m) write down what two whole frames ask of the
+# GPU, that often (1: every 60 s), with GPU times (SP_GPU_DUMP=60,notimes: without); scripts/gpudump.py reads them.
 set -e
 cd "$(dirname "$0")"
 . ../../scripts/platform.sh
@@ -76,6 +78,7 @@ fi
 [ -n "$SP_NET_CELLULAR_ONLY" ] && export DEVICECTL_CHILD_SP_NET_CELLULAR_ONLY=$SP_NET_CELLULAR_ONLY
 [ -n "$SP_NET_BULK_HOSTS" ] && export DEVICECTL_CHILD_SP_NET_BULK_HOSTS=$SP_NET_BULK_HOSTS
 [ -n "$SP_HOVER_BLIT" ] && export DEVICECTL_CHILD_SP_HOVER_BLIT=$SP_HOVER_BLIT
+[ -n "$SP_GPU_DUMP" ] && export DEVICECTL_CHILD_SP_GPU_DUMP=$SP_GPU_DUMP
 [ -n "$SP_AUDIO_DIAG" ] && export DEVICECTL_CHILD_SP_AUDIO_DIAG=$SP_AUDIO_DIAG
 [ -n "$SP_AUDIO_RATE" ] && export DEVICECTL_CHILD_SP_AUDIO_RATE=$SP_AUDIO_RATE
 [ -n "$SP_AUDIO_BUFFER_FRAMES" ] && export DEVICECTL_CHILD_SP_AUDIO_BUFFER_FRAMES=$SP_AUDIO_BUFFER_FRAMES
