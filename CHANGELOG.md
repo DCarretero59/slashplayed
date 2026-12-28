@@ -92,6 +92,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- **Copy Game Files from This Mac**, when it copies only some of your Mac's games, no longer skips a game
+  file that changed since the last copy. The copy could say it finished while the game was left with data it
+  couldn't read, if Battle.net had moved files around on the Mac without updating the game. The next Play
+  that copies sends those games' files once in full (about 51 GB for Forever), which also repairs an iPad,
+  iPhone, or Vision Pro this happened to.
 - Pausing and switching away from Slashplayed (for example, to reply to a message) no longer triggers
   background Metal GPU rejection errors (`DeviceLost`), asset flickering, or a missing UI on return:
   the AppKit shim now flushes deferred frame-paced drawables, drains in-flight command buffers before
