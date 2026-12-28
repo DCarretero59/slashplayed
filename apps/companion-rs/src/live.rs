@@ -198,3 +198,6 @@ impl Backend for Live {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests;

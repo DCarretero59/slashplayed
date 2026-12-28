@@ -168,20 +168,26 @@ is the only way such a slot comes back without a paid team's developer site.
 - **What's tried again:** a connection that failed, dropped, or went 60 s without a byte, and HTTP 5xx, 408,
   and 429. The mirror answered 503 (`Backend.max_conn reached`) on 4 of 4 cold runs on 2026-12-27 (one
   network), and the next tries got through. Any other answer ends the download.
-- **From where it stopped:** with `Range`, and `If-Range` when the server gave a strong ETag. A 200 replaces
-  what was there. A 416, a `Content-Range` that isn't the byte asked for, or another ETag or length starts the
-  file over, without ranges from then on, so two files never mix.
+- **From where it stopped:** only when the server gave a strong ETag, with `Range` and `If-Range`, and only
+  onto a 206 with that same ETag. A 200 replaces what was there. A 416, a `Content-Range` that isn't the byte
+  asked for, or another ETag (or none) or length starts the file over, without ranges from then on, so two files
+  never mix. With a weak ETag, or none, a dropped file starts over each time. GitHub's releases and the mirror's
+  host both give strong ones.
 - **When it stops:** after 10 tries in a row that each brought under 64 KB, 40 in all, or 90 s since the last
-  that brought more. The waits are 0.5 s doubling to 4 s, half of each random, or Retry-After up to 30 s; a
-  longer Retry-After ends it at once. So a server that only says 503 takes about 20 s to fail, and a dead
-  link about two minutes. A slow download that keeps moving is never stopped.
+  that brought more; and no try starts 15 minutes after the first, however far they got. The waits are 0.5 s
+  doubling to 4 s, half of each random, or Retry-After up to 30 s; a longer Retry-After ends it at once. So a
+  server that only says 503 takes about 20 s to fail, and a dead link about two minutes. A slow download that
+  keeps moving is never stopped.
 - **What it doesn't decide:** whether the file is the right one. The kit's and the image's SHA-256 pins are
   checked over the whole file afterwards, and a mismatch ends the run: the file isn't downloaded again.
 
 **The developer disk image** (`src/ddi.rs`). With no Xcode on the host, the
 iOS cryptex comes from the `doronz88/DeveloperDiskImage` mirror at run time, from a pinned commit, each
 file checked against a pinned SHA-256. Slashplayed never hosts it. The files go to `Library/spddi/` as
-`DeveloperDiskImage.swift` puts Xcode's, with `version.txt` last.
+`DeveloperDiskImage.swift` puts Xcode's, with `version.txt` last. All of it is downloaded and checked first,
+and then an older copy's `version.txt` and `files.txt` go before its files do, so a copy cut short (unplugged,
+no room) is never named as a whole one: the next run, or the next Play from the Mac, copies it again.
+`src/live/tests.rs` stops the token's copy and the image's at every request to a made-up device.
 - The pin is the mirror's image as published: Xcode 27 beta's build 27A5228h.
 - On a device the Mac companion set up, `version.txt` names Xcode's image, so the tool replaces that copy
   with the mirror's, which may be older (27A5228h in place of a local Xcode's 27B52). That's fine: the

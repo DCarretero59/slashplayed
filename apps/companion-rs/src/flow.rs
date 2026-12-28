@@ -396,6 +396,9 @@ pub const POLL: Duration = Duration::from_secs(2);
 /// a minute or two, and an error that lasts longer (usbmuxd gone, a pairing it now refuses) won't pass.
 pub const DEVICE_SILENCE: Duration = Duration::from_secs(300);
 
+/// Only the image failed: what's left to do, before why. Without it the person signs in to Apple again for nothing.
+const IMAGE_MISSING: &str = "Slashplayed is installed, but the developer disk image it needs isn't on the device yet. Try again with Pair Only (slashplayed-cli --pair-again), which sends it without your Apple ID";
+
 /// One install, start to finish. To stop it early (the window closing), drop the future: every wait in it
 /// is an await.
 pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>) -> Result<Done, Report> {
@@ -483,7 +486,8 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
     } else {
         "no Apple token sent: the app can't renew its own profiles"
     });
-    if !b.send_ddi(ui).await? {
+    let copied = b.send_ddi(ui).await.map_err(|e| e.context(IMAGE_MISSING).into_dynamic())?;
+    if !copied {
         ui.say("the app already has this developer disk image");
     }
 
@@ -747,6 +751,37 @@ pub(crate) mod fake {
                 wrong_code: false,
                 calls: Arc::default(),
             }
+        }
+    }
+
+    /// A Frontend nobody answers, for a Backend's own tests: what it was told.
+    #[derive(Default)]
+    pub struct Told(pub Mutex<Vec<Event>>);
+
+    impl Frontend for Told {
+        fn report(&self, event: Event) {
+            self.0.lock().unwrap().push(event);
+        }
+        fn choose_device<'a>(&'a self, _: &'a [DeviceInfo]) -> Ask<'a, Option<usize>> {
+            unimplemented!()
+        }
+        fn waits_for_developer_mode(&self) -> bool {
+            false
+        }
+        fn sign_in(&self, _: PairOnly) -> Ask<'_, Choice> {
+            unimplemented!()
+        }
+        fn password<'a>(&'a self, _: &'a str) -> Ask<'a, Zeroizing<String>> {
+            unimplemented!()
+        }
+        fn two_factor(&self, _: TwoFactorCallbackParams) -> Ask<'_, TwoFactorCallbackResponse> {
+            unimplemented!()
+        }
+        fn choose_team<'a>(&'a self, _: &'a [DeveloperTeam]) -> Ask<'a, usize> {
+            unimplemented!()
+        }
+        fn confirm_revoke<'a>(&'a self, _: &'a CertLimit) -> Ask<'a, ()> {
+            unimplemented!()
         }
     }
 
@@ -1124,7 +1159,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_image_keeps_the_token() {
         let mut b = Fake { ddi_fails: true, ..Default::default() };
-        assert!(install(&mut b, &Person::default(), &opts()).await.is_err());
+        let e = crate::secret::safe_error(&install(&mut b, &Person::default(), &opts()).await.unwrap_err());
+        assert_eq!(e, format!("{IMAGE_MISSING}: couldn't download the developer disk image"));
         assert!(b.calls().ends_with(&["token".to_string(), "ddi".to_string()]), "{:?}", b.calls());
     }
 

@@ -164,7 +164,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 - The Windows and Linux companion no longer gives up when a download drops or a server is busy for a moment.
   It goes on where the download stopped, and tries again for a while before it shows an error.
 - If the Windows and Linux companion can't download the developer disk image, your device still gets what it
-  needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in.
+  needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in, and the
+  error now says so.
+- If you unplug your device, or it runs out of space, while the Windows and Linux companion copies the developer
+  disk image to it, the next setup, or the next **Play** from the Mac companion, now always copies it again.
 - The Windows and Linux companion's window uses less of the processor while it installs or waits for your
   device, which can take minutes.
 

@@ -414,6 +414,16 @@ mod tests {
         assert!(e.contains("isn't the one this build was made with"), "{e}");
         assert_eq!(server.requests().len(), 1, "it asked for another after the wrong one");
 
+        // Nor is a page in its place taken (a hotel's sign-in), alone or after a drop.
+        let page = || Reply::from(Reply::file(b"<html>Sign in to the Wi-Fi</html>").whole_only());
+        for script in [vec![page()], vec![Reply::file(&kit).cut_at(kit.len() / 2).into(), page()]] {
+            let n = script.len();
+            let server = Server::start(script).await;
+            let e = download(&mut quick(), &server.url, &sha).await.unwrap_err().to_string();
+            assert!(e.contains("isn't the one this build was made with"), "{e}");
+            assert_eq!(server.requests().len(), n);
+        }
+
         // One that can't be had: one sentence, with where and why.
         let server = Server::start(vec![Reply::status("404 Not Found", "")]).await;
         let e = crate::secret::safe_error(&download(&mut quick(), &server.url, &sha).await.unwrap_err());
