@@ -19,7 +19,8 @@ struct Device: Identifiable, Hashable {
     /// The device app's bundle ID, from the user's team (Signing.bundleID). Pipeline picks the team before
     /// any action, so it's set by the time anything here runs.
     static var bundleID: String { Signing.bundleID }
-    static let xcrun = "/usr/bin/xcrun"
+    /// What runs devicectl. A var for the tests, whose own stands in for a device (PlayTests).
+    static var xcrun = "/usr/bin/xcrun"
 
     var id: String { udid }
 
@@ -177,14 +178,15 @@ struct Device: Identifiable, Hashable {
 
     /// The space free on the device when the client last started, as the launcher wrote it to
     /// Library/spfree.txt (FreeSpace.Launcher). Nil if the client hasn't started since the launcher began
-    /// writing it. The window asks freeSpaceNow (Pairing.swift), which brings it up to date for an iPad or
+    /// writing it. The window asks freeSpaceNow, which brings it up to date for an iPad or
     /// iPhone usbmuxd lists.
     /// Throws AppMissing when Slashplayed isn't on the device (the window's idle heading then says to
     /// press Play to install it); nil for anything else that stops the read.
-    func launcherFreeSpace() async throws(AppMissing) -> FreeSpace.Launcher? {
-        let library: [String: (size: Int64, date: Date)]
+    /// `known`: a listing of Library the caller just made (Pipeline.library), else it's listed now.
+    func launcherFreeSpace(library known: Files? = nil) async throws(AppMissing) -> FreeSpace.Launcher? {
+        let library: Files
         do {
-            library = try await files(in: "Library", recursive: false)
+            library = if let known { known } else { try await files(in: "Library", recursive: false) }
         } catch let e as AppMissing {
             throw e
         } catch {
@@ -200,7 +202,10 @@ struct Device: Identifiable, Hashable {
         return FreeSpace.Launcher(text)
     }
 
-    /// Runs `body` up to 3 times, 3 s apart, for calls that are safe to repeat. The connection sometimes
+    /// How long retrying waits between tries (a var for the tests, as dropWait is).
+    static var retryWait: Duration = .seconds(3)
+
+    /// Runs `body` up to 3 times, 3 s apart (retryWait), for calls that are safe to repeat. The connection sometimes
     /// fails once (as the headset was taken off: "The system failed to get a list of files on the remote
     /// device"); the same call works a moment later. A dropped connection is thrown at once, for the
     /// retryingDrops around it, which waits long enough for a new tunnel.
@@ -216,7 +221,7 @@ struct Device: Identifiable, Hashable {
             } catch where connectionDropped(error) || error is Signing.Problem {
                 throw error
             } catch {
-                try await Task.sleep(for: .seconds(3))
+                try await Task.sleep(for: retryWait)
             }
         }
         return try await body()
@@ -343,7 +348,7 @@ struct Device: Identifiable, Hashable {
     /// longest the Mac took to make a new tunnel (22 s, rc15). Repeating a call is safe for every call
     /// that uses it (an install of the same app, a copy of the same file, a listing).
     static let dropAttempts = 4
-    static let dropWait: Duration = .seconds(10)
+    static var dropWait: Duration = .seconds(10)
     /// Where retryingDrops says it's trying again: companion.txt, set by Pipeline.
     static var log: (String) -> Void = { _ in }
 
@@ -576,9 +581,12 @@ struct Device: Identifiable, Hashable {
         }
     }
 
+    /// A listing's files, by path relative to what was listed.
+    typealias Files = [String: (size: Int64, date: Date)]
+
     /// The files under `subdirectory` of the app's data container (Documents, Library), or of `domain`
     /// (nil: all of it), by path relative to it.
-    func files(in subdirectory: String?, recursive: Bool, domain: Domain = .app) async throws -> [String: (size: Int64, date: Date)] {
+    func files(in subdirectory: String?, recursive: Bool, domain: Domain = .app) async throws -> Files {
         let result = try await retryingDrops(during: "a file listing") {
             try await Self.retrying {
                 try await inContainer(domain) {
@@ -589,7 +597,7 @@ struct Device: Identifiable, Hashable {
         }
         let iso = ISO8601DateFormatter(), isoFraction = ISO8601DateFormatter()
         isoFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var files: [String: (size: Int64, date: Date)] = [:]
+        var files: Files = [:]
         for f in result["files"] as? [[String: Any]] ?? [] {
             guard (f["resources"] as? [String: Any])?["isDirectory"] as? Bool == false,
                   let path = f["relativePath"] as? String,
@@ -602,10 +610,17 @@ struct Device: Identifiable, Hashable {
         return files
     }
 
-    /// The running client's pid (the launcher, this team's Slashplayed.app/slashplayed), if any.
+    /// The running client's pid (the launcher, this team's Slashplayed.app/slashplayed), if any. The app's
+    /// folder is asked for only when some Slashplayed runs, to tell whose it is: with none, no answer names one.
     func clientPID() async throws -> Int? {
         let result = try await Self.json(["device", "info", "processes", "--device", udid])
-        return Self.clientPID(in: result["runningProcesses"] as? [[String: Any]] ?? [], app: await app(Self.bundleID))
+        let running = (result["runningProcesses"] as? [[String: Any]] ?? []).filter(Self.isSlashplayed)
+        return running.isEmpty ? nil : Self.clientPID(in: running, app: await app(Self.bundleID))
+    }
+
+    /// Whether a process is a Slashplayed, whichever team's.
+    private static func isSlashplayed(_ process: [String: Any]) -> Bool {
+        (process["executable"] as? String ?? "").hasSuffix("/Slashplayed.app/slashplayed")
     }
 
     /// The client's pid in devicectl's process listing: the one running from this team's app (`app`, its
@@ -617,9 +632,8 @@ struct Device: Identifiable, Hashable {
         let executable = if case .present(let url) = app, let folder = URL(string: url) {
             folder.appending(path: "slashplayed").absoluteString
         } else { String?.none }
-        return processes.first {
-            let path = $0["executable"] as? String ?? ""
-            return executable.map { path == $0 } ?? path.hasSuffix("/Slashplayed.app/slashplayed")
+        return processes.first { process in
+            executable.map { process["executable"] as? String == $0 } ?? isSlashplayed(process)
         }?["processIdentifier"] as? Int
     }
 
@@ -691,5 +705,30 @@ struct FreeSpace: Equatable {
         guard let lockdown else { return launcher.map { FreeSpace(bytes: $0.free) } }
         guard let launcher, let outright = launcher.outright else { return FreeSpace(bytes: lockdown, atLeast: true) }
         return FreeSpace(bytes: lockdown + max(0, launcher.free - outright))
+    }
+}
+
+extension Device {
+    /// The space free on the device, by the measure its Settings app shows (FreeSpace.now): an iPad or iPhone
+    /// usbmuxd lists says now, through lockdown (Pairing.freeSpace), so it's known before Slashplayed first
+    /// starts there (the rc6 run's iPad showed none), and the launcher's last figures add the space iOS can
+    /// clear, which lockdown leaves out. Otherwise (the headset, or a device usbmuxd doesn't list) it's the
+    /// launcher's figure from when the client last started. Nil if neither is known.
+    /// `library`: launcherFreeSpace's.
+    func freeSpaceNow(library: Files? = nil) async -> FreeSpace? { await freeSpaceAndApp(library: library).free }
+
+    /// freeSpaceNow, and whether its read of the app's data container found Slashplayed missing there
+    /// (Device.AppMissing; lockdown's figure is still given), for the main window's idle heading.
+    func freeSpaceAndApp(library: Files? = nil) async -> (free: FreeSpace?, appMissing: Bool) {
+        var lockdown: Int64?
+        if kind != .headset {
+            let udid = udid
+            lockdown = await Task.detached(operation: { Pairing.freeSpace(udid: udid) }).value
+        }
+        do {
+            return (FreeSpace.now(lockdown: lockdown, launcher: try await launcherFreeSpace(library: library)), false)
+        } catch {
+            return (FreeSpace.now(lockdown: lockdown, launcher: nil), true)
+        }
     }
 }

@@ -8,6 +8,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- **Play** in the Mac companion gets to the game sooner when your device is already up to date: it asks the
+  device about half as many questions first.
+- With **Copy Game Files from This Mac** on, **Play** no longer waits up to 2 minutes for Battle.net to finish
+  updating when there's nothing of its game data to copy to your device.
 - When a game waits for you to turn on your loopback VPN, it now goes on as soon as the VPN is on, instead of up
   to 4 seconds later.
 - On an iPhone or iPad with an A15 or A16 chip, the processor spends less time preparing
@@ -19,6 +23,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- After a game patch, **Play** in the Mac companion sometimes left the game's old version details
+  (`.build.info`) on the device, though it had sent the new game. It now always replaces them.
 - On an iPhone or iPad with an A15 or A16 chip, textures the game is done with can no longer be left in
   memory. Slashplayed could keep one for good, depending on how the game had made it.
 - When you play right after Slashplayed installs a game or checks a new patch on your device, the game now

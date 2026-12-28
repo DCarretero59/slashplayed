@@ -135,6 +135,7 @@ targets:
       - Sources/ClientAssembly.swift
       - Sources/ClientStop.swift
       - Sources/ClientBuild.swift
+      - Sources/ClientLauncher.swift
       - Sources/DeveloperDiskImage.swift
       - Sources/Device.swift
       - Sources/DeviceLogs.swift
@@ -143,6 +144,7 @@ targets:
       - Sources/GameFiles.swift
       - Sources/GameInstall.swift
       - Sources/GameStore.swift
+      - Sources/Pipeline.swift
       - Sources/SetupStatus.swift
       - Sources/Shell.swift
       - Sources/Signing.swift
