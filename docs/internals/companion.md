@@ -197,12 +197,20 @@ like one packed whole, and like the Mac's own:
 
 - **Its shape.** Only the last archive may be smaller than 0.6 of the largest size (`minKeptShare`), and the
   next build with new blocks writes it again, filled up. The Mac's own archives are that uneven too.
-- **Unused blocks** in kept archives stay under 10% (`maxUnusedShare`), or everything is packed again and
-  sent again. A device without room for them gets the store packed whole (`Pipeline.syncGameFiles`, `packAll`).
+- **Unused blocks** in kept archives stay in the indexes, so an archive is indexed to its very end, as the
+  Mac's own are (none of 141 on one install has unused bytes after its last block), and to the game they're
+  blocks of a game it isn't, as when the whole store is copied for one. They stay under 10%
+  (`maxUnusedShare`), or everything is packed again and sent again. A device without room for them gets the
+  store packed whole (`Pipeline.syncGameFiles`, `packAll`).
 - **Never more archives than the Mac's store has**, whose own archive headers they start with.
 - **Anything else packs everything**: a file of the last build that was changed, cut short, or lost (every
   file's size and date are in `ready.json`, and the indexes are hashed again), other games, an older
   format, a volume without clones, or any error on the way.
+
+Before such a build is published it's read back from its files (`readBack`), as the game would find it: every
+index's checksums and order, every block the games use found once, no two sharing a byte or passing their
+archive's end, and each with the header of its key, size, and place. Kept blocks' other bytes aren't hashed
+again. Reading a million headers took 11 s, once per patch. If anything is wrong, everything is packed.
 
 The archives are written in chunks of 16 MB (`Disk.chunkBytes`): one is written and hashed while the next is
 read, given its new headers, and checked over every core, with blocks that are next to each other in the Mac's

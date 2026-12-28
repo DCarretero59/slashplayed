@@ -110,6 +110,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- When only some of your Mac's games are copied, a few pieces of game data (four in Forever) no longer
+  reach your iPad, iPhone, or Vision Pro with a wrong checksum in front. They arrive with the next game
+  update.
 - Preparing only some of your Mac's games to copy no longer takes up more and more of the Mac's memory as
   it goes, which could slow the whole Mac down with a large game like Forever. It's also about twice as
   fast.

@@ -29,7 +29,7 @@ final class GameStorePackTests: XCTestCase {
             if archives.last!.count + b.size > cap && archives.last!.count > 480 { try open() }
             let archive = archives.count - 1, offset = archives[archive].count
             var bytes = try mac.bytes(of: b)
-            if !b.paired {
+            if !bytes.prefix(30).allSatisfy({ $0 == 0 }) {
                 let sum = [UInt8](bytes.prefix(30)).withUnsafeBufferPointer { GameStoreCompactor.checksumB($0, archive: archive, offset: offset) }
                 bytes.replaceSubrange(26..<30, with: le32(sum))
             }
