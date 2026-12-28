@@ -1916,6 +1916,7 @@ final class Pipeline {
                         }
                     }
                 },
+                indexes: GameFiles.indexFolder(plan.presentIndexes, on: transferDevice),
                 copyFile: { file, onDrop, onCommandStart in
                     try await GameFiles.send(file) {
                         try await transferDevice.copy($0, to: file.destination, onDrop: onDrop, onCommandStart: onCommandStart)
