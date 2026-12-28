@@ -221,9 +221,9 @@ the install says such a game's region or language, so it gets `Flavor`'s default
 Battle.net writes the store as it updates, so a sync that goes by it waits until the install's `Data/`
 and `.build.info` have been untouched for 2 minutes (`GameFiles.quietPeriod`). It plans first and looks
 after: a plan that copies a file from the Mac's `Data/` or its `.build.info` row, deletes one for what's
-there, or calls an unfinished copy done (`Plan.usesMacData`), or that couldn't be made, waits if
-anything changed in that time, while it was being made included, then stops a client started meanwhile
-and plans again. Any other Play goes on at once, such as one whose store is left as it is.
+there, or calls an unfinished copy done (`Plan.usesMacData`) waits if anything changed in that time, while
+it was being made included, then stops a client started meanwhile and plans again. That includes finishing a
+stopped copy with copying off. A plan that couldn't be made waits too, but only with copying on. Any other Play goes on at once, such as one whose store is left as it is.
 
 No order of the store's files leaves it readable if a copy stops partway: over a store the device's
 client streamed, the copy replaces the client's archives before it sends the indexes that point into
