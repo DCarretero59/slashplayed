@@ -550,8 +550,9 @@ pipeline uses (size, format, and level as bound; read or written, which its refl
 says which pass wrote it and which read it next. Pipelines have the label and function names the client gave
 them, so a log with a dump isn't for publishing; no shader or content is in it. Each encoder's GPU time
 comes from a counter sample buffer at stage boundaries, given to Metal in a copy of the client's pass descriptor
-(`SP_GPU_DUMP=60,notimes` leaves descriptors alone). It also logs, once each, what the client asks the device can
-do, with the answer.
+(`SP_GPU_DUMP=60,notimes` leaves descriptors alone). Each command buffer keeps the profiler's counters and
+fences until Metal releases that buffer. Metal can finish a deferred pass even while discarding an unsubmitted
+buffer after a dump ends. The dump also logs each device capability the client queries and the answer, once.
 
 **When.** 40 regular dumps a launch: ten as far apart as asked, the rest spread so that they reach 45 minutes. A change
 of the thermal state (`ProcessInfo.thermalState`, asked once a second) adds its own: one at once, then 10, 30, 70, and

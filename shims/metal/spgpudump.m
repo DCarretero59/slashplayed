@@ -52,7 +52,7 @@ static _Atomic BOOL spd_full;        // this dump prints what a frame binds, not
 static _Atomic uint64_t spd_presents;  // committed in this dump
 static uint64_t spd_said;            // bytes of the log
 static __thread int spd_inside;  // Metal's own call from one of its methods to another isn't the client's
-static const char spd_tex_key, spd_enc_key, spd_cb_key, spd_num_key, spd_pso_key;
+static const char spd_tex_key, spd_enc_key, spd_cb_key, spd_num_key, spd_pso_key, spd_owned_key;
 
 #ifndef SPD_TEST  // the test keeps the lines, and puts Metal's methods back
 static void spd_say(NSString *s) { fprintf(stderr, "[sp:Metal] gpudump: %s\n", s.UTF8String); }
@@ -211,7 +211,7 @@ typedef struct { uint8_t kind; uint32_t src, dst, pso, a[3], b[3], extra, barrie
 static NSMutableDictionary<NSNumber *, NSString *> *spd_pipelines;
 
 static struct { NSMutableArray<SPDBuf *> *bufs; id<MTLCounterSampleBuffer> samples; dispatch_group_t gpu; uint64_t frame0; double began;
-                MTLTimestamp cpu0, gpu0; uint64_t memory; int number, heat; char why; NSMutableArray *fences; NSCountedSet<NSString *> *left; } spd_d;
+                MTLTimestamp cpu0, gpu0; uint64_t memory; int number, heat; char why; NSCountedSet<NSString *> *left; } spd_d;
 static _Atomic int spd_next_sample;
 
 // Which kind of frame this is, with ,split: control ones as the client made them, ordered ones split with every part
@@ -302,10 +302,31 @@ static SPDOp *spd_op(SPDEnc *e, int kind) {  // the caller fills it; past SPD_OP
 
 // ---- encoders
 
-static int spd_sample(int n) {
-    if (atomic_load(&spd_phase) != SPD_TIMING || !spd_d.samples) return -1;
-    int at = atomic_fetch_add(&spd_next_sample, n);
-    return at + n <= SPD_SAMPLES ? at : -1;
+// Metal can finish a deferred render pass in command buffer dealloc. A buffer with unretained
+// references may never be committed, or may span dumps. Keep what we add on the buffer itself,
+// independently of the notes that get replaced each dump. Only its encoding thread adds to this list.
+static void spd_hold(id cb, id resource) {
+    NSMutableArray *owned = objc_getAssociatedObject(cb, &spd_owned_key);
+    if (!owned) {
+        owned = [NSMutableArray new];
+        objc_setAssociatedObject(cb, &spd_owned_key, owned, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if ([owned indexOfObjectIdenticalTo:resource] == NSNotFound) [owned addObject:resource];
+}
+
+// Reserve indices and take a strong reference to their buffer together, before the dump can close.
+static id<MTLCounterSampleBuffer> spd_sample(id cb, int n, int *base) {
+    if (atomic_load(&spd_phase) != SPD_TIMING) return nil;
+    os_unfair_lock_lock(&spd_lock);
+    id<MTLCounterSampleBuffer> samples = atomic_load(&spd_phase) == SPD_TIMING ? spd_d.samples : nil;
+    if (samples) {
+        int at = atomic_fetch_add(&spd_next_sample, n);
+        if (at + n <= SPD_SAMPLES) *base = at;
+        else samples = nil;
+    }
+    os_unfair_lock_unlock(&spd_lock);
+    if (samples) spd_hold(cb, samples);
+    return samples;
 }
 
 static void spd_att(SPDEnc *e, id<MTLTexture> t, NSUInteger level, NSUInteger slice, NSUInteger plane, int what, MTLLoadAction load, MTLStoreAction store, BOOL resolve) {
@@ -336,13 +357,14 @@ static void spd_pass(id cb, id enc, MTLRenderPassDescriptor *d, char kind, int b
 }
 
 // The client's descriptor with four timestamps added, in a copy: the client may use its own again.
-static MTLRenderPassDescriptor *spd_timed(MTLRenderPassDescriptor *d, int *base) {
+static MTLRenderPassDescriptor *spd_timed(id cb, MTLRenderPassDescriptor *d, int *base) {
     int slot = 0;
     while (slot < 4 && d.sampleBufferAttachments[slot].sampleBuffer) slot++;
-    if (slot == 4 || (*base = spd_sample(4)) < 0) return nil;
+    id<MTLCounterSampleBuffer> samples = slot == 4 ? nil : spd_sample(cb, 4, base);
+    if (!samples) return nil;
     MTLRenderPassDescriptor *c = [d copy];
     MTLRenderPassSampleBufferAttachmentDescriptor *s = c.sampleBufferAttachments[slot];
-    s.sampleBuffer = spd_d.samples;
+    s.sampleBuffer = samples;
     s.startOfVertexSampleIndex = *base; s.endOfVertexSampleIndex = *base + 1;
     s.startOfFragmentSampleIndex = *base + 2; s.endOfFragmentSampleIndex = *base + 3;
     return c;
@@ -353,7 +375,7 @@ static MTLRenderPassDescriptor *spd_timed(MTLRenderPassDescriptor *d, int *base)
     static id name(id self, SEL _cmd, MTLRenderPassDescriptor *d) { \
         if (!spd_on() || spd_inside || !d) return name##_o(self, _cmd, d); \
         int base = -1; \
-        MTLRenderPassDescriptor *c = spd_timed(d, &base); \
+        MTLRenderPassDescriptor *c = spd_timed(self, d, &base); \
         spd_inside++; \
         id e = c ? name##_o(self, _cmd, c) : nil; \
         if (!e) { base = -1; e = name##_o(self, _cmd, d); } \
@@ -377,13 +399,15 @@ static id spd_child(id self, SEL _cmd) {  // a parallel encoder's child writes i
 
 static id (*spd_compute_d_o)(id, SEL, MTLComputePassDescriptor *);
 static id spd_split(id cb, id enc, MTLComputePassDescriptor *d);
-static id spd_compute_make(id self, MTLComputePassDescriptor *d, MTLDispatchType type, int base) {  // base: its samples, or -1 to take them
+static id spd_compute_make(id self, MTLComputePassDescriptor *d, MTLDispatchType type, id<MTLCounterSampleBuffer> samples, int base) {
     MTLComputePassDescriptor *c = d ? [d copy] : [MTLComputePassDescriptor computePassDescriptor];
     if (!d) c.dispatchType = type;
     int slot = 0;
     while (slot < 4 && c.sampleBufferAttachments[slot].sampleBuffer) slot++;
-    if (slot == 4 || !spd_compute_d_o || (base < 0 && (base = spd_sample(2)) < 0)) return nil;
-    c.sampleBufferAttachments[slot].sampleBuffer = spd_d.samples;
+    if (slot == 4 || !spd_compute_d_o) return nil;
+    if (!samples) samples = spd_sample(self, 2, &base);
+    if (!samples) return nil;
+    c.sampleBufferAttachments[slot].sampleBuffer = samples;
     c.sampleBufferAttachments[slot].startOfEncoderSampleIndex = base;
     c.sampleBufferAttachments[slot].endOfEncoderSampleIndex = base + 1;
     id e = spd_compute_d_o(self, @selector(computeCommandEncoderWithDescriptor:), c);
@@ -400,7 +424,7 @@ static id spd_compute_plain(id self, id e, BOOL concurrent) {
     static id name args { \
         if (!spd_on() || spd_inside) return name##_o call; \
         spd_inside++; \
-        id e = spd_compute_make(self, desc, type, -1); \
+        id e = spd_compute_make(self, desc, type, nil, -1); \
         if (!e) e = spd_compute_plain(self, name##_o call, type == MTLDispatchTypeConcurrent); \
         spd_inside--; \
         return spd_splits ? spd_split(self, e, desc) : e; \
@@ -414,8 +438,10 @@ static id spd_blit_make(id self, MTLBlitPassDescriptor *d) {
     MTLBlitPassDescriptor *c = d ? [d copy] : [MTLBlitPassDescriptor blitPassDescriptor];
     int slot = 0, base = -1;
     while (slot < 4 && c.sampleBufferAttachments[slot].sampleBuffer) slot++;
-    if (slot == 4 || !spd_blit_d_o || (base = spd_sample(2)) < 0) return nil;
-    c.sampleBufferAttachments[slot].sampleBuffer = spd_d.samples;
+    if (slot == 4 || !spd_blit_d_o) return nil;
+    id<MTLCounterSampleBuffer> samples = spd_sample(self, 2, &base);
+    if (!samples) return nil;
+    c.sampleBufferAttachments[slot].sampleBuffer = samples;
     c.sampleBufferAttachments[slot].startOfEncoderSampleIndex = base;
     c.sampleBufferAttachments[slot].endOfEncoderSampleIndex = base + 1;
     id e = spd_blit_d_o(self, @selector(blitCommandEncoderWithDescriptor:), c);
@@ -804,9 +830,9 @@ static NSPointerArray *spd_keep(SPDIds p, NSUInteger n) {
 - (void)dispatchThreadgroups:(MTLSize)n threadsPerThreadgroup:(MTLSize)g { [self spDispatch:^(SPDKE e) { [e dispatchThreadgroups:n threadsPerThreadgroup:g]; }]; }
 - (void)dispatchThreads:(MTLSize)n threadsPerThreadgroup:(MTLSize)g { [self spDispatch:^(SPDKE e) { [e dispatchThreads:n threadsPerThreadgroup:g]; }]; }
 
-- (SPDKE)spPart:(int)k base:(int)base {
+- (SPDKE)spPart:(int)k samples:(id<MTLCounterSampleBuffer>)samples base:(int)base {
     spd_inside++;
-    SPDKE e = spd_compute_make(cb, nil, MTLDispatchTypeSerial, base);
+    SPDKE e = spd_compute_make(cb, nil, MTLDispatchTypeSerial, samples, base);
     if (!e) e = spd_compute_plain(cb, spd_compute_o(cb, @selector(computeCommandEncoder)), NO);
     spd_inside--;
     SPDEnc *n = objc_getAssociatedObject(e, &spd_enc_key);
@@ -826,16 +852,16 @@ static NSPointerArray *spd_keep(SPDIds p, NSUInteger n) {
     if (whole) return real;
     int base = -1;
     NSString *why = dispatches < 2 ? @"" : dispatches > SPD_PARTS ? @"more than 8 dispatches" : mode == 'f' ? bound : nil;
-    if (!why && (base = spd_sample(2 * (dispatches - 1))) < 0) why = @"no samples left";
+    id<MTLCounterSampleBuffer> samples = why ? nil : spd_sample(cb, 2 * (dispatches - 1), &base);
+    if (!why && !samples) why = @"no samples left";
     if (why) { [self spLeave:why.length ? why : nil]; return real; }
     id<MTLFence> fence = nil;
     if (mode == 'o') {
         spd_inside++;
         fence = [real.device newFence];
         spd_inside--;
-        os_unfair_lock_lock(&spd_lock);
-        [spd_d.fences addObject:fence];  // the client's buffer may not keep what it's given
-        os_unfair_lock_unlock(&spd_lock);
+        if (!fence) { [self spLeave:@"no fence"]; return real; }
+        spd_hold(cb, fence);
     }
     SPDKE e = real;
     SPDEnc *n = objc_getAssociatedObject(e, &spd_enc_key);
@@ -844,7 +870,7 @@ static NSPointerArray *spd_keep(SPDIds p, NSUInteger n) {
     NSUInteger at = 0;
     for (int k = 0; k < dispatches; k++) {
         if (k) {
-            e = [self spPart:k + 1 base:base + 2 * (k - 1)];
+            e = [self spPart:k + 1 samples:samples base:base + 2 * (k - 1)];
             if (fence) { spd_inside++; [e waitForFence:fence]; spd_inside--; }
             for (NSUInteger i = 0; i < at; i++) if (steps[i]->what == 's' || steps[i]->what == 'r') steps[i]->play(e);
             for (SPDStep *g in open) g->play(e);
@@ -1361,7 +1387,6 @@ static void spd_finish(void) {
     os_unfair_lock_lock(&spd_lock);
     spd_d.bufs = nil;
     spd_d.samples = nil;
-    if (!late) spd_d.fences = nil;  // else until the next dump: the GPU isn't done with them
     os_unfair_lock_unlock(&spd_lock);
     spd_spare = nil;
     if (!spd_plan_over()) spd_spare = spd_samples(spd_device);
@@ -1397,7 +1422,6 @@ static id spd_drawable(id self, SEL _cmd) {
     BOOL done = NO;
     if (why && phase == SPD_IDLE && !spd_finishing) {
         spd_d.bufs = [NSMutableArray array];
-        spd_d.fences = [NSMutableArray array];
         spd_d.left = [NSCountedSet set];
         spd_d.gpu = dispatch_group_create();
         spd_d.samples = spd_spare;
