@@ -110,6 +110,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- Preparing only some of your Mac's games to copy no longer takes up more and more of the Mac's memory as
+  it goes, which could slow the whole Mac down with a large game like Forever. It's also about twice as
+  fast.
 - If the Mac companion's list of old game files is cut short on its way to your iPad, iPhone, or Vision Pro,
   Slashplayed can no longer delete the rest of the game's data by mistake.
 - **Copy Game Files from This Mac**, when it copies only some of your Mac's games, no longer skips a game
