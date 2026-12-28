@@ -9,9 +9,7 @@ final class ThermalReliefTests: XCTestCase {
     // MARK: - Settings defaults, normalization, display rate, and precedence
 
     func testDefaultsPreserveExistingBehavior() throws {
-        let suite = "com.strawdynamics.slashplayed.tests.thermal.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try scratchDefaults()
 
         var capSource: UnsafePointer<CChar>?
         let cap = sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: SP_FPS_CAP_KEY)), &capSource)
@@ -25,9 +23,7 @@ final class ThermalReliefTests: XCTestCase {
     }
 
     func testSettingsNormalizationHandles64BitValuesSafely() throws {
-        let suite = "com.strawdynamics.slashplayed.tests.thermal.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try scratchDefaults()
 
         var source: UnsafePointer<CChar>?
         for valid in [60, 40, 30] {

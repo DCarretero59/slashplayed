@@ -306,11 +306,13 @@ final class DiagnosticsTests: XCTestCase {
     }
 
     func testTokenRelayExportDefaultsWritesBinaryPlist() async throws {
-        let out = dir.appending(path: "exported.plist")
+        // A made-up domain, by its file's path without the extension, so none is made in ~/Library/Preferences.
+        let domain = dir.appending(path: "made-up"), out = dir.appending(path: "exported.plist")
+        XCTAssertTrue((["token": "made up"] as NSDictionary).write(to: domain.appendingPathExtension("plist"), atomically: true))
         let fd = open(out.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         XCTAssertGreaterThanOrEqual(fd, 0)
         do {
-            try await TokenRelay.exportDefaults(domain: "NSGlobalDomain", to: fd)
+            try await TokenRelay.exportDefaults(domain: domain.path, to: fd)
             close(fd)
         } catch {
             close(fd)
@@ -321,6 +323,6 @@ final class DiagnosticsTests: XCTestCase {
         var format = PropertyListSerialization.PropertyListFormat.xml
         let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: &format)
         XCTAssertEqual(format, .binary)
-        XCTAssertTrue(obj is [String: Any])
+        XCTAssertEqual(obj as? [String: String], ["token": "made up"])
     }
 }

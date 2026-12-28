@@ -19,9 +19,7 @@ final class PerfHudTests: XCTestCase {
     // MARK: - Settings defaults, persistence, and environment precedence
 
     func testDefaultsOffAndUserDefaultsRoundTrip() throws {
-        let suite = "com.strawdynamics.slashplayed.tests.perfhud.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try scratchDefaults()
 
         var source: UnsafePointer<CChar>?
         let initial = sp_hud_resolve_enabled(nil, defaults.bool(forKey: SP_PERF_HUD_KEY) ? 1 : 0, &source)

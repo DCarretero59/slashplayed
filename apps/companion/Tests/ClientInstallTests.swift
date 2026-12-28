@@ -151,9 +151,7 @@ final class ClientInstallTests: XCTestCase {
 
     /// Each device has its own record, and it reads back as written.
     func testRecordsArePerDevice() throws {
-        let name = "sp-install-tests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let defaults = try scratchDefaults()
         let phone = Device(name: "Phone", udid: "phone", kind: .iPhone), pad = Device(name: "Pad", udid: "pad", kind: .iPad)
         XCTAssertNil(ClientBuild.installed(pad, defaults))
         var withBundle = record()
@@ -168,9 +166,7 @@ final class ClientInstallTests: XCTestCase {
     /// An older companion's Update Games on This Device settings go, and so do the games its install records
     /// listed; the record itself, and every other setting, stays. Run again, it finds nothing.
     func testUpdateGamesOnThisDevicesSettingsAreForgotten() throws {
-        let name = "sp-install-tests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let defaults = try scratchDefaults()
         let phone = Device(name: "Phone", udid: "phone", kind: .iPhone), pad = Device(name: "Pad", udid: "pad", kind: .iPad)
         defaults.set(true, forKey: "updateGames.phone")
         defaults.set("ABCDEF", forKey: "identityPushed.phone")

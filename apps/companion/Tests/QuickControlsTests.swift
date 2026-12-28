@@ -152,9 +152,7 @@ final class QuickControlsTests: XCTestCase {
     // MARK: - Persistence through NSUserDefaults
 
     func testQuickControlPersistenceMatchesSettingsAndRoundTrips() throws {
-        let suite = "com.strawdynamics.slashplayed.tests.quickcontrols.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try scratchDefaults()
 
         let capKey = SP_FPS_CAP_KEY
         let saverKey = SP_THERMAL_SAVER_KEY
@@ -243,17 +241,9 @@ final class QuickControlsTests: XCTestCase {
     }
 
     private func withCleanStandardDefaults(_ body: () throws -> Void) rethrows {
-        let std = UserDefaults.standard
-        let savedCap = std.object(forKey: SP_FPS_CAP_KEY)
-        let savedSaver = std.object(forKey: SP_THERMAL_SAVER_KEY)
-        std.removeObject(forKey: SP_FPS_CAP_KEY)
-        std.removeObject(forKey: SP_THERMAL_SAVER_KEY)
-        defer {
-            if let savedCap { std.set(savedCap, forKey: SP_FPS_CAP_KEY) }
-            else { std.removeObject(forKey: SP_FPS_CAP_KEY) }
-            if let savedSaver { std.set(savedSaver, forKey: SP_THERMAL_SAVER_KEY) }
-            else { std.removeObject(forKey: SP_THERMAL_SAVER_KEY) }
-        }
+        func clean() { [SP_FPS_CAP_KEY, SP_THERMAL_SAVER_KEY].forEach { UserDefaults.standard.removeObject(forKey: $0) } }
+        clean()
+        defer { clean() }
         try body()
     }
 

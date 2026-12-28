@@ -261,7 +261,7 @@ final class FakeDevice {
     init(root: URL, name: String = "iPad") throws {
         self.root = root
         device = Device(name: name, udid: "fake-\(root.lastPathComponent)", kind: .iPad)
-        journal = .init(udid: device.udid, suiteName: "sp-fake-device-\(ProcessInfo.processInfo.processIdentifier)")
+        journal = .init(udid: device.udid, suiteName: root.appending(path: "journal").path)
         for dir in ["Documents", "Library"] {
             try FileManager.default.createDirectory(at: root.appending(path: dir), withIntermediateDirectories: true)
         }
