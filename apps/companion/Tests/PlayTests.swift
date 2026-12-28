@@ -3,7 +3,7 @@ import XCTest
 /// What Play asks a device and leaves on it (PlayHarness: the app's own Pipeline against a made-up device).
 @MainActor
 final class PlayTests: PlayHarness {
-    /// A Play with nothing to do asks the device each question once and sends nothing. A call more here is
+    /// A Play with nothing to do asks the device each question once and sends an empty delete list. A call more here is
     /// 0.2 s more on every Play.
     func testAPlayWithNothingToDoAsksEachQuestionOnce() async throws {
         try await settle()
@@ -18,7 +18,8 @@ final class PlayTests: PlayHarness {
     static let nothingToDo = [
         "list devices", "info apps", "copy from Library/spddi/version.txt", "info files Library -r",
         "copy from Library/spgames/spbuild-classic_era", "copy from Library/spgames/spsource-classic_era",
-        "info processes", "info files Documents -r", "info files Library", "copy from Documents/.build.info", "info lockState",
+        "info processes", "info files Documents -r", "info files Library", "copy from Documents/.build.info",
+        sendsList, "info lockState",
     ]
 
     /// Each game more is its client's stamp and source, and nothing else.
@@ -176,12 +177,132 @@ final class PlayTests: PlayHarness {
         try await settle()
         try write(device("Library/spdelete.txt"), data: Data("Documents/Data/data/data.000\n".utf8))
         let firstPlay = try await play()
-        XCTAssertEqual(try sent(firstPlay), ["Library/spdelete.txt"])
+        XCTAssertEqual(firstPlay.calls, Self.nothingToDo)
         XCTAssertEqual(text("Documents/Data/data/data.000"), "build 1 data/data.000")
-        // An empty one says as little as none.
-        try write(device("Library/spdelete.txt"), data: Data())
-        let secondPlay = try await play()
-        XCTAssertEqual(secondPlay.calls, Self.nothingToDo)
+    }
+
+    // MARK: A delete list no listing mentions
+
+    private var archive: String { "Documents/Data/data/data.000" }
+
+    /// A list from before, naming an archive the Mac has too, that the next Play's listings all leave out.
+    private func hidePendingList() throws {
+        try write(device("Library/spdelete.txt"), data: Data((archive + "\n").utf8))
+        try short(1...100, "spdelete")
+    }
+
+    func testBothLibraryListsOmitTheSamePendingDelete() async throws {
+        copying(true)
+        try await settle()
+        let archive = "Documents/Data/data/data.000"
+        XCTAssertEqual(text(archive), "build 1 data/data.000")
+        try write(device("Library/spdelete.txt"), data: Data((archive + "\n").utf8))
+        try short(1...100, "spdelete")
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(text(archive), "build 1 data/data.000")
+    }
+
+    /// Play after Play, with copying on and off, and at no more calls than any other.
+    func testAHiddenListIsReplacedAtEveryPlay() async throws {
+        for on in [true, false] {
+            copying(on)
+            try await settle()
+            // With copying off, what an earlier copy left.
+            try write(device(archive), data: Data("build 1 data/data.000".utf8), age: 90_000)
+            for _ in 0..<3 {
+                try hidePendingList()
+                let played = try await play()
+                XCTAssertEqual(played.calls, Self.nothingToDo)
+                XCTAssertTrue(played.launched)
+                XCTAssertEqual(text(archive), "build 1 data/data.000")
+            }
+        }
+    }
+
+    /// What the plan does want deleted goes, and what only the hidden list names stays.
+    func testAHiddenListGivesWayToThePlans() async throws {
+        copying(true)
+        try await settle()
+        try publish(build: 2)
+        try installOnMac([.classicEra], build: 2)
+        try FileManager.default.removeItem(at: mac.appending(path: "Data/data/0000000005.idx"))
+        try write("mac/Data/data/0000000006.idx", "newer index")
+        try hidePendingList()
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+        XCTAssertNil(text("Documents/Data/data/0000000005.idx"))
+        XCTAssertEqual(text(archive), "build 2 data/data.000")
+    }
+
+    /// The device refuses the list, or goes while it's sent: nothing starts, and there's nothing to retry but Play.
+    func testAListThatCantBeSentStopsPlay() async throws {
+        copying(true)
+        try await settle()
+        let n = try XCTUnwrap(Self.nothingToDo.firstIndex(of: Self.sendsList)) + 1
+        for text in ["Something else went wrong", "Connection interrupted"] {
+            try hidePendingList()
+            try fail(n...n + 500, text)
+            let played = try await play()
+            XCTAssertNotNil(played.failure, text)
+            XCTAssertFalse(played.launched, text)
+            XCTAssertFalse(pipeline.canRetryLaunch, text)
+            pipeline.retryLaunch()
+            XCTAssertFalse(pipeline.isBusy, text)
+            XCTAssertEqual(self.text("Library/spdelete.txt"), archive + "\n", text)
+            try short(1...100, "spdelete")
+            let next = try await play()
+            XCTAssertNil(next.failure, text)
+            XCTAssertTrue(next.launched, text)
+            XCTAssertEqual(self.text(archive), "build 1 data/data.000", text)
+        }
+    }
+
+    /// A Play that stops at any call, and the one after it, with the list hidden from both.
+    func testAHiddenListAndAPlayCutShortAnywhere() async throws {
+        copying(true)
+        try await settle()
+        try keepPhone()
+        for n in 1...Self.nothingToDo.count {
+            try putPhoneBack()
+            try hidePendingList()
+            // Without the device from its first question, or the one that proves it's still there, Play waits for it.
+            try fail(n...(n <= 2 ? n : n + 500), "Something else went wrong")
+            try await play()
+            XCTAssertEqual(text(archive), "build 1 data/data.000", Self.nothingToDo[n - 1])
+            try short(1...100, "spdelete")
+            let next = try await play()
+            XCTAssertNil(next.failure, Self.nothingToDo[n - 1])
+            XCTAssertTrue(next.launched, Self.nothingToDo[n - 1])
+            XCTAssertEqual(text(archive), "build 1 data/data.000", Self.nothingToDo[n - 1])
+        }
+    }
+
+    /// The actions that copy without playing leave an empty list for the next start on the device itself, and
+    /// Retry Launch starts after a Play that sent its own.
+    func testAHiddenListIsReplacedWithoutPlayToo() async throws {
+        copying(true)
+        try await settle()
+        let phone = try XCTUnwrap(pipeline.devices.first { $0.udid == Self.phone })
+        for action: (Pipeline) -> Void in [{ $0.copyGameFiles() }, { $0.installForSetup(on: phone) }] {
+            try hidePendingList()
+            let played = try await play(action)
+            XCTAssertNil(played.failure)
+            XCTAssertFalse(played.launched)
+            XCTAssertEqual(text("Library/spdelete.txt"), "")
+        }
+        try hidePendingList()
+        try fail(Self.nothingToDo.count + 1...500, "Something else went wrong")  // the launch
+        let failed = try await play()
+        XCTAssertNotNil(failed.failure)
+        XCTAssertTrue(pipeline.canRetryLaunch)
+        XCTAssertEqual(text("Library/spdelete.txt"), "")
+        let retried = try await play { $0.retryLaunch() }
+        XCTAssertNil(retried.failure)
+        XCTAssertTrue(retried.launched)
+        XCTAssertEqual(text(archive), "build 1 data/data.000")
     }
 
     // MARK: What a stale answer would miss
@@ -270,8 +391,8 @@ final class PlayTests: PlayHarness {
         }
     }
 
-    /// Still cut short, it can't say an earlier delete list isn't there, so an empty one is sent as if it were:
-    /// a file the Mac has again is never deleted.
+    /// Still cut short, Play goes on with what it has, and an earlier delete list is replaced as ever: a file the
+    /// Mac has again is never deleted.
     func testAListingThatStaysCutShortSkipsNothing() async throws {
         copying(true)
         try await settle()
@@ -284,7 +405,7 @@ final class PlayTests: PlayHarness {
             let played = try await play()
             XCTAssertNil(played.failure)
             XCTAssertEqual(Array(played.calls.prefix(i + 1)), Self.nothingToDo.prefix(i) + ["info files Library"], what)
-            XCTAssertTrue(try sent(played).contains("Library/spdelete.txt"), what)
+            XCTAssertEqual(played.count(Self.sendsList), 1, what)
             XCTAssertEqual(text("Documents/Data/data/data.000"), "build 1 data/data.000", what)
         }
     }
@@ -360,6 +481,14 @@ final class PlayTests: PlayHarness {
             XCTAssertEqual(played.calls, calls)
             XCTAssertTrue(played.launched)
         }
+        // A delete list its listings leave out is replaced there too.
+        try write(device(archive, on: headset), data: Data("archive".utf8))
+        try write(device("Library/spdelete.txt", on: headset), data: Data((archive + "\n").utf8))
+        try short(1...100, "spdelete")
+        let played = try await play()
+        XCTAssertEqual(played.calls, Self.nothingToDo)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(text(archive, on: headset), "archive")
     }
 
     /// Nothing one device answered is used for another.
