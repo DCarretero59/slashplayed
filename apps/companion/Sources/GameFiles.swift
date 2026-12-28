@@ -28,8 +28,8 @@ enum GameFiles {
         var reason: Reason = .missing
         /// Modification date of `source` when planned, so Transfer can detect same-path replacements mid-copy.
         var sourceDate: Date? = nil
-        /// A store file the device has an old copy of that `devicectl` takes for this one (the same size and second):
-        /// it would skip this copy, so an empty file goes first (send).
+        /// A store file the device has an old copy of that `devicectl` may take for this one (the same size and second,
+        /// or not in its listing): it would skip this copy, so an empty file goes first (send).
         var looksSent = false
     }
 
@@ -311,23 +311,22 @@ enum GameFiles {
                 ? library[String(destination.dropFirst("Library/".count))]
                 : onDevice[destination]
             guard considered.insert(destination).inserted, let info = attributes(source) else { return }
-            let reason: Reason
-            var looksSent = false
-            if let why = whyCopy(have: have, source: info, sizeOnly: sizeOnly) {
-                reason = why
-            } else if forceCopy.contains(destination) || savedJournal.dirty.contains(destination) {
-                (reason, looksSent) = (.date(device: have?.date ?? info.date), true)
+            // What this Mac knows of the device's copy, whatever the listing says: it can leave a file out.
+            var old: Date?
+            if forceCopy.contains(destination) || savedJournal.dirty.contains(destination) {
+                old = have?.date ?? info.date
             } else if !sizeOnly, !isVolatileSource(destination),
                       let sent = savedJournal.copiedStamps[destination],
                       (info.size != sent.size || info.date != sent.date) {
-                (reason, looksSent) = (.date(device: sent.date), true)
-            } else {
-                return
+                old = sent.date
             }
+            let why = whyCopy(have: have, source: info, sizeOnly: sizeOnly)
+            guard let reason = why ?? old.map({ .date(device: $0) }) else { return }
             var copy = Copy(source: source, destination: destination, size: info.size,
                             replacing: have?.size ?? 0, reason: reason, sourceDate: info.date)
             // Only the store's: the copy marker covers those, and nothing else would be left empty by a stop.
-            copy.looksSent = looksSent && isStore(copy)
+            // One listed with another size or second is copied without that.
+            copy.looksSent = old != nil && (why == nil || why == .missing) && isStore(copy)
             copies.append(copy)
         }
         let current = flavors.filter { !newer.contains($0.product) }
