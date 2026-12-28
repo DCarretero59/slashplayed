@@ -137,6 +137,54 @@ static void sp_shown_refresh(void) {
     sp_shown_set(capture, sp_shown_size(window.bounds.size), sp_shown_size(drawable));
 }
 
+// ---- what a session costs the battery: its level, whether it's charging, and the screen's brightness
+//
+// Read on the main thread as a window starts, and only then: UIKit may ask another process for them, and there's
+// no wake-up of our own for it. What the system doesn't give (Vision Pro's brightness) is left out.
+
+static _Atomic int sp_power_level = -1;   // tenths of a percent; -1 not given, as below
+static _Atomic int sp_power_state;        // a UIDeviceBatteryState, 0 unknown
+static _Atomic int sp_power_bright = -1;  // percent
+
+// ", battery 81% unplugged, brightness 59%", or as much of it as there is.
+static NSString *sp_power_text(int level, int state, int bright) {
+    static const char *states[] = {"", " unplugged", " charging", " full"};
+    NSMutableString *out = [NSMutableString string];
+    if (level >= 0) [out appendFormat:@", battery %g%%%s", level / 10.0, state >= 0 && state <= 3 ? states[state] : ""];
+    if (bright >= 0) [out appendFormat:@", brightness %d%%", bright];
+    return out;
+}
+
+static NSString *sp_power(void) {
+    return sp_power_text(atomic_load_explicit(&sp_power_level, memory_order_relaxed),
+                         atomic_load_explicit(&sp_power_state, memory_order_relaxed),
+                         atomic_load_explicit(&sp_power_bright, memory_order_relaxed));
+}
+
+// The copy's new values, and a line when the level moved or the charger came or went: the level goes in steps, so
+// the time between two of them is what gives percent an hour.
+static void sp_power_set(int level, int state, int bright) {
+    int l = atomic_exchange_explicit(&sp_power_level, level, memory_order_relaxed);
+    int s = atomic_exchange_explicit(&sp_power_state, state, memory_order_relaxed);
+    atomic_store_explicit(&sp_power_bright, bright, memory_order_relaxed);
+    if (l >= 0 && level >= 0 && (l != level || s != state))
+        sp_stats_say([NSString stringWithFormat:@"battery: was%@, now%@", [sp_power_text(l, s, -1) substringFromIndex:1],
+                      [sp_power_text(level, state, bright) substringFromIndex:1]].UTF8String);
+}
+
+// Main thread.
+static void sp_power_refresh(void) {
+    UIDevice *device = UIDevice.currentDevice;
+    if (!device.batteryMonitoringEnabled) device.batteryMonitoringEnabled = YES;
+    float level = device.batteryLevel;  // -1 when unknown
+    int bright = -1;
+#if !TARGET_OS_VISION
+    UIScreen *screen = sp_window.windowScene.screen;
+    if (screen) bright = (int)lround(screen.brightness * 100);
+#endif
+    sp_power_set(level >= 0 ? (int)lroundf(level * 1000) : -1, (int)device.batteryState, bright);
+}
+
 // ---- the windows: 30 s, or less when the app goes inactive, to the background, or comes back
 
 enum { SP_MODE_ACTIVE, SP_MODE_INACTIVE, SP_MODE_BACKGROUND };
@@ -199,10 +247,10 @@ static void sp_stats_line(double secs, spf_window *w, uint32_t from, uint32_t to
                             spf_num(w->cpu_known, w->cpu_ms / (secs * 10), 0).s, threads];
     for (int k = 0; k < 3 && top[k].share >= 0.5; k++)
         [cpu appendFormat:@"%s %s %.0f%%", k ? "," : ":", top[k].name, top[k].share];
-    sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | %s | %@) | %@ | %@ | %.1f s %s%@, %@ pages decompressed",
+    sp_stats_say([NSString stringWithFormat:@"stats: %.1f fps, worst %llu ms, %llu over 50 ms | %s | %@) | %@ | %@ | %.1f s %s%@, %@ pages decompressed%@",
                  frames / secs, worst / 1000000, slow, gpu, cpu, sp_stats_state(), sp_shown(), secs, mode,
                  late >= 0.5 ? [NSString stringWithFormat:@" (ended %.1f s late)", late] : @"",
-                 known ? @(pages) : @"?"].UTF8String);
+                 known ? @(pages) : @"?", sp_power()].UTF8String);
     if (!frames) return;
     spf_frames_text(w, line, sizeof line);
     sp_stats_say(line);
@@ -249,7 +297,7 @@ static void *sp_stats_watch(void *unused) {
     uint32_t mode = atomic_load_explicit(&sp_stats_mode, memory_order_acquire);
     for (;;) {
         w = (spf_window){0};
-        dispatch_async(dispatch_get_main_queue(), ^{ sp_shown_refresh(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ sp_shown_refresh(), sp_power_refresh(); });
         BOOL cut = NO;
         for (int i = 0; i < 6 && !cut; i++) @autoreleasepool {
             sp_look_arm();

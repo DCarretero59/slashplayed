@@ -786,7 +786,7 @@ presents aren't hooked, so FPS displays `-- fps` while memory and thermal state 
 (`spframe.h` has the arithmetic, `spframe.m` the collecting). The figures here are made up:
 
 ```
-[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | 30.1 s active, 5210 pages decompressed
+[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | 30.1 s active, 5210 pages decompressed, battery 81% unplugged, brightness 59%
 [sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | gaps: gpu busy 9, main busy 44, main waiting 7
 [sp:AppKit] memory parts: footprint 6207 MB | graphics 2411 (compressed 3), internal 3650, compressed 140, purgeable in use 12 | not in it: external 260, reusable 9
 [sp:AppKit] gap: 237 ms, main busy | gpu 12, main cpu 221, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
@@ -849,6 +849,14 @@ The rest is what could make the same frame cost more afterwards:
   `lifecycle: display changed, was …` line.
 - **`pages decompressed`** is the gross count over the window (the first window's is since the app's start). `compressed` in
   `memory parts:` is only the net.
+
+### What a session costs the battery
+
+A `stats:` line ends with the battery's level, whether it's charging, and the screen's brightness, read on the main thread
+as that window started. What the system doesn't give is left out. The level moves in steps, so percent an hour comes from the
+time between two of them: each has its own `battery: was battery 81% unplugged, now battery 80% unplugged, …` line, up to a
+window (30 s) after the step. Take the first step to the last, unplugged throughout and at one brightness. The first step
+only starts the clock, since the level it left was already partly used.
 
 ### What the footprint is made of
 

@@ -415,6 +415,20 @@ static void windows(void) {
     CHECK([[log_text() substringFromIndex:from] containsString:@"lifecycle: display changed, was capture off, window 951x669, drawable 1902x1338 | "],
           "%s", [log_text() substringFromIndex:from].UTF8String);
     CHECK([sp_shown() isEqual:@"capture on, window 951x669, drawable 1902x1338"] && !sp_shown_size(CGSizeMake(NAN, 5)), "%s", sp_shown().UTF8String);
+
+    // The battery: a line for each step, none for the first reading or for brightness, and nothing said of what isn't given.
+    sp_power_set(-1, 0, -1);
+    CHECK(sp_power().length == 0, "nothing given");
+    from = log_text().length;
+    sp_power_set(810, 1, 59);
+    sp_power_set(810, 1, 40);
+    CHECK([sp_power() isEqual:@", battery 81% unplugged, brightness 40%"], "%s", sp_power().UTF8String);
+    CHECK(![[log_text() substringFromIndex:from] containsString:@"battery: "], "no step yet");
+    sp_power_set(800, 1, 40);
+    CHECK([[log_text() substringFromIndex:from] containsString:@"battery: was battery 81% unplugged, now battery 80% unplugged, brightness 40%\n"],
+          "%s", [log_text() substringFromIndex:from].UTF8String);
+    sp_power_set(-1, 0, 40);
+    CHECK([sp_power() isEqual:@", brightness 40%"], "%s", sp_power().UTF8String);
 }
 
 static uint64_t instructions(void) {

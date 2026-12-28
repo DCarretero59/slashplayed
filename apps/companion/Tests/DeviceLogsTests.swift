@@ -62,7 +62,7 @@ final class DeviceLogsTests: XCTestCase {
     /// An interruption's windows, and slivers of play around it, aren't the game's lowest 30 s; their memory and gaps count.
     func testInterruptionsAreNotTheLowestFrameRate() {
         let line = { (fps: String, worst: Int, window: String) in
-            "22:12:56 [sp:AppKit] stats: \(fps) fps, worst \(worst) ms, 1 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 95%) | footprint 6116 MB (peak 7305), 2075 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | \(window), 12 pages decompressed\n"
+            "22:12:56 [sp:AppKit] stats: \(fps) fps, worst \(worst) ms, 1 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 95%) | footprint 6116 MB (peak 7305), 2075 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | \(window), 12 pages decompressed, battery 81% unplugged, brightness 59%\n"
         }
         let odd = line("20.0", 90, "8.1 s inactive") + line("0.0", 0, "40.0 s background") + line("30.0", 50, "4.0 s active (ended 0.6 s late)")
             + line("25.0", 400, "31.0 s mixed")
