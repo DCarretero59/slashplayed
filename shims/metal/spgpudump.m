@@ -4,14 +4,18 @@
 // formats, times, and the names the client gave its pipelines and functions: no shader, no contents.
 //
 // Off, nothing is hooked: one getenv as the device is made. On, every hook is one load and a branch between dumps.
-// A dump is SPD_TIMED frames recorded with GPU times, two of them printed (the first ones began before it), then
-// SPD_WATCH frames in which only the uses of render targets are noted, to tell what became of what was stored.
+// A full dump is SPD_TIMED frames recorded with GPU times, two of them printed (the first ones began before it), then
+// SPD_WATCH frames in which only the uses of render targets are noted, to tell what became of what was stored. Most
+// dumps are short: each encoder's times and a hash of its shape, and nothing watched. spd_plan says when: spread over
+// 45 minutes, and closer together after each change of the thermal state, which every dump begins with.
 //
 // Encoding order isn't GPU order (the client encodes on several threads), so each encoder only notes what it did,
 // and the notes are put in order once everything is committed: by commit, or by enqueue where there was one.
 //
 // GPU times come from a counter sample buffer at stage boundaries, which Apple GPUs have (they can't sample between
 // draws), given to Metal in a copy of the pass descriptor; SP_GPU_DUMP=60,notimes leaves descriptors alone.
+// SP_GPU_DUMP=60,split times each dispatch: in some of a dump's frames a compute encoder of a few dispatches is made
+// into one encoder for each (SPDSplit), beside frames of the same dump left as they were.
 //
 // What it can't see is counted and printed ("notseen"): draws inside indirect command buffers, indirect counts,
 // textures reached through a heap or an argument buffer without a useResource, CPU reads, Metal 4 queues.
@@ -26,7 +30,10 @@
 #include <stdlib.h>
 #include <time.h>
 
-enum { SPD_WARM = 2, SPD_PRINT = 2, SPD_TIMED = 6, SPD_WATCH = 60, SPD_DUMPS = 20 };
+enum { SPD_WARM = 2, SPD_PRINT = 2, SPD_TIMED = 6, SPD_WATCH = 60 };
+enum { SPD_KINDS = 6, SPD_TIMED_SPLIT = SPD_WARM + SPD_KINDS + 2 };  // with ,split: the frames printed, and timed
+enum { SPD_DUMPS = 40, SPD_CLOSE = 10, SPD_SPAN = 45 * 60, SPD_HEATS = 30, SPD_APART = 10, SPD_FULL = 6 };  // see spd_plan
+enum { SPD_LOG_SHORT = 3000000, SPD_LOG_STOP = 6000000, SPD_SHAPES = 1000 };  // bytes: only short dumps from the first, none from the second
 enum { SPD_IDLE, SPD_TIMING, SPD_WATCHING };
 enum { SPD_SAMPLES = 4096, SPD_OPS = 48, SPD_PSOS = 16, SPD_ENCS = 16384 };
 enum { SPD_V = 1, SPD_F = 2, SPD_TILE = 4, SPD_MESH = 8, SPD_C = 16, SPD_RES_R = 32, SPD_RES_W = 64, SPD_BLIT_R = 128, SPD_BLIT_W = 256,
@@ -40,14 +47,19 @@ static _Atomic uint32_t spd_mtl4, spd_encs;
 static uint32_t spd_unhooked;
 static os_unfair_lock spd_lock = OS_UNFAIR_LOCK_INIT;
 static double spd_every;
-static BOOL spd_times;
+static BOOL spd_times, spd_splits;
+static _Atomic BOOL spd_full;        // this dump prints what a frame binds, not only its times
+static _Atomic uint64_t spd_presents;  // committed in this dump
+static uint64_t spd_said;            // bytes of the log
 static __thread int spd_inside;  // Metal's own call from one of its methods to another isn't the client's
 static const char spd_tex_key, spd_enc_key, spd_cb_key, spd_num_key, spd_pso_key;
 
 #ifndef SPD_TEST  // the test keeps the lines, and puts Metal's methods back
 static void spd_say(NSString *s) { fprintf(stderr, "[sp:Metal] gpudump: %s\n", s.UTF8String); }
 #define SPD_HOOKED(m, orig)
+static int spd_heat(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 #endif
+static void spd_put(NSString *s) { spd_said += s.length + 21; spd_say(s); }
 
 static inline BOOL spd_on(void) { return atomic_load_explicit(&spd_phase, memory_order_relaxed) != SPD_IDLE; }
 
@@ -153,6 +165,7 @@ typedef struct { uint8_t kind; uint32_t src, dst, pso, a[3], b[3], extra, barrie
     os_unfair_lock lock;  // a parallel encoder's children share one
     uint32_t gen;
     char kind;            // r render, p parallel, c compute, b blit
+    char mode, part;      // with ,split: the frame's kind (c, o, or f) as it began, and which dispatch of a split one, from 1
     char name[24];
     int natt, nops, npso, base;  // base: its first sample, or -1
     uint32_t ops, psoSets, draws, indirect, icb, tileDispatches, instances, other, occlusion, children, concurrent;
@@ -190,7 +203,7 @@ typedef struct { uint8_t kind; uint32_t src, dst, pso, a[3], b[3], extra, barrie
 
 // Which pipeline this is, noted as the client makes it: the label it gave, its functions' names, and, of a compute
 // one, which slots it reads and writes (bits, textures then buffers).
-@interface SPDPso : NSObject { @public NSString *name; BOOL known; uint32_t reads[2], writes[2]; }
+@interface SPDPso : NSObject { @public NSString *name; BOOL known, args; uint32_t reads[2], writes[2]; }  // args: reads an argument buffer
 @end
 @implementation SPDPso
 @end
@@ -198,9 +211,24 @@ typedef struct { uint8_t kind; uint32_t src, dst, pso, a[3], b[3], extra, barrie
 static NSMutableDictionary<NSNumber *, NSString *> *spd_pipelines;
 
 static struct { NSMutableArray<SPDBuf *> *bufs; id<MTLCounterSampleBuffer> samples; dispatch_group_t gpu; uint64_t frame0; double began;
-                MTLTimestamp cpu0, gpu0; uint64_t memory; int number; } spd_d;
+                MTLTimestamp cpu0, gpu0; uint64_t memory; int number, heat; char why; NSMutableArray *fences; NSCountedSet<NSString *> *left; } spd_d;
 static _Atomic int spd_next_sample;
-static _Atomic uint64_t spd_due;
+
+// Which kind of frame this is, with ,split: control ones as the client made them, ordered ones split with every part
+// after what the whole encoder waited for, free ones split and left to Metal's own tracking. Each kind is as early in
+// a dump as the others, and the dumps take turns. A frame ends as its presenting buffer is committed, or, with none, at
+// a new drawable.
+static char spd_mode(void) {
+    if (!spd_splits || atomic_load(&spd_phase) != SPD_TIMING) return 0;
+    uint64_t n = atomic_load(&spd_presents);
+    if (!n) n = atomic_load(&spd_frames) - spd_d.frame0;
+    return n < SPD_WARM || n >= SPD_WARM + SPD_KINDS ? 'c' : (spd_d.number & 1 ? "coffoc" : "cfoofc")[n - SPD_WARM];
+}
+static void spd_left(NSString *why) {  // a compute encoder that should have been split, and wasn't
+    os_unfair_lock_lock(&spd_lock);
+    if ([spd_d.left containsObject:why] || spd_d.left.count < 12) [spd_d.left addObject:why]; else [spd_d.left addObject:@"other"];
+    os_unfair_lock_unlock(&spd_lock);
+}
 
 static SPDEnc *spd_enc(id enc) {
     if (!spd_on() || spd_inside) return nil;
@@ -227,6 +255,7 @@ static SPDEnc *spd_begin(id cb, id enc, char kind, int base) {
     e->gen = atomic_load(&spd_gen);
     e->kind = kind;
     e->base = base;
+    e->mode = spd_mode();
     [spd_buf(cb, YES)->encs addObject:e];
     objc_setAssociatedObject(enc, &spd_enc_key, e, OBJC_ASSOCIATION_RETAIN);
     return e;
@@ -246,7 +275,7 @@ static void spd_used(SPDEnc *e, SPDTex *r, uint16_t how) {  // under its lock
     e->how[i] |= how;
 }
 static void spd_use_any(SPDEnc *e, id t, BOOL buffer, uint16_t how) {
-    if (!e || !t) return;
+    if (!e || !t || !atomic_load_explicit(&spd_full, memory_order_relaxed)) return;
     BOOL pass = e->kind == 'r' || e->kind == 'p', other = NO;
     SPDTex *r = spd_res(t, buffer, !pass);
     if (!r && (other = YES) && atomic_load_explicit(&spd_phase, memory_order_relaxed) == SPD_TIMING) r = spd_res(t, buffer, YES);
@@ -347,12 +376,13 @@ static id spd_child(id self, SEL _cmd) {  // a parallel encoder's child writes i
 }
 
 static id (*spd_compute_d_o)(id, SEL, MTLComputePassDescriptor *);
-static id spd_compute_make(id self, MTLComputePassDescriptor *d, MTLDispatchType type) {
+static id spd_split(id cb, id enc, MTLComputePassDescriptor *d);
+static id spd_compute_make(id self, MTLComputePassDescriptor *d, MTLDispatchType type, int base) {  // base: its samples, or -1 to take them
     MTLComputePassDescriptor *c = d ? [d copy] : [MTLComputePassDescriptor computePassDescriptor];
     if (!d) c.dispatchType = type;
-    int slot = 0, base = -1;
+    int slot = 0;
     while (slot < 4 && c.sampleBufferAttachments[slot].sampleBuffer) slot++;
-    if (slot == 4 || !spd_compute_d_o || (base = spd_sample(2)) < 0) return nil;
+    if (slot == 4 || !spd_compute_d_o || (base < 0 && (base = spd_sample(2)) < 0)) return nil;
     c.sampleBufferAttachments[slot].sampleBuffer = spd_d.samples;
     c.sampleBufferAttachments[slot].startOfEncoderSampleIndex = base;
     c.sampleBufferAttachments[slot].endOfEncoderSampleIndex = base + 1;
@@ -370,10 +400,10 @@ static id spd_compute_plain(id self, id e, BOOL concurrent) {
     static id name args { \
         if (!spd_on() || spd_inside) return name##_o call; \
         spd_inside++; \
-        id e = spd_compute_make(self, desc, type); \
+        id e = spd_compute_make(self, desc, type, -1); \
         if (!e) e = spd_compute_plain(self, name##_o call, type == MTLDispatchTypeConcurrent); \
         spd_inside--; \
-        return e; \
+        return spd_splits ? spd_split(self, e, desc) : e; \
     }
 SPD_COMPUTE(spd_compute, (id self, SEL _cmd), (self, _cmd), nil, MTLDispatchTypeSerial)
 SPD_COMPUTE(spd_compute_t, (id self, SEL _cmd, MTLDispatchType t), (self, _cmd, t), nil, t)
@@ -446,7 +476,7 @@ SPD_BUFFERS(spd_vb, SPD_V) SPD_BUFFERS(spd_fb, SPD_F) SPD_BUFFERS(spd_tib, SPD_T
 
 // A compute encoder's go in its slots: a dispatch uses what its pipeline does, not what's still bound.
 static void spd_slot(SPDEnc *e, NSUInteger i, id r, BOOL buffer, NSUInteger offset) {
-    if (!e || i >= SPD_SLOTS) return;
+    if (!e || i >= SPD_SLOTS || !atomic_load_explicit(&spd_full, memory_order_relaxed)) return;
     if (!e->bound) e->bound = [SPDBound new];
     if (buffer) i += SPD_SLOTS;
     e->bound->t[i] = spd_res(r, buffer, YES);
@@ -494,6 +524,13 @@ SPD_VOID(spd_cb_off, (id self, SEL _cmd, NSUInteger o, NSUInteger i), (self, _cm
 SPD_VOID(spd_cbytes, (id self, SEL _cmd, const void *p, NSUInteger n, NSUInteger i), (self, _cmd, p, n, i), spd_slot(e, i, nil, YES, n))
 
 static void spd_name(id p, NSString *label, id<MTLFunction> f, id<MTLFunction> g, MTLComputePipelineReflection *of);
+static SPDPso *spd_known(id p, BOOL compute) {
+    SPDPso *known = objc_getAssociatedObject(p, &spd_pso_key);
+    if (known || !compute) return known;
+    // Made by a way that isn't hooked: it may have kept its reflection.
+    spd_name(p, [p label], nil, nil, [p respondsToSelector:@selector(reflection)] ? [(id<MTLComputePipelineState>)p reflection] : nil);
+    return objc_getAssociatedObject(p, &spd_pso_key);
+}
 static void spd_pso(SPDEnc *e, id p, BOOL compute) {
     uint32_t n = spd_number(p, &spd_psos);
     os_unfair_lock_lock(&e->lock);
@@ -502,11 +539,7 @@ static void spd_pso(SPDEnc *e, id p, BOOL compute) {
     while (i < e->npso && e->psos[i] != n) i++;
     if (i == e->npso) { if (i < SPD_PSOS) e->psos[e->npso++] = n; }
     os_unfair_lock_unlock(&e->lock);
-    SPDPso *known = objc_getAssociatedObject(p, &spd_pso_key);
-    if (!known && compute) {  // made by a way that isn't hooked: it may have kept its reflection
-        spd_name(p, [p label], nil, nil, [p respondsToSelector:@selector(reflection)] ? [(id<MTLComputePipelineState>)p reflection] : nil);
-        known = objc_getAssociatedObject(p, &spd_pso_key);
-    }
+    SPDPso *known = spd_known(p, compute);
     if (compute) {
         objc_setAssociatedObject(e, &spd_num_key, @(n), OBJC_ASSOCIATION_RETAIN);  // the one in force, for the dispatch
         if (!e->bound) e->bound = [SPDBound new];
@@ -571,7 +604,7 @@ static void spd_dispatch(SPDEnc *e, int kind, MTLSize n, MTLSize g) {
     o->b[0] = (uint32_t)g.width; o->b[1] = (uint32_t)g.height; o->b[2] = (uint32_t)g.depth;
     o->barriers = e->barriers;
     SPDBound *b = e->bound;
-    if (!b) return;
+    if (!b || !atomic_load_explicit(&spd_full, memory_order_relaxed)) return;
     SPDPso *p = b->pso;
     BOOL keep = e->op && o >= e->op && o < e->op + SPD_OPS;
     if (keep) o->binds = calloc(2 * SPD_SLOTS, sizeof *o->binds);
@@ -627,6 +660,244 @@ static MTLResourceID spd_handle(id self, SEL _cmd) {
     return spd_handle_o(self, _cmd);
 }
 
+// ---- a compute encoder made into one for each dispatch
+
+// What the client gets in place of its encoder in a split frame. It writes the calls down; as the encoder ends they
+// are played into the real one up to the first dispatch, and for each dispatch after it into a new encoder on the same
+// buffer, which first gets every binding made so far again, by the same calls in the same order. A serial encoder runs
+// its dispatches one after the other, which the parts do too: by a fence of ours in an ordered frame, by Metal's
+// tracking in a free one.
+//
+// Anything it doesn't know how to carry over (a method that isn't here, a fence, an indirect dispatch, a counter
+// sample) plays what came before into the real encoder, leaves that one whole, and is counted with its name; from
+// then on every call goes straight through.
+enum { SPD_PARTS = 8, SPD_STEPS = 4096 };
+typedef id<MTLComputeCommandEncoder> SPDKE;
+typedef void (^SPDPlay)(SPDKE e);
+// what: d a dispatch; s a binding or another state, which every later part needs; r the same, saying a resource or a
+// heap is used; + and - a debug group's ends; 1 what happens once.
+@interface SPDStep : NSObject { @public char what; SPDPlay play; }
+@end
+@implementation SPDStep
+@end
+
+// Arrays are copied: the client may reuse its own before the encoder ends.
+static NSPointerArray *spd_keep(SPDIds p, NSUInteger n) {
+    NSPointerArray *a = [NSPointerArray strongObjectsPointerArray];
+    for (NSUInteger i = 0; i < n; i++) [a addPointer:(__bridge void *)p[i]];
+    return a;
+}
+#define SPD_LEND(name, kept) __unsafe_unretained id name[MAX(kept.count, 1u)]; name[0] = nil; for (NSUInteger i_ = 0; i_ < kept.count; i_++) name[i_] = (__bridge id)[kept pointerAtIndex:i_]
+
+@interface SPDSplit : NSProxy {
+@public
+    SPDKE real;
+    id<MTLCommandBuffer> cb;
+    char mode;
+    BOOL whole;              // left whole: every call goes straight to the real one
+    NSMutableArray<SPDStep *> *steps;
+    NSString *label, *bound; // bound: why Metal's own tracking may not be enough
+    int dispatches;
+    id t[SPD_SLOTS], b[SPD_SLOTS], pso;
+    NSMapTable<id, NSNumber *> *later;  // what the dispatches after the first use, and how
+}
+@end
+@implementation SPDSplit
+- (void)spLeave:(NSString *)why {
+    if (whole) return;
+    whole = YES;
+    if (why) spd_left(why);
+    for (SPDStep *s in steps) s->play(real);
+    steps = nil; later = nil; pso = nil;
+    for (int i = 0; i < SPD_SLOTS; i++) t[i] = b[i] = nil;
+}
+- (void)spStep:(char)what :(SPDPlay)play {
+    if (steps.count >= SPD_STEPS) [self spLeave:@"too many calls"];
+    if (whole) { play(real); return; }
+    SPDStep *s = [SPDStep new];
+    s->what = what;
+    s->play = play;
+    [steps addObject:s];
+}
+- (void)spBind:(id __strong *)slots :(SPDIds)r :(NSRange)n {
+    if (n.location >= SPD_SLOTS || n.length > SPD_SLOTS - n.location) [self spLeave:@"slot over 30"];
+    for (NSUInteger i = 0; !whole && i < n.length; i++) slots[n.location + i] = r ? r[i] : nil;
+}
+// What the dispatch being made uses, by its pipeline's reflection, or all that's bound without one.
+- (void)spUses {
+    SPDPso *p = pso ? spd_known(pso, YES) : nil;
+    if (!p || !p->known) bound = bound ?: @"free: a pipeline without a reflection";
+    else if (p->args) bound = bound ?: @"free: an argument buffer or an undescribed one";
+    for (int i = 0; i < 2 * SPD_SLOTS; i++) {
+        int k = i / SPD_SLOTS;
+        id<MTLResource> r = k ? b[i - SPD_SLOTS] : t[i];
+        uint32_t bit = 1u << (i % SPD_SLOTS);
+        if (!r || (p && p->known && !((p->reads[k] | p->writes[k]) & bit))) continue;
+        if (r.hazardTrackingMode != MTLHazardTrackingModeTracked) bound = bound ?: @"free: an untracked resource";
+        MTLResourceUsage u = p && p->known ? (p->reads[k] & bit ? MTLResourceUsageRead : 0) | (p->writes[k] & bit ? MTLResourceUsageWrite : 0)
+                             : k || [(id<MTLTexture>)r usage] & MTLTextureUsageShaderWrite ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead;
+        if (dispatches) [later setObject:@([later objectForKey:r].unsignedIntegerValue | u) forKey:r];
+    }
+}
+- (void)spDispatch:(SPDPlay)play {
+    if (!whole) { [self spUses]; dispatches++; }
+    [self spStep:'d' :play];
+}
+
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)p { if (!whole) pso = p; [self spStep:'s' :^(SPDKE e) { [e setComputePipelineState:p]; }]; }
+- (void)setTexture:(id<MTLTexture>)x atIndex:(NSUInteger)i { [self spBind:t :&x :NSMakeRange(i, 1)]; [self spStep:'s' :^(SPDKE e) { [e setTexture:x atIndex:i]; }]; }
+- (void)setTextures:(SPDIds)x withRange:(NSRange)r {
+    [self spBind:t :x :r];
+    NSPointerArray *a = spd_keep(x, r.length);
+    [self spStep:'s' :^(SPDKE e) { SPD_LEND(y, a); [e setTextures:y withRange:r]; }];
+}
+- (void)setBuffer:(id<MTLBuffer>)x offset:(NSUInteger)o atIndex:(NSUInteger)i { [self spBind:b :&x :NSMakeRange(i, 1)]; [self spStep:'s' :^(SPDKE e) { [e setBuffer:x offset:o atIndex:i]; }]; }
+- (void)setBuffers:(SPDIds)x offsets:(const NSUInteger *)o withRange:(NSRange)r {
+    [self spBind:b :x :r];
+    NSPointerArray *a = spd_keep(x, r.length);
+    NSData *at = [NSData dataWithBytes:o length:r.length * sizeof *o];
+    [self spStep:'s' :^(SPDKE e) { SPD_LEND(y, a); [e setBuffers:y offsets:at.bytes withRange:r]; }];
+}
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { [self spStep:'s' :^(SPDKE e) { [e setBufferOffset:o atIndex:i]; }]; }
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
+    [self spBind:b :NULL :NSMakeRange(i, 1)];
+    NSData *d = [NSData dataWithBytes:p length:n];
+    [self spStep:'s' :^(SPDKE e) { [e setBytes:d.bytes length:n atIndex:i]; }];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)x atIndex:(NSUInteger)i { [self spStep:'s' :^(SPDKE e) { [e setSamplerState:x atIndex:i]; }]; }
+- (void)setSamplerStates:(SPDIds)x withRange:(NSRange)r {
+    NSPointerArray *a = spd_keep(x, r.length);
+    [self spStep:'s' :^(SPDKE e) { SPD_LEND(y, a); [e setSamplerStates:y withRange:r]; }];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)x lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+    [self spStep:'s' :^(SPDKE e) { [e setSamplerState:x lodMinClamp:lo lodMaxClamp:hi atIndex:i]; }];
+}
+- (void)setSamplerStates:(SPDIds)x lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
+    NSPointerArray *a = spd_keep(x, r.length);
+    NSData *l = [NSData dataWithBytes:lo length:r.length * sizeof *lo], *h = [NSData dataWithBytes:hi length:r.length * sizeof *hi];
+    [self spStep:'s' :^(SPDKE e) { SPD_LEND(y, a); [e setSamplerStates:y lodMinClamps:l.bytes lodMaxClamps:h.bytes withRange:r]; }];
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { [self spStep:'s' :^(SPDKE e) { [e setThreadgroupMemoryLength:n atIndex:i]; }]; }
+- (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { [self spStep:'s' :^(SPDKE e) { [e setImageblockWidth:w height:h]; }]; }
+- (void)setStageInRegion:(MTLRegion)r { [self spStep:'s' :^(SPDKE e) { [e setStageInRegion:r]; }]; }
+- (void)useResource:(id<MTLResource>)x usage:(MTLResourceUsage)u { [self spStep:'r' :^(SPDKE e) { [e useResource:x usage:u]; }]; }
+- (void)useResources:(SPDIds)x count:(NSUInteger)n usage:(MTLResourceUsage)u {
+    NSPointerArray *a = spd_keep(x, n);
+    [self spStep:'r' :^(SPDKE e) { SPD_LEND(y, a); [e useResources:y count:n usage:u]; }];
+}
+- (void)useHeap:(id<MTLHeap>)x { bound = bound ?: @"free: a heap"; [self spStep:'r' :^(SPDKE e) { [e useHeap:x]; }]; }
+- (void)useHeaps:(SPDIds)x count:(NSUInteger)n {
+    bound = bound ?: @"free: a heap";
+    NSPointerArray *a = spd_keep(x, n);
+    [self spStep:'r' :^(SPDKE e) { SPD_LEND(y, a); [e useHeaps:y count:n]; }];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s { [self spStep:'1' :^(SPDKE e) { [e memoryBarrierWithScope:s]; }]; }
+- (void)memoryBarrierWithResources:(SPDIds)x count:(NSUInteger)n {
+    NSPointerArray *a = spd_keep(x, n);
+    [self spStep:'1' :^(SPDKE e) { SPD_LEND(y, a); [e memoryBarrierWithResources:y count:n]; }];
+}
+- (void)setLabel:(NSString *)s { label = s = [s copy]; [self spStep:'s' :^(SPDKE e) { e.label = s; }]; }
+- (NSString *)label { return whole || !label ? real.label : label; }
+- (void)insertDebugSignpost:(NSString *)s { s = [s copy]; [self spStep:'1' :^(SPDKE e) { [e insertDebugSignpost:s]; }]; }
+- (void)pushDebugGroup:(NSString *)s { s = [s copy]; [self spStep:'+' :^(SPDKE e) { [e pushDebugGroup:s]; }]; }
+- (void)popDebugGroup { [self spStep:'-' :^(SPDKE e) { [e popDebugGroup]; }]; }
+- (void)dispatchThreadgroups:(MTLSize)n threadsPerThreadgroup:(MTLSize)g { [self spDispatch:^(SPDKE e) { [e dispatchThreadgroups:n threadsPerThreadgroup:g]; }]; }
+- (void)dispatchThreads:(MTLSize)n threadsPerThreadgroup:(MTLSize)g { [self spDispatch:^(SPDKE e) { [e dispatchThreads:n threadsPerThreadgroup:g]; }]; }
+
+- (SPDKE)spPart:(int)k base:(int)base {
+    spd_inside++;
+    SPDKE e = spd_compute_make(cb, nil, MTLDispatchTypeSerial, base);
+    if (!e) e = spd_compute_plain(cb, spd_compute_o(cb, @selector(computeCommandEncoder)), NO);
+    spd_inside--;
+    SPDEnc *n = objc_getAssociatedObject(e, &spd_enc_key);
+    if (n) { n->mode = mode; n->part = k; }
+    return e;
+}
+// Ours, so not in the notes. The whole encoder waited for all that any dispatch uses before its first one ran: the
+// first part says it uses it too. Binding wouldn't do, Metal goes by what the pipeline reads.
+- (void)spWaitForAll:(SPDKE)e {
+    spd_inside++;
+    for (id r in later) [e useResource:r usage:[later objectForKey:r].unsignedIntegerValue];
+    BOOL after = NO;
+    for (SPDStep *s in steps) if (s->what == 'd') after = YES; else if (after && s->what == 'r') s->play(e);
+    spd_inside--;
+}
+- (SPDKE)spPlay {
+    if (whole) return real;
+    int base = -1;
+    NSString *why = dispatches < 2 ? @"" : dispatches > SPD_PARTS ? @"more than 8 dispatches" : mode == 'f' ? bound : nil;
+    if (!why && (base = spd_sample(2 * (dispatches - 1))) < 0) why = @"no samples left";
+    if (why) { [self spLeave:why.length ? why : nil]; return real; }
+    id<MTLFence> fence = nil;
+    if (mode == 'o') {
+        spd_inside++;
+        fence = [real.device newFence];
+        spd_inside--;
+        os_unfair_lock_lock(&spd_lock);
+        [spd_d.fences addObject:fence];  // the client's buffer may not keep what it's given
+        os_unfair_lock_unlock(&spd_lock);
+    }
+    SPDKE e = real;
+    SPDEnc *n = objc_getAssociatedObject(e, &spd_enc_key);
+    if (n) n->part = 1;
+    NSMutableArray<SPDStep *> *open = [NSMutableArray array];
+    NSUInteger at = 0;
+    for (int k = 0; k < dispatches; k++) {
+        if (k) {
+            e = [self spPart:k + 1 base:base + 2 * (k - 1)];
+            if (fence) { spd_inside++; [e waitForFence:fence]; spd_inside--; }
+            for (NSUInteger i = 0; i < at; i++) if (steps[i]->what == 's' || steps[i]->what == 'r') steps[i]->play(e);
+            for (SPDStep *g in open) g->play(e);
+        } else if (fence) [self spWaitForAll:e];
+        BOOL last = k == dispatches - 1, done = NO;
+        while (at < steps.count && (last || !done)) {
+            SPDStep *s = steps[at++];
+            if (s->what == '+') [open addObject:s];
+            if (s->what == '-' && open.count) [open removeLastObject];
+            s->play(e);
+            done = s->what == 'd';
+        }
+        if (last) break;
+        for (NSUInteger i = 0; i < open.count; i++) [e popDebugGroup];
+        if (fence) { spd_inside++; [e updateFence:fence]; spd_inside--; }
+        [e endEncoding];
+    }
+    whole = YES;  // nothing more to play
+    steps = nil; later = nil;
+    return e;
+}
+- (void)endEncoding {
+    [[self spPlay] endEncoding];
+    cb = nil;
+}
+
+// The rest of the object: what only asks goes to the real one, and what isn't known here leaves it whole.
+- (id<MTLDevice>)device { return real.device; }
+- (MTLDispatchType)dispatchType { return real.dispatchType; }
+- (Class)class { return [(id)real class]; }
+- (BOOL)respondsToSelector:(SEL)s { return [(id)real respondsToSelector:s]; }
+- (BOOL)conformsToProtocol:(Protocol *)p { return [(id)real conformsToProtocol:p]; }
+- (BOOL)isKindOfClass:(Class)c { return [(id)real isKindOfClass:c]; }
+- (NSString *)description { return [(id)real description]; }
+- (IMP)methodForSelector:(SEL)s { return class_getMethodImplementation(object_getClass(self), s); }
+- (id)forwardingTargetForSelector:(SEL)s { [self spLeave:NSStringFromSelector(s)]; return real; }
+@end
+
+static id spd_split(id cb, id enc, MTLComputePassDescriptor *d) {
+    SPDEnc *n = enc ? objc_getAssociatedObject(enc, &spd_enc_key) : nil;
+    if (!n || (n->mode != 'o' && n->mode != 'f')) return enc;
+    NSString *why = n->concurrent ? @"a concurrent encoder" : n->base < 0 ? @"no samples left" : nil;
+    for (int i = 0; i < 4 && d && !why; i++) if (d.sampleBufferAttachments[i].sampleBuffer) why = @"the client's counter samples";
+    if (why) { spd_left(why); return enc; }
+    SPDSplit *s = [SPDSplit alloc];
+    s->real = enc;
+    s->cb = cb;
+    s->mode = n->mode;
+    s->steps = [NSMutableArray array];
+    s->later = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory];
+    return s;
+}
+
 // ---- command buffers
 
 #define SPD_MAKE(name, args, call) static id (*name##_o) args; \
@@ -672,6 +943,7 @@ static void spd_commit(id self, SEL _cmd) {
             b->committed = YES;
             b->frame = atomic_load(&spd_frames);
             [spd_d.bufs addObject:b];
+            if (b->presents) atomic_fetch_add(&spd_presents, 1);
             if (phase == SPD_TIMING) dispatch_group_enter(group = spd_d.gpu);
         }
         os_unfair_lock_unlock(&spd_lock);
@@ -803,33 +1075,116 @@ static NSString *spd_opline(const SPDOp *o) {
     }
 }
 
+static NSString *spd_targets(SPDEnc *e, BOOL fates) {
+    NSMutableString *o = [NSMutableString string];
+    for (int k = 0; k < e->natt; k++) {
+        SPDAtt *a = &e->atts[k];
+        [o appendFormat:@" %s%d%s=T%u.%u.%u:f%u:%ux%u:%s<%s:%s", a->what < 8 ? "c" : a->what == 8 ? "d" : "s", a->what < 8 ? a->what : 0, a->resolve ? "r" : "", e->att[k]->num, a->level, a->slice,
+         a->fmt, a->w, a->h, a->load < 3 ? spd_loads[a->load] : "?", fates && a->load == MTLLoadActionLoad ? a->from : "-", a->store < 6 ? spd_stores[a->store] : "?"];
+        if (fates && spd_stored(a)) [o appendFormat:@">%s", a->fate[0] ? a->fate : "?"];
+    }
+    return o;
+}
+
+// The parts of a split encoder follow each other: all of them, or the one encoder.
+static NSRange spd_parts(NSArray<SPDEnc *> *encs, NSUInteger k) {
+    NSUInteger a = k, z = k + 1;
+    if (encs[k]->part) {
+        while (a && encs[a]->part > 1) a--;
+        while (z < encs.count && encs[z]->part > 1) z++;
+    }
+    return NSMakeRange(a, z - a);
+}
+// The same pass in another frame or dump has the same one: its kind, targets, dispatches, and copies' sizes, but no
+// resource's number. A split encoder has that of the whole one.
+static uint32_t spd_shape(NSArray<SPDEnc *> *encs, NSUInteger k) {
+    __block uint32_t h = 2166136261u;
+    void (^add)(uint32_t) = ^(uint32_t x) { for (int i = 0; i < 4; i++) h = (h ^ (x >> (8 * i) & 255)) * 16777619u; };
+    SPDEnc *e = encs[k];
+    add(e->kind); add(e->concurrent); add(e->layers);
+    for (int i = 0; i < e->natt; i++) {
+        SPDAtt *a = &e->atts[i];
+        add(a->what << 24 | a->load << 16 | a->store << 8 | a->resolve); add(a->fmt); add(a->w); add(a->h);
+    }
+    for (SPDEnc *p in [encs subarrayWithRange:spd_parts(encs, k)]) for (int i = 0; i < p->nops; i++) {
+        SPDOp *o = &p->op[i];
+        add(o->kind); add(o->pso);
+        for (int j = 0; j < 3; j++) { add(o->a[j]); add(o->b[j]); }
+    }
+    return h;
+}
+
+static NSMutableSet<NSNumber *> *spd_shapes;  // described already
 static void spd_write(NSArray<SPDBuf *> *bufs, NSArray<NSNumber *> *starts, NSUInteger first, NSUInteger end, int frame0, const MTLCounterResultTimestamp *ts, NSUInteger nts, double (^when)(uint64_t)) {
     NSMutableDictionary<NSNumber *, SPDTex *> *seen = [NSMutableDictionary dictionary];
     NSMutableSet<NSNumber *> *psos = [NSMutableSet set];
-    uint32_t icb = 0, indirect = 0, early = 0, heapUses = 0, untimed = 0, skewed = 0;
+    __block uint32_t icb = 0, indirect = 0, early = 0, heapUses = 0, untimed = 0, skewed = 0;
     double zero = 0;
     for (NSUInteger i = first; i < end; i++) if (bufs[i]->t0 > 0 && (!zero || bufs[i]->t0 < zero)) zero = bufs[i]->t0;
+    // An encoder's stages, begin and end.
+    NSString *(^spans)(SPDBuf *, SPDEnc *, NSString *, NSString *) = ^(SPDBuf *b, SPDEnc *e, NSString *before, NSString *equals) {
+        NSMutableString *o = [NSMutableString string];
+        BOOL render = e->kind == 'r' || e->kind == 'p';
+        if (e->base < 0 || e->base + (render ? 4 : 2) > (int)nts || !ts) { untimed++; return o; }
+        for (int s = 0; s < (render ? 2 : 1); s++) {
+            uint64_t x = ts[e->base + s * 2].timestamp, y = ts[e->base + s * 2 + 1].timestamp;
+            if (!x || !y || x == MTLCounterErrorValue || y == MTLCounterErrorValue || y < x) continue;  // a stage that didn't run
+            double a = when(x), z = when(y);
+            if (a < b->t0 - 0.002 || z > b->t1 + 0.002) skewed++;
+            [o appendFormat:@"%@%s%@%.3f-%.3f", before, !render ? "C" : s ? "F" : "V", equals, (a - zero) * 1e3, (z - zero) * 1e3];
+        }
+        return o;
+    };
     int f = frame0 - 1;
     for (NSUInteger i = first; i < end; i++) @autoreleasepool {
-        if ([starts containsObject:@(i)]) f++;
+        if ([starts containsObject:@(i)]) {
+            f++;
+            if (spd_splits) {
+                char kind = 0;
+                BOOL mixed = NO;
+                for (NSUInteger j = i; j < end && (j == i || ![starts containsObject:@(j)]); j++) for (SPDEnc *e in bufs[j]->encs) if (e->kind == 'c') { mixed |= kind && e->mode != kind; kind = e->mode; }
+                spd_put([NSString stringWithFormat:@"frame F%d kind=%s", f, mixed ? "mixed" : kind == 'c' ? "control" : kind == 'o' ? "ordered" : kind == 'f' ? "free" : "none"]);
+            }
+        }
         SPDBuf *b = bufs[i];
         early += b->early;
-        spd_say([NSString stringWithFormat:@"buffer F%dB%lu queue=%u gpu=%.3f-%.3f status=%d encoders=%lu waits=%u signals=%u%@%@", f, (unsigned long)(i - [starts[f] unsignedIntegerValue]),
+        // A shape is described once a launch, by the first pass that had it.
+        for (NSUInteger k = 0; k < b->encs.count; k++) {
+            SPDEnc *e = b->encs[k];
+            uint32_t sig = spd_shape(b->encs, k);
+            if (e->part > 1 || spd_shapes.count >= SPD_SHAPES || [spd_shapes containsObject:@(sig)]) continue;
+            [spd_shapes addObject:@(sig)];
+            NSMutableString *o = [NSMutableString stringWithFormat:@"shape %08x %s %s", sig, e->kind == 'c' ? "compute" : e->kind == 'b' ? "blit" : "render", e->name];
+            if (e->kind == 'c') [o appendFormat:@" type=%s", e->concurrent ? "concurrent" : "serial"];
+            else if (e->kind != 'b') [o appendFormat:@" draws=%u vtx=%llu%@", e->draws, e->vertices, spd_targets(e, NO)];
+            uint32_t n = 0;
+            NSMutableArray *ops = [NSMutableArray array];
+            for (SPDEnc *p in [b->encs subarrayWithRange:spd_parts(b->encs, k)]) { n += p->ops; for (int j = 0; j < p->nops; j++) { [ops addObject:spd_opline(&p->op[j])]; if (p->op[j].pso) [psos addObject:@(p->op[j].pso)]; } }
+            if (n) [o appendFormat:@" n=%u ops=%@", n, [ops componentsJoinedByString:@","]];
+            if (e->uploads) [o appendFormat:@" uploads=%llu:%llu", e->uploads, e->uploadBytes];
+            spd_put(o);
+        }
+        if (!atomic_load(&spd_full) || (spd_splits && f > frame0)) {  // only the times, a buffer a line
+            NSMutableString *o = [NSMutableString stringWithFormat:@"times F%dB%lu gpu=%.3f-%.3f", f, (unsigned long)(i - [starts[f] unsignedIntegerValue]), (b->t0 - zero) * 1e3, (b->t1 - zero) * 1e3];
+            for (NSUInteger k = 0; k < b->encs.count; k++) {
+                SPDEnc *e = b->encs[k];
+                icb += e->icb; indirect += e->indirect; heapUses += e->nheaps;
+                char mode[2] = {e->part ? e->mode : 0};
+                [o appendFormat:@" %s=%c%s:%08x%@", strchr(e->name, 'E'), e->kind == 'p' ? 'r' : e->kind, mode, spd_shape(b->encs, k), spans(b, e, @":", @"")];
+            }
+            spd_put(o);
+            continue;
+        }
+        spd_put([NSString stringWithFormat:@"buffer F%dB%lu queue=%u gpu=%.3f-%.3f status=%d encoders=%lu waits=%u signals=%u%@%@", f, (unsigned long)(i - [starts[f] unsignedIntegerValue]),
                  b->queue, (b->t0 - zero) * 1e3, (b->t1 - zero) * 1e3, b->status, (unsigned long)b->encs.count, b->waits, b->signals,
                  b->presents ? [NSString stringWithFormat:@" present=T%u", b->present] : @"", b->early ? @" early" : @""]);
-        for (SPDEnc *e in b->encs) {
+        for (NSUInteger at = 0; at < b->encs.count; at++) {
+            SPDEnc *e = b->encs[at];
             NSMutableString *o = [NSMutableString stringWithFormat:@"%s %s", e->kind == 'c' ? "compute" : e->kind == 'b' ? "blit" : "render", e->name];
             icb += e->icb; indirect += e->indirect; heapUses += e->nheaps;
             BOOL render = e->kind == 'r' || e->kind == 'p';
-            if (e->base >= 0 && e->base + (render ? 4 : 2) <= (int)nts && ts) {
-                for (int s = 0; s < (render ? 2 : 1); s++) {
-                    uint64_t x = ts[e->base + s * 2].timestamp, y = ts[e->base + s * 2 + 1].timestamp;
-                    if (!x || !y || x == MTLCounterErrorValue || y == MTLCounterErrorValue || y < x) continue;  // a stage that didn't run
-                    double a = when(x), z = when(y);
-                    if (a < b->t0 - 0.002 || z > b->t1 + 0.002) skewed++;
-                    [o appendFormat:@" %s=%.3f-%.3f", !render ? "C" : s ? "F" : "V", (a - zero) * 1e3, (z - zero) * 1e3];
-                }
-            } else untimed++;
+            [o appendString:spans(b, e, @" ", @"=")];
+            [o appendFormat:@" sig=%08x", spd_shape(b->encs, at)];
             if (render) {
                 [o appendFormat:@" draws=%u inst=%u vtx=%llu pso=%u/%d view=%ux%u scissored=%u", e->draws, e->instances, e->vertices, e->psoSets, e->npso, e->vw, e->vh, e->scissored];
                 if (e->indirect) [o appendFormat:@" indirect=%u", e->indirect];
@@ -841,14 +1196,8 @@ static void spd_write(NSArray<SPDBuf *> *bufs, NSArray<NSNumber *> *starts, NSUI
                 if (!e->natt) [o appendString:@" noattachments"];
             } else if (e->kind == 'c') [o appendFormat:@" type=%s%@", e->concurrent ? "concurrent" : "serial", e->icb ? [NSString stringWithFormat:@" icb=%u", e->icb] : @""];
             if (e->barriers) [o appendFormat:@" barriers=%u", e->barriers];
-            for (int k = 0; k < e->natt; k++) {
-                SPDAtt *a = &e->atts[k];
-                SPDTex *t = e->att[k];
-                seen[@(t->num)] = t;
-                [o appendFormat:@" %s%d%s=T%u.%u.%u:f%u:%ux%u:%s<%s:%s", a->what < 8 ? "c" : a->what == 8 ? "d" : "s", a->what < 8 ? a->what : 0, a->resolve ? "r" : "", t->num, a->level, a->slice,
-                 a->fmt, a->w, a->h, a->load < 3 ? spd_loads[a->load] : "?", a->load == MTLLoadActionLoad ? a->from : "-", a->store < 6 ? spd_stores[a->store] : "?"];
-                if (spd_stored(a)) [o appendFormat:@">%s", a->fate[0] ? a->fate : "?"];
-            }
+            for (SPDTex *t in e->att) seen[@(t->num)] = t;
+            [o appendString:spd_targets(e, YES)];
             NSString *(^hows)(uint16_t) = ^(uint16_t h) {
                 NSMutableString *w = [NSMutableString string];
                 for (int k = 0; k < 11; k++) if (h >> k & 1) [w appendFormat:@"%c", "vftmcrwRWio"[k]];
@@ -880,7 +1229,7 @@ static void spd_write(NSArray<SPDBuf *> *bufs, NSArray<NSNumber *> *starts, NSUI
                 }
             }
             if (e->uploads) [o appendFormat:@" uploads=%llu:%llu", e->uploads, e->uploadBytes];
-            spd_say(o);
+            spd_put(o);
             uint32_t barriers = 0;
             for (int k = 0; k < e->nops; k++) {  // a dispatch's bindings, a line each
                 SPDOp *p = &e->op[k];
@@ -894,27 +1243,34 @@ static void spd_write(NSArray<SPDBuf *> *bufs, NSArray<NSNumber *> *starts, NSUI
                     if (x.num && x.offset) [l appendFormat:@"+%u", x.offset];
                     else if (x.offset) [l appendFormat:@" b%d=bytes:%u", i % SPD_SLOTS, x.offset];
                 }
-                spd_say(l);
+                spd_put(l);
             }
         }
     }
     for (NSNumber *n in [seen.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         SPDTex *t = seen[n];
         if (t->buffer) {
-            spd_say([NSString stringWithFormat:@"memory U%u bytes=%llu storage=%s hazard=%u%@", t->num, t->bytes, spd_storages[t->storage & 3], t->hazard,
+            spd_put([NSString stringWithFormat:@"memory U%u bytes=%llu storage=%s hazard=%u%@", t->num, t->bytes, spd_storages[t->storage & 3], t->hazard,
                      t->heap ? [NSString stringWithFormat:@" heap=H%u", t->heap] : @""]);
             continue;
         }
-        spd_say([NSString stringWithFormat:@"texture T%u %ux%ux%u layers=%u mips=%u samples=%u type=%u f%u storage=%s usage=0x%x bytes=%llu compression=%u hazard=%u%@%s%s%s", t->num, t->w, t->h, t->d, t->layers,
+        spd_put([NSString stringWithFormat:@"texture T%u %ux%ux%u layers=%u mips=%u samples=%u type=%u f%u storage=%s usage=0x%x bytes=%llu compression=%u hazard=%u%@%s%s%s", t->num, t->w, t->h, t->d, t->layers,
                  t->mips, t->samples, t->type, t->fmt, spd_storages[t->storage & 3], t->usage, t->bytes, t->compression, t->hazard, t->heap ? [NSString stringWithFormat:@" heap=H%u", t->heap] : @"",
                  t->surface ? " surface" : "", t->fbonly ? " framebufferonly" : "", t->taken ? " argbuf" : ""]);
     }
     os_unfair_lock_lock(&spd_lock);
     NSDictionary *facts = [spd_pipelines copy];
     os_unfair_lock_unlock(&spd_lock);
-    for (NSNumber *n in [psos.allObjects sortedArrayUsingSelector:@selector(compare:)]) if (facts[n]) spd_say([NSString stringWithFormat:@"pipeline %@", facts[n]]);
-    spd_say([NSString stringWithFormat:@"notseen: draws in %u indirect command buffers, sizes of %u indirect draws or dispatches, %u heaps used, %u buffers begun early, "
-             "%u encoders untimed, %u times off, %u Metal 4 queues, %u methods not hooked", icb, indirect, heapUses, early, untimed, skewed, atomic_load(&spd_mtl4), spd_unhooked]);
+    for (NSNumber *n in [psos.allObjects sortedArrayUsingSelector:@selector(compare:)]) if (facts[n]) spd_put([NSString stringWithFormat:@"pipeline %@", facts[n]]);
+    NSMutableString *left = [NSMutableString string];
+    os_unfair_lock_lock(&spd_lock);
+    NSCountedSet<NSString *> *why = [spd_d.left copy];
+    os_unfair_lock_unlock(&spd_lock);
+    NSUInteger nleft = 0;
+    for (NSString *w in [why.allObjects sortedArrayUsingSelector:@selector(compare:)]) { nleft += [why countForObject:w]; [left appendFormat:@"%s%@ x%lu", left.length ? "; " : "", w, (unsigned long)[why countForObject:w]]; }
+    if (spd_splits) left = [NSMutableString stringWithFormat:@", %lu compute encoders left whole%@", (unsigned long)nleft, nleft ? [NSString stringWithFormat:@" (%@)", left] : @""];
+    spd_put([NSString stringWithFormat:@"notseen: draws in %u indirect command buffers, sizes of %u indirect draws or dispatches, %u heaps used, %u buffers begun early, "
+             "%u encoders untimed, %u times off, %u Metal 4 queues, %u methods not hooked%@", icb, indirect, heapUses, early, untimed, skewed, atomic_load(&spd_mtl4), spd_unhooked, left]);
 }
 
 static id<MTLCounterSampleBuffer> spd_samples(id<MTLDevice> dev) {
@@ -933,6 +1289,39 @@ static id<MTLCounterSampleBuffer> spd_samples(id<MTLDevice> dev) {
 static id<MTLDevice> spd_device;
 static id<MTLCounterSampleBuffer> spd_spare;
 
+// When to dump, in seconds since the first drawable. SPD_DUMPS regular ones: the first SPD_CLOSE as far apart as asked,
+// the others far enough to reach SPD_SPAN. And up to SPD_HEATS more after a change of the thermal state: at once, then
+// 10, 30, 70, and 150 s after it. SPD_APART from the end of one to the next.
+static struct { int regular, heats, step, state; double due, changed, last; } spd_plan;
+static uint64_t spd_start;
+static _Atomic uint64_t spd_asked_heat;
+static BOOL spd_finishing;
+static void spd_plan_new(void) { memset(&spd_plan, 0, sizeof spd_plan); spd_plan.due = spd_every; spd_plan.changed = -1; spd_plan.last = -1e9; spd_plan.state = -1; }
+static BOOL spd_plan_heat(double now, int state) {  // whether it changed
+    int was = spd_plan.state;
+    spd_plan.state = state;
+    if (was < 0 || was == state) return NO;
+    spd_plan.changed = now;
+    spd_plan.step = 0;
+    return YES;
+}
+static char spd_plan_due(double now) {  // r, h, or 0 for not yet
+    static const double after[] = {0, 10, 30, 70, 150};
+    if (now < spd_plan.last + MIN(SPD_APART, spd_every)) return 0;
+    if (spd_plan.changed >= 0 && spd_plan.step < 5 && spd_plan.heats < SPD_HEATS && now >= spd_plan.changed + after[spd_plan.step]) return 'h';
+    return spd_plan.regular < SPD_DUMPS && now >= spd_plan.due ? 'r' : 0;
+}
+static BOOL spd_plan_take(double now, char why) {  // whether this one is a full one
+    BOOL full;
+    if (why == 'h') { spd_plan.heats++; full = !spd_plan.step++; }
+    else {
+        full = spd_plan.regular++ % SPD_FULL == 0;
+        spd_plan.due = now + (spd_plan.regular < SPD_CLOSE ? spd_every : MAX(spd_every, (SPD_SPAN - SPD_CLOSE * spd_every) / (SPD_DUMPS - SPD_CLOSE)));
+    }
+    return full && spd_said < SPD_LOG_SHORT;
+}
+static BOOL spd_plan_over(void) { return spd_said >= SPD_LOG_STOP || (spd_plan.regular >= SPD_DUMPS && spd_plan.heats >= SPD_HEATS); }
+
 static void spd_finish(void) {
     NSMutableArray<SPDBuf *> *bufs = spd_d.bufs;
     long late = dispatch_group_wait(spd_d.gpu, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
@@ -948,70 +1337,94 @@ static void spd_finish(void) {
         if (presents ? bufs[i - 1]->presents : bufs[i]->frame != bufs[i - 1]->frame) [starts addObject:@(i)];
     for (NSUInteger f = 0, i = 0; i < bufs.count; i++) {
         while (f + 1 < starts.count && starts[f + 1].unsignedIntegerValue <= i) f++;
-        for (NSUInteger k = 0; k < bufs[i]->encs.count; k++)
-            snprintf(bufs[i]->encs[k]->name, sizeof bufs[i]->encs[k]->name, "F%luB%luE%lu", (unsigned long)f, (unsigned long)(i - starts[f].unsignedIntegerValue), (unsigned long)k);
+        int n = -1;  // a split encoder's parts share its number: the ones after it keep theirs
+        for (SPDEnc *e in bufs[i]->encs) {
+            if (e->part < 2) n++;
+            int l = snprintf(e->name, sizeof e->name, "F%luB%luE%d", (unsigned long)f, (unsigned long)(i - starts[f].unsignedIntegerValue), n);
+            if (e->part) snprintf(e->name + l, sizeof e->name - l, "p%d", e->part);
+        }
     }
-    spd_follow(bufs);
+    if (atomic_load(&spd_full)) spd_follow(bufs);
     NSData *data = spd_d.samples && !late ? [spd_d.samples resolveCounterRange:NSMakeRange(0, MIN(atomic_load(&spd_next_sample), SPD_SAMPLES))] : nil;
     MTLTimestamp cpu0 = spd_d.cpu0, gpu0 = spd_d.gpu0;
     // The two clocks are read together at both ends of the dump; the CPU's is the one GPUStartTime is in.
     double rate = gpu1 > gpu0 ? (double)(cpu1 - cpu0) / (double)(gpu1 - gpu0) : 1;
-    NSUInteger last = MIN(starts.count - 1, (NSUInteger)(SPD_WARM + SPD_PRINT));
-    spd_say([NSString stringWithFormat:@"dump %d begin at=%.1f frames=%lu watched=%d buffers=%lu encoders=%u timed=%d memory=%llu", spd_d.number, spd_d.began,
-             (unsigned long)(last > SPD_WARM ? last - SPD_WARM : 0), (int)starts.count, (unsigned long)bufs.count, atomic_load(&spd_encs), data != nil, spd_d.memory]);
+    NSUInteger last = MIN(starts.count - 1, (NSUInteger)(SPD_WARM + (spd_splits ? SPD_KINDS : SPD_PRINT)));
+    spd_put([NSString stringWithFormat:@"dump %d begin at=%.1f frames=%lu watched=%d buffers=%lu encoders=%u timed=%d memory=%llu thermal=%d why=%s full=%d split=%d", spd_d.number, spd_d.began,
+             (unsigned long)(last > SPD_WARM ? last - SPD_WARM : 0), (int)starts.count, (unsigned long)bufs.count, atomic_load(&spd_encs), data != nil, spd_d.memory,
+             spd_d.heat, spd_d.why == 'h' ? "thermal" : "regular", atomic_load(&spd_full), spd_splits]);
     if (last > SPD_WARM)
         spd_write(bufs, starts, starts[SPD_WARM].unsignedIntegerValue, starts[last].unsignedIntegerValue, SPD_WARM, data.bytes, data.length / sizeof(MTLCounterResultTimestamp),
                   ^double(uint64_t g) { return (cpu0 + ((double)g - (double)gpu0) * rate) / 1e9; });
-    spd_say([NSString stringWithFormat:@"dump %d end", spd_d.number]);
+    spd_put([NSString stringWithFormat:@"dump %d end", spd_d.number]);
     __attribute__((objc_precise_lifetime)) id<MTLCounterSampleBuffer> done = spd_d.samples;  // let go of after the lock
     os_unfair_lock_lock(&spd_lock);
     spd_d.bufs = nil;
     spd_d.samples = nil;
+    if (!late) spd_d.fences = nil;  // else until the next dump: the GPU isn't done with them
     os_unfair_lock_unlock(&spd_lock);
-    spd_spare = spd_d.number < SPD_DUMPS ? spd_samples(spd_device) : nil;
-    spd_due = spd_d.number < SPD_DUMPS ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)(spd_every * 1e9) : UINT64_MAX;
+    spd_spare = nil;
+    if (!spd_plan_over()) spd_spare = spd_samples(spd_device);
+    else spd_put([NSString stringWithFormat:@"no more dumps: %d, and %llu bytes of log", spd_d.number, spd_said]);
 }
 
 // Each new drawable moves the dump on. The client takes them on one thread; the lock is for a client that doesn't.
 static id (*spd_drawable_o)(id, SEL);
 static id spd_drawable(id self, SEL _cmd) {
     id d = spd_drawable_o(self, _cmd);
-    static _Atomic uint64_t start;
-    static BOOL finishing;
     uint64_t frame = atomic_fetch_add(&spd_frames, 1) + 1, now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    // Metal's answers for a dump that may start now, read before the lock: Metal may ask the device in turn, and
+    int heat = -1;
+    if (now - atomic_load(&spd_asked_heat) >= NSEC_PER_SEC) { atomic_store(&spd_asked_heat, now); heat = spd_heat(); }
+    os_unfair_lock_lock(&spd_lock);
+    if (!spd_start) spd_start = now;
+    double at = (now - spd_start) / 1e9;
+    int was = spd_plan.state, phase = atomic_load(&spd_phase);
+    BOOL changed = heat >= 0 && spd_plan_heat(at, heat);
+    BOOL idle = phase == SPD_IDLE && !spd_finishing && !spd_plan_over();
+    char why = idle ? spd_plan_due(at) : 0;
+    os_unfair_lock_unlock(&spd_lock);
+    if (changed) spd_say([NSString stringWithFormat:@"thermal %d to %d at=%.1f", was, heat, at]);
+    // Metal's answers for a dump that starts now, read with no lock held: Metal may ask the device in turn, and
     // those questions are hooked.
     MTLTimestamp cpu0 = 0, gpu0 = 0;
     uint64_t memory = 0;
-    if (atomic_load(&spd_phase) == SPD_IDLE && start && now >= spd_due) {
+    if (why) {
         memory = spd_device.currentAllocatedSize;
         [spd_device sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
     }
     os_unfair_lock_lock(&spd_lock);
-    int phase = atomic_load(&spd_phase);
-    if (!start) { start = now; spd_due = now + (uint64_t)(spd_every * 1e9); }
-    if (phase == SPD_IDLE && !finishing && cpu0 && now >= spd_due) {
+    phase = atomic_load(&spd_phase);
+    BOOL done = NO;
+    if (why && phase == SPD_IDLE && !spd_finishing) {
         spd_d.bufs = [NSMutableArray array];
+        spd_d.fences = [NSMutableArray array];
+        spd_d.left = [NSCountedSet set];
         spd_d.gpu = dispatch_group_create();
         spd_d.samples = spd_spare;
         spd_d.frame0 = frame;
-        spd_d.began = (now - start) / 1e9;
+        spd_d.began = at;
         spd_d.memory = memory;
+        spd_d.heat = spd_plan.state;
+        spd_d.why = why;
         spd_d.number++;
         spd_d.cpu0 = cpu0; spd_d.gpu0 = gpu0;
+        atomic_store(&spd_full, spd_plan_take(at, why));
         atomic_store(&spd_next_sample, 0);
+        atomic_store(&spd_presents, 0);
         atomic_store(&spd_encs, 0);
         atomic_fetch_add(&spd_gen, 1);
         atomic_store(&spd_phase, SPD_TIMING);
-    } else if (phase == SPD_TIMING && frame >= spd_d.frame0 + SPD_TIMED) {
-        atomic_store(&spd_phase, SPD_WATCHING);
-    } else if (phase == SPD_WATCHING && frame >= spd_d.frame0 + SPD_TIMED + SPD_WATCH) {
+    } else if (phase == SPD_TIMING && frame >= spd_d.frame0 + (spd_splits ? SPD_TIMED_SPLIT : SPD_TIMED)) {
+        if (atomic_load(&spd_full)) atomic_store(&spd_phase, SPD_WATCHING); else done = YES;
+    } else if (phase == SPD_WATCHING && frame >= spd_d.frame0 + (spd_splits ? SPD_TIMED_SPLIT : SPD_TIMED) + SPD_WATCH) done = YES;
+    if (done) {
         atomic_store(&spd_phase, SPD_IDLE);
-        finishing = YES;
+        spd_finishing = YES;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             @autoreleasepool { spd_finish(); }
             os_unfair_lock_lock(&spd_lock);
-            finishing = NO;
+            spd_finishing = NO;
+            spd_plan.last = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - spd_start) / 1e9;
             os_unfair_lock_unlock(&spd_lock);
         });
     }
@@ -1151,9 +1564,29 @@ static NSString *spd_clean(NSString *s) {  // one word of a line
     }
     return o;
 }
+// Whether a struct a shader reads has another resource in it: an argument buffer.
+static BOOL spd_points(MTLStructType *s) {
+    for (MTLStructMember *m in s.members) {
+        MTLDataType d = m.dataType;
+        MTLStructType *in = m.structType;
+        for (MTLArrayType *a = m.arrayType; a; a = a.elementArrayType) { d = a.elementType; in = a.elementStructType; }
+        switch (d) {
+            case MTLDataTypeStruct: if (!in || spd_points(in)) return YES; break;
+            case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler: case MTLDataTypeRenderPipeline: case MTLDataTypeComputePipeline:
+            case MTLDataTypeIndirectCommandBuffer: case MTLDataTypeVisibleFunctionTable: case MTLDataTypeIntersectionFunctionTable:
+            case MTLDataTypePrimitiveAccelerationStructure: case MTLDataTypeInstanceAccelerationStructure: return YES;
+            default: break;
+        }
+    }
+    return NO;
+}
 static void spd_name(id p, NSString *label, id<MTLFunction> f, id<MTLFunction> g, MTLComputePipelineReflection *of) {
     if (!p) return;
     SPDPso *n = [SPDPso new];
+    for (id<MTLBinding> b in of.bindings) if (b.type == MTLBindingTypeBuffer && b.used) {
+        id<MTLBufferBinding> u = (id<MTLBufferBinding>)b;
+        n->args |= u.bufferDataType == MTLDataTypeStruct && (!u.bufferStructType || spd_points(u.bufferStructType));
+    }
     n->name = [NSString stringWithFormat:@"%@/%@%@", spd_clean(label), spd_clean(f.name), g ? [@"/" stringByAppendingString:spd_clean(g.name)] : @""];
     for (id<MTLBinding> b in of.bindings) {
         int k = b.type == MTLBindingTypeTexture ? 0 : b.type == MTLBindingTypeBuffer ? 1 : -1;
@@ -1185,7 +1618,8 @@ static void spd_nr_ra(id self, SEL _cmd, RD *d, U opt, SPDDoneR done) {
     spd_nr_ra_o(self, _cmd, d, opt, ^(id p, id r, NSError *e) { spd_name(p, l, v, f, nil); done(p, r, e); });
 }
 // A compute pipeline's reflection is asked for with it, and says what it writes; the pipeline is the same one.
-enum { SPD_REFLECT = MTLPipelineOptionBindingInfo };
+// With ,split it also says what's in its buffers.
+#define SPD_REFLECT (MTLPipelineOptionBindingInfo | (spd_splits ? MTLPipelineOptionBufferTypeInfo : 0))
 SPD_NEW(spd_nc_r, (id self, SEL _cmd, id<MTLFunction> f, U opt, MTLComputePipelineReflection *__autoreleasing *ref, NSError **err), {
     MTLComputePipelineReflection *__autoreleasing mine = nil;
     id p = spd_nc_r_o(self, _cmd, f, opt | SPD_REFLECT, &mine, err);
@@ -1225,6 +1659,12 @@ static void spd_install(id<MTLDevice> dev) {
     if (!v || atof(v) <= 0) return;
     spd_every = atof(v) == 1 ? 60 : atof(v);
     spd_times = strstr(v, "notimes") == NULL;
+    spd_splits = spd_times && strstr(v, "split");
+    spd_plan_new();
+    spd_start = 0;
+    atomic_store(&spd_asked_heat, 0);
+    spd_said = 0;
+    spd_shapes = [NSMutableSet set];
     spd_device = dev;
     spd_pipelines = [NSMutableDictionary dictionary];
     @autoreleasepool {
@@ -1366,7 +1806,9 @@ static void spd_install(id<MTLDevice> dev) {
         SPD_HOOK(dc, "newComputePipelineStateWithDescriptor:options:completionHandler:", spd_nc_da);
         SPD_HOOK(NSClassFromString(@"CAMetalLayer"), "nextDrawable", spd_drawable);
         spd_spare = spd_samples(dev);
-        spd_say([NSString stringWithFormat:@"on: every %.0f s, at most %d times, %s", spd_every, SPD_DUMPS, spd_spare ? "with GPU times" : "without GPU times"]);
+        spd_splits &= spd_spare != nil;
+        spd_say([NSString stringWithFormat:@"on: every %.0f s, at most %d times and %d more as the heat changes, %s%s", spd_every, SPD_DUMPS, SPD_HEATS,
+                 spd_spare ? "with GPU times" : "without GPU times", spd_splits ? ", and of each dispatch" : ""]);
         spd_hook_asks(dev);
     }
 }

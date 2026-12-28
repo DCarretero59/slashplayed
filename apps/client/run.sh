@@ -51,7 +51,8 @@
 # lines are in Documents/spconsole.log, pull-logs.sh). SP_START_TEXT_SIZE=<XS…XXXL, AX1…AX5> sets the start
 # screen's Dynamic Type size.
 # SP_GPU_DUMP=<seconds> has the Metal shim (shims/metal/spgpudump.m) write down what two whole frames ask of the
-# GPU, that often (1: every 60 s), with GPU times (SP_GPU_DUMP=60,notimes: without); scripts/gpudump.py reads them.
+# GPU, that often (1: every 60 s), with GPU times (SP_GPU_DUMP=60,notimes: without; 60,split: of each dispatch in a
+# short compute encoder too); scripts/gpudump.py reads them.
 set -e
 cd "$(dirname "$0")"
 . ../../scripts/platform.sh

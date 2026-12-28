@@ -3,10 +3,14 @@
 
     scripts/gpudump.py <spconsole.log or console.txt> [--dump N] [--top N] [--trace DIR]
 
-Prints, for one dump (the last whole one by default): GPU ms per pass, the costliest first; what the passes load
+Prints, for one dump (the last full one by default): GPU ms per pass, the costliest first; what the passes load
 from memory and store to it; suspects, which are places to look and not proofs; and what the client asked of the
 device where an iPhone's answer differs from a Mac's. --trace joins it, by order in the frame, to the per-encoder
 times of an Instruments Metal trace exported as gpu-encoders.csv and gpu-intervals.csv.
+
+Then, over every dump in the log: with SP_GPU_DUMP=60,split, what each dispatch of a compute encoder costs, and the
+frames where such encoders were split beside the ones of the same dump left alone (control); and each pass by the
+phone's thermal state, the ones that grew most first.
 
 "alone" is time when nothing else ran on the GPU: the most that removing the pass can save. "share" splits the time
 of passes that ran at once evenly between them, so the shares add up to the frame.
@@ -35,6 +39,7 @@ class Pass:
     def __init__(self, line):
         self.kind, self.id, rest = (line.split(" ", 2) + [""])[:3]
         self.frame, self.buffer, self.encoder = map(int, re.match(r"F(\d+)B(\d+)E(\d+)", self.id).groups())
+        self.part, self.mode = 0, ""
         self.f = dict(re.findall(r"(?:^| )(\w+)=(\S*)", rest))
         self.times = [(k, *map(float, re.match(r"(-?[\d.]+)-(-?[\d.]+)$", self.f[k]).groups())) for k in "VFC" if k in self.f]
         self.att = []
@@ -72,13 +77,35 @@ class Pass:
                 tuple(re.sub(r"T\d+|\d{5,}", "T", o) for o in self.ops[:6]))
 
 
+class Times:
+    """A pass of which only the times were written, or one part of a split one."""
+    def __init__(self, frame, buffer, word):
+        name, _, rest = word.partition("=")
+        m = re.match(r"E(\d+)(?:p(\d+))?$", name)
+        kind, sig, *spans = rest.split(":")
+        self.frame, self.buffer, self.encoder, self.part, self.mode, self.f = frame, buffer, int(m[1]), int(m[2] or 0), kind[1:], {"sig": sig}
+        self.id = f"F{frame}B{buffer}{name}"
+        self.kind = dict(r="render", c="compute", b="blit")[kind[0]]
+        self.times = [(x[0], *map(float, re.match(r"(-?[\d.]+)-(-?[\d.]+)$", x[1:]).groups())) for x in spans if x]
+        self.share = self.alone = 0.0
+
+
 class Dump:
     def __init__(self):
         self.passes, self.buffers, self.textures, self.memory, self.pipelines, self.notseen, self.head, self.whole = [], [], {}, {}, {}, "", "", False
+        self.short, self.kinds = [], {}
+
+    def field(self, k):
+        m = re.search(rf" {k}=(\S+)", self.head)
+        return m[1] if m else None
+
+    def all(self):
+        """Every pass with its times, in order."""
+        return sorted(self.passes + self.short, key=lambda p: (p.frame, p.buffer, p.encoder, p.part))
 
 
 def read(path):
-    dumps, asked, answers, cur = [], {}, {}, None
+    dumps, asked, answers, shapes, cur = [], {}, {}, {}, None
     for raw in open(path, errors="replace"):
         i = raw.find("gpudump: ")
         if i < 0:
@@ -99,6 +126,14 @@ def read(path):
             w = s.split(" ", 1)[0]
             if w in ("render", "compute", "blit"):
                 cur.passes.append(Pass(s))
+            elif w == "times":
+                m = re.match(r"times F(\d+)B(\d+) gpu=\S+ ?(.*)", s)
+                cur.short += [Times(int(m[1]), int(m[2]), x) for x in m[3].split()]
+            elif w == "frame":
+                m = re.match(r"frame F(\d+) kind=(\w+)", s)
+                cur.kinds[int(m[1])] = m[2]
+            elif w == "shape":
+                shapes[s.split()[1]] = Pass(s.split(" ", 2)[2])
             elif w == "buffer":
                 m = re.match(r"buffer F(\d+)B(\d+) .*?gpu=(-?[\d.]+)-(-?[\d.]+)", s)
                 cur.buffers.append((int(m[1]), int(m[2]), float(m[3]), float(m[4]), s))
@@ -115,7 +150,7 @@ def read(path):
                 cur.pipelines[s.split()[1]] = s.split(" ", 2)[2]
             elif w == "notseen:":
                 cur.notseen = s[9:]
-    return dumps, asked, answers
+    return dumps, asked, answers, shapes
 
 
 def sweep(spans):
@@ -348,6 +383,150 @@ def report(d, top, want):
     print(f"\nnot seen: {d.notseen}")
 
 
+def middle(v, digits=3):
+    """The median, and where it lies 19 times out of 20 by the order of the values; with few, their range."""
+    v = sorted(v)
+    n, k = len(v), 0
+    p = tail = 0.5 ** n
+    while n >= 6 and tail + p * (n - k) / (k + 1) <= 0.025:
+        p *= (n - k) / (k + 1)
+        k += 1
+        tail += p
+    return f"{statistics.median(v):.{digits}f} ({v[k]:.{digits}f} to {v[n - 1 - k]:.{digits}f}{'' if n >= 6 else ', the range'}; {n})"
+
+
+def key(p):
+    return p.f.get("sig") or str(p.shape())
+
+
+def occurrences(d):
+    """Each pass by what it is and which one of those in its frame: ((shape, nth), frame) -> its parts, or itself."""
+    out, seen, last = collections.OrderedDict(), collections.Counter(), None
+    for p in d.all():
+        if p.part < 2:
+            k = key(p)
+            last = (k, seen[k, p.frame])
+            seen[k, p.frame] += 1
+        out.setdefault((last, p.frame), []).append(p)
+    return out
+
+
+def about(shapes, k, dumps):
+    p = shapes.get(k) or next((q for d in dumps for q in d.passes if key(q) == k), None)
+    return f"{p.kind} {p.what()}" if p else f"shape {k}"
+
+
+def lasts(ps):
+    """From a pass's first stage to its last part's end."""
+    t = [x for p in ps for x in p.times]
+    return (min(a for _, a, _ in t), max(b for _, _, b in t)) if t else None
+
+
+def busy(spans):
+    share, _, _ = sweep([(a, b, 0) for a, b in spans])
+    return share[0]
+
+
+def parts(dumps, shapes):
+    """What each dispatch costs, and split frames beside the control ones of the same dump."""
+    split = [d for d in dumps if d.field("split") == "1"]
+    if not split:
+        return
+    cost, total, reach, over, frame = ({} for _ in range(5))
+    add = lambda t, k, kind, d, v: t.setdefault(k, {}).setdefault(kind, {}).setdefault(d, []).append(v)
+    for i, d in enumerate(split):
+        order, occ = d.all(), occurrences(d)
+        rank = {id(p): n for n, p in enumerate(order)}
+        for (k, f), ps in occ.items():
+            if ps[0].kind != "compute" or not lasts(ps) or any(not p.times for p in ps):
+                continue
+            kind = {"o": "ordered", "f": "free"}.get(ps[0].mode) if ps[0].part else "control" if d.kinds.get(f) == "control" else None
+            if not kind:
+                continue  # left whole in a split frame, or in a mixed one: not a control either
+            a, b = lasts(ps)
+            for p in ps if ps[0].part else []:
+                add(cost, (k, p.part), kind, i, sum(z - y for _, y, z in p.times))
+            add(total, k, kind, i, sum(z - y for p in ps for _, y, z in p.times))
+            before = next((q for q in reversed(order[:rank[id(ps[0])]]) if q.kind == "render" and q.frame == f and q.times), None)
+            if before:
+                x, y = before.times[-1][1:]  # its fragments
+                add(reach, k, kind, i, b - x)
+                add(over, k, kind, i, max(0.0, y - a))
+        for f, kind in d.kinds.items():
+            t = [x[1:] for p in order if p.frame == f for x in p.times]
+            if kind in ("control", "ordered", "free") and t:
+                add(frame, 0, kind, i, busy(t))
+    flat = lambda t: [x for v in t.values() for x in v]
+    def against(t, kind):
+        """The same dump's frames of a kind less its control ones."""
+        c, o = t.get("control", {}), t.get(kind, {})
+        return [statistics.median(o[i]) - statistics.median(c[i]) for i in o if i in c]
+    print(f"\neach dispatch of the split encoders, over {len(split)} dumps (ms: median, 95% interval of it; how many)")
+    whole = {k for k, n in cost}
+    for k in sorted(whole, key=lambda k: -statistics.median(flat(total[k].get("ordered") or total[k].get("free")))):
+        print(f"  {about(shapes, k[0], dumps)}{f', number {k[1] + 1} of these in the frame' if k[1] else ''}")
+        for n in sorted(n for q, n in cost if q == k):
+            print(f"    dispatch {n - 1}:  " + "   ".join(f"{kind} {middle(flat(cost[k, n][kind]))}" for kind in ("ordered", "free") if kind in cost[k, n]))
+        for title, t in (("all of it", total), ("from the start of the draw before it to its end", reach), ("began before that draw's end, by", over)):
+            if k not in t:
+                continue
+            print(f"    {title}:  " + "   ".join(f"{kind} {middle(flat(t[k][kind]))}" for kind in ("control", "ordered", "free") if kind in t[k]))
+            for kind in ("ordered", "free"):
+                if t is not over and (v := against(t[k], kind)):
+                    print(f"      {kind} less control, by dump: {middle(v)}")
+    if not whole:
+        print("  none was split: see what the dumps' last lines say was left whole")
+    if frame:
+        print("  GPU busy in a whole frame:  " + "   ".join(f"{kind} {middle(flat(frame[0][kind]))}" for kind in ("control", "ordered", "free") if kind in frame[0]))
+        for kind in ("ordered", "free"):
+            if v := against(frame[0], kind):
+                print(f"      {kind} less control, by dump: {middle(v)}")
+    mixed = sum(k == "mixed" for d in split for k in d.kinds.values())
+    if mixed:
+        print(f"  {mixed} frames were part one kind and part another (the client had begun the next one): their split encoders count, the frames don't")
+    left = collections.Counter()
+    for d in split:
+        if m := re.search(r"left whole \((.*)\)", d.notseen):
+            for x in m[1].split("; "):
+                left[x.rsplit(" x", 1)[0]] += int(x.rsplit(" x", 1)[1])
+    if left:
+        print("  left whole in the split frames: " + ", ".join(f"{v} for {k}" for k, v in left.most_common()))
+
+
+THERMAL = {"0": "nominal", "1": "fair", "2": "serious", "3": "critical"}
+
+
+def heat(dumps, shapes, top):
+    """GPU ms a frame of each pass, by the thermal state its dump began in. Split frames are left out."""
+    states = collections.defaultdict(lambda: [0, collections.Counter(), 0.0, 0, collections.Counter()])  # frames, ms by shape, busy, dumps, passes by shape
+    for d in dumps:
+        t = d.field("thermal")
+        if t is None or not d.all():
+            continue
+        frames = {p.frame for p in d.all() if d.kinds.get(p.frame, "control") in ("control", "none")}
+        spans = [(a, b, p.id) for p in d.all() for _, a, b in p.times]
+        share, _, _ = sweep(spans)
+        s = states[t]
+        s[0] += len(frames)
+        s[3] += 1
+        for (k, f), ps in occurrences(d).items():
+            if f in frames:
+                s[1][k[0]] += sum(share[p.id] for p in ps)
+                s[4][k[0]] += 1
+        for f in frames:
+            s[2] += busy([x[1:] for p in d.all() if p.frame == f for x in p.times])
+    states = {t: s for t, s in sorted(states.items()) if s[0] and s[2]}
+    if not states:
+        return
+    print("\nby thermal state (GPU ms a frame, share, of all the passes of a shape; in brackets how many a frame)")
+    print("  " + "  ".join(f"{THERMAL.get(t, t):>8}" for t in states) + ("    growth" if len(states) > 1 else ""))
+    row = lambda v: "  " + "  ".join(f"{x:8.2f}" for x in v) + (f"  {v[-1] - v[0]:+8.2f}" if len(v) > 1 else "")
+    print(row([s[2] / s[0] for s in states.values()]) + "  all of the frame, " + ", ".join(f"{s[3]} dumps {THERMAL.get(t, t)}" for t, s in states.items()))
+    rows = {k: [s[1][k] / s[0] for s in states.values()] for k in {k for s in states.values() for k in s[1]}}
+    for k, v in sorted(rows.items(), key=lambda kv: (-(kv[1][-1] - kv[1][0]) if len(states) > 1 else 0, -sum(kv[1])))[:top]:
+        print(row(v) + f"  [{', '.join(f'{s[4][k] / s[0]:.1f}' for s in states.values())}] {about(shapes, k, dumps)}")
+
+
 def capabilities(asked, answers):
     if not asked and not answers:
         return
@@ -427,22 +606,27 @@ def trace(d, folder):
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("log")
-    a.add_argument("--dump", type=int, help="which dump, from 1 (default: the last whole one)")
+    a.add_argument("--dump", type=int, help="which dump, from 1 (default: the last full one)")
     a.add_argument("--top", type=int, default=30)
     a.add_argument("--pass", dest="want", action="append", default=[], help="show this pass in full (F2B3E14; may be repeated; default: the costliest compute pass and the render pass before it)")
     a.add_argument("--trace", help="a folder with gpu-encoders.csv and gpu-intervals.csv")
     o = a.parse_args()
-    dumps, asked, answers = read(o.log)
-    whole = [d for d in dumps if d.whole and d.passes]
+    dumps, asked, answers, shapes = read(o.log)
+    whole = [d for d in dumps if d.whole and (d.passes or d.short)]
     if not whole:
         sys.exit(f"gpudump.py: no whole dump in {o.log} ({len(dumps)} begun). Was the game started with SP_GPU_DUMP, and drawn for longer than its interval?")
-    d = whole[-1]
+    d = next((d for d in reversed(whole) if d.passes), whole[-1])
     if o.dump:
         d = next((x for x in whole if x.head.startswith(f"dump {o.dump} ")), None) or sys.exit(f"gpudump.py: no dump {o.dump}; there are {', '.join(x.head.split()[1] for x in whole)}")
-    print(f"{len(whole)} dumps: " + "; ".join(f"{x.head.split()[1]} {x.head.split('at=')[1].split()[0]} s" for x in whole))
-    report(d, o.top, o.want)
-    if o.trace:
-        trace(d, o.trace)
+    print(f"{len(whole)} dumps: " + "; ".join(f"{x.head.split()[1]} {x.head.split('at=')[1].split()[0]} s{'' if x.passes else ' short'}" for x in whole))
+    if d.passes:
+        report(d, o.top, o.want)
+        if o.trace:
+            trace(d, o.trace)
+    else:
+        print(d.head + "\na short dump: only times, which are in the tables below")
+    parts(whole, shapes)
+    heat(whole, shapes, o.top)
     capabilities(asked, answers)
 
 

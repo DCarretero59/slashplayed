@@ -10,6 +10,8 @@ static NSMutableArray<NSString *> *lines;
 static void spd_say(NSString *s) { @synchronized (NSProcessInfo.processInfo) { [lines addObject:s]; } }
 static struct { Method m; IMP *orig; } hooked[256];
 static int nhooked;
+static int heat;  // ProcessInfo.thermalState, as the dump asks for it
+static int spd_heat(void) { return heat; }
 #define SPD_HOOKED(method, was) (hooked[nhooked].m = method, hooked[nhooked++].orig = was)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcomma"
@@ -43,6 +45,43 @@ enum { W = 192, H = 128 };
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s { return [real methodSignatureForSelector:s]; }
 - (void)forwardInvocation:(NSInvocation *)i { [i invokeWithTarget:real]; }
 @end
+
+// Compute that shows each kind of binding in what it writes. big: a draw long enough to see what waits for it.
+static NSString *const computeSource = @"#include <metal_stdlib>\n using namespace metal;\n"
+    "struct V { float4 p [[position]]; };\n"
+    "vertex V vs(uint i [[vertex_id]]) { float2 a[3] = {{-1,-1},{3,-1},{-1,3}}; V v; v.p = float4(a[i], 0, 1); return v; }\n"
+    "fragment float4 big(V v [[stage_in]], constant float &t [[buffer(0)]]) { float x = t; for (int i = 0; i < 900; i++) x = sin(x + v.p.x * .001) + cos(x * v.p.y * .01); return float4(fract(x), fract(x * 3), fract(x * 7), 1); }\n"
+    // t0 through s0 (with its LOD clamps), buffers at their offsets, bytes, and threadgroup memory; adds to b3, so a dispatch run twice or out of turn shows
+    "kernel void all(texture2d<float> a [[texture(0)]], sampler s [[sampler(0)]], constant float4 &k [[buffer(0)]], device const float *from [[buffer(1)]], constant float &t [[buffer(2)]],\n"
+    "  device float *to [[buffer(3)]], threadgroup float *m [[threadgroup(0)]], uint g [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]], uint n [[threads_per_threadgroup]]) {\n"
+    "  m[l] = from[g] * t; threadgroup_barrier(mem_flags::mem_threadgroup); float4 c = a.sample(s, float2(g % 16, g / 16) / 16. + k.xy, level(4 * k.z));\n"
+    "  to[g] = to[g] * 1.5 + m[(l + 1) % n] + c.x * 3 + c.y * 5 + k.w; }\n"
+    "struct In { float4 v [[attribute(0)]]; };\n"
+    "kernel void fed(In in [[stage_in]], device float *to [[buffer(3)]], uint g [[thread_position_in_grid]]) { to[g] = to[g] * 1.25 + in.v.x + in.v.y * 2; }\n"
+    "struct I { half4 c; };\n"
+    "kernel void tiled(imageblock<I, imageblock_layout_explicit> b, texture2d<float> a [[texture(0)]], device float *to [[buffer(3)]], ushort2 l [[thread_position_in_threadgroup]], uint2 g [[thread_position_in_grid]]) {\n"
+    "  threadgroup_imageblock I *i = b.data(l); i->c = half4(a.read(g % 16)); threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);\n"
+    "  to[g.y * 16 + g.x] = to[g.y * 16 + g.x] * 1.125 + b.data(ushort2(15 - l.x, l.y))->c.x; }\n"
+    "struct Arg { texture2d<float> a; device float *x; };\n"
+    "kernel void deep(constant Arg &a [[buffer(0)]], device float *to [[buffer(3)]], uint g [[thread_position_in_grid]]) { to[g] = to[g] * 1.75 + a.a.read(uint2(g % 16, g / 16)).z + a.x[g]; }\n"
+    "kernel void first(texture2d<float, access::write> a [[texture(0)]], constant float &t [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { float x = t; for (int i = 0; i < 300; i++) x = sin(x + g.x); a.write(float4(x), g); }\n"
+    "kernel void second(texture2d<float> a [[texture(0)]], texture2d<float> d [[texture(1)]], texture2d<float, access::write> o [[texture(2)]], uint2 g [[thread_position_in_grid]]) { o.write(a.read(g) * .5 + d.read(g), g); }\n"
+    "kernel void third(texture2d<float> a [[texture(2)]], device float *to [[buffer(3)]], uint g [[thread_position_in_grid]]) { to[g] = a.read(uint2(g * 7 % 512, g)).x; }\n";
+
+// The encoder's methods that leave nothing in a dump, seen in the test.
+static NSMutableArray<NSString *> *said;
+static void (*test_label_o)(id, SEL, NSString *);
+static void test_label(id self, SEL _cmd, NSString *s) { [said addObject:[@"label " stringByAppendingString:s]]; test_label_o(self, _cmd, s); }
+static void (*test_push_o)(id, SEL, NSString *);
+static void test_push(id self, SEL _cmd, NSString *s) { [said addObject:[@"push " stringByAppendingString:s]]; test_push_o(self, _cmd, s); }
+static void (*test_pop_o)(id, SEL);
+static void test_pop(id self, SEL _cmd) { [said addObject:@"pop"]; test_pop_o(self, _cmd); }
+static void (*test_post_o)(id, SEL, NSString *);
+static void test_post(id self, SEL _cmd, NSString *s) { [said addObject:[@"post " stringByAppendingString:s]]; test_post_o(self, _cmd, s); }
+static void (*test_use_o)(id, SEL, id, MTLResourceUsage);  // the client's, not what an ordered part adds
+static void test_use(id self, SEL _cmd, id r, MTLResourceUsage u) { if (!spd_inside) [said addObject:@"use"]; test_use_o(self, _cmd, r, u); }
+static void (*test_end_o)(id, SEL);
+static void test_end(id self, SEL _cmd) { [said addObject:@"end"]; test_end_o(self, _cmd); }
 
 @interface GpuDumpTests : XCTestCase
 @end
@@ -140,7 +179,13 @@ enum { W = 192, H = 128 };
     XCTAssertNotNil(kernel, @"%@", e);
 }
 
+// The dump installs once a process; the tests again and again, never while one is still being written.
+- (void)settle {
+    atomic_store(&spd_phase, SPD_IDLE);
+    for (BOOL busy = YES; busy; usleep(1000)) { os_unfair_lock_lock(&spd_lock); busy = spd_finishing; os_unfair_lock_unlock(&spd_lock); }
+}
 - (void)tearDown {
+    [self settle];
     while (nhooked) {
         nhooked--;
         method_setImplementation(hooked[nhooked].m, *hooked[nhooked].orig);
@@ -313,12 +358,13 @@ static void draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id
     return r;
 }
 - (void)install:(const char *)setting {
+    [self settle];
     lines = [NSMutableArray array];
     setenv("SP_GPU_DUMP", setting, 1);
     // As a new process starts: every hook, and the dump's own state.
     spd_nasks = 0;
     spd_unhooked = 0;
-    spd_due = 0;
+    heat = 0;
     atomic_store(&spd_phase, SPD_IDLE);
     spd_d.number = 0;
     spd_install(dev);
@@ -499,5 +545,490 @@ static void draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id
     [self waitForDump:1];
     [self want:@"timed=0"];
     XCTAssertFalse([self.text containsString:@" F=0."]);
+}
+
+// ---- SP_GPU_DUMP=<seconds>,split
+
+enum { CELLS = 256, SIDE = 512 };
+typedef struct {
+    __unsafe_unretained id<MTLComputePipelineState> all, fed, tiled, deep, first, second, third, stranger;
+    __unsafe_unretained id<MTLTexture> tex, tex2, target, a, b, loose;
+    __unsafe_unretained id<MTLBuffer> from, to, k, arg, raw;
+    __unsafe_unretained id<MTLSamplerState> s, s2;
+    __unsafe_unretained id<MTLHeap> heap;
+    __unsafe_unretained id<MTLFence> fence;
+} Kit;
+typedef id<MTLComputeCommandEncoder> KE;
+static const MTLSize cells = {CELLS, 1, 1}, row = {32, 1, 1};
+
+// What every dispatch of `all` needs, by the methods that take one thing. The client's own memory is spoiled after
+// each call, as it may be.
+static void bindAll(KE e, const Kit *k, float t) {
+    float f = t;
+    [e setTexture:k->tex atIndex:0];
+    [e setSamplerState:k->s atIndex:0];
+    [e setBuffer:k->k offset:256 atIndex:0];
+    [e setBuffer:k->from offset:64 atIndex:1];
+    [e setBytes:&f length:4 atIndex:2];
+    f = -9;
+    [e setBuffer:k->to offset:0 atIndex:3];
+    [e setThreadgroupMemoryLength:128 atIndex:0];
+}
+// Each case is one encoder: its name, and whether a dump may split it in an ordered and in a free frame.
+typedef void (^Case)(id<MTLCommandBuffer>, const Kit *, float);
+static NSArray *cases(void) {
+    static NSArray *list;
+    if (list) return list;
+    NSMutableArray *a = [NSMutableArray array];
+    void (^add)(NSString *, int, NSString *, NSString *, void (^)(KE, const Kit *, float)) = ^(NSString *name, int n, NSString *o, NSString *f, void (^body)(KE, const Kit *, float)) {
+        [a addObject:@[ name, @(n), o, f, ^(id<MTLCommandBuffer> cb, const Kit *k, float t) { KE e = [cb computeCommandEncoder]; e.label = name; body(e, k, t); [e endEncoding]; } ]];
+    };
+#define GO [e dispatchThreads:cells threadsPerThreadgroup:row]
+    // One thing changes between dispatches, the rest must still be there.
+    add(@"singles", 7, @"", @"", ^(KE e, const Kit *k, float t) {
+        [e setComputePipelineState:k->all];
+        bindAll(e, k, t);
+        [e dispatchThreadgroups:MTLSizeMake(CELLS / 32, 1, 1) threadsPerThreadgroup:row];
+        [e setBufferOffset:512 atIndex:0]; GO;
+        [e setTexture:k->tex2 atIndex:0]; GO;
+        [e setSamplerState:k->s2 atIndex:0]; GO;
+        float f = t * 2; [e setBytes:&f length:4 atIndex:2]; f = 0; GO;
+        [e setSamplerState:k->s lodMinClamp:1 lodMaxClamp:2 atIndex:0]; GO;
+        [e setBufferOffset:CELLS * 4 atIndex:3]; [e setBuffer:k->from offset:128 atIndex:1]; GO;
+    });
+    add(@"plurals", 3, @"", @"", ^(KE e, const Kit *k, float t) {
+        __unsafe_unretained id b[3] = {k->k, k->from, nil}, x[2] = {k->tex2, k->tex}, s[1] = {k->s2};
+        NSUInteger o[3] = {256, 32, 0};
+        float lo[1] = {1}, hi[1] = {2}, f = t;
+        [e setComputePipelineState:k->all];
+        [e setBuffers:b offsets:o withRange:NSMakeRange(0, 3)];
+        o[0] = o[1] = 0; b[0] = b[1] = nil;
+        [e setBytes:&f length:4 atIndex:2];
+        [e setBuffer:k->to offset:0 atIndex:3];
+        [e setTextures:x withRange:NSMakeRange(0, 2)];
+        [e setSamplerStates:s withRange:NSMakeRange(0, 1)];
+        [e setThreadgroupMemoryLength:128 atIndex:0];
+        GO;
+        [e setSamplerStates:s lodMinClamps:lo lodMaxClamps:hi withRange:NSMakeRange(0, 1)];
+        lo[0] = hi[0] = 0;
+        x[0] = x[1] = nil; s[0] = nil;
+        GO; GO;
+    });
+    add(@"stage-in", 3, @"", @"free: an argument buffer or an undescribed one x2", ^(KE e, const Kit *k, float t) {
+        [e setComputePipelineState:k->fed];
+        [e setBuffer:k->to offset:0 atIndex:3];
+        [e setBuffer:k->from offset:0 atIndex:4];
+        [e setStageInRegion:MTLRegionMake1D(16, 128)];
+        [e dispatchThreads:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:row];
+        [e dispatchThreads:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:row];
+        [e setStageInRegion:MTLRegionMake1D(48, 128)];
+        [e dispatchThreads:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:row];
+    });
+    add(@"imageblock", 2, @"", @"", ^(KE e, const Kit *k, float t) {
+        [e setComputePipelineState:k->tiled];
+        [e setImageblockWidth:16 height:16];
+        [e setTexture:k->tex atIndex:0];
+        [e setBuffer:k->to offset:0 atIndex:3];
+        for (int i = 0; i < 2; i++) [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    });
+    add(@"groups", 3, @"", @"", ^(KE e, const Kit *k, float t) {
+        [e setComputePipelineState:k->all];
+        bindAll(e, k, t);
+        [e pushDebugGroup:@"outer"];
+        GO;
+        [e pushDebugGroup:@"inner"];
+        [e insertDebugSignpost:@"here"];
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        GO;
+        [e popDebugGroup];
+        __unsafe_unretained id r[1] = {k->to};
+        [e memoryBarrierWithResources:r count:1];
+        GO;
+        [e popDebugGroup];
+    });
+    add(@"arguments", 3, @"", @"free: an argument buffer or an undescribed one x2", ^(KE e, const Kit *k, float t) {
+        __unsafe_unretained id r[1] = {k->from};
+        [e setComputePipelineState:k->deep];
+        [e setBuffer:k->arg offset:0 atIndex:0];
+        [e setBuffer:k->to offset:0 atIndex:3];
+        [e useResource:k->tex usage:MTLResourceUsageRead];
+        [e useResources:r count:1 usage:MTLResourceUsageRead];
+        r[0] = nil;
+        GO; GO; GO;
+    });
+    add(@"heap", 2, @"", @"free: a heap x2", ^(KE e, const Kit *k, float t) { [e setComputePipelineState:k->all]; bindAll(e, k, t); [e useHeap:k->heap]; GO; GO; });
+    add(@"heaps", 2, @"", @"free: a heap x2", ^(KE e, const Kit *k, float t) {
+        [e setComputePipelineState:k->all];
+        bindAll(e, k, t);
+        __unsafe_unretained id h[1] = {k->heap};
+        [e useHeaps:h count:1];
+        GO; GO;
+    });
+    add(@"stranger", 2, @"", @"free: a pipeline without a reflection x1", ^(KE e, const Kit *k, float t) { [e setComputePipelineState:k->stranger]; bindAll(e, k, t); GO; GO; });
+    add(@"untracked", 2, @"", @"free: an untracked resource x1", ^(KE e, const Kit *k, float t) { [e setComputePipelineState:k->all]; bindAll(e, k, t); [e setBuffer:k->raw offset:0 atIndex:1]; GO; GO; });
+    // What it can't carry over.
+    add(@"fence", 2, @"updateFence: x1", @"updateFence: x1", ^(KE e, const Kit *k, float t) { [e setComputePipelineState:k->all]; bindAll(e, k, t); GO; GO; [e updateFence:k->fence]; });
+    add(@"indirect", 3, @"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: x1", @"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: x1", ^(KE e, const Kit *k, float t) {
+        [e setComputePipelineState:k->all]; bindAll(e, k, t); GO; [e dispatchThreadgroupsWithIndirectBuffer:k->k indirectBufferOffset:1024 threadsPerThreadgroup:row]; [e setBufferOffset:512 atIndex:0]; GO;
+    });
+    add(@"nine", 9, @"more than 8 dispatches x1", @"more than 8 dispatches x1", ^(KE e, const Kit *k, float t) { [e setComputePipelineState:k->all]; bindAll(e, k, t); for (int i = 0; i < 9; i++) GO; });
+    add(@"one", 1, @"no", @"no", ^(KE e, const Kit *k, float t) { [e setComputePipelineState:k->all]; bindAll(e, k, t); GO; });
+    add(@"none", 0, @"no", @"no", ^(KE e, const Kit *k, float t) {});
+    [a addObject:@[ @"concurrent", @2, @"a concurrent encoder x1", @"a concurrent encoder x1", ^(id<MTLCommandBuffer> cb, const Kit *k, float t) {
+        KE e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [e setComputePipelineState:k->all]; bindAll(e, k, t); GO; [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; GO; [e endEncoding];
+    } ]];
+    [a addObject:@[ @"asked", @3, @"", @"", ^(id<MTLCommandBuffer> cb, const Kit *k, float t) {  // with a descriptor, and asking the encoder about itself
+        MTLComputePassDescriptor *d = [MTLComputePassDescriptor computePassDescriptor];
+        KE e = [cb computeCommandEncoderWithDescriptor:d];
+        XCTAssertEqual(e.dispatchType, MTLDispatchTypeSerial);
+        XCTAssertTrue([e conformsToProtocol:@protocol(MTLComputeCommandEncoder)] && [e respondsToSelector:@selector(dispatchThreads:threadsPerThreadgroup:)]);
+        XCTAssertEqual(e.device, cb.device);
+        [e setComputePipelineState:k->all]; bindAll(e, k, t); GO; GO; GO;
+        e.label = @"mine";
+        XCTAssertEqualObjects(e.label, @"mine");
+        [e endEncoding];
+    } ]];
+    return list = a;
+}
+
+- (void)kit:(Kit *)k keep:(NSMutableArray *)keep {
+    NSError *err = nil;
+    id<MTLLibrary> l = [dev newLibraryWithSource:computeSource options:nil error:&err];
+    XCTAssertNotNil(l, @"%@", err);
+    id (^kept)(id) = ^(id x) { XCTAssertNotNil(x); [keep addObject:x]; return x; };
+    id (^pipe)(NSString *) = ^(NSString *n) { NSError *e = nil; id p = [self->dev newComputePipelineStateWithFunction:[l newFunctionWithName:n] error:&e]; XCTAssertNotNil(p, @"%@: %@", n, e); return kept(p); };
+    k->all = pipe(@"all"); k->tiled = pipe(@"tiled"); k->deep = pipe(@"deep"); k->first = pipe(@"first"); k->second = pipe(@"second"); k->third = pipe(@"third"); k->stranger = pipe(@"all");
+    objc_setAssociatedObject(k->stranger, &spd_pso_key, [SPDPso new], OBJC_ASSOCIATION_RETAIN);
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = [l newFunctionWithName:@"fed"];
+    d.stageInputDescriptor = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+    d.stageInputDescriptor.attributes[0].format = MTLAttributeFormatFloat4;
+    d.stageInputDescriptor.attributes[0].bufferIndex = 4;
+    d.stageInputDescriptor.layouts[4].stride = 16;
+    d.stageInputDescriptor.layouts[4].stepFunction = MTLStepFunctionThreadPositionInGridX;
+    k->fed = kept([dev newComputePipelineStateWithDescriptor:d options:0 reflection:NULL error:&err]);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:YES];
+    td.storageMode = MTLStorageModeShared;
+    for (int n = 0; n < 2; n++) {
+        id<MTLTexture> x = kept([dev newTextureWithDescriptor:td]);
+        for (NSUInteger m = 0; m < x.mipmapLevelCount; m++) {
+            uint8_t p[16 * 16 * 4];
+            for (int i = 0; i < (int)sizeof p; i++) p[i] = (uint8_t)(i * 37 + n * 91 + m * 53);
+            [x replaceRegion:MTLRegionMake2D(0, 0, 16 >> m, 16 >> m) mipmapLevel:m withBytes:p bytesPerRow:(16 >> m) * 4];
+        }
+        *(n ? &k->tex2 : &k->tex) = x;
+    }
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.mipFilter = MTLSamplerMipFilterNearest;
+    k->s = kept([dev newSamplerStateWithDescriptor:sd]);
+    sd.sAddressMode = MTLSamplerAddressModeRepeat; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.lodMaxClamp = 1;
+    k->s2 = kept([dev newSamplerStateWithDescriptor:sd]);
+    k->from = kept([dev newBufferWithLength:8192 options:0]);
+    for (int i = 0; i < 2048; i++) ((float *)k->from.contents)[i] = i % 97 * .25f;
+    k->raw = kept([dev newBufferWithBytes:k->from.contents length:8192 options:MTLResourceHazardTrackingModeUntracked]);
+    k->k = kept([dev newBufferWithLength:1040 options:0]);
+    for (int i = 0; i < 256; i++) ((float *)k->k.contents)[i] = i / 64 * .125f + i % 4 * .25f;
+    ((uint32_t *)k->k.contents)[256] = CELLS / 32; ((uint32_t *)k->k.contents)[257] = ((uint32_t *)k->k.contents)[258] = 1;
+    k->to = kept([dev newBufferWithLength:CELLS * 8 options:0]);
+    k->arg = kept([dev newBufferWithLength:16 options:0]);
+    *(MTLResourceID *)k->arg.contents = k->tex.gpuResourceID; ((uint64_t *)k->arg.contents)[1] = k->from.gpuAddress;
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:SIDE height:SIDE mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = 7;
+    k->target = kept([dev newTextureWithDescriptor:td]); k->a = kept([dev newTextureWithDescriptor:td]); k->b = kept([dev newTextureWithDescriptor:td]);
+    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    k->loose = kept([dev newTextureWithDescriptor:td]);
+    k->heap = heap;
+    k->fence = kept([dev newFence]);
+}
+// One frame of each case, each on a command buffer of its own, from the same start: what each left in `to`.
+- (NSArray<NSData *> *)compute:(int)frames kit:(const Kit *)k only:(NSString *)only {
+    NSMutableArray *r = [NSMutableArray array];
+    for (int n = 0; n < frames; n++) @autoreleasepool {
+        id<CAMetalDrawable> d = [layer nextDrawable];
+        for (NSArray *c in cases()) if (!only || [only isEqual:c[0]]) {
+            for (int i = 0; i < CELLS * 2; i++) ((float *)k->to.contents)[i] = i * .01f;
+            id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+            ((Case)c[4])(cb, k, 1 + n % 7 * .5f);
+            [cb commit];
+            [cb waitUntilCompleted];
+            XCTAssertEqual(cb.status, MTLCommandBufferStatusCompleted, @"%@: %@", c[0], cb.error);
+            [r addObject:[NSData dataWithBytes:k->to.contents length:CELLS * 8]];
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [cb presentDrawable:d];
+        [cb commit];
+    }
+    return r;
+}
+
+// The same bytes with and without it, for every kind of binding, and each encoder split or left whole as it should be.
+- (void)testSplitChangesNothing {
+    XCTSkipUnless([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary], @"no GPU times here");
+    const int frames = SPD_TIMED_SPLIT + 4;
+    Kit k; NSMutableArray *keep = [NSMutableArray array];
+    [self kit:&k keep:keep];
+    NSArray<NSData *> *before = [self compute:frames kit:&k only:nil];
+    XCTAssertEqualObjects(before, [self compute:frames kit:&k only:nil], @"the cases themselves don't repeat");
+    NSUInteger n = cases().count;
+    for (NSUInteger i = 0; i < n; i++) if ([cases()[i][1] intValue]) XCTAssertFalse([before[i] isEqual:before[i + n]] && ![(@[ @"stage-in", @"imageblock", @"arguments" ]) containsObject:cases()[i][0]], @"%@ shows nothing", cases()[i][0]);
+    [self install:"0.001,split"];
+    XCTAssertTrue(spd_splits);
+    keep = [NSMutableArray array];
+    [self kit:&k keep:keep];  // the pipelines again, now that the dump sees them made
+    // Dump 1 is a full one and dump 2 a short one, with the kinds in the other order.
+    NSArray<NSData *> *with = [self compute:SPD_TIMED_SPLIT + SPD_WATCH + 2 kit:&k only:nil];
+    [self waitForDump:1];
+    NSArray<NSData *> *short_ = [self compute:frames kit:&k only:nil];
+    [self waitForDump:2];
+    for (NSUInteger i = 0; i < before.count; i++) {
+        XCTAssertEqualObjects(before[i], with[i], @"%@, frame %lu of dump 1", cases()[i % n][0], (unsigned long)(i / n));
+        XCTAssertEqualObjects(before[i], short_[i], @"%@, frame %lu of dump 2", cases()[i % n][0], (unsigned long)(i / n));
+    }
+    [self want:@"frame F2 kind=control\n[\\s\\S]*frame F3 kind=ordered\n[\\s\\S]*frame F4 kind=free\n[\\s\\S]*frame F5 kind=free\n[\\s\\S]*frame F6 kind=ordered\n[\\s\\S]*frame F7 kind=control\n[\\s\\S]*"
+                "frame F2 kind=control\n[\\s\\S]*frame F3 kind=free\n[\\s\\S]*frame F4 kind=ordered\n[\\s\\S]*frame F5 kind=ordered\n[\\s\\S]*frame F6 kind=free\n[\\s\\S]*frame F7 kind=control\n"];
+    [self want:@"notseen: .* 0 buffers begun early, 0 encoders untimed, 0 times off, "];
+    // Each encoder on its own: how many parts, and why not.
+    for (NSUInteger i = 0; i < n; i++) {
+        NSArray *c = cases()[i];
+        for (int f = 2; f < 8; f++) {
+            BOOL o = f == 3 || f == 6, free = f == 4 || f == 5;
+            int parts = (o && ![c[2] length]) || (free && ![c[3] length]) ? [c[1] intValue] : 0;
+            NSString *line = nil;
+            for (NSString *l in lines) { if ([l hasPrefix:[NSString stringWithFormat:@"times F%dB%lu ", f, (unsigned long)i]]) { line = l; break; } if ([l hasPrefix:@"dump 1 end"]) break; }
+            if (f == 2) { XCTAssertNil(line); continue; }  // printed in full
+            if (!parts) { XCTAssertTrue([line containsString:@" E0=c:"] && ![line containsString:@"p1="], @"%@ F%d: %@", c[0], f, line); continue; }
+            for (int p = 1; p <= parts + 1; p++) XCTAssertEqual(([line containsString:[NSString stringWithFormat:@" E0p%d=c%c:", p, o ? 'o' : 'f']]), p <= parts, @"%@ F%d part %d: %@", c[0], f, p, line);
+        }
+    }
+    for (NSArray *c in cases()) for (int m = 2; m < 4; m++) if ([c[m] length] > 2) {
+        NSString *why = [c[m] substringToIndex:[c[m] length] - 1];
+        // Of a split frame's cases, how many (the number in it); the warm frames and the spare ones are control.
+        NSUInteger both = ([c[2] isEqual:c[3]] ? 4 : 2) * [[c[m] substringFromIndex:[c[m] length] - 1] integerValue];
+        [self want:[NSString stringWithFormat:@"notseen: .*%@%lu[;)]", [NSRegularExpression escapedPatternForString:why], (unsigned long)both]];
+    }
+}
+
+// A label, groups, and signposts have no pixels: the calls themselves, in a part each.
+- (void)testSplitKeepsNamesAndGroups {
+    XCTSkipUnless([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary], @"no GPU times here");
+    [self install:"0.001,split"];
+    Kit k; NSMutableArray *keep = [NSMutableArray array];
+    [self kit:&k keep:keep];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    KE e = [cb computeCommandEncoder];
+    Class c = object_getClass(e);
+    [e endEncoding];
+    SPD_HOOK(c, "setLabel:", test_label); SPD_HOOK(c, "pushDebugGroup:", test_push); SPD_HOOK(c, "popDebugGroup", test_pop);
+    SPD_HOOK(c, "insertDebugSignpost:", test_post); SPD_HOOK(c, "endEncoding", test_end);
+    said = [NSMutableArray array];
+    [self compute:SPD_TIMED_SPLIT + 2 kit:&k only:@"groups"];
+    NSString *once = @"label groups,push outer,push inner,post here,pop,pop,end";
+    NSString *split = @"label groups,push outer,pop,end,label groups,push outer,push inner,post here,pop,pop,end,label groups,push outer,push inner,pop,pop,end";
+    NSArray *got = [[said componentsJoinedByString:@","] componentsSeparatedByString:@"label groups,push outer,push inner,post here,pop,pop,end"];
+    XCTAssertGreaterThan(got.count, 5u, @"%@", said);
+    NSMutableString *want = [NSMutableString string];
+    // The first drawable begins nothing; then two warm frames, and control, ordered, free, free, ordered, control.
+    for (int i = 0; i < SPD_TIMED_SPLIT + 2; i++) [want appendFormat:@"%s%@", i ? "," : "", i >= 4 && i <= 7 ? split : once];
+    NSString *all = [said componentsJoinedByString:@","];
+    if (![all isEqual:want]) {  // the dump may begin a frame later
+        want = [NSMutableString string];
+        for (int i = 0; i < SPD_TIMED_SPLIT + 2; i++) [want appendFormat:@"%s%@", i ? "," : "", i >= 3 && i <= 6 ? split : once];
+    }
+    XCTAssertEqualObjects(all, want);
+    // A resource said to be used is, in each part. On this GPU leaving it out changes no pixel.
+    SPD_HOOK(c, "useResource:usage:", test_use);
+    [self compute:SPD_WATCH kit:&k only:@"none"];
+    [self waitForDump:1];
+    said = [NSMutableArray array];
+    [self compute:SPD_TIMED_SPLIT + 2 kit:&k only:@"arguments"];
+    int uses = 0, labels = 0;
+    for (NSString *x in said) { uses += [x isEqual:@"use"]; labels += [x isEqual:@"label arguments"]; }
+    XCTAssertEqual(labels, SPD_TIMED_SPLIT + 2 + 2 * 2, @"two ordered frames of three parts: %@", said);
+    XCTAssertEqual(uses, labels, @"%@", said);
+}
+
+// The client's proxy goes with its encoder, and a split frame leaves nothing behind.
+- (void)testSplitLetsGo {
+    XCTSkipUnless([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary], @"no GPU times here");
+    [self install:"0.001,split"];
+    Kit k; NSMutableArray *keep = [NSMutableArray array];
+    [self kit:&k keep:keep];
+    int proxies = 0;
+    for (int n = 0; n < SPD_TIMED_SPLIT; n++) {
+        __weak id was = nil, buffer = nil;
+        @autoreleasepool {
+            id<CAMetalDrawable> d = [layer nextDrawable];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            KE e = [cb computeCommandEncoder];
+            proxies += object_getClass(e) == SPDSplit.self;
+            was = e;
+            @autoreleasepool {
+                id<MTLBuffer> own = [dev newBufferWithLength:64 options:0];
+                buffer = own;
+                [e setBuffer:own offset:0 atIndex:9];
+            }
+            [e setComputePipelineState:k.all]; bindAll(e, &k, 1); GO; GO;
+            [e endEncoding];
+            [cb presentDrawable:d];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        for (int i = 0; i < 100 && (was || buffer); i++) usleep(10000);
+        XCTAssertNil(was, @"frame %d", n);
+        XCTAssertNil(buffer, @"frame %d", n);
+    }
+    XCTAssertGreaterThanOrEqual(proxies, 3);
+}
+
+// A long draw, then an encoder whose second dispatch alone reads its target: as today none of the three may start before
+// the draw ends. By the times themselves.
+- (void)waits:(int)frames kit:(const Kit *)k pipeline:(id<MTLRenderPipelineState>)p {
+    for (int n = 0; n < frames; n++) @autoreleasepool {
+        float t = n * .1f;
+        id<CAMetalDrawable> d = [layer nextDrawable];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:pass(k->target, MTLLoadActionDontCare, MTLStoreActionStore)];
+        [r setRenderPipelineState:p];
+        [r setFragmentBytes:&t length:4 atIndex:0];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [r endEncoding];
+        KE e = [cb computeCommandEncoder];
+        MTLSize all = MTLSizeMake(SIDE / 8, SIDE / 8, 1), small = MTLSizeMake(8, 8, 1);
+        [e setComputePipelineState:k->first];
+        [e setTexture:k->a atIndex:0];
+        [e setBytes:&t length:4 atIndex:0];
+        [e dispatchThreadgroups:all threadsPerThreadgroup:small];
+        [e setComputePipelineState:k->second];
+        [e setTexture:k->target atIndex:1];
+        [e setTexture:k->b atIndex:2];
+        [e dispatchThreadgroups:all threadsPerThreadgroup:small];
+        [e setComputePipelineState:k->third];
+        [e setBuffer:k->to offset:0 atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(CELLS / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+        [e endEncoding];
+        e = [cb computeCommandEncoder];  // two with nothing in common, one untracked: only the encoder being serial, or our fence, keeps them in turn
+        [e setComputePipelineState:k->first];
+        [e setBytes:&t length:4 atIndex:0];
+        [e setTexture:k->a atIndex:0];
+        [e dispatchThreadgroups:all threadsPerThreadgroup:small];
+        [e setTexture:k->loose atIndex:0];
+        [e dispatchThreadgroups:all threadsPerThreadgroup:small];
+        [e endEncoding];
+        [cb presentDrawable:d];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+}
+- (void)testOrderedWaitsAndTheReaderSaysSo {
+    XCTSkipUnless([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary], @"no GPU times here");
+    [self install:"0.001,split"];
+    Kit k; NSMutableArray *keep = [NSMutableArray array];
+    [self kit:&k keep:keep];
+    NSError *err = nil;
+    lib = [dev newLibraryWithSource:computeSource options:nil error:&err];
+    id<MTLRenderPipelineState> p = [self pipeline:@"vs" :@"big" change:^(MTLRenderPipelineDescriptor *d) { d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float; }];
+    [self waits:SPD_TIMED_SPLIT + SPD_WATCH + 2 kit:&k pipeline:p];
+    [self waitForDump:1];
+    heat = 2;
+    atomic_store(&spd_asked_heat, 0);
+    [self waits:SPD_TIMED_SPLIT + SPD_WATCH + 2 kit:&k pipeline:p];
+    [self waitForDump:2];
+    [self waits:SPD_TIMED_SPLIT + 2 kit:&k pipeline:p];
+    [self waitForDump:3];
+    [self want:@"\nthermal 0 to 2 at="];
+    [self want:@"dump 1 begin .* thermal=0 why=regular full=1 split=1\n[\\s\\S]*dump 2 begin .* thermal=2 why=thermal full=1 split=1\n"];
+    NSRegularExpression *x = [NSRegularExpression regularExpressionWithPattern:@"^times \\S+ gpu=\\S+ E0=r:\\w+(?::V[\\d.-]+)?:F([\\d.]+)-([\\d.]+) E1p1=c(\\w):\\w+:C([\\d.]+)-([\\d.]+) E1p2=c\\w:\\w+:C([\\d.]+)-([\\d.]+) E1p3=c\\w:\\w+:C([\\d.]+)-([\\d.]+) E2(?:=c:\\S+|p1=c\\w:\\w+:C([\\d.]+)-([\\d.]+) E2p2=c\\w:\\w+:C([\\d.]+)-([\\d.]+))$" options:0 error:NULL];
+    int ordered = 0, over = 0, frees = 0;
+    for (NSString *l in lines) {
+        NSTextCheckingResult *m = [x firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+        if (!m) continue;
+        double v[14] = {0};
+        for (int i = 1; i < 14; i++) if (i != 3 && [m rangeAtIndex:i].length) v[i] = [l substringWithRange:[m rangeAtIndex:i]].doubleValue;
+        XCTAssertGreaterThan(v[2] - v[1], .3, @"the draw is too short to tell: %@", l);
+        // Written to the microsecond, so a tie may be one off.
+        XCTAssertGreaterThanOrEqual(v[6] + .002, v[5], @"%@", l);
+        XCTAssertGreaterThanOrEqual(v[8] + .002, v[7], @"%@", l);
+        if ([[l substringWithRange:[m rangeAtIndex:3]] isEqual:@"o"]) { ordered++; XCTAssertGreaterThanOrEqual(v[4] + .002, v[2], @"%@", l); XCTAssertGreaterThan(v[11], 0, @"%@", l); XCTAssertGreaterThanOrEqual(v[12] + .002, v[11], @"%@", l); }
+        else { frees++; over += v[4] < v[2]; }
+    }
+    NSLog(@"ordered %d, free %d of which %d began before the draw ended", ordered, frees, over);
+    XCTAssertTrue(ordered >= 6 && frees >= 6, @"%@", self.text);
+    NSString *said_ = [self read:@[]];
+    [lines setArray:@[ said_ ]];
+    [self want:@"3 dumps"];
+    [self want:@"each dispatch of the split encoders"];
+    [self want:@"serial groups:64x64x1/8x8x1:P\\d+, groups:64x64x1/8x8x1:P\\d+, groups:32x1x1/8x1x1:P\\d+"];
+    [self want:@"by thermal state"];
+}
+// scripts/gpudump.py on the lines so far.
+- (NSString *)read:(NSArray<NSString *> *)more {
+    NSURL *root = [NSURL fileURLWithPath:@__FILE__];
+    for (int i = 0; i < 4; i++) root = root.URLByDeletingLastPathComponent;
+    NSURL *log = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"gpudump-%@.log", NSUUID.UUID.UUIDString]]];
+    [[@"[sp:Metal] gpudump: " stringByAppendingString:[self.text stringByReplacingOccurrencesOfString:@"\n" withString:@"\n[sp:Metal] gpudump: "]]
+        writeToURL:log atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    NSTask *run = [NSTask new];
+    NSPipe *out_ = [NSPipe pipe];
+    run.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
+    run.arguments = [@[ [root URLByAppendingPathComponent:@"scripts/gpudump.py"].path, log.path ] arrayByAddingObjectsFromArray:more];
+    run.standardOutput = run.standardError = out_;
+    NSError *err = nil;
+    XCTAssertTrue([run launchAndReturnError:&err], @"%@", err);
+    NSData *all = [out_.fileHandleForReading readDataToEndOfFile];
+    [run waitUntilExit];
+    [NSFileManager.defaultManager removeItemAtURL:log error:NULL];
+    NSString *text = [[NSString alloc] initWithData:all encoding:NSUTF8StringEncoding];
+    XCTAssertEqual(run.terminationStatus, 0, @"%@", text);
+    return text;
+}
+
+// When the dumps come: 45 minutes, closer together as the heat changes, and never without end.
+- (void)testPlan {
+    for (int s = 0; s < 3; s++) {
+        spd_every = (double[]){60, 20, 1000}[s];
+        spd_said = 0;
+        spd_plan_new();
+        NSMutableArray<NSNumber *> *at = [NSMutableArray array], *hot = [NSMutableArray array];
+        int full = 0, state = 0;
+        double busy = 0;
+        for (double t = 0; t < 7200; t += 1 / 60.) {
+            state = t < 700 ? 0 : t < 1500 ? 1 : t < 1505 ? 2 : 3;
+            spd_plan_heat(t, state);
+            if (t < busy) continue;
+            char why = spd_plan_over() ? 0 : spd_plan_due(t);
+            if (!why) continue;
+            full += spd_plan_take(t, why);
+            [why == 'h' ? hot : at addObject:@(t)];
+            busy = spd_plan.last = t + 2;
+        }
+        XCTAssertEqual(at.count, s == 2 ? 7u : (NSUInteger)SPD_DUMPS);
+        XCTAssertEqualWithAccuracy(at[0].doubleValue, spd_every, .1);
+        if (s < 2) XCTAssertGreaterThan(at.lastObject.doubleValue, 30 * 60);
+        XCTAssertEqualWithAccuracy(hot[0].doubleValue, 700, 12);
+        XCTAssertTrue(hot.count >= 10 && hot.count <= 12, @"%@", hot);
+        int near = 0;
+        for (NSNumber *n in hot) near += n.doubleValue > 1500 && n.doubleValue < 1700;
+        XCTAssertGreaterThanOrEqual(near, 5);
+        XCTAssertLessThanOrEqual(full, SPD_DUMPS / SPD_FULL + 4);
+    }
+    // A state that flaps all day uses up its own dumps, not the regular ones.
+    spd_every = 60;
+    spd_plan_new();
+    int n[2] = {0};
+    for (double t = 0; t < 7200; t++) {
+        spd_plan_heat(t, (int)(t / 15) & 1);
+        char why = spd_plan_over() ? 0 : spd_plan_due(t);
+        if (why) { n[why == 'h']++; spd_plan_take(t, why); spd_plan.last = t + 1; }
+    }
+    XCTAssertEqual(n[0], SPD_DUMPS);
+    XCTAssertEqual(n[1], SPD_HEATS);
+    // And the log's size.
+    spd_plan_new();
+    spd_said = SPD_LOG_SHORT;
+    XCTAssertFalse(spd_plan_over());
+    XCTAssertFalse(spd_plan_take(60, 'r'));
+    spd_said = SPD_LOG_STOP;
+    XCTAssertTrue(spd_plan_over());
 }
 @end

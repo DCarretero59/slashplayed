@@ -541,8 +541,8 @@ uploads on the CPU (`spbcdecode.c`):
 
 ### What a frame asks of the GPU
 
-`SP_GPU_DUMP=<seconds>` (off by default) has `shims/metal/spgpudump.m` write two whole frames down, that often, at
-most 20 times a launch: every command buffer and encoder in the order the GPU gets them, with attachments (size,
+`SP_GPU_DUMP=<seconds>` (off by default) has `shims/metal/spgpudump.m` write two whole frames down, that often at
+first: every command buffer and encoder in the order the GPU gets them, with attachments (size,
 format, load, store, resolve), draws, dispatches (threadgroups and their size), copies (what, how large), pipeline
 changes, the textures it reads and writes by small numbers, and what became of each stored target: read, loaded,
 overwritten, freed, or unused for the 60 frames after. Each dispatch has a line with every texture and buffer its
@@ -552,6 +552,26 @@ them, so a log with a dump isn't for publishing; no shader or content is in it. 
 comes from a counter sample buffer at stage boundaries, given to Metal in a copy of the client's pass descriptor
 (`SP_GPU_DUMP=60,notimes` leaves descriptors alone). It also logs, once each, what the client asks the device can
 do, with the answer.
+
+**When.** 40 regular dumps a launch: ten as far apart as asked, the rest spread so that they reach 45 minutes. A change
+of the thermal state (`ProcessInfo.thermalState`, asked once a second) adds its own: one at once, then 10, 30, 70, and
+150 s after it, at most 30 of these a launch. Every dump's first line has the state it began in (`thermal=0` to `3`,
+nominal to critical). Every sixth regular dump, and the first after a change, is a full one. The others
+are short: a line for each command buffer with each encoder's times and a hash of its shape (`shape` lines say
+once what each hash is), and nothing watched afterwards. Past 3 MB of log all dumps are short, and past 6 MB there are
+none.
+
+**Each dispatch's time.** Apple GPUs take timestamps only where an encoder begins and ends. `SP_GPU_DUMP=60,split`
+prints six frames a dump: two as the client made them (`kind=control`), and four in which a serial compute encoder of
+two to eight dispatches is made into one encoder for each. In the `ordered` ones the first part waits for all that
+any part uses, as the whole encoder did, and a fence of ours keeps the parts in turn; in the `free` ones Metal's own
+tracking decides, so a dispatch that doesn't need the pass before it may overlap it. The client gets a stand-in for its
+encoder, `SPDSplit`, which writes its calls down and plays them into the real encoders as it ends, each part with
+every binding made before it. What it can't carry over exactly (a fence, an indirect dispatch or command buffer,
+counter samples, function tables, any method it doesn't know) leaves that encoder whole, and in a free frame so does
+what tracking might miss (a heap, an argument buffer, an untracked resource, a pipeline with no reflection). The dump's
+last line counts those with the reason. A buffer's address handed over as a plain number is the one thing it can't see: in a
+free frame such a dependency between two dispatches would be lost.
 
 Off, it's one `getenv`, and nothing is hooked. `apps/client/run.sh` passes it on. For an ordinary install, start
 the companion with it, `open --env DEVICECTL_CHILD_SP_GPU_DUMP=60 -a "Slashplayed Companion"`, and use its Play: the
@@ -565,11 +585,13 @@ scripts/gpudump.py <spconsole.log> [--dump N] [--trace <folder of an Instruments
 It prints GPU ms by pass, load and store traffic, and suspects: targets stored and never read, passes split in two,
 loads of what's drawn over, usage flags that can turn compression off, copies whose source could be read
 in place. Then the costliest compute pass and the render pass before it in full (or `--pass F2B3E14`), and which
-passes after it need nothing it made. A suspect is a place to look, not a proof: the dump doesn't see blending, draws inside indirect command
+passes after it need nothing it made. Last, over every dump in the log: each dispatch's cost, the split frames less the
+control ones of the same dump, and each pass by thermal state, the ones that grew most first. A suspect is a place to look, not a proof: the dump doesn't see blending, draws inside indirect command
 buffers, or a texture reached through a heap or an argument buffer with no `useResource`; its last line counts those.
 Metal is never called with the dump's lock held: it may ask the device a question inside, and those are hooked.
 The companion's `GpuDumpTests` draw the same frames with and without it, through every kind of pass, and
-compare the pixels.
+compare the pixels; the same of split encoders with every kind of binding, and by the timestamps that the ordered ones
+do wait.
 
 ## iPad
 

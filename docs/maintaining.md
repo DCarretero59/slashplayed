@@ -66,7 +66,7 @@ none of them ever reaches a player. Its header says what each does in full.
 | `SP_FPS_CAP=0\|15..240` | Overrides Settings > Display's Frame Rate cap (`0` for Unlimited; inactive with `SP_HOVER_OFF=1`). |
 | `SP_THERMAL_SAVER=0\|1` | Overrides Settings > Display's Thermal Saver toggle (inactive with `SP_HOVER_OFF=1`). |
 | `SP_PERF_HUD=0\|1` | Overrides Settings > Display's Performance Overlay toggle on iPhone and iPad. |
-| `SP_GPU_DUMP=<seconds>` | Writes down what two whole frames ask of the GPU, that often (`1`: every 60 s), into the console log; `scripts/gpudump.py` reads it ([the shims](internals/shims.md#what-a-frame-asks-of-the-gpu)). |
+| `SP_GPU_DUMP=<seconds>` | Writes down what whole frames ask of the GPU, that often (`1`: every 60 s) for ten dumps, then spread over 45 minutes, and more often after the thermal state changes, into the console log; `60,split` also times each dispatch of short compute encoders; `scripts/gpudump.py` reads it ([the shims](internals/shims.md#what-a-frame-asks-of-the-gpu)). |
 | `SP_INPUT_LOG_MAX=<n>` | Logs `n` input events (0 for no cap) and every key with what it types: never type a real password on such a run. |
 
 ## After a game patch
