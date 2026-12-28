@@ -983,6 +983,18 @@ static NSArray *cases(void) {
     return text;
 }
 
+// A vertex stage can round to zero. It mustn't take a share of the next pass or fill the idle gap.
+- (void)testRoundedStageTakesNoGPUTime {
+    lines = [NSMutableArray arrayWithObjects:
+        @"dump 1 begin at=60.0 thermal=0 full=0",
+        @"times F2B0 gpu=0.000-4.000 E0=r:aa:V0.000-0.000:F0.000-1.000 E1=c:bb:C2.000-4.000",
+        @"dump 1 end", nil];
+    NSString *report = [self read:@[]];
+    XCTAssertTrue([report containsString:@"3.00  all of the frame"], @"%@", report);
+    XCTAssertTrue([report containsString:@"1.00  [1.0] shape aa"], @"%@", report);
+    XCTAssertTrue([report containsString:@"2.00  [1.0] shape bb"], @"%@", report);
+}
+
 // When the dumps come: 45 minutes, closer together as the heat changes, and never without end.
 - (void)testPlan {
     for (int s = 0; s < 3; s++) {

@@ -155,6 +155,8 @@ def read(path):
 
 def sweep(spans):
     """[(start, end, key)] -> share and alone by key, and the time nothing ran, between the first and the last."""
+    # Times round to microseconds. At a tie the end sorts first, leaving a zero-length stage active forever.
+    spans = [(a, b, key) for a, b, key in spans if b > a]
     ev = sorted([(a, 1, i) for i, (a, b, _) in enumerate(spans)] + [(b, 0, i) for i, (a, b, _) in enumerate(spans)])
     share, alone, on, last, idle = collections.Counter(), collections.Counter(), set(), None, 0.0
     for t, start, i in ev:
