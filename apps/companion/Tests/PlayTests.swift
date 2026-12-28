@@ -259,6 +259,93 @@ final class PlayTests: PlayHarness {
         XCTAssertEqual(text("Documents/Data/data/data.000"), "AN UPDATE")
     }
 
+    /// The same again, with a listing that leaves the archive out: its silence doesn't undo what the first Play noted.
+    func testArchiveSameSecondAfterIncompleteListing() async throws {
+        copying(true)
+        try await settle()
+        for name in ["data.000", "data.001"] { try write("mac/Data/data/" + name, "an update", age: 86_000) }
+        let source = mac.appending(path: "Data/data/data.000")
+        let date = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 - 86_000) + 0.1)
+        func save(_ text: String, _ seconds: TimeInterval) throws {
+            try Data(text.utf8).write(to: source)
+            try FileManager.default.setAttributes([.modificationDate: date.addingTimeInterval(seconds)], ofItemAtPath: source.path)
+        }
+        try save("an update", 0)
+        let file = "Documents/Data/data/data.000", other = "copy to Documents/Data/data/data.001"
+        let call = "copy to " + file
+        try keepPhone()
+        let plain = try await play()
+        let n = try XCTUnwrap(plain.calls.firstIndex(of: call)) + 1
+
+        /// The first Play, stopped once it has sent the archive, and what Battle.net and the listing then do.
+        func stop(then text: String, _ seconds: TimeInterval) async throws {
+            try putPhoneBack()
+            try save("an update", 0)
+            try fail((n + 1)...(n + 500), "Something else went wrong")
+            let cut = try await play()
+            XCTAssertNotNil(cut.failure)
+            XCTAssertEqual(self.text(file), "an update")
+            XCTAssertEqual(self.text(GameFiles.copyMarker), GameFiles.copyMarkerCopying)
+            try save(text, seconds)
+        }
+        try await stop(then: "AN UPDATE", 0.5)
+        try short(1...500, "Data/data/data.000")
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertTrue(next.launched)
+        XCTAssertEqual(text(file), "AN UPDATE", "After resume: \(next.calls)")
+        // The other, which that Play stopped on and the device lists as it was, goes once.
+        XCTAssertEqual(next.calls.filter { $0 == call || $0 == other }, [call, call, other])
+        let right = try files(), again = try await play()
+        XCTAssertEqual(again.calls, Self.nothingToDo)
+        XCTAssertEqual(text(file), "AN UPDATE", "After a complete listing: \(again.calls)")
+
+        // Stopped at each of its calls, with the listing whole or short in the Play that finishes it.
+        let first = try XCTUnwrap(next.calls.firstIndex(of: call)) + 1
+        for failing in [first...(first + 500), (first + 1)...(first + 501), (first + 2)...(first + 502), first...(first + 2)] {
+            for hidden in [false, true] {
+                try await stop(then: "AN UPDATE", 0.5)
+                try short(1...500, "Data/data/data.000")
+                try fail(failing, "Something else went wrong")
+                let cut = try await play(), what = "\(failing), hidden \(hidden)"
+                XCTAssertNotNil(cut.failure, what)
+                XCTAssertFalse(cut.launched, what)
+                XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying, what)
+                if hidden { try short(1...500, "Data/data/data.000") }
+                let healed = try await play()
+                XCTAssertNil(healed.failure, what)
+                XCTAssertTrue(healed.launched, what)
+                XCTAssertEqual(try files(), right, what)
+            }
+        }
+
+        // Left out though it's the one sent: sent again, for nothing (devicectl skips it), with no empty file.
+        try await stop(then: "an update", 0)
+        try short(1...500, "Data/data/data.000")
+        let same = try await play()
+        XCTAssertNil(same.failure)
+        XCTAssertEqual(same.count(call), 1)
+        XCTAssertEqual(text(file), "an update")
+
+        // Listed with another size, or changed by more than the second: devicectl sends it without help.
+        for (text, seconds) in [("a longer update", 0.5), ("AN UPDATE", 100)] {
+            try await stop(then: text, seconds)
+            let plainly = try await play()
+            XCTAssertNil(plainly.failure)
+            XCTAssertEqual(plainly.count(call), 1, text)
+            XCTAssertEqual(self.text(file), text)
+        }
+    }
+
+    /// The first copy of a store, which the device's listing has nothing of, sends each file once.
+    func testAFirstCopySendsEachFileOnce() async throws {
+        copying(true)
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        let store = played.calls.filter { $0.hasPrefix("copy to Documents/Data/data/") }
+        XCTAssertEqual(store.sorted(), ["0000000005.idx", "data.000", "data.001"].map { "copy to Documents/Data/data/" + $0 })
+    }
+
     // MARK: A delete list no listing mentions
 
     private var archive: String { "Documents/Data/data/data.000" }

@@ -278,8 +278,10 @@ a second after a date with a fraction can read back as just under one, which cou
 An archive or index Battle.net saves while it's being copied, the last time in the second `devicectl` opened
 it, would be skipped too, and the device's half-written one would stay through every later Play. The copy
 notices the save (dates in full, `Transfer.run`) and plans the file again, so it knows: where the device's
-copy then looks the same, it sends an empty file first (`Copy.looksSent`). It's one call more, for such a
-file alone, or for the one a copy stopped on when the device turns out to have it.
+copy then looks the same, or its listing leaves the file out, it sends an empty file first
+(`Copy.looksSent`). It's one call more, for such a file alone, or for the one a copy stopped on when the
+device has it or doesn't list it. What it knows is in this Mac's `CopyJournal`, so a companion without it
+(another Mac's, or this one's settings gone) finishing the copy can't tell.
 
 ## Addons and profiles sync
 
