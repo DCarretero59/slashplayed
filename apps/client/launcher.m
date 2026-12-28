@@ -744,6 +744,9 @@ int main(int argc, char **argv) {
     // load that would fail anyway: a new OS that took one away says so now.
     NSString *hooks = sp_guest_hooks_problem();
     if (hooks) fail_launch(hooks);
+    // An addon install the app was closed in the middle of is undone, on every launch: the game, or the start
+    // screen's Settings, must not see half of it.
+    sp_addons_settle();
     // The addons' check (spaddons.m), in the background while the start screen waits: a launch that names a
     // game has no start screen to wait on, so it doesn't run then.
     if (!NSProcessInfo.processInfo.environment[@"SP_LAUNCH_FLAVOR"].length) sp_addons_background(flavors);

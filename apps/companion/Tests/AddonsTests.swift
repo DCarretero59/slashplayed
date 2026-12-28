@@ -467,7 +467,7 @@ final class AddonsTests: XCTestCase {
         var refused: NSString?
         let remembered = sp_github_remember(fetch)
         let line = sp_addons_check_github(records, redirect, remembered, &refused)
-        XCTAssertNil(refused)
+        XCTAssertEqual(refused as String?, "Couldn’t check GitHub for updates to o/offline.")
         XCTAssertEqual(server.fetched.sorted().map { $0.lowercased() }, [api("o/new"), api("o/nofile"), api("o/odd")], line)
         XCTAssertEqual(try latest(record), ["1", "2", "2", "2", "1", "1"])
         XCTAssertEqual(try latest(classic), ["2"])
@@ -497,6 +497,227 @@ final class AddonsTests: XCTestCase {
         XCTAssertEqual(refused as String?, said)
         XCTAssertLessThanOrEqual(server.fetched.count, 6)
         XCTAssertEqual(try Data(contentsOf: record), before)
+    }
+
+    /// Every file under the game's folder (addons, and the addons' saved settings), and the record, by path.
+    func everything(_ root: URL) throws -> [String: Data] {
+        var out: [String: Data] = [:]
+        for top in ["Documents", "Library/spaddons-retail.json"] {
+            let url = root.appending(path: top)
+            if let d = try? Data(contentsOf: url) { out[top] = d }
+            for path in (try? FileManager.default.subpathsOfDirectory(atPath: url.path)) ?? [] {
+                out["\(top)/\(path)"] = (try? Data(contentsOf: url.appending(path: path))) ?? Data("folder".utf8)
+            }
+        }
+        return out
+    }
+
+    /// Grid2 1.0 installed next to an addon added by hand and saved settings, and the update to 2.0, which changes
+    /// one folder, drops one, and adds one.
+    func gridUpdate(_ server: Server) throws -> (NSDictionary, [String: Any]) {
+        try put("MyHack/MyHack.toc", Self.toc("My Hack", version: "0.1"))
+        let saved = game.appending(path: "WTF/Account/1/SavedVariables")
+        try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: true)
+        try Data("Grid2DB = {}".utf8).write(to: saved.appending(path: "Grid2.lua"))
+        let v1 = Self.zip(["Grid2/Grid2.toc": Self.toc("Grid2", version: "1"), "Grid2/old.lua": "v1",
+                           "Grid2Options/Grid2Options.toc": Self.toc("Options", version: "1")])
+        let v2 = Self.zip(["Grid2/Grid2.toc": Self.toc("Grid2", version: "2"), "Grid2/new.lua": "v2",
+                           "Grid2Raid/Grid2Raid.toc": Self.toc("Raid", version: "2")])
+        server.files["https://example.com/grid2-1.0.zip"] = v1
+        server.files["https://example.com/grid2-2.0.zip"] = v2
+        let old = catalog([entry("grid2", "1.0", v1, folders: ["Grid2", "Grid2Options"])])
+        let new = catalog([entry("grid2", "2.0", v2, folders: ["Grid2", "Grid2Raid"])])
+        XCTAssertNotNil(install((sp_addons_offered(old as? [AnyHashable: Any], "retail") as! [[String: Any]])[0], old, server).0)
+        return (new, (sp_addons_offered(new as? [AnyHashable: Any], "retail") as! [[String: Any]])[0])
+    }
+
+    /// The app killed after any step of an update, and again after any step of undoing it: the next start has the
+    /// old addon and its record whole, or the new ones, never a mix, and never touches anything else. Each kill
+    /// is a copy of the disk as it was then, in another place, as the app's container is after an app update.
+    func testKilledAtEveryStep() throws {
+        let server = Server()
+        let (new, update) = try gridUpdate(server)
+        let old = try everything(root)
+        let disks = FileManager.default.temporaryDirectory.appending(path: "sp-disks-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: disks, withIntermediateDirectories: true)
+        defer { sp_addons_step = nil; try? FileManager.default.removeItem(at: disks) }
+        var kills: [URL] = []
+        func snap(_ from: URL) {
+            kills.append(disks.appending(path: "\(kills.count)"))
+            XCTAssertNoThrow(try FileManager.default.copyItem(at: from, to: kills.last!))
+        }
+        sp_addons_step = { snap(self.root) }
+        let (line, problem) = install(update, new, server)
+        XCTAssertNotNil(line, problem ?? "")
+        let updated = try everything(root)
+        XCTAssertNotEqual(updated, old)
+        XCTAssertEqual(kills.count, 6)  // noted, two folders in, one dropped, recorded, done
+
+        func recover(_ disk: URL) -> Bool {
+            var clean = ObjCBool(false)
+            sp_addons_recover(disk.appending(path: "Library/spaddons-staging").path, &clean)
+            return clean.boolValue
+        }
+        let first = kills.count
+        for n in 0..<first {
+            sp_addons_step = { snap(kills[n]) }
+            XCTAssertTrue(recover(kills[n]))
+            XCTAssertEqual(try everything(kills[n]), n == first - 1 ? updated : old, "killed after step \(n)")
+        }
+        sp_addons_step = nil
+        XCTAssertGreaterThan(kills.count, first + 10)
+        for n in first..<kills.count {
+            XCTAssertTrue(recover(kills[n]))
+            XCTAssertEqual(try everything(kills[n]), old, "killed while undoing, \(n)")
+        }
+
+        // A note that makes no sense is let go: it's read at every start, which it must never stop.
+        for note in ["", "[]", "{}", #"{"dir": 1, "record": "x", "folders": [], "dropped": []}"#,
+                     #"{"dir": "Documents", "record": "Library/x", "folders": ["../.."], "dropped": null}"#] {
+            let op = staging.appending(path: "bad")
+            try FileManager.default.createDirectory(at: op, withIntermediateDirectories: true)
+            try Data(note.utf8).write(to: op.appending(path: ".swap.json"))
+            XCTAssertTrue(recover(root), note)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: op.path), note)
+            XCTAssertEqual(try everything(root), updated, note)
+        }
+    }
+
+    /// A step that fails (a folder that won't move, a record that can't be written, no room for the note) undoes
+    /// the ones before it, and the update is offered again and then works.
+    func testFailedStepIsUndone() throws {
+        let server = Server()
+        let (new, update) = try gridUpdate(server)
+        let old = try everything(root), library = root.appending(path: "Library").path
+        defer { sp_addons_step = nil; chmod(library, 0o755) }
+        let options = addons.appending(path: "Grid2Options").path
+        func fails(_ label: String) throws {
+            let (line, problem) = install(update, new, server)
+            XCTAssertNil(line, label)
+            XCTAssertTrue(problem?.contains("couldn’t be moved into place") == true, problem ?? label)
+            chmod(library, 0o755)
+            chflags(options, 0)
+            XCTAssertEqual(try everything(root), old, label)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path), [], label)
+            XCTAssertEqual(list(new).first { $0["id"] as? String == "grid2" }?["update"] as? Bool, true, label)
+        }
+        chflags(options, UInt32(UF_IMMUTABLE))  // the folder 2.0 drops, once its new ones are in
+        try fails("folder")
+        sp_addons_step = { chmod(library, 0o555) }  // staging, inside it, still takes files
+        try fails("record")
+        sp_addons_step = nil
+        XCTAssertNotNil(install(update, new, server).0)
+        XCTAssertEqual(text("Grid2/new.lua"), "v2")
+    }
+
+    /// Zips that lie, or are cut short, or name things twice.
+    func testDamagedZipsAreRefused() throws {
+        func unpack(_ z: Data, _ folders: [String] = ["A"]) -> String? {
+            var problem: NSString?
+            let into = root.appending(path: "unpack-\(UUID().uuidString)").path
+            return sp_zip_unpack(z, folders.map { ["name": $0, "path": "\($0)/"] }, into, &problem) ? nil : problem as String?
+        }
+        func patched(_ z: Data, _ edit: (inout Data, Int) -> Void) -> Data {
+            var d = z
+            edit(&d, d.range(of: Data([0x50, 0x4b, 1, 2]))!.lowerBound)  // the first central entry
+            return d
+        }
+        func put32(_ d: inout Data, _ at: Int, _ v: UInt32) { for i in 0..<4 { d[at + i] = UInt8(truncatingIfNeeded: v >> (8 * UInt32(i))) } }
+        let stored = Self.zip(["A/a.lua": "hello"]), packed = try deflated(["A/a.lua": String(repeating: "hello ", count: 50_000)])
+        XCTAssertNil(unpack(stored))
+        XCTAssertNil(unpack(packed.count > 0 ? packed : stored))
+        let entry = packed.range(of: Data("A/a.lua".utf8), options: .backwards)!.lowerBound - 46  // its central entry
+        for (label, z) in [("stored crc", patched(stored) { put32(&$0, $1 + 16, 1) }), ("stored size", patched(stored) { put32(&$0, $1 + 24, 6) }),
+                           ("past the end", patched(stored) { put32(&$0, $1 + 20, 1 << 20); put32(&$0, $1 + 24, 1 << 20) }),
+                           ("local header", patched(stored) { put32(&$0, $1 + 42, 7) })] {
+            XCTAssertNotNil(unpack(z), label)
+        }
+        for (label, at, value) in [("crc", 16, UInt32(1)), ("cut short", 20, 40), ("smaller than it is", 24, 100), ("bigger than it is", 24, 1 << 29),
+                                   ("over 1 GB", 24, (1 << 30) + 1), ("zip64", 24, UInt32.max)] {
+            var z = packed
+            put32(&z, entry + at, value)
+            XCTAssertNotNil(unpack(z), label)
+        }
+        XCTAssertNotNil(unpack(packed.prefix(packed.count / 2)), "half a file")
+        XCTAssertNotNil(unpack(Data("<html>sign in</html>".utf8)), "a page")
+        // One folder named twice, or twice but for case, which would swap the old one back in.
+        XCTAssertEqual(unpack(stored, ["A", "A"]), "it names A twice")
+        XCTAssertEqual(unpack(Self.zip(["A/a.lua": "1", "a/a.lua": "2"]), ["A", "a"]), "it names a twice")
+        // A file where another's folder should be.
+        XCTAssertNotNil(unpack(Self.zip([("A/x", Data("1".utf8), nil), ("A/x/y.lua", Data("2".utf8), nil)])))
+    }
+
+    /// An update whose folder's name changes only in case: the disk may call them the same folder, which must not
+    /// then go as one the new version dropped.
+    func testFolderRenamedInCase() throws {
+        let server = Server()
+        for (version, folder) in [("1", "grid2"), ("2", "Grid2")] {
+            let z = Self.zip(["\(folder)/\(folder).toc": Self.toc("Grid2", version: version)])
+            server.files["https://example.com/grid2-\(version).zip"] = z
+            let cat = catalog([entry("grid2", version, z, folders: [folder])])
+            let (line, problem) = install((sp_addons_offered(cat as? [AnyHashable: Any], "retail") as! [[String: Any]])[0], cat, server)
+            XCTAssertNotNil(line, problem ?? "")
+            XCTAssertTrue(text("\(folder)/\(folder).toc")?.contains("## Version: \(version)") == true)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: addons.path).count, 1)
+    }
+
+    /// What GitHub's answers can turn into (a page answering 200, another shape, a repository gone, pre-releases
+    /// only): the addon is named as unchecked, its record stays, and no zip is guessed at.
+    func testUnsureGitHubAnswers() throws {
+        let server = Server()
+        let api = "https://api.github.com/repos/o/x/releases/latest"
+        let addon: [String: Any] = ["id": "github:o/x", "name": "Xmog", "repo": "o/x", "source": "github", "version": "1", "folders": ["X"]]
+        func json(_ v: Any) -> Data { try! JSONSerialization.data(withJSONObject: v) }
+        func write() throws -> Data {
+            try FileManager.default.createDirectory(at: record.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try json(["addons": [addon]]).write(to: record)
+            return try Data(contentsOf: record)
+        }
+        let page = Data("<html>Sign in to the Wi-Fi</html>".utf8)
+        let asset: [String: Any] = ["name": "x-classic.zip", "size": 1, "browser_download_url": "https://dl.example/x.zip"]
+        let manifest: [String: Any] = ["name": "release.json", "browser_download_url": "https://dl.example/release.json"]
+        let zipAndManifest = json(["tag_name": "2", "assets": [asset, manifest]])
+        let answers: [(String, Data?, Data?)] = [
+            ("page", page, nil), ("gone or private", nil, nil), ("another shape", json(["latest": "2"]), nil), ("a list", json([1]), nil),
+            ("no tag", json(["tag_name": NSNull(), "assets": [asset]]), nil), ("no assets", json(["tag_name": "2", "assets": NSNull()]), nil),
+            ("release.json lost", zipAndManifest, nil), ("release.json a page", zipAndManifest, page),
+            ("release.json of another shape", zipAndManifest, json(["releases": "x"])),
+            ("release.json nowhere", json(["tag_name": "2", "assets": [asset, ["name": "release.json", "browser_download_url": NSNull()]]]), nil),
+        ]
+        // The web's answer: refused, a page (200), a sign-in, another repository's release of the same tag, pre-releases only.
+        let webs: [String?] = [nil, "https://github.com/login", "https://wifi.example/login", "https://github.com/other/y/releases/tag/1", "https://github.com/o/x/releases"]
+        for (label, release, files) in answers {
+            for web in webs {
+                let before = try write()
+                server.files = [:]
+                server.files[api] = release
+                server.files["https://dl.example/release.json"] = files
+                var unsure: NSString?
+                _ = sp_addons_check_github(["retail": record.path], { _, why in
+                    if web == nil { why.pointee = "HTTP 200" }
+                    return web
+                }, sp_github_remember(server.fetch), &unsure)
+                XCTAssertEqual(unsure as String?, "Couldn’t check GitHub for updates to Xmog.", "\(label), \(web ?? "none")")
+                XCTAssertTrue(server.fetched.contains(api), label)
+                XCTAssertEqual(try Data(contentsOf: record), before, label)
+                var problem: NSString?
+                XCTAssertNil(sp_addons_github("o/x", "retail", nil, server.fetch, &problem), label)
+                server.fetched = []
+            }
+        }
+        // Sure answers: a tag that's no version, new; and a release with nothing for the game, which is no update.
+        for (release, want) in [(json(["tag_name": "nightly/latest build", "assets": [asset]]), "nightly/latest build"),
+                                (json(["tag_name": "2", "assets": [Any]()]), nil as String?)] {
+            _ = try write()
+            server.files[api] = release
+            var unsure: NSString?
+            _ = sp_addons_check_github(["retail": record.path], { _, _ in "https://github.com/o/x/releases/tag/nightly%2Flatest%20build" },
+                                       sp_github_remember(server.fetch), &unsure)
+            XCTAssertNil(unsure)
+            let kept = try JSONSerialization.jsonObject(with: Data(contentsOf: record)) as! [String: [[String: Any]]]
+            XCTAssertEqual(kept["addons"]![0]["latest"] as? String, want)
+        }
     }
 
     /// The catalog's schema: a newer one says so rather than being misread.

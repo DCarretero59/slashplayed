@@ -50,6 +50,11 @@ All notable changes to Slashplayed are documented here. The format is based on
   needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in.
 - The Windows and Linux companion's window uses less of the processor while it installs or waits for your
   device, which can take minutes.
+- Closing Slashplayed while it updates an addon can no longer leave part of the new version mixed with the old
+  one: the next time you open it, the old version is whole again, and the update is offered again. The same goes
+  for an update that fails partway, as when your device is full.
+- When GitHub gives no clear answer about an addon you added from it, Settings now names the addon it couldn't
+  check, and Slashplayed no longer guesses which of a release's files is for your game.
 
 ## [1.15.1] - 2026-12-26
 

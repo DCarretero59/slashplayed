@@ -373,8 +373,12 @@ The device downloads the author's file and checks it against the index before un
 link not in the catalog installs the repo's latest release: the zip `release.json` (the BigWigs packager's)
 names for the game, else its one zip, checked against the asset's digest and the catalog's Interface range
 for the game. The zip reader is our own over zlib: it refuses absolute paths, `..`, backslashes, symlinks,
-zip64, encryption, and other compression methods, and checks each entry's size and CRC. Each folder is
-unpacked under `Library/spaddons-staging/` and swapped into `AddOns/` in one `renamex_np(RENAME_SWAP)`.
+zip64, encryption, other compression methods, and a folder named twice, and checks each entry's size and CRC.
+Each folder is unpacked under `Library/spaddons-staging/` and swapped into `AddOns/` in one
+`renamex_np(RENAME_SWAP)`. An install is all or nothing: what it's about to change, and the record as it was,
+go into `.swap.json` in its staging folder before the first swap, and deleting that file is what makes it done.
+A step that fails undoes the ones before it, and `sp_addons_settle`, at every start before any game, undoes one
+the app was closed in the middle of. The update is then offered again.
 `Library/spaddons-<flavor>.json` records what Slashplayed installed (id, version, source, file, SHA-256,
 folders, requirements); only those folders are ever updated or removed, never SPMovie, SPHover, or
 SPKeyboard, and a folder added by hand only when the person taps Update on a catalog addon that has it.
@@ -382,12 +386,15 @@ Every operation runs on one serial queue. The start screen starts a check in the
 3 hours: the catalog, GitHub links' latest releases, and with Update Automatically on, the updates),
 and once a game is picked `sp_addons_hold` stops any swap, since the game reads `AddOns/` from then on. It
 stops the rest too: the download under way is canceled, nothing more is fetched or unpacked, and the 3 hours
-don't start until a check has got to its end, so what's left is done at the next start. An addon's file is
-downloaded to a temporary file and mapped, and each file in it is let go once it's written, so updating many
-addons, or a big one, takes a few MB of memory rather than the size of everything unpacked.
+are taken back, so what's left is done at the next start. They start before the updates, so one that takes the
+app down with it isn't tried at every start. An addon's file is downloaded to a temporary file and mapped, and
+its files are inflated a piece at a time, so updating many addons, or a big one, takes a few MB of memory rather
+than the size of everything unpacked.
 GitHub's API answers 60 requests an hour from one address without a key, so a link's latest tag comes from
 where `github.com/<owner>/<repo>/releases/latest` redirects (`sp_github_latest_tag`, which reads the redirect
 without following it and stays on github.com), six repositories at once and each once for every game. The API
 is asked only about a tag that isn't the one recorded, since its answer says whether the release has a file for
 the game, or when the redirect can't tell; one operation asks it for each repository once. When it refuses,
-Settings says so and when to try again.
+Settings says so and when to try again. Any other answer that isn't sure (a sign-in page, a repository that's
+gone, a `release.json` that can't be read) is neither no update nor a guess at a zip: Settings names the addons
+it couldn't check.

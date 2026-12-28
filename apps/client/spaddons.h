@@ -69,15 +69,23 @@ typedef NSString *_Nullable (^SPRedirect)(NSURL *url, NSString *_Nullable *_Nonn
 
 // The tag of `repo`'s latest release, from where github.com/<repo>/releases/latest redirects, which isn't one of
 // the API's 60 requests. nil and *problem when it can't tell: SPCDNNotFound for a repository with no latest
-// release (pre-releases only, say), else anything that isn't a release page on github.com.
+// release (pre-releases only, say), else anything that isn't that repository's release page on github.com (or, once
+// renamed, its new name's).
 NSString *_Nullable sp_github_latest_tag(NSString *repo, SPRedirect redirect, NSString *_Nullable *_Nonnull problem);
 
 // Installs or updates `entry` (an sp_addons_offered or sp_addons_github one): downloads its file, checks its
 // size and SHA-256 (a GitHub file without one is checked against the game's Interface range instead), unpacks
 // it into `staging`, swaps each folder into place, deletes the folders its last version had and this one
-// doesn't (unless another addon has them), and records it. A line for the log, or nil and *problem.
+// doesn't (unless another addon has them), and records it. A line for the log, or nil and *problem, with every folder
+// and the record as they were.
 NSString *_Nullable sp_addons_install(NSDictionary *entry, NSString *flavor, NSDictionary *_Nullable catalog, NSString *game,
                                       NSString *record, NSString *staging, SPFetch fetch, NSString *_Nullable *_Nonnull problem);
+
+// Undoes an install in `staging` the app didn't live to finish: its folders, and its record, are the old ones again.
+// A line for the log, or nil when there's none; *clean is NO when one couldn't be undone, and staging must be kept.
+NSString *_Nullable sp_addons_recover(NSString *staging, BOOL *clean);
+// For the companion's tests: called after each step of an install's swap and of its undoing. nil in the launcher.
+extern void (^_Nullable sp_addons_step)(void);
 
 // Deletes the recorded addon `ident`'s folders (but those another recorded addon has) and its record. A line
 // for the log, or nil and *problem.
@@ -86,10 +94,10 @@ NSString *_Nullable sp_addons_remove(NSString *ident, NSString *game, NSString *
 
 // Stores the latest release of each GitHub-linked addon in `records` (each flavor's record) as its "latest", for
 // sp_addons_list's update. Several repositories at once, each once for every game; the API (through `fetch`, an
-// sp_github_remember one) only for one whose latest tag isn't the one known. A line for the log, and *refused, for
-// the person, when the API refused.
+// sp_github_remember one) only for one whose latest tag isn't the one known. A line for the log, and *unsure, for
+// the person, when GitHub refused, or didn't give an answer to trust for some addon: never taken as no update.
 NSString *sp_addons_check_github(NSDictionary<NSString *, NSString *> *records, SPRedirect redirect, SPFetch fetch,
-                                 NSString *_Nullable *_Nullable refused);
+                                 NSString *_Nullable *_Nullable unsure);
 
 // ---- the device's: each game's paths in the app's container, the catalog kept in Library/, and one serial
 // queue for everything below (a download and its swap never interleave with another's), each `done` on the
@@ -101,14 +109,17 @@ NSDictionary *_Nullable sp_addons_cached_catalog(void);
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor);
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
-// Downloads the catalog and checks the game's GitHub links (sp_addons_check_github, and its refusal).
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable refused));
+// Downloads the catalog and checks the game's GitHub links (sp_addons_check_github, and what it was unsure of).
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable unsure));
 // `action` on `argument`: "install" a catalog id, "update" a row's id, "remove" a recorded id, "link" a GitHub
 // link, or "update-all".
 void sp_addons_run(NSString *flavor, NSString *action, NSString *argument, void (^done)(NSString *_Nullable problem));
 // "Update addons automatically", for every game.
 BOOL sp_addons_auto(void);
 void sp_addons_set_auto(BOOL on);
+// sp_addons_recover for the device, then deletes what's left in staging: launcher.m, at every start, before the
+// start screen or any game.
+void sp_addons_settle(void);
 // The start screen's check (launcher.m, before the start screen): at most every 3 hours, the catalog, each
 // game's GitHub links, and with sp_addons_auto the updates of what Slashplayed installed. In the background,
 // logged, never on the screen.
