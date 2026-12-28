@@ -16,7 +16,20 @@ class PlayHarness: XCTestCase {
     private var restore: [() -> Void] = []
     /// What retryingDrops reported (the wireless drop hints go by it).
     let drops = Locked<[Device.DropEvent.Phase]>([])
-    nonisolated(unsafe) private static var defaults: UserDefaults?
+    nonisolated(unsafe) private static var defaults: Defaults?
+    /// The Plays of this test: each one's calls, and the log it left (the next one empties it).
+    private var history: [String] = []
+    private var reports = 0
+
+    /// The app's settings, which can go on giving back what they had, whatever is written, as the real ones can for a
+    /// moment (GameFiles.CopyJournal.Store).
+    final class Defaults: UserDefaults, @unchecked Sendable {
+        private let old = Locked<[String: Any]?>(nil)
+        func readOld(_ on: Bool) { old.value = on ? dictionaryRepresentation() : nil }
+        override func data(forKey key: String) -> Data? { if let old = old.value { old[key] as? Data } else { super.data(forKey: key) } }
+    }
+    /// From now on the copy journal's settings read as they are now, or as they were last written again.
+    func readOldJournal(_ on: Bool) { Self.defaults?.readOld(on) }
     /// A client that binds (one import), compiled once.
     private static let clients = Result<[Data], Error> {
         let dir = FileManager.default.temporaryDirectory.appending(path: "sp-play-clients-\(getpid())")
@@ -42,7 +55,7 @@ class PlayHarness: XCTestCase {
             ?? URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         // The app's settings, in a file of this test's, not the run's (TestIsolation): each begins with none.
-        Self.defaults = try XCTUnwrap(UserDefaults(suiteName: root.appending(path: "defaults").path))
+        Self.defaults = try XCTUnwrap(Defaults(suiteName: root.appending(path: "defaults").path))
         let standard = try XCTUnwrap(class_getClassMethod(UserDefaults.self, NSSelectorFromString("standardUserDefaults")))
         let shared = method_setImplementation(standard, imp_implementationWithBlock({ _ in Self.defaults } as @convention(block) (AnyObject) -> UserDefaults?))
         restore.append { method_setImplementation(standard, shared) }
@@ -111,6 +124,45 @@ class PlayHarness: XCTestCase {
         try await openCompanion()
     }
 
+    /// A failure in a test that has played comes with what happened (report): which one it was may never be seen again.
+    nonisolated override func record(_ issue: XCTIssue) {
+        var issue = issue
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                guard root != nil, !history.isEmpty, reports < 3 else { return }
+                reports += 1
+                let attachment = XCTAttachment(string: report())
+                attachment.name = "What happened"
+                attachment.lifetime = .keepAlways
+                issue.add(attachment)
+            }
+        }
+        super.record(issue)
+    }
+
+    /// Every Play's calls and log, what this Mac has in the copy journal, in this process and in its settings, and each
+    /// file's size and date on the phone and on the Mac. All of it is made up.
+    func report() -> String {
+        func files(_ folder: URL) -> String {
+            let fm = FileManager.default
+            return (fm.enumerator(atPath: folder.path)?.compactMap { $0 as? String } ?? []).sorted().compactMap { path in
+                guard let a = try? fm.attributesOfItem(atPath: folder.appending(path: path).path), a[.type] as? FileAttributeType == .typeRegular else { return nil }
+                return "\(path) \(a[.size] ?? "?") \((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+            }.joined(separator: "\n")
+        }
+        func journal(_ j: GameFiles.CopyJournal) -> String {
+            (["again \(j.again?.timeIntervalSince1970.description ?? "no"), dirty \(j.dirty.sorted())"]
+             + [("sent", j.copiedStamps), ("left over", j.leftovers)].flatMap { what, stamps in
+                stamps.sorted { $0.key < $1.key }.map { "\(what) \($0.key) \($0.value.size) \($0.value.date.timeIntervalSince1970)" }
+             }).joined(separator: "\n")
+        }
+        let settings = Self.defaults.map { journal(GameFiles.CopyJournal.load(for: Self.phone, defaults: $0)) } ?? ""
+        return (history + ["== now \(Date().timeIntervalSince1970)", "== steps\n\(pipeline?.steps.map { "\($0.state) \($0.title): \($0.detail ?? "")" }.joined(separator: "\n") ?? "")",
+                           "== log now\n\(pipeline?.log.joined(separator: "\n") ?? "")",
+                           "== journal\n\(journal(GameFiles.CopyJournal.Store(udid: Self.phone).load()))", "== journal in the settings\n\(settings)",
+                           "== on the phone\n\(files(home.appending(path: "\(Self.phone)/data")))", "== on the Mac\n\(files(mac))"]).joined(separator: "\n\n")
+    }
+
     override func tearDown() async throws {
         pipeline = nil
         restore.reversed().forEach { $0() }
@@ -123,6 +175,7 @@ class PlayHarness: XCTestCase {
     /// The companion opened, and the device found by its 15 s check.
     func openCompanion() async throws {
         _ = try await GameInstall.read()
+        GameFiles.CopyJournal.Store.forget()
         pipeline = Pipeline(watching: false)
         Device.log = { [weak pipeline] line in Task { @MainActor in pipeline?.appendLog(line) } }
         // Not to Pipeline.shared, which the first drop would make: it watches for devices, so it'd ask these too.
@@ -373,6 +426,7 @@ class PlayHarness: XCTestCase {
             try FileManager.default.removeItem(at: home.appending(path: name))
         }
         let failed = pipeline.steps.first { $0.state == .failed }
+        history.append("== Play \(history.count + 1), \(start.timeIntervalSince1970) to \(Date().timeIntervalSince1970): \(failed?.title ?? "no failure")\n\(calls.enumerated().map { "\($0 + 1) \($1)" }.joined(separator: "\n"))\n-- log\n\(pipeline.log.joined(separator: "\n"))")
         return Played(calls: launch.map { Array(calls[..<$0]) } ?? calls, launched: launch != nil,
                       failure: failed.map { "\($0.title): \($0.detail ?? "")" }, seconds: Date().timeIntervalSince(start))
     }

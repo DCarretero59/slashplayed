@@ -329,6 +329,10 @@ and live store paths across copied files, the store, and `.build.info` (ignoring
 persists copied stamps and dirty destinations continuously to a per-device `GameFiles.CopyJournal`
 (cleared once `done` succeeds) so interrupted, cancelled, or resumed Plays catch sub-second same-size
 rewrites, and carries confirmed progress by destination across replan passes and finalization failures.
+The journal is in the app's settings, but the companion goes by its own copy of whatever it saved since it was
+opened (`CopyJournal.Store`): `UserDefaults` can give back a value older than the last one set. macOS drops every
+process's cached preferences when it puts managed ones together again (`MCXCompositor`, a few times a night on one
+Mac), and a read just then can overtake a write on its way to `cfprefsd`. `PlayHarness.readOldJournal` does that in tests.
 
 Either way the `.build.info` rows and configs come from Blizzard, not the Mac: for each game whose image
 is Blizzard's current build, the row (`BlizzardCDN.buildInfoLine`: the version row's keys and version,
