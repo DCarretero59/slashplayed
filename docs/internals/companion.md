@@ -244,15 +244,24 @@ The CDN indexes go many to a call. A first copy has about 1,500, most under 0.2 
 takes 0.2 s to 2 s whatever it carries. So the first goes by itself, which makes sure of the device's folder (a
 listing of one that isn't there fails as a dropped connection does), and the rest go in folders of clones, at
 most 128 files and 32 MB each (`GameFiles.sendIndexes`, `indexBatchFiles`): about a second of data, which is
-what a drop can lose. Fewer than 8 go one by one. After each folder the device's is listed (once more if anything
-is missing from the answer), and only a file listed with its name and size counts as sent; any other goes by
-itself, as every file used to. If nothing of a folder shows up, or it fails other than by a drop, the rest of that
-copy goes one by one and the log says so. A drop stops the copy as at any file, and the next Play sends that
-folder again (`devicectl` skips the files of it that arrived); if it drops again, its files go one by one, so a
-folder that can't get through never stops every Play. A folder's files are dirty in the `CopyJournal` from before
-it goes until they're seen on the device, and one that was dirty already must have the right date there too.
-Only these files go together: they're named by their content, and they're outside what the copy marker covers. The
-archives, their indexes, `.build.info`, the marker, and the delete list go one by one, in the order above.
+what a drop can lose. A copy's first folder is only 8, and fewer than that go one by one. What `devicectl` does
+with a folder is only known from its help, so each is checked: the device's folder is listed after it (once more
+if anything is missing from the answer), and
+
+- only a file listed with its name and size counts as sent; any other goes by itself, as every file used to;
+- the indexes that were there before it (the plan's `presentIndexes`, and those this run sent) must be there
+  still. Any that aren't go again in the same run, ahead of the copy marker, and no more folders do. One only the
+  device's client had isn't on the Mac to send, and the client fetches it again;
+- if nothing of it shows up, or it fails other than by a drop (a full disk on either side too), the rest of that
+  copy goes one by one, and the log says so.
+
+A drop stops the copy as at any file. The next Play may try folders again, but if one drops then too its files go
+one by one, so a folder that can't get through never stops every Play. A folder's files are dirty in the
+`CopyJournal` from before it goes until they're seen on the device, so a killed companion leaves none taken for
+sent, and one that was dirty already must have the right date there too. The clones a killed companion leaves
+(`indexes-<pid>-<uuid>` in the staging folder) are deleted by the next plan. Only these files go together: they're
+named by their content, and they're outside what the copy marker covers. The archives, their indexes,
+`.build.info`, the marker, and the delete list go one by one, in the order above.
 
 Transient Wi-Fi `devicectl` tunnel drops during file listings, app installs, and copies are retried by
 `Device.retryingDrops`, and drops during launches by `ClientLauncher`; both emit operation-scoped

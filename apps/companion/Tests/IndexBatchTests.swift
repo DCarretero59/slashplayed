@@ -14,9 +14,10 @@ final class IndexBatchTests: PlayHarness {
         addTeardownBlock { @MainActor in
             (GameFiles.indexBatchFiles, GameFiles.indexBatchBytes, GameFiles.indexBatchLeast) = limits
         }
+        (GameFiles.indexBatchFiles, GameFiles.indexBatchLeast) = (10, 4)
+        if Self.joined != nil { return }
         copying(true)
         try await settle()
-        (GameFiles.indexBatchFiles, GameFiles.indexBatchLeast) = (10, 4)
     }
 
     private nonisolated static func name(_ n: Int) -> String { String(format: "%02x", n) + String(repeating: "b", count: 30) + ".index" }
@@ -59,10 +60,10 @@ final class IndexBatchTests: PlayHarness {
         let played = try await play()
         XCTAssertNil(played.failure)
         XCTAssertEqual(try files(dates: true), right)
-        // One by itself, three folders, and the last two, too few for one.
-        XCTAssertEqual(singles(played), 3)
-        XCTAssertEqual(played.count(Self.folder), 3)
-        XCTAssertEqual(played.count(Self.listing), 3)
+        // One by itself, a small folder, two whole ones, and one of the last eight.
+        XCTAssertEqual(singles(played), 1)
+        XCTAssertEqual(played.count(Self.folder), 4)
+        XCTAssertEqual(played.count(Self.listing), 4)
         // All before the marker, and the store after it.
         let marker = try XCTUnwrap(played.calls.firstIndex(of: "copy to " + GameFiles.copyMarker))
         XCTAssertLessThan(try XCTUnwrap(played.calls.lastIndex { $0.hasPrefix(Self.folder) }), marker)
@@ -86,7 +87,7 @@ final class IndexBatchTests: PlayHarness {
         GameFiles.indexBatchBytes = 4000
         let large = try await play()
         XCTAssertNil(large.failure)
-        XCTAssertEqual(large.count(Self.folder), 1)
+        XCTAssertEqual(large.count(Self.folder), 2)
         XCTAssertEqual(singles(large), 2)
         XCTAssertEqual(onDevice(9)?.count, 5000)
     }
@@ -96,7 +97,7 @@ final class IndexBatchTests: PlayHarness {
         try addIndexes(31)
         try keepPhone()
         // (what goes wrong, the calls for one file each, the folders)
-        for (what, alone, folders) in [("lose 05", 2, 3), ("cut 05", 2, 3), ("lose ", 31, 1), ("cut ", 31, 1), ("nested", 31, 1)] {
+        for (what, alone, folders) in [("lose 05", 2, 4), ("cut 05", 2, 4), ("lose ", 31, 1), ("cut ", 31, 1), ("nested", 31, 1)] {
             try putPhoneBack()
             try self.folders(what)
             let played = try await play()
@@ -116,14 +117,16 @@ final class IndexBatchTests: PlayHarness {
         try addIndexes(31)
         try keepPhone()
         let first = try await play().calls.firstIndex(of: Self.listing)! + 1
-        for what in ["05", "none", "empty"] {
+        for what in ["03", "none", "empty"] {
             for twice in [false, true] {
                 try putPhoneBack()
                 try short(first...first + (twice ? 1 : 0), what)
                 let played = try await play()
                 XCTAssertNil(played.failure, what)
                 assertWhole(31, what)
-                XCTAssertEqual(singles(played), !twice ? 1 : what == "05" ? 2 : 31, "\(what) \(twice)")
+                // One not listed goes by itself. With no answer at all the two known to be there (the first,
+                // and the install's own) go again too, and no more folders do.
+                XCTAssertEqual(singles(played), !twice ? 1 : what == "03" ? 2 : 33, "\(what) \(twice)")
             }
         }
     }
@@ -149,14 +152,15 @@ final class IndexBatchTests: PlayHarness {
         try keepPhone()
         let calls = try await play().calls
         let folder = calls.firstIndex(of: Self.folder)! + 1
-        for first in [folder, folder + 1] {
+        // The folder's own call; or its listing's, and then the two indexes known to be there go again too.
+        for (first, alone) in [(folder, 31), (folder + 1, 33)] {
             try putPhoneBack()
             try fail(first...first + 2, "The operation couldn't be completed.")  // all of Device.retrying's tries
             let played = try await play()
             XCTAssertNil(played.failure)
             assertWhole(31)
-            XCTAssertEqual(singles(played), 31)
-            XCTAssertTrue(pipeline.log.contains { $0.contains("couldn't send 10 CDN indexes together") })
+            XCTAssertEqual(singles(played), alone)
+            XCTAssertTrue(pipeline.log.contains { $0.contains("couldn't send 4 CDN indexes together") })
         }
     }
 
@@ -168,11 +172,11 @@ final class IndexBatchTests: PlayHarness {
         let calls = try await play().calls
         let second = calls.indices.filter { calls[$0] == Self.folder }[1] + 1
         try putPhoneBack()
-        try folders("stop 4 Connection interrupted")
+        try folders("stop 3 Connection interrupted")
         let back = try await play()
         XCTAssertNil(back.failure)
         XCTAssertEqual(singles(back), 1)
-        XCTAssertEqual(back.count(Self.folder), 4)
+        XCTAssertEqual(back.count(Self.folder), 5)
         XCTAssertEqual(drops.value, [.retrying(nextAttempt: 2), .recovered(attempt: 2)])
         assertWhole(31)
 
@@ -181,14 +185,14 @@ final class IndexBatchTests: PlayHarness {
         try fail(second + 1...second + 500, "Connection interrupted")
         let stopped = try await play()
         XCTAssertTrue(stopped.failure?.contains("Lost the connection") == true, stopped.failure ?? "")
-        XCTAssertTrue(stopped.failure?.contains("11 of 32 files") == true, stopped.failure ?? "")
+        XCTAssertTrue(stopped.failure?.contains("5 of 32 files") == true, stopped.failure ?? "")
         let journal = GameFiles.CopyJournal.Store(udid: Self.phone).load()
-        XCTAssertEqual(journal.copiedStamps.count, 11)
-        XCTAssertEqual(journal.dirty, Set((11..<21).map { GameFiles.indexFolder + "/" + Self.name($0) }))
+        XCTAssertEqual(journal.copiedStamps.count, 5)
+        XCTAssertEqual(journal.dirty, Set((5..<15).map { GameFiles.indexFolder + "/" + Self.name($0) }))
         let next = try await play()
         XCTAssertNil(next.failure)
-        XCTAssertEqual(next.count(Self.folder), 2)  // of the 20 left, one by itself, ten, and nine
-        XCTAssertEqual(singles(next), 1)
+        XCTAssertEqual(next.count(Self.folder), 3)  // of the 26 left, one by itself, 4, 10, 10, and the last one
+        XCTAssertEqual(singles(next), 2)
         assertWhole(31)
     }
 
@@ -215,7 +219,7 @@ final class IndexBatchTests: PlayHarness {
         let calls = try await play().calls
         let right = try files()
         let first = calls.firstIndex { $0.hasPrefix(Self.folder) }!, last = calls.lastIndex { $0.hasPrefix("copy to ") }!
-        XCTAssertEqual(calls[first...last].filter { $0 == Self.folder }.count, 2)
+        XCTAssertEqual(calls[first...last].filter { $0 == Self.folder }.count, 3)
         for n in first + 1...last + 1 {
             for text in ["Connection interrupted", "Something else went wrong"] {
                 let what = "\(text) at \(calls[n - 1])"
@@ -248,7 +252,7 @@ final class IndexBatchTests: PlayHarness {
         XCTAssertFalse(played.launched)
         XCTAssertGreaterThan(played.count(Self.folder), 0, "\(played.calls)")
         let journal = GameFiles.CopyJournal.Store(udid: Self.phone).load()
-        XCTAssertEqual(journal.dirty.count, 10)
+        XCTAssertEqual(journal.dirty.count, 4)
         XCTAssertFalse(journal.copiedStamps.isEmpty)
         for path in journal.copiedStamps.keys { XCTAssertNotNil(text(path), path) }
         let next = try await play()
@@ -284,7 +288,7 @@ final class IndexBatchTests: PlayHarness {
     /// The window's progress: a drop shows while it's waited out, and each folder counts when it has arrived.
     func testProgress() async throws {
         let folder = root.appending(path: "progress")
-        let copies = try (0..<21).map { n in
+        let copies = try (0..<15).map { n in
             let url = folder.appending(path: Self.name(n))
             try write(url, data: Data(count: 100))
             return GameFiles.Copy(source: url, destination: GameFiles.indexFolder + "/" + Self.name(n), size: 100, replacing: 0,
@@ -295,18 +299,181 @@ final class IndexBatchTests: PlayHarness {
         }
         let seen = Locked<[GameFiles.Transfer.Progress]>([])
         let result = try await GameFiles.Transfer.run(copies, tickInterval: .zero, onProgress: { p in seen.withLock { $0.append(p) } },
-                                                      sendIndexes: { files, onDrop, onCommandStart in
+                                                      indexes: .init(send: { files, onDrop, onCommandStart in
             onCommandStart()
             onDrop(drop(.retrying(nextAttempt: 2)))
             onDrop(drop(.recovered(attempt: 2)))
-            return Dictionary(uniqueKeysWithValues: files.map { ($0.source.lastPathComponent, ($0.size, $0.sourceDate!)) })
-        }, copyFile: { _, _, _ in })
-        XCTAssertEqual(result.copiedFiles, 21)
-        XCTAssertEqual(result.copiedBytes, 2100)
-        XCTAssertEqual(seen.value.map(\.completedFiles), [0, 1, 1, 1, 11, 11, 11, 21])
+        }, list: { _ in
+            Dictionary(uniqueKeysWithValues: copies.map { ($0.source.lastPathComponent, ($0.size, $0.sourceDate!)) })
+        }), copyFile: { _, _, _ in })
+        XCTAssertEqual(result.copiedFiles, 15)
+        XCTAssertEqual(result.copiedBytes, 1500)
+        XCTAssertEqual(seen.value.map(\.completedFiles), [0, 1, 1, 1, 5, 5, 5, 15])
         XCTAssertEqual(seen.value.map { $0.retrying != nil }, [false, false, true, false, false, true, false, false])
         XCTAssertEqual(seen.value.map(\.sequence), Array(1...8))
         XCTAssertTrue(GameFiles.Transfer.progressDetail(seen.value[2], rate: 1).contains("trying again (2 of 4)"))
+    }
+
+    // MARK: A folder that deletes what the device had
+
+    /// The device's folder emptied by a folder sent there: every index is there again when the copy is marked done,
+    /// for a first copy, and for a patch whose plan left most of them alone.
+    func testAFolderThatClearsTheDevices() async throws {
+        try addIndexes(31)
+        try keepPhone()
+        for (what, had) in [("clear", 0), ("clear", 24), ("clear Something else went wrong", 24)] {
+            let message = "\(what), \(had) there"
+            try putPhoneBack()
+            for n in 0..<had {
+                try FileManager.default.copyItem(at: mac.appending(path: "Data/indices/" + Self.name(n)), to: device("\(GameFiles.indexFolder)/\(Self.name(n))"))
+            }
+            try folders(what)
+            let played = try await play()
+            XCTAssertNil(played.failure, message)
+            XCTAssertTrue(played.launched, message)
+            assertWhole(31, message)
+            XCTAssertNotNil(text("\(GameFiles.indexFolder)/\(String(repeating: "a", count: 32)).index"), message)
+            XCTAssertEqual(played.count(Self.folder), what == "clear" ? 1 : 3, message)  // or each of Device.retrying's tries
+            let marker = try XCTUnwrap(played.calls.firstIndex(of: "copy to " + GameFiles.copyMarker))
+            XCTAssertLessThan(try XCTUnwrap(played.calls.lastIndex { $0.hasPrefix(Self.folder) }), marker, message)
+            XCTAssertTrue(pipeline.log.contains { $0.contains("that were on the device aren't listed") }, message)
+            let next = try await play()
+            XCTAssertEqual(next.calls, PlayTests.nothingToDo, message)
+        }
+        // And the connection drops each time: that Play stops, and the next one finishes.
+        try putPhoneBack()
+        for n in 0..<24 {
+            try FileManager.default.copyItem(at: mac.appending(path: "Data/indices/" + Self.name(n)), to: device("\(GameFiles.indexFolder)/\(Self.name(n))"))
+        }
+        try folders("clear Connection interrupted")
+        let stopped = try await play()
+        XCTAssertNotNil(stopped.failure)
+        try folders("clear Connection interrupted")
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        assertWhole(31)
+    }
+
+    /// A listing that only leaves out ones that were there costs a call for each, once.
+    func testAListingWithoutTheOnesThere() async throws {
+        try addIndexes(31)
+        let first = try await play().calls.firstIndex(of: Self.listing)! + 1
+        try addIndexes(12, from: 31, patch: false)
+        try keepPhone()
+        try short(first...first + 1, "0")
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertEqual(singles(played), 1 + 16 + 7)  // the first, those not listed, and the rest without folders
+        assertWhole(43)
+        let next = try await play()
+        XCTAssertEqual(next.calls, PlayTests.nothingToDo)
+    }
+
+    // MARK: A full disk
+
+    /// The device fills up partway through a folder: Play says what it says without folders, and finishes once
+    /// there's room.
+    func testTheDeviceFillsUp() async throws {
+        try addIndexes(31)
+        try keepPhone()
+        let used = try FileManager.default.subpathsOfDirectory(atPath: device("Documents").path).reduce(0) { sum, path in
+            var isFolder: ObjCBool = false
+            let url = device("Documents/" + path)
+            _ = FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder)
+            return try sum + (isFolder.boolValue ? 0 : Data(contentsOf: url).count)
+        }
+        var said: [String] = []
+        for batch in [0, 10] {
+            GameFiles.indexBatchFiles = batch
+            try putPhoneBack()
+            try room(used + 143)  // the first folder, some of the second, and part of a file
+            let full = try await play()
+            said.append(try XCTUnwrap(full.failure))
+            XCTAssertFalse(full.launched)
+            XCTAssertEqual(full.count(Self.folder) > 0, batch > 0)
+            for (path, stamp) in GameFiles.CopyJournal.Store(udid: Self.phone).load().copiedStamps {
+                XCTAssertEqual(try Data(contentsOf: device(path)).count, Int(stamp.size), path)
+            }
+            try room(nil)
+            let next = try await play()
+            XCTAssertNil(next.failure)
+            assertWhole(31)
+        }
+        XCTAssertEqual(said[0], said[1])
+        XCTAssertTrue(said[0].contains("copied before the failure and won't be copied again"), said[0])
+    }
+
+    /// The Mac's temporary folder on a small volume without clones: folders go while their copies fit there, and
+    /// then every file goes by itself, from where it is.
+    func testTheMacFillsUp() async throws {
+        let image = root.appending(path: "small.dmg"), volume = root.appending(path: "small")
+        try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
+        try TestShell.check("/usr/bin/hdiutil", ["create", "-size", "4m", "-fs", "HFS+", "-volname", "sp-small", "-quiet", image.path], mergingStderr: true)
+        try TestShell.check("/usr/bin/hdiutil", ["attach", image.path, "-mountpoint", volume.path, "-nobrowse", "-quiet"], mergingStderr: true)
+        defer { _ = try? TestShell.check("/usr/bin/hdiutil", ["detach", volume.path, "-force", "-quiet"], mergingStderr: true) }
+        GameFiles.stagingFolder = volume.appending(path: "staging")
+        for n in 0..<31 { try write(mac.appending(path: "Data/indices/" + Self.name(n)), data: Data(repeating: UInt8(n), count: 100_000)) }
+        // Room for the first folder's copies and not the second's.
+        let free = try XCTUnwrap(FileManager.default.attributesOfFileSystem(forPath: volume.path)[.systemFreeSize] as? NSNumber).intValue
+        try Data(count: free - 700_000).write(to: volume.appending(path: "filler"))
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertEqual(played.count(Self.folder), 1)
+        XCTAssertEqual(singles(played), 1 + 26)
+        XCTAssertTrue(pipeline.log.contains { $0.contains("couldn't send 10 CDN indexes together") }, pipeline.log.joined(separator: "\n"))
+        for n in 0..<31 { XCTAssertEqual(try Data(contentsOf: device("\(GameFiles.indexFolder)/\(Self.name(n))")), Data(repeating: UInt8(n), count: 100_000)) }
+        XCTAssertEqual(try leftovers(), [])
+        let next = try await play()
+        XCTAssertEqual(next.calls, PlayTests.nothingToDo)
+    }
+
+    // MARK: A killed companion
+
+    private func leftovers() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: GameFiles.stagingFolder.path).filter { $0.hasPrefix("indexes-") }
+    }
+
+    /// The companion killed around a folder's calls, for real: another process plays, and SIGKILL ends it.
+    func testAKilledCompanion() async throws {
+        try addIndexes(31)
+        try keepPhone()
+        for (when, call) in [("before", Self.folder), ("during", Self.folder), ("after", Self.folder), ("before", Self.listing), ("after", Self.listing)] {
+            let what = "\(when) \(call)"
+            try putPhoneBack()
+            try await playUntilKilled(when, 2, call, test: "testPlayInAnotherProcess")
+            // Only the first index and the first folder count as sent; the second folder is unsure.
+            let journal = GameFiles.CopyJournal.Store(udid: Self.phone).load()
+            XCTAssertEqual(Set(journal.copiedStamps.keys), Set((0..<5).map { GameFiles.indexFolder + "/" + Self.name($0) }), what)
+            XCTAssertEqual(journal.dirty, Set((5..<15).map { GameFiles.indexFolder + "/" + Self.name($0) }), what)
+            XCTAssertEqual(try leftovers().count, call == Self.folder ? 1 : 0, what)
+            let next = try await play()
+            XCTAssertNil(next.failure, what)
+            assertWhole(31, what)
+            XCTAssertEqual(try leftovers(), [], what)
+            let last = try await play()
+            XCTAssertEqual(last.calls, PlayTests.nothingToDo, what)
+        }
+    }
+
+    /// The Play testAKilledCompanion kills.
+    func testPlayInAnotherProcess() async throws {
+        try XCTSkipIf(Self.joined == nil, "only for testAKilledCompanion")
+        try await play()
+    }
+
+    /// Only this app's folders go, and only once their companion has.
+    func testOnlyLeftoverFoldersAreDeleted() throws {
+        let gone = Process()
+        gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try gone.run()
+        gone.waitUntilExit()
+        let id = UUID().uuidString
+        let kept = ["indexes-\(getpid())-\(id)", "indexes-1-\(id)", "indexes-\(gone.processIdentifier)", "indexes-\(gone.processIdentifier)-\(id)x", "indexes-mine", "config-ab"]
+        for name in kept + ["indexes-\(gone.processIdentifier)-\(id)"] {
+            try write(GameFiles.stagingFolder.appending(path: name + "/indices/a.index"), data: Data())
+        }
+        GameFiles.removeLeftoverIndexFolders()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: GameFiles.stagingFolder.path).filter { $0.hasPrefix("indexes-") || $0 == "config-ab" }.sorted(), kept.sorted())
     }
 
     func testTwoGames() async throws {
@@ -316,7 +483,7 @@ final class IndexBatchTests: PlayHarness {
         _ = try await GameInstall.read()
         let played = try await play()
         XCTAssertNil(played.failure)
-        XCTAssertEqual(played.count(Self.folder), 3)
+        XCTAssertEqual(played.count(Self.folder), 4)
         assertWhole(31)
     }
 
@@ -332,7 +499,7 @@ final class IndexBatchTests: PlayHarness {
         try write(device(GameFiles.copyMarker), data: Data("copying\n".utf8))
         let finishing = try await play()
         XCTAssertNil(finishing.failure)
-        XCTAssertEqual(finishing.count(Self.folder), 3)
+        XCTAssertEqual(finishing.count(Self.folder), 4)
         assertWhole(31)
     }
 

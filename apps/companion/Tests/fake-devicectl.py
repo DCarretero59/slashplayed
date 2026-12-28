@@ -8,7 +8,11 @@ meanwhile). `short` is "<call> <last call> <what>": those listings succeed with 
 "none" (no list at all), "empty", or how the paths left out begin. `fault` is "<first> <last> <text>": those calls fail with that text. `latency` is the least
 seconds a call takes. `folder` is what goes wrong with a folder copied to a device: "nested" (it lands in the
 destination under its own name), "lose <prefix>" and "cut <prefix>" (files so named don't arrive, or arrive a byte
-short, with no error), or "stop <n> <text>" (once: the copy fails with that text after n files, the next cut short).
+short, with no error), "stop <n> <text>" (once: the copy fails with that text after n files, the next cut short), or
+"clear [<text>]" (what the destination had is deleted first, and with a text the copy then fails with it).
+`room` is how many bytes of Documents/ the device has room for: a copy past that leaves its file short and fails.
+`kill` is "<when> <n> <call>": the companion (this process's parent) is killed at the nth such call, "before" it does
+anything, "during" it (a folder's: after 4 files, the next its whole size but not its bytes), or "after" its answer.
 
 A folder copied to a device is assumed to work as `devicectl device copy to --help` and seed.sh have it: its files
 land in the destination, beside what's there, dates kept, ones of the same size and date skipped."""
@@ -37,7 +41,25 @@ def read(name, default=""):
         return default
 
 
+def killing(when):
+    """Whether `kill` is for now; the call it names is this one."""
+    at, _, rest = read("kill").partition(" ")
+    count, _, call = rest.partition(" ")
+    if at != when or call != line:
+        return False
+    with open(os.path.join(home, "calls.log")) as f:
+        return f.read().splitlines().count(line) == int(count)
+
+
+def kill():
+    os.remove(os.path.join(home, "kill"))
+    os.kill(os.getppid(), 9)
+    os._exit(1)
+
+
 def finish(status, error=""):
+    if killing("after"):
+        kill()
     sys.stderr.write(error)
     sys.stderr.flush()  # os._exit doesn't, and an error without its text is never a dropped connection
     sys.stdout.flush()
@@ -50,11 +72,14 @@ def finish(status, error=""):
 verb = " ".join(words[:3])
 what = {"device info files": options.get("--subdirectory", "") + (" -r" if "--recurse" in options else ""),
         "device copy to": options.get("--destination"), "device copy from": options.get("--source")}.get(verb, "")
+line = (verb.replace("device ", "", 1) + " " + (what or "")).strip()
 with open(os.path.join(home, "calls.log"), "a+") as f:
-    f.write((verb.replace("device ", "", 1) + " " + (what or "")).strip() + "\n")
+    f.write(line + "\n")
     f.flush()
     f.seek(0)
     n = len(f.readlines())
+if killing("before"):
+    kill()
 if os.path.exists(os.path.join(home, f"hook-{n}")):
     if os.system(f"cd '{home}' && /bin/sh hook-{n}"):
         finish(70, "ERROR: hook failed")
@@ -100,9 +125,18 @@ def copy_folder(source, to):
     if kind == "nested":
         to = os.path.join(to, os.path.basename(source))
     os.makedirs(to, exist_ok=True)
+    if kind == "clear":
+        for name in os.listdir(to):
+            os.remove(os.path.join(to, name))
+        if what:
+            finish(1, "ERROR: " + what)
     left, _, error = what.partition(" ") if kind == "stop" else ("", "", "")
     for i, name in enumerate(sorted(os.listdir(source))):
         a, b = os.path.join(source, name), os.path.join(to, name)
+        if i == 4 and killing("during"):
+            with open(b, "wb") as g:
+                g.write(bytes(os.stat(a).st_size))
+            kill()
         stopped = kind == "stop" and i == int(left)
         if stopped or kind == "cut" and name.startswith(what):
             with open(a, "rb") as f, open(b, "wb") as g:
@@ -117,9 +151,17 @@ def copy_folder(source, to):
 def copy(source, to):
     """The file and its dates."""
     with open(source, "rb") as f:
-        data = f.read()
+        bytes_ = f.read()
+    room = read("room")
+    if room and to.startswith(data):
+        used = sum(os.path.getsize(os.path.join(d, n)) for d, _, names in os.walk(os.path.join(data, "Documents"))
+                   for n in names if os.path.join(d, n) != to)
+        if used + len(bytes_) > int(room):
+            with open(to, "wb") as f:
+                f.write(bytes_[:max(0, int(room) - used)])
+            finish(1, "ERROR: No space left on device")
     with open(to, "wb") as f:
-        f.write(data)
+        f.write(bytes_)
     s = os.stat(source)
     os.utime(to, ns=(s.st_atime_ns, s.st_mtime_ns))
 

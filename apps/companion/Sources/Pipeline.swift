@@ -1895,7 +1895,7 @@ final class Pipeline {
                         }
                     }
                 },
-                sendIndexes: { try await GameFiles.sendIndexes($0, to: transferDevice, onDrop: $1, onCommandStart: $2) },
+                indexes: GameFiles.indexFolder(plan.presentIndexes, on: transferDevice),
                 copyFile: { file, onDrop, onCommandStart in
                     try await GameFiles.send(file) {
                         try await transferDevice.copy($0, to: file.destination, onDrop: onDrop, onCommandStart: onCommandStart)
