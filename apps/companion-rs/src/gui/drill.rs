@@ -9,7 +9,7 @@ use crate::flow::{DeviceInfo, Done, PairOnly, Step, Wait};
 
 pub const STATES: &[&str] = &[
     "device", "unlock", "developer-mode", "sign-in", "sign-in-installed", "sign-in-twice", "code", "team", "installing", "done", "paired", "error",
-    "cert-limit", "busy", "error-unavailable",
+    "cert-limit", "busy", "refusing", "error-unavailable", "error-refused", "error-unknown",
 ];
 
 fn phone(udid: &str, name: &str, class: &str, os: &str) -> DeviceInfo {
@@ -23,7 +23,7 @@ pub fn fill(app: &mut App, state: &str) {
         "device kit 1.5.0 from v1.5.0's slashplayed-device-kit.zip",
         "Alex's iPhone (iPhone, iOS 27.1)",
         "signing in, with anisette from https://mac-ani.jkcoxson.com",
-        "team Alex Example (Personal Team) (A1B2C3D4E5)",
+        "team Alex Example (Personal Team) (A1B2C3D4E5), free",
         "Alex's iPhone is already registered on the team",
         "reusing this computer's Slashplayed certificate",
         "profiles made: a free team, good for 6 more days (run this again within a week to keep Slashplayed opening)",
@@ -70,7 +70,7 @@ pub fn fill(app: &mut App, state: &str) {
         "team" => {
             s.step = Some(Step::SignIn);
             s.question = Some(Question::Team {
-                teams: vec![("Alex Example (Personal Team)".into(), "A1B2C3D4E5".into()), ("Example Studio LLC".into(), "F6G7H8J9K0".into())],
+                teams: vec!["Alex Example (A1B2C3D4E5), free".into(), "Example Studio LLC (F6G7H8J9K0), paid".into()],
                 reply: oneshot::channel().0,
             });
             app.team_choice = Some(0);
@@ -96,11 +96,17 @@ pub fn fill(app: &mut App, state: &str) {
             s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
             s.outcome = Some(Err("Apple didn't accept the sign-in: the Apple ID or password is wrong".into()));
         }
-        // The sign-in waiting out a busy GrandSlam, and failing on one once its retries ran out (issue #188).
+        // The sign-in trying again, and failing once its retries ran out: on a busy GrandSlam, and on one that
+        // refused every device identity (issue #188).
         "busy" => {
             s.step = Some(Step::SignIn);
             s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
             s.wait = Some(Wait::AppleBusy);
+        }
+        "refusing" => {
+            s.step = Some(Step::SignIn);
+            s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
+            s.wait = Some(Wait::AppleRefusing { n: 7 });
         }
         "error-unavailable" => {
             s.step = Some(Step::SignIn);
@@ -108,6 +114,22 @@ pub fn fill(app: &mut App, state: &str) {
             s.outcome = Some(Err(format!(
                 "{}: Failed to log in to Apple ID: Failed to send proof login request: Received error response from grandslam: HTTP status server error (503 Service Temporarily Unavailable) for url (https://gsa.apple.com/grandslam/GsService2)",
                 crate::account::unavailable(503)
+            )));
+        }
+        "error-refused" => {
+            s.step = Some(Step::SignIn);
+            s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
+            s.outcome = Some(Err(format!(
+                "{}: Failed to log in to Apple ID: GrandSlam error during initial login request: Auth error -29004: This action could not be completed due to possible environment mismatch.",
+                crate::account::REFUSED
+            )));
+        }
+        "error-unknown" => {
+            s.step = Some(Step::SignIn);
+            s.lines = lines[..3].iter().map(|l| l.to_string()).collect();
+            s.outcome = Some(Err(format!(
+                "{}: Failed to log in to Apple ID: GrandSlam error during initial login request: Auth error -20970: Your account information was entered incorrectly.",
+                crate::account::UNKNOWN
             )));
         }
         "cert-limit" => {

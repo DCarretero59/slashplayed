@@ -109,7 +109,7 @@ show:
   account identifiers). Both the start screen and **Settings > Signing** share
   `SPStartScreenStatus`'s renewal outcome so neither screen promises auto-renewal when signing has expired,
   the certificate caps expiry, the last renewal failed, or the Apple token is refused, expired, or expires
-  before the next 3-day window; **Settings > Signing** keeps **Sign In to Apple…** and **Forget Apple
+  before the next 5-day window; **Settings > Signing** keeps **Sign In to Apple…** and **Forget Apple
   Token** tied to token presence and validity and refreshes on foreground activation. The start-screen
   badge appears at `<= 7` days for free teams or `<= 30` days for paid teams, opens Settings scrolled
   directly to Signing, and ticks across hour, day, token-expiry, and expiry boundaries while visible.
@@ -169,7 +169,7 @@ The dev-only drill that opens each of these screens in a given state is in
 
 **Renewing the app's profiles** (`spapple.m`'s `sp_profiles_renew`) uses the JIT helper's [profiles
 request](loading.md#the-on-device-jit-helper) at every launch of a game, after the sign-in and before the
-attach. When the app's, its helper's, or its tunnel's profiles have less than 3 days left (the earliest:
+attach. When the app's, its helper's, or its tunnel's profiles have less than 5 days left (the earliest:
 a paid team's app has the tunnel, [its own loopback VPN](loading.md#slashplayeds-own-loopback-vpn); the
 embedded ones and the copies of earlier renewals in `Library/spprofiles/`), the launcher asks Apple for
 new ones with the Apple token the device keeps ([the host tool](host-tool.md) pushes it, or the
@@ -184,10 +184,41 @@ embedded profile's certificates is inside its own code signature (the executable
 blob carries the leaf in its CMS signature) and writes it to `Library/spsigner.json` (its SHA-256, its
 notAfter, and the app's bundle path) for [the host tool](host-tool.md)'s Pair Only, which can't read the
 bundle. A person's certificates often share one name, so the name can't say which. No renewal outlasts the
-certificate, so when it's what ends the signing within the 3 days, the launcher asks Apple for nothing and
-writes `resign`. The outcome goes to `Library/sprenew.txt` (`ok`, `failed`, `signin`, `signedin`, or `resign`, with the time
-the app stops opening), which the start screen and Settings read to say when the app stops opening and to
-offer Sign In to Apple… when the token is missing or refused. Without a token and with no sign-in on the
+certificate, so when it's what ends the signing within the 5 days, the launcher asks Apple for nothing and
+writes `resign`. A team profile lists the team's certificates as they are now, so when a new one doesn't
+list the certificate the app is signed with, that certificate is no longer on the team (revoked, say by
+another computer's companion at the team's limit, or another tool on the same Apple ID): the launcher
+installs nothing and writes `revoked`, since no renewal keeps the app opening then. A renewal counts only
+when the app's date moved: one whose new profiles end no later than the old ones writes `unchanged`, and
+the next launch tries again; it's never taken for a revoked certificate. Apple doesn't cap a profile
+fetched early at the old one's day (2026-12-22: two free profiles fetched through Xcode minutes apart each ran
+7 days from their own fetch), so a date that stays put after a renewal is the certificate's end, written as
+`resign` (a paid team's year-long profiles outlast its certificate), or something wrong. The outcome goes to `Library/sprenew.txt`
+(`ok`, `failed`, `signin`, `signedin`, `resign`, `revoked`, or `unchanged`, with the time the app stops
+opening), which the start screen and Settings read to say when the app stops opening, to offer Sign In to
+Apple… when the token is missing or refused, and to say to run the companion again when the certificate
+is gone. A launch with nothing due writes `ok` only over a word that says nothing's wrong: `signin`,
+`failed`, `revoked`, and `unchanged` stay (the history notes the launch) until something answers them. A
+renewal that works writes `ok`; a sign-in here, or a token the host tool pushes, turns `signin` into
+`signedin`; and a new signing (the companion again) makes the word stale, since the profiles then last past
+its date. The window is 5 days: free-team profiles fetched minutes after the App ID was made and about 2.4
+hours before it lapsed each got 7 days from the fetch (2026-12-22), so renewing sooner loses nothing and
+gives a player three or four launches to renew in, where 3 days often gave one; mid-week fetches aren't
+measured. Each outcome, including the launches that had nothing to renew, is also a line of
+`Documents/sprenew.log` (the last 200: the time, the word, the date after and before, and the reason's
+kind, with Apple's error number and HTTP status but never the problem's text, which names team and bundle
+IDs). It's in `Documents/` so a person whose app won't open can share it from Files, and the console
+logs' rotation never touches it; Pull Device Logs and Export Diagnostics fetch both files.
+
+When a launch's renewal finds Apple refusing the token (`signin` from a refusal, not a missing token), a
+dialog says so before the game starts (`sp_profiles_warn`, between the renewal and the attach): the day the
+app stops opening, **Sign In to Apple…** (the launcher's sign-in, below; a token it keeps is renewed with
+at once), and **Play Anyway**. The start screen's note says the same, but only once it's opened again,
+which a player may not do before the signing runs out (issue #188). It shows on the first launch that finds
+the refusal, then on each one in the last 2 days, never for a renewal that failed on a slow or offline
+network or Apple's side (`failed`), which the next launch retries. It's presented on the scene as the
+Battle.net sign-in's screen is (`splogin.m`), so a launch that named a game starts UIKit for it early on
+visionOS. Without a token and with no sign-in on the
 device (a Mac companion's install), nothing is renewed and the companion re-signs as before.
 
 **The launcher's Apple sign-in** is the token's other source, opt-in: the Mac companion signs through
@@ -195,16 +226,19 @@ Xcode, whose Apple session is in Xcode's own keychain group and bound to the Mac
 it has no token to give a device (every Vision Pro is set up that way), and a pushed token Apple stops
 taking would otherwise need a computer again. It's `slashplayed-companion`'s sign-in, run on the device:
 `spapple`'s `login` op (isideload's GSA sign-in over SRP, its 2FA, and anisette from a remote-v3 server,
-by default the same `mac-ani.jkcoxson.com`, with the same fixed client identity, which every later
-request then claims). The token records that identity (`client_identity`) and renewals claim it. A token
+by default the same `mac-ani.jkcoxson.com`, claiming the server's own Mac as it does, which every later
+request then claims too). The token records that identity (`client_identity`) and renewals claim it. A token
 from 1.6.1 or earlier has none and keeps claiming the identity it was made with, iloader 2.4.1's
 `<Mac15,7> <macOS;…>`: developer services still take that, but since about 2026-11-20 GrandSlam's login
-answers 503 to a `<macOS;…>` identity, so sign-ins now claim iloader 2.4.2's `<MacBookPro13,3> <Mac OS X;…>`. The login runs as a task in `spapple`; its 2FA callback parks until the next call
+answers 503 to a `<macOS;…>` identity. One from 1.7 to 1.14 may name iloader 2.4.2's `<MacBookPro13,3> <Mac OS X;…>`,
+and keeps claiming that. The login runs as a task in `spapple`; its 2FA callback parks until the next call
 (`login_answer`) brings the code, a text to one of Apple's trusted numbers, or the Apple devices, so the
 screen (`spapplescreen.swift`) can ask between calls. While isideload waits out a busy GrandSlam (its
-502/503/504 retries, [the host tool](host-tool.md)'s), a call's reply is the `busy` step: the screen says
-"Apple's server is busy, retrying…", and `spapple.m` waits again with `login_wait`; a sign-in that still
-fails on one says it was Apple's server, not the password. At the end `spapple` mints the `xcode.auth` token,
+502/503/504 retries, [the host tool](host-tool.md)'s), or makes a new device identity after Apple refused
+one (-29004, also the host tool's: rare with the serial number they're made with, 60 or 3 minutes at most), a call's reply is
+the `busy` step: the screen says "Apple's server isn't taking the sign-in yet, retrying…", or, with the new
+identity's number (`try`), that Apple turned the last one away and which try this is, and `spapple.m` waits again with `login_wait`, whose two
+minutes start over with each; a sign-in that still fails says it was Apple's side, not the password. At the end `spapple` mints the `xcode.auth` token,
 checks with `listTeams` that the Apple ID is on the team that signed the app (a token for another team
 renews nothing), and hands the token to `spapple.m`, which keeps it as a pushed one. The password is
 typed on the device and used once: it's held in `spapple` only for the sign-in (isideload signs in again
@@ -228,9 +262,22 @@ team, free ones included. The chain, all in the launcher, runs between the build
    companion does (`apps/client/spcdn.m`, the port of `BlizzardCDN.swift`: build config, install manifest,
    one encoding page, then one ranged request for the chunks covering the slice, everything checked
    against the key that names it; about 45 MB, 3 s on an iPhone on Wi-Fi), the sibling `/cdns` table
-   giving the servers. On cellular, a hotspot, or Low Data Mode it asks first. The slice stays in
+   giving the servers. On cellular, a hotspot, or Low Data Mode it asks first. The slice's chunks go to
+   disk as they arrive: each is held until it's whole, checked against its MD5, inflated, and written to
+   `<flavor>.arm64.<random>.part`, which is flushed and renamed to `<flavor>.arm64` only once every chunk is in. A
+   request that drops, brings wrong bytes, or gets less than it asked for is followed by one from the first
+   chunk not written yet, on the next server in turn; three tries in a row (or one per server) with no new
+   chunk end the download, as does a full disk at once. A request ends after 20 s without data or 10 minutes
+   without a finished chunk, and the download after 30 minutes (time suspended aside), which takes about
+   0.2 Mbit/s: the screen has no button meanwhile, and Play Anyway comes after it.
+   It runs off the main thread, which keeps the screen going. Going on is only within one launch: a
+   `.part` is always started new, under a name of its own, and deleted on a failure. The next start deletes
+   one a closed launch left, with any slice whose stamp is gone (`sp_slice_parts_clear`). The slice stays in
    `Library/spslice/<flavor>.arm64` with its own stamp, written once the slice is whole, so a later launch
-   for the same build doesn't fetch it again. A check that can't be made (offline, a timeout, no row) goes
+   for the same build doesn't fetch it again. The game then runs in this same process, called from a
+   `main()` whose autorelease pool never drains, so what the fetch leaves is in the game's footprint:
+   hence the streaming, and a pool of its own (on a Mac, about 20 MB left, against 240 to 270 MB when the slice
+   was put together in memory with neither). A check that can't be made (offline, a timeout, no row) goes
    on without a word: the service fetch has a 3 s budget, and a refused connection fails at once.
 2. **Check it.** The device has no `dyld_info`, so `apps/client/spbind.m` reads the slice's imports from
    the Mach-O itself, from either kind of fixup info (bind opcodes, which the clients have, or chained
@@ -285,9 +332,9 @@ What the device holds for it, all in the app's container:
 | What | Where | Written by | Gone when |
 |---|---|---|---|
 | A game's client | `Library/spgames/wow-<flavor>`, its stamp `spbuild-<flavor>`, its `.build.info` row `spbuildinfo-<flavor>`, and `spsource-<flavor>` | the companion's copy (`mac`), Update (`updated`), or an install (`installed`) | a newer build's replaces it, or it isn't a client spguest can load |
-| A newer build's slice | `Library/spslice/<flavor>.arm64`, `spbuild-<flavor>` | the patch check | Update takes it, or the client catches up with it |
+| A newer build's slice | `Library/spslice/<flavor>.arm64`, `spbuild-<flavor>` (`<flavor>.arm64.<random>.part` during the download) | the patch check | Update takes it, or the client catches up with it |
 | A region picked on the device | `Library/sppickedregion-<flavor>` | Settings' Region only | Settings' Follow Mac or Automatic (it outlives the client, so an install again keeps it) |
-| The Mac's region for a game | `Library/spmacregion-<flavor>` | the companion, at every Play | the next Play's replaces it |
+| The Mac's region for a game | `Library/spmacregion-<flavor>` | the companion, at a Play that finds the device's is another | the next such Play's replaces it |
 | The locales a build ships | `Library/spgames/spshipped-<flavor>` | an install or Update | the next install or Update's replaces it |
 | The build's row and configs | `Documents/.build.info`, `Documents/Data/config/` | Update's configs, and the launcher's row before a load whose row isn't the client's build | a later build's are written |
 
@@ -329,7 +376,7 @@ Settings' **Region**, whoever installed it. In order:
   nothing deletes it but Settings' first choice, so a Mac's Play, an Update on either side, and an install
   again leave it. It's the only region the device saves.
 - **The Mac's** (`Library/spmacregion-<flavor>`: the Mac install's row's Branch and Tags, which the
-  companion sends at every Play, from its snapshot of the install). Its own file, since the device rewrites
+  companion sends, from its snapshot of the install, at a Play that finds the device's isn't it). Its own file, since the device rewrites
   the game data's row; before an older companion sent it, the game data's `.build.info` row stands in for
   a client the Mac copied. Settings' first choice reads **Follow Mac (Europe)**.
 - **The device's region**, worked out at every start and never saved (`sp_region_for_country`: the
@@ -429,8 +476,16 @@ Stuck Backups…** option in Settings > Addons if recovery stays stuck).
 `repo`, `repo_id`, `file`, `sha256`, `digest_source`, `pins`, `tx`, `folders`, `requires`, and latest release
 metadata) alongside `last_tx`; only those folders are ever updated or removed, never SPMovie, SPHover, or
 SPKeyboard, and a folder added by hand only when the person approves replacing it on a catalog install or
-update. Every operation runs on one serial queue. Update Automatically is off by default; when it's on and at
+update. The addons queue serializes installs and removals. Update Automatically is off by default; when it's on and at
 least one game has addons Slashplayed installed, the start screen runs a check in the background (at most every
 3 hours: the catalog, GitHub links' latest releases, and the updates). Once a game is picked, `sp_addons_hold`
 reconciles any pending staging journals and stops any further swap under `swap_lock()`, since the game reads
 `AddOns/` from then on.
+
+The check runs up to six repository queries in parallel. It reuses release metadata across games and
+checks pinned digests even on unchanged tags. For older public links without digest pins it can confirm
+an unchanged tag with a HEAD request to github.com. Private links always use the API. When GitHub
+refuses more requests, Settings shows the limit and when to retry. Starting a game cancels background
+requests and leaves an interrupted check eligible for the next launch. The downloader maps the packed
+zip from a temporary file. Extraction releases each file after writing it, and batch updates release
+each addon's data before processing the next.

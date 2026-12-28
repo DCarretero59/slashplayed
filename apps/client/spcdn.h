@@ -9,6 +9,11 @@ NS_ASSUME_NONNULL_BEGIN
 // nil and *problem on failure, *problem being SPCDNNotFound for a 404.
 typedef NSData *_Nullable (^SPFetch)(NSURL *url, NSRange range, NSString *_Nullable *_Nonnull problem);
 
+// The same request with its body handed to `data` in pieces as it arrives, one at a time and none after the
+// return; `data` returning NO ends it. NO and *problem unless the whole body went through.
+typedef BOOL (^SPStream)(NSURL *url, NSRange range, BOOL (^data)(const uint8_t *bytes, size_t length),
+                         NSString *_Nullable *_Nonnull problem);
+
 extern NSString *const SPCDNNotFound;
 
 // A row of a |-separated table whose header names carry a !type suffix (.build.info, the image's stamp,
@@ -25,16 +30,32 @@ NSArray<NSURL *> *sp_cdn_servers(NSDictionary<NSString *, NSString *> *cdnsRow);
 // build `buildConfig` / `cdnConfig` (the version row's) for `region` to `output`, byte-identical to
 // `lipo -thin arm64` of the installed executable. Fetches only what it needs, each piece checked against
 // the key that names it. *tags (when given) gets the build's install manifest's tag names once it's read
-// (the platforms, regions, and locales it ships: sp_locale_shipped), nil if it wasn't. NO and *problem on
-// failure.
+// (the platforms, regions, and locales it ships: sp_locale_shipped), nil if it wasn't. The slice itself comes
+// through `stream`, chunk by chunk into <output>.<random>.part, which is renamed to `output` once it's whole and
+// checked: a request that drops is followed by one for the rest, on the next server, until three in a row (or
+// one per server) bring nothing new, or it has taken 30 minutes. NO and *problem on failure, `output` as it was and no .part left. It can
+// wait a few seconds between tries, so the launcher keeps it off the main thread.
 BOOL sp_cdn_slice(NSArray<NSURL *> *servers, NSString *buildConfig, NSString *cdnConfig, NSString *executable,
-                  NSString *region, SPFetch fetch, NSString *output, NSArray<NSString *> *_Nullable *_Nullable tags,
+                  NSString *region, SPFetch fetch, SPStream stream, NSString *output, NSArray<NSString *> *_Nullable *_Nullable tags,
                   NSString *_Nullable *_Nonnull problem);
 
-// The device's fetch: URLSession, waiting with `pump` (so the scene keeps running), `timeout` seconds
-// without data at most per request. `progress`, if given, is called while it waits with the bytes this
-// fetch has received so far, the current request's included (one request can be most of a slice).
-SPFetch sp_cdn_session(void (^pump)(double), double timeout, void (^_Nullable progress)(unsigned long long bytes));
+// The seconds the slice's time limits count, which the tests move by hand.
+extern uint64_t (*sp_cdn_clock)(void);
+
+// Deletes everything in `dir` (Library/spslice) but the stamps and each <flavor>.arm64 that has its own: what a
+// launch killed or closed during a download, or one that failed, left. For the start, before any download. A
+// line for the log, nil for none.
+NSString *_Nullable sp_slice_parts_clear(NSString *dir);
+
+// The device's fetch: URLSession, `timeout` seconds without data at most per request (and 10 minutes in all).
+// It waits with `pump` on the main thread (so the scene keeps running), or with none, off it, by sleeping
+// until the answer. `progress`, if given, is called while it waits with the bytes this fetch has received so
+// far, the current request's included, and those of requests that failed: it never goes back.
+SPFetch sp_cdn_session(void (^_Nullable pump)(double), double timeout, void (^_Nullable progress)(unsigned long long bytes));
+
+// The device's stream, for one thread off the main one: URLSession, `timeout` seconds without data at most, and
+// as long as it takes while data comes. `progress` is as sp_cdn_session's, called on the session's queue.
+SPStream sp_cdn_stream(double timeout, void (^_Nullable progress)(unsigned long long bytes));
 
 // The config `key` (a build or CDN config, or Retail's KeyRing) in a game's Data/ folder `data`, at
 // config/ab/cd/<key> as the companion writes it there: the CDN's bytes, checked against the key. Left alone

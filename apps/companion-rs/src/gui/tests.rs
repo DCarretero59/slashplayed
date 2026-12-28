@@ -8,9 +8,10 @@ use egui_kittest::{
     Harness,
     kittest::Queryable,
 };
+use isideload::dev::teams::DeveloperTeam;
 
 use super::{App, SIZE, front};
-use crate::flow::fake::{Fake, password, team};
+use crate::flow::{DeviceInfo, fake::{Fake, password, phone, team}};
 
 /// A window whose runs go to `fake` (a fresh copy each run, sharing its log).
 fn window(fake: impl Fn() -> Fake + Send + Sync + 'static) -> Harness<'static, App> {
@@ -231,6 +232,53 @@ fn the_anisette_server_can_be_changed() {
     assert!(calls.contains(&"anisette https://ani.example.org".to_string()), "{calls:?}");
 }
 
+/// Clicks Copy Details: what it put on the clipboard.
+fn copy_details(h: &mut Harness<'_, App>) -> String {
+    use eframe::egui::OutputCommand;
+    h.get_by_label("Copy Details").click();
+    let copied = (0..5).find_map(|_| {
+        h.step();
+        h.output().platform_output.commands.iter().find_map(|c| match c {
+            OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+    });
+    copied.expect("nothing was copied")
+}
+
+/// Copy Details, after a run that worked and one that didn't, goes into public issues: it says which team by its
+/// ID, and holds neither what was typed nor the names of the team, the device (which can change while Developer
+/// Mode is turned on), or another computer. The screen keeps them.
+#[test]
+fn copy_details_leaves_out_what_was_typed_and_names() {
+    for works in [true, false] {
+        let mut h = window(move || {
+            let named = |name: &str| DeviceInfo { name: name.into(), ..phone("A", "iPhone") };
+            let team = DeveloperTeam { name: Some("Alex Example".into()), ..team("T1") };
+            Fake {
+                lists: vec![vec![named("Alex")], vec![named("Sam's phone ")]],
+                dev_mode: vec![Ok(false), Ok(true)],
+                teams: vec![team],
+                foreign_cert: (!works).then_some("Alex's MacBook Pro"),
+                ..Default::default()
+            }
+        });
+        sign_in(&mut h);
+        wait_for(&mut h, "Code from your Apple device");
+        type_into(&mut h, "Code from your Apple device", "123456");
+        h.get_by_label("Continue").click();
+        wait_for(&mut h, if works { "All set" } else { "Alex's MacBook Pro" });
+        let copied = copy_details(&mut h);
+        assert!(copied.contains("team (name left out) (T1)") && copied.contains("- the iPhone (iPhone, iOS 27.1)"), "{copied}");
+        assert!(copied.contains(if works { "Developer Mode is on on the iPhone" } else { "(\"another tool's\")" }), "{copied}");
+        for private in [password().as_str(), "123456", "x@example.com", "Alex", "Example", "Sam"] {
+            assert!(!copied.contains(private), "Copy Details holds {private:?}");
+        }
+        let lines = super::front::lock(&h.state().shared).lines.join("\n");
+        assert!(lines.contains("team Alex Example (T1)") && lines.contains("Alex (iPhone, iOS 27.1)"), "{lines}");
+    }
+}
+
 #[test]
 fn every_drill_state_opens() {
     for state in super::drill::STATES {
@@ -244,12 +292,30 @@ fn every_drill_state_opens() {
             "sign-in" | "sign-in-installed" | "sign-in-twice" => "Sign in with your Apple ID",
             "code" => "Enter the code",
             "team" => "Pick a team",
-            "installing" | "cert-limit" | "busy" => "Installing",
+            "installing" | "cert-limit" | "busy" | "refusing" => "Installing",
             "done" | "paired" => "All set",
-            "error" | "error-unavailable" => "Something went wrong",
+            "error" | "error-unavailable" | "error-refused" | "error-unknown" => "Something went wrong",
             other => panic!("no title for the drill state {other}"),
         };
         assert!(h.query_by_label(title).is_some(), "{state}: not the {title:?} screen");
         assert_eq!(h.query_by_label("Pair Only").is_some(), *state == "sign-in-installed", "{state}: Pair Only");
+    }
+}
+
+/// A screen that waits, spinner and all, isn't drawn as fast as it can be (SPIN says what that cost). One with no
+/// spinner asks for no frame at all.
+#[test]
+fn a_waiting_screen_draws_a_few_times_a_second() {
+    use eframe::egui::{ViewportId, accesskit::Role};
+    for (state, spins) in [("unlock", true), ("developer-mode", true), ("installing", true), ("busy", true), ("sign-in", false), ("done", false)] {
+        let starter: front::Starter = std::sync::Arc::new(|_, _| panic!("a drill starts no run"));
+        let mut h = Harness::builder().with_size(SIZE).build_eframe(move |cc| App::new(&cc.egui_ctx, starter, Some(state)));
+        // Past the opening animations.
+        h.run_steps(60);
+        // "installing" has its progress bar too.
+        let turning = h.query_all_by_role(Role::ProgressIndicator).count() - usize::from(state == "installing");
+        assert_eq!(turning, usize::from(spins), "{state}: the spinner");
+        let next = h.output().viewport_output[&ViewportId::ROOT].repaint_delay;
+        assert_eq!(next, if spins { super::SPIN } else { Duration::MAX }, "{state}: the next frame");
     }
 }

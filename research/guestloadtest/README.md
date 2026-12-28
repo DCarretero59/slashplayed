@@ -23,9 +23,9 @@ The files below are named as they were here.
   that callback returns. `dlsym` and `_NSGetExecutablePath` are the guest's libraries': on the device the
   shims', whose `dlsym("mprotect")` and `dlsym("memcpy")` write through that alias (`sp_set_client`), and
   whose executable path is the host's, as the dyld-loaded client sees the launcher's.
-- `toy.mm`: the guest. 21 checks (24 with `SP_GUEST_REFS`), logged ok or FAIL: constructor order, `+load`, a subclass, protocol and
+- `toy.mm`: the guest. 24 checks (27 with `SP_GUEST_REFS`), logged ok or FAIL: constructor order, `+load`, a subclass, protocol and
   category, C++ exceptions and NSExceptions across guest frames, thread-locals (template, per thread,
-  destructors), a missing weak import, lazy binds, the guest's self-queries (its own file's `dlopen`, NULL, as the
+  destructors, the registers an access preserves, many threads starting at once, a constructor that throws), a missing weak import, lazy binds, the guest's self-queries (its own file's `dlopen`, NULL, as the
   client's), `backtrace`, rewriting its own
   code through `dlsym`'d `mprotect`/`memcpy`, and both ends of a 44 MB `__TEXT` filler (Classic Era's size).
   With `SP_GUEST_REFS=<game>` (build.sh's default, `retail`; `none` skips it) it also imports every symbol

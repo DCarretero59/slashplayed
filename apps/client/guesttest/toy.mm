@@ -68,6 +68,46 @@ static void *tl_thread(void *arg) {
     return (void *)(intptr_t)(tl_data * 1000 + tl_bss * 10 + tl_dtor.v);
 }
 
+// The same accessor, called with a value in every register it must preserve (tlvchanged.S). The descriptor's
+// address comes from the linker, as in compiled code.
+extern "C" uint64_t sp_tlv_changed(void *accessor, const void *descriptor, void **storage);
+extern "C" { __attribute__((used)) thread_local int sp_toy_tlv = 31; }
+static void *tl_registers(void *) {  // a new thread: the first access allocates, the second doesn't
+    void *const *d;
+    __asm__("adrp %0, _sp_toy_tlv@TLVPPAGE\n ldr %0, [%0, _sp_toy_tlv@TLVPPAGEOFF]" : "=r"(d));
+    for (int i = 0; i < 2; i++) {
+        void *p = NULL;
+        uint64_t changed = sp_tlv_changed(d[0], d, &p);
+        if (changed) say("     access %d changed registers %#llx\n", i + 1, changed);
+        if (changed || p != &sp_toy_tlv || *(int *)p != 31) return (void *)1;
+    }
+    return NULL;
+}
+
+// Many threads whose first access is at the same moment.
+enum { TL_STORM = 32 };
+static std::atomic<int> tl_ready, tl_bad;
+static void *tl_storm(void *arg) {
+    int me = (int)(intptr_t)arg;
+    tl_ready++;
+    while (tl_ready < TL_STORM) sched_yield();
+    if (tl_data != 5 || tl_bss != 0) tl_bad++;
+    tl_data = me;
+    for (int i = 0; i < 2000; i++) { tl_bss++; if (tl_data != me || tl_bss != i + 1) { tl_bad++; break; } }
+    return NULL;
+}
+
+// One whose constructor throws the first time: the exception leaves through the compiler's initializer, and
+// the next access tries again.
+static std::atomic<int> tl_tries;
+struct Throws { int v; Throws() : v(12) { if (tl_tries++ == 0) throw std::runtime_error("not yet"); } };
+static Throws &tl_throws() { static thread_local Throws t; return t; }  // by itself: a file's are constructed together
+static void *tl_unwinds(void *) {
+    tl_data = 70;
+    try { tl_throws(); return (void *)1; } catch (const std::runtime_error &) {}
+    return tl_throws().v == 12 && tl_tries == 2 && tl_data == 70 ? NULL : (void *)1;
+}
+
 // 3. Exceptions through guest frames, and into libc++abi.
 static void thrower(int n) { if (n == 0) throw std::runtime_error("boom"); thrower(n - 1); }
 
@@ -147,6 +187,20 @@ int main(int argc, char **argv) {
         check(ok && tl_data == 50, "thread-locals are per thread and start from the template");
         usleep(100000);
         check(dtors == 3, "thread-local destructors ran at thread exit");
+        for (int round = 0; round < 10; round++) {
+            pthread_t storm[TL_STORM];
+            tl_ready = 0;
+            for (int i = 0; i < TL_STORM; i++) pthread_create(&storm[i], NULL, tl_storm, (void *)(intptr_t)i);
+            for (int i = 0; i < TL_STORM; i++) pthread_join(storm[i], NULL);
+        }
+        check(tl_bad == 0, "32 threads whose first access is at once, 10 times");
+        void *changed, *lost;
+        pthread_create(&th[0], NULL, tl_registers, NULL);
+        pthread_join(th[0], &changed);
+        check(!changed, "a thread-local access changes no register but x0, x16, and x17");
+        pthread_create(&th[0], NULL, tl_unwinds, NULL);
+        pthread_join(th[0], &lost);
+        check(!lost, "an exception from a thread-local's constructor, then a second try");
 
         // 5. Weak and lazy binds.
         check(sp_missing_weak == NULL, "missing weak import is NULL");

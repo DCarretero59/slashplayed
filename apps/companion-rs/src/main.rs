@@ -7,8 +7,8 @@
 //   3. the Apple ID sign-in, held in memory only, and the team (account.rs);
 //   4. the device, App IDs, capabilities, certificate, and profiles (provision.rs);
 //   5. the app signed with zsign (sign.rs) and installed over USB;
-//   6. the RemotePairing record and the developer disk image (ddi.rs) into its container, for the JIT helper,
-//      and the Apple token, for the app to renew its own profiles (apps/client/spapple.m);
+//   6. the RemotePairing record into its container, for the JIT helper; the Apple token, for the app to renew its
+//      own profiles (apps/client/spapple.m); and the developer disk image (ddi.rs), the helper's too;
 //   and when Developer Mode was off, the steps to turn it on, last: the app has to be installed for them.
 //
 // --pair-again is step 2 and the record and image only, for the app already installed: no kit and no Apple ID
@@ -203,6 +203,8 @@ impl Frontend for Cli<'_> {
             Event::Say(line) => eprintln!("- {line}"),
             // The device asks for Trust itself; the command line has never said more about it.
             Event::Wait(Wait::Trust { .. }) => {}
+            // A line for the first of these and every tenth: the window's changes in place.
+            Event::Wait(Wait::AppleRefusing { n }) if n != 2 && n % 10 != 0 => {}
             Event::Wait(w) => eprintln!("{}", w.text()),
             Event::Done(done) => {
                 eprintln!();
@@ -210,7 +212,7 @@ impl Frontend for Cli<'_> {
                     eprintln!("{line}");
                 }
             }
-            Event::Step(_) | Event::Progress(_) => {}
+            Event::Step(_) | Event::Progress(_) | Event::Name { .. } => {}
         }
     }
 
@@ -290,7 +292,7 @@ impl Frontend for Cli<'_> {
         Box::pin(async move {
             eprintln!("This Apple ID has {} teams:", teams.len());
             for (i, t) in teams.iter().enumerate() {
-                eprintln!("  {}: {} ({})", i + 1, t.name.as_deref().unwrap_or("?"), t.team_id);
+                eprintln!("  {}: {}", i + 1, flow::team_label(t));
             }
             let n: usize = ask("Which one should sign Slashplayed? ")?.parse().map_err(|_| report!("not a number from the list"))?;
             if n == 0 || n > teams.len() {

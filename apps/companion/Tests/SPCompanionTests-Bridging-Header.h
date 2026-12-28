@@ -1,10 +1,11 @@
 // The launcher's own code the tests run on the Mac (apps/client: Foundation only): its CDN client and its
 // bind check, against the companion's BlizzardCDN and BindCheck, its client's checks (sp_slice_problem), its
-// addon manager (AddonsTests), and its Config.wtf CVar manager (ConfigPresetsTests).
+// addon manager (AddonsTests), the VPN wait and its Config.wtf CVar manager (ConfigPresetsTests).
 #import "../../client/spaddons.h"
 #import "../../client/spbind.h"
 #import "../../client/spcdn.h"
 #import "../../client/spconfig.h"
+#import "../../client/spconnect.h"
 // The start screen's logo paths (spstartscreen.swift draws them), which StartScreenLogoTests checks against the app icon.
 #import "../../client/splogo.h"
 // Frame-rate cap and Thermal Saver policy (shims/appkit/spthermal_policy.c), shared by the AppKit shim and launcher Settings.

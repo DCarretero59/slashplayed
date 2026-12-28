@@ -99,9 +99,14 @@ scene first (see [iPad](shims.md#ipad)), and if the helper can't do its part, th
 reason on the scene and doesn't load the client: no pairing record, no image to mount. The VPN off
 isn't one of those: before pairing and each status request, the launcher tries a TCP connect to
 `10.7.0.1:49152`, and when that fails it turns on its own VPN when the app has one (a paid team's:
-[below](#slashplayeds-own-loopback-vpn)), and otherwise shows a screen and waits (`spvpn.m`). The connect, tried every
-second off the main thread, is what ends the wait, whichever app's VPN made it go through: Slashplayed
-doesn't require LocalDevVPN (issue #171: Apple took it off the App Store in December 2026). When
+[below](#slashplayeds-own-loopback-vpn)), and otherwise shows a screen and waits (`spvpn.m`). The connect, tried again
+and again off the main thread, is what ends the wait, whichever app's VPN made it go through. While the VPN is
+off, a connect gets no answer, and one begun then may get none once it's on, so the tries overlap
+(`spconnect.m`): a new one every 0.25 s for the first 30 s, one a second up to 2 minutes, then one at a time (3 s
+each, 1 s between), so a screen left open costs no more than that. Back from the background, where iOS suspended
+the app, the wait starts over at the quick rate. On the Mac, against a port that starts answering at a random
+moment, a connect goes through a median 0.12 s after that (0.24 at most), where one at a time from the start
+took 2.47 s (3.96 at most). Slashplayed doesn't require LocalDevVPN (issue #171: Apple took it off the App Store in December 2026). When
 LocalDevVPN is installed (`canOpenURL`, with `localdevvpn` in the app's `LSApplicationQueriesSchemes`),
 the screen opens `localdevvpn://enable?scheme=slashplayed`, once by itself and again from its button:
 LocalDevVPN turns its VPN on and opens `slashplayed://` (the app's one URL type), back to the app.
@@ -149,6 +154,27 @@ provider the app is entitled to. Xcode's automatic signing grants it to a paid t
 Apple; a free Personal Team is refused it ("Personal development teams … do not support the Network
 Extensions capability"), so a free team's app has neither the extension nor the entitlement
 ([The Mac companion](companion.md#entitlements-and-free-teams)) and waits for another loopback VPN as above.
+
+When the VPN is off, the first connect gets no answer, which takes its 3 s to say. So once it has gone 0.25 s
+without one (through a VPN that's on it takes milliseconds), the launcher looks at the VPNs and may start its own
+beside the pending connect (`first_connect`). All of these have to hold (`sp_vpn_may_start`):
+
+- Its configuration is there, disconnected, and the enabled one. Enabling an app's VPN configuration disables the
+  other apps' (`NEVPNManager.h`), so another app's that's still connecting, which shows on no interface yet, means
+  Slashplayed's isn't enabled.
+- The last connect that went through, went through Slashplayed's own VPN (`sp_vpn_used_own` in the app's defaults,
+  set as each wait ends, by the tunnel's address being up). Whoever plays through another VPN never has it started
+  early, whatever iOS says about the configurations.
+- No other VPN is on, and the person has neither chosen their own nor declined.
+
+This start never enables or adds the configuration, so it can't turn another off that way or bring up iOS's prompt.
+A connect that goes through meanwhile wins, and stops Slashplayed's when it wasn't through it. In any other state,
+or when that start fails, the connect still has its 3 s and the rest goes as below, on what's on by then. The log
+has one line of what was found, `no answer after 0.29 s; Slashplayed's VPN is disconnected, enabled, used last; other
+VPNs on: none: starting it now`, and `Slashplayed's VPN is on, after 0.56 s` once it's through (the times are the
+Mac's, with a made-up tunnel that connects in 0.2 s). `VPNWaitTests` runs the whole wait against a made-up device
+(`apps/client/vpntest/wait.m`) in every state it can find the VPNs in, with the early start and without: both have to
+come out the same.
 
 It never replaces another VPN by itself. When the connect fails, `spvpn.m` first reads its own
 configuration's status and which VPNs are connected (`sp_vpn_others`, since an app can't list another app's VPN
@@ -309,7 +335,26 @@ is: no load-command rewrite, no retype, no signature. dyld never sees it. spgues
   `__tlv_bootstrap`;
 - runs its initializers and calls `main`.
 
-Those three hooks are private. The launcher checks for them before the start screen
+**Thread-locals.** Each access to one of the client's thread-locals calls its descriptor's accessor, which is
+spguest's (`spguest_tlv.S`). It's dyld's own fast path: the thread's array of pthread values is at `TPIDRRO_EL0`
+less its low three bits, and the entry at the loader's key is the thread's storage. dyld's published source has
+one version of it for macOS, iOS, and visionOS, and libdyld and `pthread_getspecific` in iOS 27.0 and 27.3.1
+read the same register; no visionOS libdyld has been looked at. That layout isn't API, so before the client is
+bound, the load tries it with a key of its own, on its thread and on a new one: it stores a value with
+`pthread_setspecific` and reads the entry back through the kernel (a wrong address is an error there, not a
+crash). If any read disagrees, every access goes the slow way, through `pthread_getspecific`, as they all did
+before the fast path. The launch's log says which: `thread-locals: read directly`, or `through
+pthread_getspecific`. A thread's first access always goes the slow way, and allocates its storage; only that
+path calls C, and it saves every register around it. How often the client reads thread-locals during play hasn't
+been measured, so what the fast path is worth in a frame isn't known.
+
+A thread-local of the launcher's own, holding the storage's address and read through dyld's accessor, would need
+no layout and was nearly as fast (1.8 ns against 1.3, and 8.7 for the slow way, on an M4 Mac). It isn't used
+because dyld allocates it inside a thread's first access and saves only `q0`-`q7` around the allocator. With
+ASan's allocator that changed the caller's `q8`-`q15` in one program and not in another, so a check at load
+couldn't rule it out.
+
+The three Objective-C and unwinder hooks are private. The launcher checks for them before the start screen
 (`sp_guest_hooks_problem`), so a new OS that took one away says so before anything is downloaded. Before
 the sign-in it checks the client's file with spguest's own parse of its header and load commands
 (`spguest_check_file`, through `sp_guest_preflight`), so a file the device can't load (one with chained
@@ -339,5 +384,6 @@ through spguest costs nothing measurable against dyld, at startup or in play
 (`research/guestloadtest/README.md`, "The dyld baseline"). Its test is the guest toy in
 `apps/client/guesttest/`, a program of our own built like the client: CI runs its checks on the macOS
 runner (`SP_GUEST_REFS=none apps/client/guesttest/build.sh mac`), which also shows the private hooks still
-work there; the device runs are manual. The system's crash reports don't symbolicate the client, since
-dyld doesn't list it; the shims' own crash and stall stacks name it.
+work there, and tests the thread-local accessor by itself (`tlv.c`); the device runs are manual. The
+system's crash reports don't symbolicate the client, since dyld doesn't list it; the shims' own crash and
+stall stacks name it.

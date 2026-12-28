@@ -72,10 +72,10 @@ free teams the `extended-virtual-addressing` entitlement, so the companion leave
 
 - **The signature lasts 7 days.** After that the device won't open Slashplayed. Within two days of
   that, the main window warns and offers **Rebuild Now**, and **Play** signs the app again on its
-  own. Once a game has started on the device in its last 3 days, the device's start screen says so
+  own. Once a game has started on the device in its last 5 days, the device's start screen says so
   too, with the day it stops opening (nothing checks before a game starts). Rebuilding is about a minute on the Mac plus an install; the game files on the device stay.
   To skip the weekly rebuild, sign in to Apple on the device (Slashplayed's **Settings > Signing > Sign
-  In to Apple…**, optional): Slashplayed then renews its own signing when a game starts in its last 3
+  In to Apple…**, optional): Slashplayed then renews its own signing when a game starts in its last 5
   days. It's a second sign-in to your Apple ID through a third-party anisette server, so a secondary
   Apple ID on the team is safest. The password is used once and isn't kept; only an Apple token is, in
   the device's keychain, until **Forget Apple Token**.
@@ -795,8 +795,9 @@ disconnected, exit to the login screen and log in again, or close Slashplayed an
 `~/Library/Logs/Slashplayed/diagnostics/Slashplayed-Diagnostics-<time>.zip` with:
 
 - the companion's logs and the window's steps,
-- the device's `spconsole.log` files and any crash or jetsam reports (if the device is reachable; if
-  not, wake or connect it and export again),
+- the device's `spconsole.log` files, its signing renewal's record (`sprenew.txt` and `sprenew.log`),
+  and any crash or jetsam reports (if the device is reachable; if not, wake or connect it and export
+  again),
 - a triage summary and versions (companion, macOS, device OS and model, flavor, game build, Xcode).
 
 Any Battle.net value is blanked before it's written, the launch credential export is never

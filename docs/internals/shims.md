@@ -147,6 +147,20 @@ So `spuikit.m` runs them as coroutines on one thread:
 The toy client pumps at ~59 fps for minutes with this. A watcher thread logs the main thread's stack
 when the client hasn't pumped for 3 s, which is how spins in stubbed methods are found.
 
+Before the client is loaded, the launcher runs its screens on the same coroutine, through
+`sp_uikit_wait(seconds)`. The thread sleeps inside UIKit's run loop there until something arrives, not
+outside it, for two reasons:
+
+- One run loop turn serves one mach port: a display link, a timer, or the pump's own wake-up. Turning
+  the loop once every 5 ms, as the wait did at first, served display links and timers late.
+- With nothing to do, the thread sleeps for the whole wait, instead of waking about 170 times a second.
+
+A timer ends the last sleep, so a wait always lasts what it was asked to, and the launcher looks at what
+it waits for between waits: something set on another thread is seen within that wait's step, 10 ms to
+0.25 s (the pairing screen's 1 to 1.5 s pauses watch for nothing). Work that never lets the run loop get
+to its sleep would still keep the thread. Called from UIKit's side, where the pump can't switch, the wait sleeps
+instead. `shims/appkit/test/wait.m` tests it on the Mac (`LauncherWaitTests` in the companion's tests).
+
 When the window closes (or the headset comes off, or another app is in front), the scene delegate
 starts a background task, so the client keeps running and answering the server until the system
 suspends it (~26 s seen). Nothing public gets a game more: after a longer stretch away the server
@@ -332,8 +346,9 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   with `colorWriteMask = None`), falling back automatically to blit readback if `SP_HOVER_BLIT=1` is
   set or if pipeline creation or GPU execution fails. A thin opaque black cover view hides the strip
   along the bottom of `sp_game_rect` while keeping `contentsRect` at `(0, 0, 1, 1)` so WindowServer
-  preserves 1:1 pixel-exact output and direct scanout without resampling the whole framebuffer. Addons
-  don't run on the login and character screens, so those get no highlights.
+  preserves 1:1 pixel-exact output and direct scanout without resampling the whole framebuffer. The addon
+  finishes each set of rects before sending a newer set, so a constantly changing UI still delivers
+  complete highlights. Addons don't run on the login and character screens, so those get no highlights.
 - **Skipping a cinematic by touch.** The game's movie frame leaves a movie only on a key (Escape,
   Space, or Enter opens its skip dialog, whose Yes and No are clickable). The `SPMovie` addon, on
   every device, has the frame take clicks and opens that dialog on one, so a tap does what Escape
@@ -363,6 +378,16 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   RemoteIO units so audio mixing does not burn CPU during background grace tasks; when an interruption
   ends or the app becomes active again, the shim reactivates the session and restarts the units the
   client had started.
+- **Overrunning callbacks.** With diagnostics enabled, the shim wraps the client's render callback. It logs the callbacks' rate, CPU
+  time, and slowest one about every 30 s, and a watcher thread logs the audio thread's stack, up to six
+  times, when a callback runs past 12 ms, which is how the sample-rate bug showed. The watcher has to poll:
+  every 2 ms for the first 10 s and for 10 s after a long callback, and every 100 ms otherwise, since the
+  faster rate wakes the CPU ~400 times a second. So a hang or continuous overruns still leave stacks, but a
+  lone overrun shorter than 100 ms after a quiet spell usually doesn't. `shims/audio/test/watcher.m` tests it
+  on the Mac (`AudioWatcherTests`).
+- **Interruptions.** When the app goes to the background the system interrupts the session and
+  RemoteIO stops. Nothing in the client restarts it, so the shim reactivates the session and restarts
+  the units the client had started.
 - **No voice chat, no microphone.** On the Mac the client runs voice chat in a separate helper app
   (`WowVoiceProxy.app`, with the Vivox SDK) that it launches at world entry and talks to across
   processes. The device can't launch it ([One app, every game](device-app.md#one-app-every-game)) and the
@@ -390,6 +415,13 @@ The client loads every library through `-[MTLDevice newLibraryWithData:error:]`,
 hooks that one method: for a `MTLB` container with the flag set and a version below 2.6, it clears
 the bit in a **copy** and calls the original. Nothing on disk changes.
 
+A hook over one of Metal's `new...` methods must say `NS_RETURNS_RETAINED`, and so must the pointer to its
+original. The caller of such a method owns what it returns, but ARC autoreleases what a C function returns,
+and that extra reference lasts until an autorelease pool drains: on a thread without one, never. This hook
+and the BC ones below left it out once, so each library and BC texture made on such a thread stayed for good.
+The companion's `MetalOwnershipTests` checks, on stand-ins for Metal's objects, that what each hook returns
+goes with its caller's last reference.
+
 ### BC textures on the A15 and A16
 
 Every Mac GPU samples the BC ("DXT") texture formats, so the client creates BC textures without
@@ -406,17 +438,27 @@ uploads on the CPU (`spbcdecode.c`):
 - **Creation.** The device's and heaps' `newTextureWithDescriptor:` (and heap sizing) get a copy of the
   descriptor in the stored format; views in a BC format get the matching stored format. The client still
   believes it has a BC texture, and its uploads come with BC sizes.
-- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. A blit copy from a buffer
-  copies from a new buffer of decoded texels instead, which is filled when the command buffer is
+- **Uploads.** `replaceRegion:` decodes into a temporary and uploads that. Metal's version without a slice
+  calls the one with it, and both are hooked, so the decoded texels go to the latter's original: the former's
+  would have them decoded twice. A blit copy from a buffer copies from a new buffer of decoded texels instead, which is filled when the command buffer is
   committed (from the client's buffer as it is then, in case it's written after the copy is encoded) and
   kept until the command buffer completes: the client's command buffers don't retain what they use, and
   freeing it sooner makes the GPU fail the command buffer ("Invalid Resource"), which the client takes
-  for a lost device.
+  for a lost device. A large commit's copies are filled side by side, and a tall one is split across cores too.
+  A command buffer's copies share its buffers, each twice the last up to 4 MB: a Metal buffer per mip cost more
+  than decoding a small texture. None passes from one command buffer to another, so there's nothing to hand
+  back, lock between threads, or free when memory runs low, and no bytes the GPU may still be reading are
+  written again.
+- **Decoding.** `spbcdecode.c` is written in NEON: a block's palette is computed once, and a table lookup
+  turns a row or two of indices into texels at a time. The shims build at `-O1`, where a `memcpy` whose size
+  isn't known at compile time is a call; one per texel made it several times slower.
 - **Not covered.** Reading a BC texture back (`getBytes:`, a blit copy to a buffer) would need a BC
   encoder; it's logged as unsupported and skipped. BC6H and BC7 are created uncompressed but not decoded.
   Neither has been seen in the games.
 - **Checked.** The decoder against the Mac GPU's own decode of random blocks (within 2/255 per channel,
   inside D3D's tolerance for BC interpolation), and the 16-bit packing against Metal's reading of it.
+  The companion's `BCDecodeTests` compares the decoder with a plain one of its own (every format, every
+  palette, sizes that cut a block, and padded rows), and checks the uploads on stand-ins for Metal's objects.
   The log says once that the fallback is on (`bc:`), each BC format's first texture, and every 1000th
   texture the live totals, uncompressed and as BC.
 - **Measured** on an iPhone 13 Pro (A15, 6 GB, a limit of about 4.09 GB with increased-memory-limit;
@@ -576,8 +618,9 @@ and a launch from the home screen has none. Older builds logged every key with w
 first start of a build that doesn't deletes every log kept from before, once (`Library/spconsole-cleared`
 marks it done), before this launch's log is opened. The launcher loads that shim first thing, so the log
 covers the whole launch, the JIT helper and the pairing screen included, not only the client. The
-companion keeps its own logs in `~/Library/Logs/Slashplayed/`, pulls the device's logs and crash and
-jetsam reports, and Export Diagnostics zips them with launch credential values, device identifiers
+companion keeps its own logs in `~/Library/Logs/Slashplayed/`, pulls the device's logs, its signing
+renewal's record (`Library/sprenew.txt` and `Documents/sprenew.log`, [the device app](device-app.md#keeping-the-app-signed)),
+and crash and jetsam reports, and Export Diagnostics zips them with launch credential values, device identifiers
 (UDIDs, serial numbers, ECIDs, and the crash reports' device keys), and personal details (your name and
 signing certificates' names, Xcode's teams and Apple IDs, the devices' and the Mac's names, and the user
 folder in paths) blanked.

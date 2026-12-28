@@ -133,8 +133,12 @@ final class BundleToken {}
 
 /// Where the app keeps things: what bundle-resources.sh put in it, its logs and its working files.
 enum Paths {
+    /// The app's bundled resources, and the user's Library: vars for the tests, which have neither.
+    static var resources = Bundle.main.resourceURL!
+    static var userLibrary = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library")
+
     /// A bundled resource (Contents/Resources/<path>).
-    static func resource(_ path: String) -> URL { Bundle.main.resourceURL!.appending(path: path) }
+    static func resource(_ path: String) -> URL { resources.appending(path: path) }
 
     /// The device platform's bundled shims, exports.json, rewrite-map.txt, launcher, and JIT helper.
     static func platformResources(_ device: Device) -> URL { resource(device.platform) }
@@ -142,12 +146,12 @@ enum Paths {
 
     /// ~/Library/Logs/Slashplayed.
     static var logs: URL {
-        directory(FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/Slashplayed"))
+        directory(userLibrary.appending(path: "Logs/Slashplayed"))
     }
 
     /// ~/Library/Application Support/Slashplayed: the CDN's client slices and the assembled device apps.
     static var support: URL {
-        directory(URL.applicationSupportDirectory.appending(path: "Slashplayed"))
+        directory(userLibrary.appending(path: "Application Support/Slashplayed"))
     }
 
     /// BlizzardCDN's downloads: the configs, manifest chunks, and arm64 slices of each game's current build.

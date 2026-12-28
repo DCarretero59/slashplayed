@@ -40,7 +40,7 @@
 # helper's misagent before it attaches (copy them in with devicectl), or list the app's profiles with none
 # there (launcher.m's profiles_drill). SP_RENEW=now has the launcher renew the app's profiles from Apple with the
 # device's Apple token (push-apple-token.sh) however long they have left, SP_RENEW=off never (spapple.m's
-# sp_profiles_renew; it otherwise renews in their last 3 days).
+# sp_profiles_renew; it otherwise renews in their last 5 days).
 # SP_SKIP_INTRO=1 starts the game without its intro movie or Retail's Screen Narrator question (launcher.m
 # skip_intro), for runs nobody watches. It sets them in the device's Config.wtf, so they stay skipped there.
 # SP_START=1 launches without naming a game, as the home screen does, so the start screen shows (spstart.m)
