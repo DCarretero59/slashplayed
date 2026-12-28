@@ -641,9 +641,11 @@ enum GameFiles {
     }
 
     /// A scratch file for generated content (Config.wtf, the addon TOC, spidentity).
+    /// Where files made for a copy wait for it (a var for the tests: two processes' would be the same files).
+    static var stagingFolder = FileManager.default.temporaryDirectory.appending(path: "spstaging")
+
     private static func staging(_ name: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "spstaging")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appending(path: name)
+        try FileManager.default.createDirectory(at: stagingFolder, withIntermediateDirectories: true)
+        return stagingFolder.appending(path: name)
     }
 }

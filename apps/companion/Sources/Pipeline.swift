@@ -149,8 +149,8 @@ final class Pipeline {
     /// The build of each game's client on the device (Library/spgames), as checkDeviceUpdates read it and
     /// copyGameClients left it: the files step sends the rows and configs of these builds alone.
     private var onDevice: [Flavor: ClientAssembly.Stamp] = [:]
-    /// This action found the device reachable as it began (start), and nothing since took long: the wait for the
-    /// device doesn't ask again (findDevice), and the next question proves it (installBuild).
+    /// This action found the device reachable as it began (start). The wait for the device doesn't ask again
+    /// (findDevice): the next question tells whether it's still there (installBuild).
     private var foundAtStart = false
     /// Files the device's Library has for sure: the disk image's version once setUpHelper is done with it, then the
     /// companion's own at the top of the last whole listing. Only ever a reason to doubt a later listing that lacks
@@ -819,8 +819,6 @@ final class Pipeline {
         }
         set(.build, .active, title: "Building the app…",
             detail: "Under a minute, on this Mac. The \(device.noun) is needed only at the end, to sign the app.")
-        // It can wait on the person and Xcode, so the device is looked for again.
-        foundAtStart = false
         let start = Date()
         do {
             try await ClientBuild.build(device, beforeSigning: {
@@ -1349,8 +1347,8 @@ final class Pipeline {
         seconds < 90 ? "\(max(Int(seconds), 1)) s" : "\(Int((seconds / 60).rounded())) min"
     }
 
-    /// waitForDevice, which start already did when it found the device a moment ago. Only before installBuild,
-    /// whose first question tells whether it's still there.
+    /// waitForDevice, unless start found the device. Only before installBuild, whose first question tells whether
+    /// it's still there, however long a build took since.
     private func findDevice() async throws {
         if foundAtStart { deviceFound() } else { try await waitForDevice() }
     }

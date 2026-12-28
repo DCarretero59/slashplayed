@@ -5,11 +5,13 @@ import XCTest
 /// of this Mac's (its Library, its accounts, a paired device) is read or written, and no Blizzard file.
 @MainActor
 class PlayHarness: XCTestCase {
-    nonisolated static let phone = "FAKE-PHONE", tablet = "FAKE-TABLET"
+    /// This process's own: the companion's temporary files are named by them.
+    nonisolated static let phone = "FAKE-PHONE-\(getpid())", tablet = "FAKE-TABLET-\(getpid())"
     private(set) var root: URL!
     private(set) var pipeline: Pipeline!
     private let cdn = BlizzardCDNTests.FakeCDN()
     private var restore: [() -> Void] = []
+    nonisolated(unsafe) private static var defaults: UserDefaults?
     /// A client that binds (one import), compiled once.
     private static let clients = Result<[Data], Error> {
         let dir = FileManager.default.temporaryDirectory.appending(path: "sp-play-clients-\(getpid())")
@@ -33,9 +35,14 @@ class PlayHarness: XCTestCase {
         defer { free(temporary) }
         root = URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
-        let defaults = UserDefaults.standard, saved = defaults.persistentDomain(forName: domain)
-        restore.append { defaults.setPersistentDomain(saved ?? [:], forName: domain) }
+        // The app's settings, in a file of this test's: the real domain is every test process's on this Mac, and
+        // two at once (another worktree's) changed each other's teams and installs halfway through a Play.
+        Self.defaults = try XCTUnwrap(UserDefaults(suiteName: root.appending(path: "defaults").path))
+        let standard = try XCTUnwrap(class_getClassMethod(UserDefaults.self, NSSelectorFromString("standardUserDefaults")))
+        let shared = method_setImplementation(standard, imp_implementationWithBlock({ _ in Self.defaults } as @convention(block) (AnyObject) -> UserDefaults?))
+        restore.append { method_setImplementation(standard, shared) }
+        let defaults = UserDefaults.standard
+        XCTAssertIdentical(defaults, Self.defaults)
 
         let fake = home.appending(path: "devicectl")
         try FileManager.default.copyItem(at: ClientAssemblyTests.repo.appending(path: "apps/companion/Tests/fake-devicectl.py"), to: fake)
@@ -54,6 +61,9 @@ class PlayHarness: XCTestCase {
         restore.append {
             (DeveloperDiskImage.images, ClientBuild.fetch, ClientBuild.assembler, Signing.readPreferences) = (images, fetch, assembler, preferences)
         }
+        let stagingFolder = GameFiles.stagingFolder
+        restore.append { GameFiles.stagingFolder = stagingFolder }
+        GameFiles.stagingFolder = root.appending(path: "staging")
         let xcodeXcrun = Signing.xcrun
         restore.append { Signing.xcrun = xcodeXcrun }
         Signing.xcrun = "/usr/bin/true"
@@ -68,13 +78,7 @@ class PlayHarness: XCTestCase {
             "IDEProvisioningTeamByIdentifier": ["made-up": [["teamID": "ABCDE12345", "teamName": "Made Up", "isFreeProvisioningTeam": false]]],
         ] : [:] }
 
-        for key in defaults.dictionaryRepresentation().keys where key.contains("FAKE-") || [Pipeline.devicePinKey, Pipeline.lastDeviceKey, "devices"].contains(key) {
-            defaults.removeObject(forKey: key)
-        }
         defaults.set("ABCDE12345", forKey: Signing.teamKey)
-        defaults.removeObject(forKey: Signing.bundlePrefixKey)
-        defaults.removeObject(forKey: Signing.noTunnelKey)
-        defaults.removeObject(forKey: Signing.enteredTeamKey)
         defaults.set(mac.path, forKey: Flavor.installRootKey)
         defaults.set(true, forKey: Device.copyGameFilesSettledKey)
 
@@ -296,7 +300,7 @@ class PlayHarness: XCTestCase {
         let played = try await play()
         XCTAssertNil(played.failure)
         XCTAssertTrue(played.launched)
-        let kept = fm.temporaryDirectory.appending(path: "sp-play-settled-\(UUID().uuidString)")
+        let kept = root.deletingLastPathComponent().appending(path: "sp-play-settled-\(UUID().uuidString)")
         try fm.createDirectory(at: kept, withIntermediateDirectories: true)
         for folder in folders { try fm.copyItem(at: folder, to: kept.appending(path: folder.lastPathComponent)) }
         Self.settled[setup] = (kept, try XCTUnwrap(defaults.object(forKey: record)))

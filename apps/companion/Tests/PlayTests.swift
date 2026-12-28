@@ -227,6 +227,7 @@ final class PlayTests: PlayHarness {
             let played = try await play()
             XCTAssertNil(played.failure, what)
             XCTAssertTrue(played.launched, what)
+            XCTAssertEqual(played.count("install app"), 0, what)
             XCTAssertEqual(try files(), right, "\(what): \(played.calls)")
         }
         // All of them, once Play has asked its last question.
@@ -282,6 +283,7 @@ final class PlayTests: PlayHarness {
             try short(i...i + 1, what)
             let played = try await play()
             XCTAssertNil(played.failure)
+            XCTAssertEqual(Array(played.calls.prefix(i + 1)), Self.nothingToDo.prefix(i) + ["info files Library"], what)
             XCTAssertTrue(try sent(played).contains("Library/spdelete.txt"), what)
             XCTAssertEqual(text("Documents/Data/data/data.000"), "build 1 data/data.000", what)
         }
@@ -340,7 +342,7 @@ final class PlayTests: PlayHarness {
     /// The headset pairs itself, so its Library is listed for the clients alone: no fewer files, no more questions.
     func testTheHeadsetAsksTheSame() async throws {
         try setConnected(false, Self.phone)
-        let headset = "FAKE-HEADSET"
+        let headset = "FAKE-HEADSET-\(getpid())"
         try addDevice(headset, type: "realityDevice", model: "RealityDevice17,1", platform: "visionOS")
         games([.classicEra], on: headset)
         try FileManager.default.copyItem(at: root.appending(path: "resources/ios"), to: root.appending(path: "resources/xros"))

@@ -69,7 +69,7 @@ What an answer can't be trusted for costs another question:
 
 - **The device was there when Play began**, so the wait for it isn't a question of its own: the app's
   listing, the next one, tells. If that gets no answer, Play waits for the device and asks again
-  (`installBuild`). A build in between has the device looked for first.
+  (`installBuild`).
 - **A listing of `Library/` cut short.** `devicectl` can leave files out without an error. One that's empty,
   or lacks a file known to be there (the disk image's version, just read or written; then the companion's
   files the listing before had), is asked for again (`Device.library`). `Library/spdelete.txt` is sent only
