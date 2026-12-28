@@ -48,7 +48,7 @@
 #include <unistd.h>
 #import <Security/Security.h>
 #import "spaddons.h"  // sp_addons_background, sp_addons_hold
-#import "spcdn.h"  // sp_table_row, sp_build_info_for_image, sp_flavor_info, sp_slice_retire
+#import "spcdn.h"  // sp_table_row, sp_build_info_for_image, sp_flavor_info, sp_slice_retire, sp_delete_listed
 #import "spconfig.h"  // per-game Gamepad Mode and Graphics Preset (Settings)
 
 static void say(NSString *s) {
@@ -142,31 +142,6 @@ void (^sp_launch_uikit(void))(double) {
     early(10);
     pump = ^(double seconds) { uikit_wait(seconds); };
     return pump;
-}
-
-// One container-relative path per line. Only paths in Documents/Data/ are deleted.
-static void delete_listed(void) {
-    NSString *home = NSHomeDirectory();
-    NSString *list = [home stringByAppendingPathComponent:@"Library/spdelete.txt"];
-    NSString *text = [NSString stringWithContentsOfFile:list encoding:NSUTF8StringEncoding error:nil];
-    if (!text) return;
-    unsigned long deleted = 0, skipped = 0;
-    unsigned long long bytes = 0;
-    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-        if (!line.length) continue;
-        if (![line hasPrefix:@"Documents/Data/"] || [line.pathComponents containsObject:@".."]) {
-            skipped++;
-            continue;
-        }
-        NSString *path = [home stringByAppendingPathComponent:line];
-        unsigned long long size = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileSize;
-        if ([NSFileManager.defaultManager removeItemAtPath:path error:nil]) {
-            deleted++;
-            bytes += size;
-        }
-    }
-    [NSFileManager.defaultManager removeItemAtPath:list error:nil];
-    say([NSString stringWithFormat:@"deleted %lu listed files (%.1f MB), skipped %lu", deleted, bytes / 1e6, skipped]);
 }
 
 // Why the game can't load when the companion's last copy of game files stopped before it finished: its
@@ -924,7 +899,8 @@ int main(int argc, char **argv) {
     NSString *sys = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libspSystem.dylib"];
     if (!dlopen(sys.fileSystemRepresentation, RTLD_NOW)) say([NSString stringWithFormat:@"no console log: %s", dlerror()]);
     sp_net_monitor_start();
-    delete_listed();
+    NSString *deleted = sp_delete_listed(NSHomeDirectory());
+    if (deleted) say(deleted);
     write_free_space();
     forget_identity();
     NSString *appleToken = sp_apple_token_import();

@@ -10,7 +10,7 @@ client](loading.md#loading-the-client-spguest)), and the app's main executable i
 (`apps/client/launcher.m`) that:
 
 1. tidies up: deletes the game files the companion listed in `Library/spdelete.txt` (devicectl can't
-   delete files), writes the device's free space to `Library/spfree.txt` (with and without the space iOS
+   delete files; only regular files go, never a folder or a last line cut short, `sp_delete_listed`), writes the device's free space to `Library/spfree.txt` (with and without the space iOS
    can clear; lockdown, all the Mac can read, gives only the second, so the companion adds the difference
    to lockdown's figure, `FreeSpace.now`), and retires a `Library/spgames` file spguest can't load
    ([spguest](loading.md#loading-the-client-spguest));

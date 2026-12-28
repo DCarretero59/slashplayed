@@ -110,6 +110,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- If the Mac companion's list of old game files is cut short on its way to your iPad, iPhone, or Vision Pro,
+  Slashplayed can no longer delete the rest of the game's data by mistake.
 - **Copy Game Files from This Mac**, when it copies only some of your Mac's games, no longer skips a game
   file that changed since the last copy. The copy could say it finished while the game was left with data it
   couldn't read, if Battle.net had moved files around on the Mac without updating the game. The next Play
