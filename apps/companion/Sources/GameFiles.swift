@@ -149,7 +149,8 @@ enum GameFiles {
 
         /// Whether the delete list is sent: there's something to delete, or the device still has an earlier
         /// list, which has to be replaced so a file the Mac has again is never deleted. The launcher takes
-        /// no list and an empty one the same, so neither is worth a copy.
+        /// no list and an empty one the same, so neither is worth a copy. Sent anyway when the listing may have
+        /// left an earlier list out (Device.library).
         var sendsDeletions = false
 
         /// The space the copies take beyond the files they replace.
@@ -209,8 +210,8 @@ enum GameFiles {
     /// when there's a game install on the Mac and nothing keeps the store (Plan.unfinished otherwise).
     /// `macInstall` says whether there's one (Pipeline: a time-limited read, GameInstall), asked only then
     /// (readsInstall): without `copy` and an unfinished copy, nothing here touches the Mac's install.
-    /// `library` is the device's Library, listed by the caller since the last write to it (Pipeline.library).
-    static func plan(_ flavors: [Flavor], on device: Device, library knownLibrary: Device.Files? = nil, copy asked: Bool, builds: [Build],
+    /// `listLibrary` lists the device's Library now, and says whether that's all of it for sure (Device.library).
+    static func plan(_ flavors: [Flavor], on device: Device, listLibrary: (() async throws -> (files: Device.Files, whole: Bool))? = nil, copy asked: Bool, builds: [Build],
                      clients: [String: String], ahead: [String] = [],
                      forceCopy: Set<String> = [],
                      compactedDataDir: URL? = nil,
@@ -227,7 +228,7 @@ enum GameFiles {
         }
         let onDevice = try await list("Documents", true)
             .reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value }
-        let library = if let knownLibrary { knownLibrary } else { try await list("Library", false) }
+        let (library, whole) = if let listLibrary { try await listLibrary() } else { (try await list("Library", false), true) }
         let unfinished = copyUnfinished(markerSize: library[(copyMarker as NSString).lastPathComponent]?.size)
         let savedJournal = (journal ?? CopyJournal.Store(udid: device.udid)).load()
         let copy = copies(asked: asked, unfinished: unfinished,
@@ -448,7 +449,7 @@ enum GameFiles {
                     storeSnapshot: snapshot)
         plan.usesMacData = !plan.deletions.isEmpty || plan.markDone != nil
             || sorted.contains { $0.source.path.hasPrefix(data.path + "/") || copyStore && $0.destination == "Documents/.build.info" }
-        plan.sendsDeletions = !plan.deletions.isEmpty || (library[(deleteList as NSString).lastPathComponent]?.size ?? 0) > 0
+        plan.sendsDeletions = !plan.deletions.isEmpty || (library[(deleteList as NSString).lastPathComponent]?.size ?? 0) > 0 || !whole
         return plan
     }
 
@@ -1562,10 +1563,12 @@ enum GameFiles {
         return files
     }
 
+    /// Where files made for a copy wait for it (a var for the tests: two processes' would be the same files).
+    static var stagingFolder = FileManager.default.temporaryDirectory.appending(path: "spstaging")
+
     /// A scratch file for generated content (Config.wtf, the addon TOC, spidentity).
     private static func staging(_ name: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "spstaging")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appending(path: name)
+        try FileManager.default.createDirectory(at: stagingFolder, withIntermediateDirectories: true)
+        return stagingFolder.appending(path: name)
     }
 }

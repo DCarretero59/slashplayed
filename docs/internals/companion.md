@@ -52,27 +52,34 @@ they've chosen for the device, whether or not the game is installed on the Mac:
 
 ### What Play asks the device
 
-Every question to the device is a `devicectl` run of its own, about 0.2 s each, one after another, so Play
-asks each one once. With nothing to do and one game that's ten: the paired devices, the app, the disk
-image's version, all of `Library/`, the client's stamp and source, the running processes, all of
-`Documents/`, `.build.info`, and the lock (each game more is two more). `PlayTests` pins the list, running
-`Pipeline` itself against a made-up device (`PlayHarness`, `fake-devicectl.py`).
+Every question to the device is a `devicectl` run of its own, about 0.2 s each, one after another. With
+nothing to do and one game Play asks eleven: the paired devices, the app, the disk image's version, all of
+`Library/`, the client's stamp and source, the running processes, all of `Documents/`,
+`Library/` again, `.build.info`, and the lock (each game more is two more). `PlayTests` pins the list, running `Pipeline`
+itself against a made-up device (`PlayHarness`, `fake-devicectl.py`).
 
-Two answers are used more than once, each only until something could have changed it, and never for more
-than 15 s (`Pipeline.answerAge`), so a slow download or a dropped connection in between has it asked again.
-Every action starts with neither:
+An answer is never kept for later. Two are used twice, by the step that asked and, once, by the one right
+after it (`Pipeline.takeLibrary`): the pairing check's listing of `Library/` also finds the clients
+(`setUpHelper`), and the files step's, after which it only reads `.build.info`, also says whether the
+identity file is there (`syncGameFiles`). Either step having sent anything has it listed again.
+The files step always lists for itself, so what changed since the clients were looked at (another Mac's
+companion, the game, a person) is seen.
 
-- **The device is reachable** (`found`), from picking it to the step that waits for it. A build in between
-  drops it.
-- **What's in `Library/`** (`listed`): the pairing record, the clients, the copy marker, the region files, the
-  delete list, the free-space file, and the identity file are all looked up in one listing. An install, the
-  disk image, a pairing record, a client's copy, stopping the client, and any copy of the files step drop
-  it before they start.
+What an answer can't be trusted for costs another question:
 
-Whether the client is running is asked each time, before a client's copy and before the files step. Which
-team's Slashplayed it is (the app listing) is asked only when one runs. `Library/spdelete.txt` is sent only
-when it names something or the device still holds an earlier list. `Library/spmacregion-<flavor>` is dated by
-its content (`GameFiles.contentDate`), since a `us` file and an `eu` one are the same size.
+- **The device was there when Play began**, so the wait for it isn't a question of its own: the app's
+  listing, the next one, tells. If that gets no answer, Play waits for the device and asks again
+  (`installBuild`).
+- **A listing of `Library/` cut short.** `devicectl` can leave files out without an error. One that's empty,
+  or lacks a file known to be there (the disk image's version, just read or written; then the companion's
+  files the listing before had), is asked for again (`Device.library`). `Library/spdelete.txt` is sent only
+  when it names something or the device still holds an earlier list, but when the listing still isn't sure to
+  be whole, it's sent anyway.
+
+Whether the client is running is asked before a client's copy and before the files step. Which team's
+Slashplayed it is (the app listing) is asked only when one runs. `Library/spmacregion-<flavor>` is dated by its
+content (`GameFiles.contentDate`), since a `us` file and an `eu` one are the same size; a device that gave
+another date back would only get it at every Play, as before.
 
 ## Entitlements and free teams
 

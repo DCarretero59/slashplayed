@@ -5,11 +5,13 @@ import XCTest
 /// of this Mac's (its Library, its accounts, a paired device) is read or written, and no Blizzard file.
 @MainActor
 class PlayHarness: XCTestCase {
-    nonisolated static let phone = "FAKE-PHONE", tablet = "FAKE-TABLET"
+    /// This process's own: the companion's temporary files are named by them.
+    nonisolated static let phone = "FAKE-PHONE-\(getpid())", tablet = "FAKE-TABLET-\(getpid())"
     private(set) var root: URL!
     private(set) var pipeline: Pipeline!
     private let cdn = BlizzardCDNTests.FakeCDN()
     private var restore: [() -> Void] = []
+    nonisolated(unsafe) private static var defaults: UserDefaults?
     /// A client that binds (one import), compiled once.
     private static let clients = Result<[Data], Error> {
         let dir = FileManager.default.temporaryDirectory.appending(path: "sp-play-clients-\(getpid())")
@@ -33,17 +35,22 @@ class PlayHarness: XCTestCase {
         defer { free(temporary) }
         root = URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
-        let defaults = UserDefaults.standard, saved = defaults.persistentDomain(forName: domain)
-        restore.append { defaults.setPersistentDomain(saved ?? [:], forName: domain) }
+        // The app's settings, in a file of this test's: the real domain is every test process's on this Mac, and
+        // two at once (another worktree's) changed each other's teams and installs halfway through a Play.
+        Self.defaults = try XCTUnwrap(UserDefaults(suiteName: root.appending(path: "defaults").path))
+        let standard = try XCTUnwrap(class_getClassMethod(UserDefaults.self, NSSelectorFromString("standardUserDefaults")))
+        let shared = method_setImplementation(standard, imp_implementationWithBlock({ _ in Self.defaults } as @convention(block) (AnyObject) -> UserDefaults?))
+        restore.append { method_setImplementation(standard, shared) }
+        let defaults = UserDefaults.standard
+        XCTAssertIdentical(defaults, Self.defaults)
 
         let fake = home.appending(path: "devicectl")
         try FileManager.default.copyItem(at: ClientAssemblyTests.repo.appending(path: "apps/companion/Tests/fake-devicectl.py"), to: fake)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
-        let (xcrun, retryWait, dropWait, log) = (Device.xcrun, Device.retryWait, Device.dropWait, Device.log)
-        restore.append { (Device.xcrun, Device.retryWait, Device.dropWait, Device.log) = (xcrun, retryWait, dropWait, log) }
+        let (xcrun, retryWait, dropWait, stopWait, log) = (Device.xcrun, Device.retryWait, Device.dropWait, Device.stopWait, Device.log)
+        restore.append { (Device.xcrun, Device.retryWait, Device.dropWait, Device.stopWait, Device.log) = (xcrun, retryWait, dropWait, stopWait, log) }
         Device.xcrun = fake.path
-        (Device.retryWait, Device.dropWait) = (.milliseconds(1), .milliseconds(1))
+        (Device.retryWait, Device.dropWait, Device.stopWait) = (.milliseconds(1), .milliseconds(1), .milliseconds(1))
         let (quietPeriod, quietPoll) = (GameFiles.quietPeriod, GameFiles.quietPoll)
         restore.append { (GameFiles.quietPeriod, GameFiles.quietPoll) = (quietPeriod, quietPoll) }
         let (resources, library) = (Paths.resources, Paths.userLibrary)
@@ -54,10 +61,9 @@ class PlayHarness: XCTestCase {
         restore.append {
             (DeveloperDiskImage.images, ClientBuild.fetch, ClientBuild.assembler, Signing.readPreferences) = (images, fetch, assembler, preferences)
         }
-        // A busy Mac mustn't have an answer run out halfway through a test.
-        let answerAge = Pipeline.answerAge
-        restore.append { Pipeline.answerAge = answerAge }
-        Pipeline.answerAge = 3600
+        let stagingFolder = GameFiles.stagingFolder
+        restore.append { GameFiles.stagingFolder = stagingFolder }
+        GameFiles.stagingFolder = root.appending(path: "staging")
         let xcodeXcrun = Signing.xcrun
         restore.append { Signing.xcrun = xcodeXcrun }
         Signing.xcrun = "/usr/bin/true"
@@ -72,13 +78,7 @@ class PlayHarness: XCTestCase {
             "IDEProvisioningTeamByIdentifier": ["made-up": [["teamID": "ABCDE12345", "teamName": "Made Up", "isFreeProvisioningTeam": false]]],
         ] : [:] }
 
-        for key in defaults.dictionaryRepresentation().keys where key.contains("FAKE-") || [Pipeline.devicePinKey, Pipeline.lastDeviceKey, "devices"].contains(key) {
-            defaults.removeObject(forKey: key)
-        }
         defaults.set("ABCDE12345", forKey: Signing.teamKey)
-        defaults.removeObject(forKey: Signing.bundlePrefixKey)
-        defaults.removeObject(forKey: Signing.noTunnelKey)
-        defaults.removeObject(forKey: Signing.enteredTeamKey)
         defaults.set(mac.path, forKey: Flavor.installRootKey)
         defaults.set(true, forKey: Device.copyGameFilesSettledKey)
 
@@ -124,7 +124,8 @@ class PlayHarness: XCTestCase {
     func write(_ url: URL, data: Data, age: TimeInterval = 86_400) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url)
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: (Date().timeIntervalSince1970 - age).rounded())],
+        let date = age == 0 ? Date() : Self.began.addingTimeInterval(-age)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: date.timeIntervalSince1970.rounded())],
                                               ofItemAtPath: url.path)
     }
 
@@ -187,9 +188,9 @@ class PlayHarness: XCTestCase {
     // MARK: The devices
 
     /// A paired, connected device with the identity file and pairing record, and nothing else.
-    func addDevice(_ udid: String, type: String, model: String) throws {
+    func addDevice(_ udid: String, type: String, model: String, platform: String = "iOS") throws {
         let entry: [String: Any] = [
-            "hardwareProperties": ["platform": "iOS", "deviceType": type, "udid": udid, "productType": model],
+            "hardwareProperties": ["platform": platform, "deviceType": type, "udid": udid, "productType": model],
             "connectionProperties": ["pairingState": "paired", "transportType": "wired"], "deviceProperties": ["name": udid, "developerModeStatus": "enabled"]]
         try write(home.appending(path: "\(udid)/device.json"), data: JSONSerialization.data(withJSONObject: entry))
         for name in ["spidentity", "sppairing.plist"] { try write(device("Library/" + name, on: udid), data: Data("made up".utf8)) }
@@ -201,11 +202,24 @@ class PlayHarness: XCTestCase {
         try FileManager.default.moveItem(at: on ? away : here, to: on ? here : away)
     }
 
+    /// Keeps the phone as it is now, and puts it back.
+    func keepPhone() throws { try FileManager.default.copyItem(at: home.appending(path: Self.phone), to: root.appending(path: "kept")) }
+    func putPhoneBack() throws {
+        try FileManager.default.removeItem(at: home.appending(path: Self.phone))
+        try FileManager.default.copyItem(at: root.appending(path: "kept"), to: home.appending(path: Self.phone))
+    }
+
     func runClient() throws { try write(home.appending(path: "\(Self.phone)/pid"), data: Data("4321".utf8)) }
     var clientRuns: Bool { FileManager.default.fileExists(atPath: home.appending(path: "\(Self.phone)/pid").path) }
 
     /// Runs `script` (in the devices' folder) just before the next Play's `n`th call.
     func before(call n: Int, _ script: String) throws { try script.write(to: home.appending(path: "hook-\(n)"), atomically: true, encoding: .utf8) }
+
+    /// Leaves files out of the next Play's listings among its calls `first` to `last`, with no error: "none" (no list
+    /// at all), "empty", or those whose paths begin with `what`.
+    func short(_ calls: ClosedRange<Int>, _ what: String) throws {
+        try "\(calls.lowerBound) \(calls.upperBound) \(what)".write(to: home.appending(path: "short"), atomically: true, encoding: .utf8)
+    }
 
     /// Fails the next Play's calls `first` to `last`.
     func fail(_ calls: ClosedRange<Int>, _ text: String) throws {
@@ -258,7 +272,7 @@ class PlayHarness: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         let calls = lines(log)
-        for name in try FileManager.default.contentsOfDirectory(atPath: home.path) where name.hasPrefix("hook-") || name == "fault" {
+        for name in try FileManager.default.contentsOfDirectory(atPath: home.path) where name.hasPrefix("hook-") || ["fault", "short"].contains(name) {
             try FileManager.default.removeItem(at: home.appending(path: name))
         }
         let failed = pipeline.steps.first { $0.state == .failed }
@@ -266,11 +280,39 @@ class PlayHarness: XCTestCase {
                       failure: failed.map { "\($0.title): \($0.detail ?? "")" }, seconds: Date().timeIntervalSince(start))
     }
 
-    /// A first Play: a device with nothing left to do.
+    /// A device with nothing left to do: after a first Play. That one is played once for each way the tests set
+    /// up the games and copying, and kept (the phone, this Mac's builds, and its record of the install); the next
+    /// test with the same begins from it, as a companion opened again.
     func settle() async throws {
+        let fm = FileManager.default, defaults = UserDefaults.standard
+        let phone = Device(name: "", udid: Self.phone, kind: .iPhone), record = ClientBuild.installedKey(phone)
+        let setup = "\(phone.flavors.map(\.rawValue)) \(phone.copiesGameFiles) \(fm.fileExists(atPath: device("Library/spidentity").path))"
+        let folders = [home.appending(path: Self.phone), Paths.userLibrary]
+        if let (kept, installed) = Self.settled[setup] {
+            for folder in folders {
+                try? fm.removeItem(at: folder)
+                try fm.copyItem(at: kept.appending(path: folder.lastPathComponent), to: folder)
+            }
+            defaults.set(installed, forKey: record)
+            try await openCompanion()
+            return
+        }
         let played = try await play()
         XCTAssertNil(played.failure)
         XCTAssertTrue(played.launched)
+        let kept = root.deletingLastPathComponent().appending(path: "sp-play-settled-\(UUID().uuidString)")
+        try fm.createDirectory(at: kept, withIntermediateDirectories: true)
+        for folder in folders { try fm.copyItem(at: folder, to: kept.appending(path: folder.lastPathComponent)) }
+        Self.settled[setup] = (kept, try XCTUnwrap(defaults.object(forKey: record)))
+    }
+
+    private static var settled: [String: (URL, Any)] = [:]
+    /// What files' ages are counted from, so a kept phone's files have the dates of the next test's Mac.
+    private static let began = Date()
+
+    override class func tearDown() {
+        for (kept, _) in settled.values { try? FileManager.default.removeItem(at: kept) }
+        settled = [:]
     }
 
     /// What a Play wrote to the device.

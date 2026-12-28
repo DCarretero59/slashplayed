@@ -199,12 +199,11 @@ struct Device: Identifiable, Hashable, Sendable {
     /// iPhone usbmuxd lists.
     /// Throws AppMissing when Slashplayed isn't on the device (the window's idle heading then says to
     /// press Play to install it); nil for anything else that stops the read.
-    /// `known`: a listing of Library the caller just made (Pipeline.library), else it's listed now.
-    func launcherFreeSpace(library known: Files? = nil) async throws(AppMissing) -> FreeSpace.Launcher? {
+    func launcherFreeSpace() async throws(AppMissing) -> FreeSpace.Launcher? {
         let library: Files
         do {
             // Silent background poll: don't surface transfer drop hints while the window is idle.
-            library = if let known { known } else { try await files(in: "Library", recursive: false, onDrop: { _ in }) }
+            library = try await files(in: "Library", recursive: false, onDrop: { _ in })
         } catch let e as AppMissing {
             throw e
         } catch {
@@ -787,6 +786,20 @@ struct Device: Identifiable, Hashable, Sendable {
         return files
     }
 
+    /// The files in Library, listed now, and whether that's all of them for sure. devicectl can leave part of an
+    /// answer out without an error (appState), and a file that's only missing from the answer would be taken for
+    /// one the device doesn't have. So an answer that's empty or lacks one of `names`, which are known to be
+    /// there, is asked for once more. With nothing to tell by, it isn't sure.
+    func library(recursive: Bool, having names: Set<String>) async throws -> (files: Files, whole: Bool) {
+        let isWhole = { (files: Files) in !files.isEmpty && names.allSatisfy { files[$0] != nil } }
+        var files = try await files(in: "Library", recursive: recursive)
+        if !isWhole(files) {
+            Self.log("[companion] the \(noun)'s list of Library looks cut short (\(files.count) files); asking again")
+            files = try await self.files(in: "Library", recursive: recursive)
+        }
+        return (files, !names.isEmpty && isWhole(files))
+    }
+
     /// Thrown when `devicectl device info processes` succeeds without returning a `runningProcesses` list,
     /// so callers never mistake a malformed or incomplete response for "nothing is running".
     struct ProcessListingUnavailable: LocalizedError {
@@ -853,6 +866,9 @@ struct Device: Identifiable, Hashable, Sendable {
         }
     }
 
+    /// What a client that was just killed gets to be gone (a var for the tests, as dropWait is).
+    static var stopWait: Duration = .seconds(2)
+
     func kill(pid: Int) async {
         _ = try? await Shell.run(Self.xcrun, ["devicectl", "device", "process", "signal", "--device", udid,
                                               "--pid", String(pid), "--signal", "SIGKILL"], check: false)
@@ -906,19 +922,18 @@ extension Device {
     /// starts there (the rc6 run's iPad showed none), and the launcher's last figures add the space iOS can
     /// clear, which lockdown leaves out. Otherwise (the headset, or a device usbmuxd doesn't list) it's the
     /// launcher's figure from when the client last started. Nil if neither is known.
-    /// `library`: launcherFreeSpace's.
-    func freeSpaceNow(library: Files? = nil) async -> FreeSpace? { await freeSpaceAndApp(library: library).free }
+    func freeSpaceNow() async -> FreeSpace? { await freeSpaceAndApp().free }
 
     /// freeSpaceNow, and whether its read of the app's data container found Slashplayed missing there
     /// (Device.AppMissing; lockdown's figure is still given), for the main window's idle heading.
-    func freeSpaceAndApp(library: Files? = nil) async -> (free: FreeSpace?, appMissing: Bool) {
+    func freeSpaceAndApp() async -> (free: FreeSpace?, appMissing: Bool) {
         var lockdown: Int64?
         if kind != .headset {
             let udid = udid
             lockdown = await Task.detached(operation: { Pairing.freeSpace(udid: udid) }).value
         }
         do {
-            return (FreeSpace.now(lockdown: lockdown, launcher: try await launcherFreeSpace(library: library)), false)
+            return (FreeSpace.now(lockdown: lockdown, launcher: try await launcherFreeSpace()), false)
         } catch {
             return (FreeSpace.now(lockdown: lockdown, launcher: nil), true)
         }

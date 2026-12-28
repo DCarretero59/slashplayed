@@ -192,9 +192,12 @@ enum ClientBuild {
     /// reason given is true: rc19's free-team install, a new bundle ID, read "an earlier build than this
     /// one" for an app that wasn't there.
     static func installNeed(_ device: Device, askDevice: Bool = true) async -> InstallNeed {
-        let build = buildID(device), record = installed(device), bundleID = Signing.bundleID
-        let app = askDevice ? await device.app(bundleID) : .unknown
-        return installNeed(build: build, record: record, bundleID: bundleID, app: app, complete: isComplete(device))
+        installNeed(device, app: askDevice ? await device.app(Signing.bundleID) : .unknown)
+    }
+
+    /// installNeed for the device, which answered `app`.
+    static func installNeed(_ device: Device, app: Device.AppState) -> InstallNeed {
+        installNeed(build: buildID(device), record: installed(device), bundleID: Signing.bundleID, app: app, complete: isComplete(device))
     }
 
     /// Whether the build is the one this Mac last installed on the device (the record alone, no device call).
@@ -246,8 +249,8 @@ enum ClientBuild {
 
     /// The device's clients of its games: each Library/spgames stamp beside its client, pulled with
     /// devicectl as GameFiles pulls .build.info. Empty when there are none (no Library/spgames). An empty
-    /// stamp (copyClient's, while it copies) is none. `library` is all of Library, listed by the caller
-    /// (Pipeline.library).
+    /// stamp (copyClient's, while it copies) is none. `library` is all of Library, which the caller
+    /// just listed (devicectl fails on a folder that isn't there, so not Library/spgames alone).
     static func deviceClients(_ device: Device, library: Device.Files) async throws -> [Flavor: DeviceClient] {
         var clients: [Flavor: DeviceClient] = [:]
         for flavor in Flavor.allCases {

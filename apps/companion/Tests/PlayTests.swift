@@ -18,7 +18,7 @@ final class PlayTests: PlayHarness {
     static let nothingToDo = [
         "list devices", "info apps", "copy from Library/spddi/version.txt", "info files Library -r",
         "copy from Library/spgames/spbuild-classic_era", "copy from Library/spgames/spsource-classic_era",
-        "info processes", "info files Documents -r", "copy from Documents/.build.info", "info lockState",
+        "info processes", "info files Documents -r", "info files Library", "copy from Documents/.build.info", "info lockState",
     ]
 
     /// Each game more is its client's stamp and source, and nothing else.
@@ -200,28 +200,166 @@ final class PlayTests: PlayHarness {
         }
     }
 
-    /// A client that starts after Library was listed changes what's in it: once it's stopped, the listing is
-    /// made again. Here the identity file goes meanwhile, which a stale one would say is there.
-    func testLibraryIsListedAgainOnceAClientIsStopped() async throws {
+    /// What else changes the device while Play asks about it (another Mac's companion, the game, a person):
+    /// what's changed before Play's last question about it is made good by that Play, and what's changed after,
+    /// by the next one.
+    func testWhateverElseChangesTheDeviceIsMadeGood() async throws {
+        copying(true)
+        try FileManager.default.removeItem(at: device("Library/spidentity"))  // this Mac's own, not the made-up one
         try await settle()
-        let n = try XCTUnwrap(Self.nothingToDo.firstIndex(of: "info processes")) + 1
-        try before(call: n, "echo 4321 > \(Self.phone)/pid; rm \(Self.phone)/data/Library/spidentity")
+        let right = try files()
+        try keepPhone()
+        let library = "\(Self.phone)/data/Library", documents = "\(Self.phone)/data/Documents"
+        let edit = { (file: String, from: String, to: String) in "sed -i '' 's/\(from)/\(to)/' \(file)" }
+        let changes = [
+            ("the identity file gone", "info files Library", "rm \(library)/spidentity"),
+            ("another region", "info files Library", edit(library + "/spmacregion-classic_era", "|us|", "|eu|")),
+            ("a delete list", "info files Library", "echo Documents/Data/data/data.000 > \(library)/spdelete.txt"),
+            ("a copy begun", "info files Library", "echo copying > \(library)/spcopying.txt"),
+            ("an older row", "info files Documents -r", edit(documents + "/.build.info", "1.15.1.100", "1.15.0.100")),
+            ("a store file changed", "info files Documents -r", "echo other > \(documents)/Data/data/data.001"),
+            ("a client half copied", "info files Library -r", ": > \(library)/spgames/spbuild-classic_era"),
+            ("the clients gone", "info files Library -r", "rm -r \(library)/spgames"),
+        ]
+        for (what, question, script) in changes {
+            try putPhoneBack()
+            try before(call: XCTUnwrap(Self.nothingToDo.firstIndex(of: question)) + 1, script)
+            let played = try await play()
+            XCTAssertNil(played.failure, what)
+            XCTAssertTrue(played.launched, what)
+            XCTAssertEqual(played.count("install app"), 0, what)
+            XCTAssertEqual(try files(), right, "\(what): \(played.calls)")
+        }
+        // All of them, once Play has asked its last question.
+        try putPhoneBack()
+        try before(call: Self.nothingToDo.count, changes.map(\.2).joined(separator: "\n"))
+        try await play()
+        XCTAssertNotEqual(try files(), right)
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertTrue(next.launched)
+        XCTAssertEqual(try files(), right)
+    }
+
+    /// Once anything is sent, the login files go by a listing made after it.
+    func testTheIdentityFileGoneDuringACopyIsSentAgain() async throws {
+        try await settle()
+        try installOnMac([.classicEra], build: 1, region: "eu")
+        _ = try await GameInstall.read()
+        try before(call: Self.nothingToDo.count, "rm \(Self.phone)/data/Library/spidentity")  // the copy, before the lock
         let played = try await play()
         XCTAssertNil(played.failure)
-        XCTAssertEqual(played.count("process signal"), 1)
-        XCTAssertEqual(played.count("info files Library -r"), 2)
+        XCTAssertEqual(try sent(played).last, "Library/spidentity")
         XCTAssertNotNil(text("Library/spidentity"))
     }
 
-    /// Past answerAge every question is asked again.
-    func testAnswersRunOut() async throws {
+    /// devicectl can leave files out of a listing without an error. Play asks once more, so a client or a pairing
+    /// record isn't sent again over the one that's there.
+    func testAListingCutShortIsAskedForAgain() async throws {
         try await settle()
-        Pipeline.answerAge = 0
+        for listing in ["info files Library -r", "info files Library"] {
+            let i = try XCTUnwrap(Self.nothingToDo.firstIndex(of: listing))
+            for what in ["none", "empty", "sp"] {
+                try short(i + 1...i + 1, what)
+                let played = try await play()
+                var calls = Self.nothingToDo
+                calls.insert(listing, at: i)
+                XCTAssertEqual(played.calls, calls, what)
+                XCTAssertTrue(played.launched)
+            }
+        }
+    }
+
+    /// Still cut short, it can't say an earlier delete list isn't there, so an empty one is sent as if it were:
+    /// a file the Mac has again is never deleted.
+    func testAListingThatStaysCutShortSkipsNothing() async throws {
+        copying(true)
+        try await settle()
+        try keepPhone()
+        let i = try XCTUnwrap(Self.nothingToDo.firstIndex(of: "info files Library")) + 1
+        for what in ["none", "empty", "spdelete"] {
+            try putPhoneBack()
+            try write(device("Library/spdelete.txt"), data: Data("Documents/Data/data/data.000\n".utf8))
+            try short(i...i + 1, what)
+            let played = try await play()
+            XCTAssertNil(played.failure)
+            XCTAssertEqual(Array(played.calls.prefix(i + 1)), Self.nothingToDo.prefix(i) + ["info files Library"], what)
+            XCTAssertTrue(try sent(played).contains("Library/spdelete.txt"), what)
+            XCTAssertEqual(text("Documents/Data/data/data.000"), "build 1 data/data.000", what)
+        }
+    }
+
+    /// Unplugged since Play found it, before the question that goes by that: it's waited for, as ever.
+    func testADeviceUnpluggedSincePlayFoundItIsWaitedFor() async throws {
+        try await settle()
+        try before(call: 2, "mv \(Self.phone)/device.json \(Self.phone)/away")
+        let played = try await play(during: {
+            for _ in 0..<2000 where !self.pipeline.steps.contains(where: { $0.id == .device && $0.state == .waitingOnUser }) {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(self.pipeline.steps.first { $0.id == .device }?.state, .waitingOnUser)
+            try self.setConnected(true, Self.phone)
+        })
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(try sent(played), [])
+    }
+
+    /// Play pressed twice is one Play, and two companions playing at once leave a device the next Play brings
+    /// to the right place.
+    func testTwoPlaysAtOnce() async throws {
+        copying(true)
+        try await settle()
+        try keepPhone()
+        let once = try await play { $0.play(); $0.play() }
+        XCTAssertEqual(once.calls, Self.nothingToDo)
+        try publish(build: 2)
+        try installOnMac([.classicEra], build: 2, region: "eu")
+        _ = try await GameInstall.read()
+        try await play()
+        let right = try files()
+        try putPhoneBack()
+        let other = Pipeline(watching: false)
+        await other.refreshDevices()
+        try await play { $0.play(); other.play() }
+        while other.isBusy { try await Task.sleep(for: .milliseconds(5)) }
         let played = try await play()
         XCTAssertNil(played.failure)
-        XCTAssertEqual(played.count("list devices"), 2)
-        XCTAssertEqual(played.count("info files Library -r"), 4)
-        XCTAssertEqual(try sent(played), [])
+        XCTAssertEqual(try files(), right)
+    }
+
+    /// Every region and language gives its region file its own date, which is what tells them apart.
+    func testRegionFilesNeverShareADate() {
+        let texts = ["us", "eu", "kr", "tw", "cn", "xx"].flatMap { region in
+            ["enUS", "enGB", "deDE", "esES", "esMX", "frFR", "itIT", "koKR", "ptBR", "ruRU", "zhCN", "zhTW"].flatMap { language in
+                Flavor.allCases.map { GameFiles.macRegion($0.product, row: ["Branch": region, "Tags": "OSX \(region) \(language) text?"]) }
+            }
+        }
+        XCTAssertEqual(Set(texts.map(GameFiles.contentDate)).count, Set(texts).count)
+        XCTAssertEqual(Set(texts).count, 6 * 12 * Flavor.allCases.count)
+    }
+
+    /// The headset pairs itself, so its Library is listed for the clients alone: no fewer files, no more questions.
+    func testTheHeadsetAsksTheSame() async throws {
+        try setConnected(false, Self.phone)
+        let headset = "FAKE-HEADSET-\(getpid())"
+        try addDevice(headset, type: "realityDevice", model: "RealityDevice17,1", platform: "visionOS")
+        games([.classicEra], on: headset)
+        try FileManager.default.copyItem(at: root.appending(path: "resources/ios"), to: root.appending(path: "resources/xros"))
+        try FileManager.default.copyItem(at: root.appending(path: "images/iOS_DDI"), to: root.appending(path: "images/xrOS_DDI"))
+        try Self.writeBuild(Device(name: "", udid: headset, kind: .headset))
+        try await openCompanion()
+        let first = try await play()
+        XCTAssertNil(first.failure)
+        let i = try XCTUnwrap(Self.nothingToDo.firstIndex(of: "info files Library -r"))
+        for what in [nil, "none", "sp"] {
+            if let what { try short(i + 1...i + 1, what) }
+            let played = try await play()
+            var calls = Self.nothingToDo
+            if what != nil { calls.insert("info files Library -r", at: i) }
+            XCTAssertEqual(played.calls, calls)
+            XCTAssertTrue(played.launched)
+        }
     }
 
     /// Nothing one device answered is used for another.
@@ -238,7 +376,9 @@ final class PlayTests: PlayHarness {
         try setConnected(false, Self.tablet)
         try setConnected(true, Self.phone)
         let firstPlay = try await play()
-        XCTAssertEqual(firstPlay.calls.filter { !$0.contains("spfree") && $0 != "info files Library" }, Self.nothingToDo)
+        // The free space is read for the window when the device changes: a listing and its file.
+        XCTAssertEqual(firstPlay.calls.filter { !$0.contains("spfree") && $0 != "info files Library" }, Self.nothingToDo.filter { $0 != "info files Library" })
+        XCTAssertEqual(try sent(firstPlay), [])
     }
 
     // MARK: Failures
@@ -254,8 +394,7 @@ final class PlayTests: PlayHarness {
         try FileManager.default.removeItem(at: mac.appending(path: "Data/data/0000000005.idx"))
         try write("mac/Data/data/0000000006.idx", "newer index")
         _ = try await GameInstall.read()
-        let phone = home.appending(path: Self.phone), kept = root.appending(path: "kept"), fm = FileManager.default
-        try fm.copyItem(at: phone, to: kept)
+        try keepPhone()
         let whole = try await play()
         XCTAssertNil(whole.failure)
         let right = try files()
@@ -263,11 +402,10 @@ final class PlayTests: PlayHarness {
         let texts = ["Connection interrupted", "Something else went wrong"]
         for (n, text) in (1...whole.calls.count).flatMap({ n in texts.map { (n, $0) } })
         where every || n % 5 == 0 && text == texts[n / 5 % 2] {
-            try fm.removeItem(at: phone)
-            try fm.copyItem(at: kept, to: phone)
+            try putPhoneBack()
             try fail(n...(n + 500), text)
-            // Without the device from its first call, Play waits for it.
-            if n == 1 { try fail(1...1, text) }
+            // Without the device from its first question, or the one that proves it's still there, Play waits for it.
+            if n <= 2 { try fail(n...n, text) }
             _ = try await play()
             let next = try await play()
             XCTAssertNil(next.failure, "\(text) at \(whole.calls[n - 1])")
