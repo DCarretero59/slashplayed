@@ -52,6 +52,11 @@ class PlayHarness: XCTestCase {
         (Device.retryWait, Device.dropWait, Device.stopWait) = (.milliseconds(1), .milliseconds(1), .milliseconds(1))
         let (quietPeriod, quietPoll) = (GameFiles.quietPeriod, GameFiles.quietPoll)
         restore.append { (GameFiles.quietPeriod, GameFiles.quietPoll) = (quietPeriod, quietPoll) }
+        // However little this Mac has free.
+        let wholeFree = GameStoreCompactor.minWholeFreeBytes
+        restore.append { GameStoreCompactor.minWholeFreeBytes = wholeFree }
+        GameStoreCompactor.minWholeFreeBytes = 0
+        restore.append { Pairing.free = Pairing.plentyFree }
         let (resources, library) = (Paths.resources, Paths.userLibrary)
         restore.append { (Paths.resources, Paths.userLibrary) = (resources, library) }
         Paths.resources = root.appending(path: "resources")
@@ -321,10 +326,11 @@ class PlayHarness: XCTestCase {
 
     static let sendsList = "copy to Library/spdelete.txt"
 
-    /// What a Play wrote to the device, but for the delete list, which every one sends.
-    func sent(_ played: Played) throws -> [String] {
+    /// What a Play wrote to the device, but for the delete list, which every one sends: once empty, and again when
+    /// it names anything (GameFiles.sendDeletions).
+    func sent(_ played: Played, deleting: Bool = false) throws -> [String] {
         XCTAssertNil(played.failure)
-        XCTAssertEqual(played.count(Self.sendsList), 1)
+        XCTAssertEqual(played.count(Self.sendsList), deleting ? 2 : 1)
         return played.calls.filter { $0.hasPrefix("copy to ") && $0 != Self.sendsList }.map { String($0.dropFirst("copy to ".count)) }
     }
 }

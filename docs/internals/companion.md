@@ -226,6 +226,50 @@ changed while it was written, it starts again, three times at most; then Play sa
 build is kept, so two devices with different games replace each other's, and a cache that was replaced or
 deleted is packed whole again, which a device that has kept archives then gets in full.
 
+A device with every game of the Mac's (`Device.getsWholeStore`) has nothing to be left out, and used to be sent
+each archive a patch wrote in, about 1 GB each: 130 GB for one month's patches on one install, most of the
+store. It's now sent the store as it was sent last, with what changed added (`GameStoreCompactor.prepareWhole`,
+in `Paths.wholeStore`). The rebuild, the reading back, and the publishing are the ones above. What differs:
+
+- **The first set is the Mac's store as it is**: clones of its archives and indexes, with their dates, so a
+  device that has them is sent nothing. After a patch the same clones stay, the new blocks go in archives
+  numbered after them, and all 16 indexes are new (44 MB on one install).
+- **Every block the indexes name is in it**, of an installed build or not, as in a copy of the Mac's own files.
+- **The clones aren't checked** when they're made, and a block that Scan and Repair put right has the key and size
+  of the damaged one. So a block stays in a clone only if it's in the same place on the disk as the Mac's own
+  is now (`rewritten`, from `F_LOG2PHYS_EXT`), or if all of it matches its key. The set's key has every archive's size and
+  date in it, as a repair can change no index.
+- **More archives than the Mac has** (999 at most). Their headers follow the rule the game's own do
+  (`makeArchiveSentinels`): made that way, 140 of one install's 141 come out byte for byte (the other one is
+  what the rule starts from). If the Mac's own files are sent again later, the added archives are deleted from the
+  device, known by their dates.
+
+A clone takes no space until Battle.net overwrites what it shares, and the added archives take theirs, so the
+set is limited: when a rebuild would hold more than 12 GB on the Mac (`maxWholeHeldBytes`), it's cleared to half
+of that. The archives that give back the most go first: a clone is replaced by the Mac's archive of that number as it is
+now, an added archive by what's still used of it, and each is sent again. A device's copy is larger than the
+Mac's store by about half of what the set holds. The limit was picked from a simulation of two years of one
+month's patches (32 GB of new blocks): 335 GB sent with 4 GB held, 174 with 8, 114 with 12, 94 with 16, and
+72 with 24. On a made-up store at 1:150 with 14 such patches, 12 GB sent a seventh of what the Mac's own archives
+took, and a quarter if the new blocks fall evenly over all archives. A very large patch (more than about 10 GB
+of new blocks) still sends most of the store.
+
+Overwriting a cloned block takes new space, so with a set, Battle.net's update needs room for what it overwrites
+too. The set is therefore only kept while 30 GB is free (`minWholeFreeBytes`; that month's patches wrote 25 GB
+at most, all together), by what's really free and not what macOS could clear. That's looked at by every Play and
+every 15 s while the companion is idle (`Pipeline.dropWholeStore`); below it the set is deleted and the Mac's own
+archives are sent, as they were before. An update that writes more than what was free when the companion was last
+open can still run out of room sooner than it would have. The same look deletes the set when no device is sent it: a
+game unticked or new on the Mac, copying off, or the last such device or the game gone. It's kept out of
+Time Machine, which would back up all of it.
+
+Anything else that goes wrong starts the set over from the Mac's store as it is, which takes no space, or
+leaves the Mac's own files to be sent: another volume than the companion's or one that isn't APFS (looked at before
+any index is read), a full disk, or a set that was changed. A device without room for the added
+archives gets the set started over too (`startOver`). A Play with nothing new only compares names, sizes, and dates
+(`hasWhole`), and asks the device nothing more. Some games ticked with compacting off, or where it saves under
+4 GB, still get the archives those games use, whole.
+
 The Mac's build of a game is its row in the install's `.build.info`, or, for an installed game the file
 doesn't list, the build config in `Data/config/` whose `build-uid` is the game's product and whose
 `build-name` names the build of the client in its folder (`GameStore.installTable`). Battle.net can
