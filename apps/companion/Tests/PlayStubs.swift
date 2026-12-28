@@ -17,10 +17,8 @@ enum Pairing {
     static let devicePath = "Library/sppairing.plist"
 
     /// Lockdown's figure for every device.
-    static let plentyFree: Int64 = 900_000_000_000
-    /// What lockdown says is free on the phone: a test sets less, and PlayHarness puts it back.
-    nonisolated(unsafe) static var free = plentyFree
-    static func freeSpace(udid: String) -> Int64? { free }
+    nonisolated(unsafe) static var space: @Sendable () -> Int64? = { 900_000_000_000 }
+    static func freeSpace(udid: String) -> Int64? { space() }
 
     /// A made-up record, copied as the real one is.
     static func send(to device: Device) async throws -> Int {

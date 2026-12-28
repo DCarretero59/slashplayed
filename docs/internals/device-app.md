@@ -25,7 +25,8 @@ client](loading.md#loading-the-client-spguest)), and the app's main executable i
    device](#updating-on-the-device)); then, before the sign-in, checks that the client can be loaded (the
    preflight, [spguest](loading.md#loading-the-client-spguest)) and refuses to load the game over a copy
    of game files that stopped partway (`Library/spcopying.txt`, see [Game data on the
-   device](companion.md#game-data-on-the-device));
+   device](companion.md#game-data-on-the-device)), or over an old index that was to be deleted and couldn't be
+   ([What the delete list may name](companion.md#what-the-delete-list-may-name));
 6. puts up the loading screen (below), tells the libSystem shim which game folder is the install root,
    and loads the client with spguest, which calls its `main`.
 

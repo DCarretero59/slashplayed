@@ -7,7 +7,7 @@ import Foundation
 /// own, and the addons come with the device app, whose launcher places them). A file is copied when the
 /// device's copy is missing or differs in size or mtime: devicectl keeps the Mac's mtime, so after a patch only the files Battle.net touched are
 /// copied. devicectl can't delete files, so the index files a patch replaced are listed for the device's
-/// launcher to delete at its next start (Library/spdelete.txt, apps/client/launcher.m).
+/// launcher to delete when the app is next opened (Library/spdelete.txt, apps/client/launcher.m).
 /// A device that holds only some of the installed flavors gets only the data.NNN archives their builds
 /// use (GameStore, as seed.sh's SP_DATA_PRODUCTS), worked out again at each sync since a patch
 /// can put blocks in new archives; every other file in Data/ is copied as usual. Archives on the device
@@ -31,18 +31,136 @@ enum GameFiles {
         /// A store file the device has an old copy of that `devicectl` may take for this one (the same size and second,
         /// or not in its listing): it would skip this copy, so an empty file goes first (send).
         var looksSent = false
+        /// Set for a file named by its content when everything is copied again, to when that was asked for: it's sent,
+        /// by itself or in a folder, with the time it's sent (no earlier than this) as its date, so it's never skipped,
+        /// and never left empty by a stop. On the device only its size is compared, so its date can say when it was
+        /// sent (notReplaced).
+        var redated: Date?
+
+        /// The date to send it with instead of its own (`redated`), in whole seconds, as devicectl compares them: now,
+        /// or later than what the device was seen to have, which a stop may have left there a moment ago.
+        var newDate: Date? {
+            guard let asked = redated else { return nil }
+            var date = max(Date(), asked)
+            if case .date(let there) = reason { date = max(date, there.addingTimeInterval(1)) }
+            return Date(timeIntervalSince1970: date.timeIntervalSince1970.rounded(.down))
+        }
+    }
+
+    /// Thrown when the device still has what an empty file was to replace, or doesn't show it.
+    struct NotEmptied: LocalizedError, NonRetryableError {
+        var destination: String
+        var errorDescription: String? { "\((destination as NSString).lastPathComponent) on the device couldn't be replaced" }
     }
 
     /// Sends a planned file. An empty one is another size than any, so the file after it isn't skipped. A stop
     /// between the two leaves what any stop in a copy does: the copy marker says `copying`, so the launcher won't
-    /// load a game over it, and the next Play sends the file, its size being wrong.
-    static func send(_ file: Copy, _ copy: (URL) async throws -> Void) async throws {
+    /// load a game over it, and the next Play sends the file, its size being wrong. `sizeThere`, when everything is
+    /// copied again, looks whether the empty one is there: the size and date of the file after it can't tell.
+    static func send(_ file: Copy, sizeThere: (() async throws -> Int64?)? = nil, _ copy: (URL) async throws -> Void) async throws {
+        if let date = file.newDate {
+            let dated = try staging("dated")
+            try? FileManager.default.removeItem(at: dated)
+            defer { try? FileManager.default.removeItem(at: dated) }
+            // A clone where the disk can.
+            try FileManager.default.copyItem(at: file.source, to: dated)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: dated.path)
+            return try await copy(dated)
+        }
         if file.looksSent {
             let empty = try staging("empty")
             try Data().write(to: empty)
             try await copy(empty)
+            // A listing can leave a file out: asked twice before it counts.
+            if let sizeThere {
+                var size = try await sizeThere()
+                if size == nil { size = try await sizeThere() }
+                guard size == 0 else { throw NotEmptied(destination: file.destination) }
+            }
         }
         try await copy(file.source)
+    }
+
+    // MARK: CDN indexes, sent together
+
+    /// The CDN indexes' folder on the device.
+    static let indexFolder = "Documents/Data/indices"
+    /// A game store has about 1,500 CDN indexes, most under 0.2 MB, so a call for each cost far more than their
+    /// bytes: they go a folder at a time (Transfer.run). At most this many files and bytes a call: a dozen calls for a
+    /// first copy, each a second or so of data, which is what a drop loses and how often the progress moves. Fewer
+    /// than `indexBatchLeast` go one by one: a folder is two calls, itself and the listing that checks it. A copy's
+    /// first folder is that few, so a devicectl that does something else with a folder shows it on little. (Vars for
+    /// the tests; `indexBatchFiles` 0 sends every file by itself.)
+    static var indexBatchFiles = 128, indexBatchBytes: Int64 = 32_000_000, indexBatchLeast = 8
+
+    /// A CDN index (indices/<key>.index), the only files sent together: named by its content, so one with the right
+    /// name and size is the right file, and outside what the copy marker covers.
+    static func isCDNIndex(_ c: Copy) -> Bool {
+        c.destination.hasPrefix(indexFolder + "/") && !c.destination.dropFirst(indexFolder.count + 1).contains("/")
+    }
+
+    /// How Transfer.run sends CDN indexes together.
+    struct IndexFolder {
+        /// The Mac's indexes the plan found on the device and leaves alone: a folder sent there must leave them.
+        var present: [Copy] = []
+        /// Sends these in one call (sendIndexes), each with the date given for it, if any, instead of its own.
+        var send: (_ files: [(copy: Copy, date: Date?)], _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void,
+                   _ onCommandStart: @escaping @Sendable () -> Void) async throws -> Void
+        /// What the device's folder has, by name.
+        var list: (_ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Device.Files
+    }
+
+    static func indexFolder(_ present: [Copy], on device: Device) -> IndexFolder {
+        IndexFolder(present: present, send: { try await sendIndexes($0, to: device, onDrop: $1, onCommandStart: $2) },
+                    list: { onDrop in
+            try await device.files(in: indexFolder, recursive: false, onDrop: { Device.notifyDrop($0); onDrop($0) })
+        })
+    }
+
+    /// Sends CDN indexes in one call, as a folder of clones of them (copies, on a volume without clones). A folder's
+    /// files land in the folder named as the destination, beside what it has, and one there with the same size and
+    /// date is skipped (`devicectl device copy to --help`; seed.sh copies Data/ this way); Transfer.run checks all of
+    /// that. The device's folder has to be there already: a listing of one that isn't fails just as a dropped
+    /// connection does. One gone from the Mac is left out, so it isn't found on the device either. (One replaced there
+    /// as everything is copied again is found, but not with its new date.)
+    private static func sendIndexes(_ files: [(copy: Copy, date: Date?)], to device: Device, onDrop: @escaping @Sendable (Device.DropEvent) -> Void,
+                                    onCommandStart: @escaping @Sendable () -> Void) async throws {
+        let fm = FileManager.default
+        let parent = try staging("indexes-\(getpid())-\(UUID().uuidString)"), folder = parent.appending(path: "indices")
+        defer { try? fm.removeItem(at: parent) }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (file, date) in files {
+            let source = file.source.resolvingSymlinksInPath(), clone = folder.appending(path: (file.destination as NSString).lastPathComponent)
+            do {
+                try fm.copyItem(at: source, to: clone)
+            } catch where !fm.fileExists(atPath: source.path) { continue }
+            if let date { try fm.setAttributes([.modificationDate: date], ofItemAtPath: clone.path) }
+        }
+        try await device.copy(folder, to: indexFolder, onDrop: onDrop, onCommandStart: onCommandStart)
+    }
+
+    /// Deletes the folders of clones (sendIndexes) a companion that was killed left behind: only those, by the whole
+    /// form of their names, and only once the process that made one is gone.
+    static func removeLeftoverIndexFolders() {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: stagingFolder.path)) ?? [] {
+            guard let made = name.wholeMatch(of: /indexes-([0-9]+)-[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}/),
+                  let pid = pid_t(made.1), pid > 0, kill(pid, 0) != 0, errno == ESRCH else { continue }
+            try? fm.removeItem(at: stagingFolder.appending(path: name))
+        }
+    }
+
+    /// Which of `files`, those of Data/ that went since everything was asked to be copied again (`journal`), the device doesn't show
+    /// as they were sent: of the size sent, and the store's with their date, the others with one from since then.
+    static func notReplaced(_ files: Set<String>, _ journal: CopyJournal, onDevice: Device.Files) -> [String] {
+        guard let again = journal.again else { return [] }
+        let prefix = "Documents/Data/"
+        return journal.copiedStamps.filter { path, sent in
+            guard path.hasPrefix(prefix), files.contains(path) else { return false }
+            guard let have = onDevice[path], have.size == sent.size else { return true }
+            return namedByContent(String(path.dropFirst(prefix.count))) ? have.date < again.addingTimeInterval(-1)
+                : abs(have.date.timeIntervalSince(sent.date)) >= 1
+        }.keys.sorted()
     }
 
     /// Why a file is copied: the device has none, its copy is another size, or (a file not named by its
@@ -87,7 +205,8 @@ enum GameFiles {
 
     /// The copies in the order they go: the configs, the CDN indexes, the archives, and the rest, then the
     /// store's indexes, then .build.info (the old indexes stay readable for as long as they can), and, when
-    /// any of the store goes and `includeMarker` is true (false when resuming a copy whose marker already
+    /// any of the store goes, or a good file named by its content is replaced (`redated`: one cut short would be damage
+    /// that wasn't there), and `includeMarker` is true (false when resuming a copy whose marker already
     /// says `copying`), `marker` just before its first file: a copy stopped before that left the store as
     /// it was, and finishing it would copy a whole store to a device that doesn't copy. The `done` marker
     /// isn't among them: the sync sends it once every copy succeeded (Plan.markDone).
@@ -96,7 +215,7 @@ enum GameFiles {
             c.destination.hasSuffix("/.build.info") ? 2 : c.destination.hasSuffix(".idx") ? 1 : 0
         }
         var sorted = copies.enumerated().sorted { (rank($0.1), $0.0) < (rank($1.1), $1.0) }.map(\.1)
-        if includeMarker, let first = sorted.firstIndex(where: isStore) { sorted.insert(try marker(), at: first) }
+        if includeMarker, let first = sorted.firstIndex(where: { isStore($0) || $0.redated != nil }) { sorted.insert(try marker(), at: first) }
         return sorted
     }
 
@@ -132,6 +251,13 @@ enum GameFiles {
         /// Device archives (Documents/Data/data/data.NNN) none of the device's flavors use.
         var unusedArchives: [String]
         var unusedArchiveBytes: Int64
+        /// Those of `unusedArchives` that can go though nothing of this plan is copied, as when it doesn't fit: the
+        /// store on the device stays the one the ticked games read. Empty unless that's sure (freeable).
+        var freeable: [String] = []
+        var freeableBytes: Int64 = 0
+        /// The device may have a delete list from an earlier sync that Slashplayed hasn't opened to act on. It would
+        /// even while this plan is copied, so it goes first, and the device is looked at again (Pipeline.syncGameFiles).
+        var listWaits = false
         /// Unused archives weren't looked for, since a chosen flavor isn't installed on the Mac.
         var keptArchives: Bool
         /// Why the device's game store (the archives and their indexes) wasn't copied, when copying
@@ -154,6 +280,19 @@ enum GameFiles {
         /// re-validated (including newly added store files) before each `markDone` attempt so a Battle.net
         /// update mid-copy triggers a replan instead of marking a mixed store done.
         var storeSnapshot: Transfer.StoreSnapshot = Transfer.StoreSnapshot()
+        /// The Mac's CDN indexes the device has already, so they aren't among `copies` (IndexFolder.present). When
+        /// everything goes again, only those that went since: one that turns out to be gone goes as they did.
+        var presentIndexes: [Copy] = []
+        /// Everything goes again (CopyJournal.again). The deletions are then sent before `markDone`: among them are
+        /// indexes the game would read instead of the ones just sent.
+        var again = false
+        /// Every file the device should have from the Mac, whether it's in `copies` or there already.
+        var wanted: Set<String> = []
+        /// What an earlier such copy replaced and the launcher hasn't deleted yet, but for what goes again in this one:
+        /// no store on the device needs those, so every list names them, one sent before or without the copies too.
+        var replaced: [String] = []
+        /// What `deletions` has, when `again`, as listed: for CopyJournal.leftovers.
+        var leftovers: [String: Transfer.Stamp] = [:]
 
         var deletions: [String] { staleIndexes + unusedArchives }
 
@@ -235,11 +374,17 @@ enum GameFiles {
         let list: (_ subdirectory: String?, _ recursive: Bool) async throws -> [String: (size: Int64, date: Date)] = listFiles ?? { sub, rec in
             try await device.files(in: sub, recursive: rec)
         }
-        let onDevice = try await list("Documents", true)
+        removeLeftoverIndexFolders()
+        let listed = try await list("Documents", true)
             .reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value }
+        let savedJournal = (journal ?? CopyJournal.Store(udid: device.udid)).load()
+        // Files the launcher is still to delete from a store that was replaced are as good as gone.
+        let leftovers = savedJournal.leftovers.filter { path, was in
+            listed[path].map { Transfer.Stamp(size: $0.size, date: $0.date) == was } ?? false
+        }
+        let onDevice = listed.filter { leftovers[$0.key] == nil }
         let library = if let listLibrary { try await listLibrary() } else { try await list("Library", false) }
         let unfinished = copyUnfinished(markerSize: library[(copyMarker as NSString).lastPathComponent]?.size)
-        let savedJournal = (journal ?? CopyJournal.Store(udid: device.udid)).load()
         let copy = copies(asked: asked, unfinished: unfinished,
                           macInstall: readsInstall(asked: asked, unfinished: unfinished) ? try await macInstall() : false)
         let finishing = copy && !asked
@@ -283,7 +428,8 @@ enum GameFiles {
             }
         }
         // Not after a copy cut short: the client's indexes then point into archives the copy replaced.
-        let outranking = unfinished ? []
+        // Nor when everything goes again: they're deleted.
+        let outranking = unfinished || savedJournal.again != nil ? []
             : GameStore.outranking(device: written, mac: macData.map(\.relative).filter { $0.hasSuffix(".idx") })
         let macRows = mac?.table.byProduct ?? [:]
         let chosenInstalled = installedFlavors ?? device.installedFlavors
@@ -293,6 +439,7 @@ enum GameFiles {
         let storeKept = storeKept(copy: copy, newer: newer, differs: differs, unplayed: unplayed.map(\.product),
                                   outranking: outranking.count)
         let copyStore = copy && storeKept == nil
+        let again = copyStore && savedJournal.again != nil
 
         var copies: [Copy] = [], considered: Set<String> = []
         var watchedSources: [Transfer.WatchedSource] = []
@@ -313,7 +460,9 @@ enum GameFiles {
             guard considered.insert(destination).inserted, let info = attributes(source) else { return }
             // What this Mac knows of the device's copy, whatever the listing says: it can leave a file out.
             var old: Date?
-            if forceCopy.contains(destination) || savedJournal.dirty.contains(destination) {
+            // Whatever its size and date say, once: it may be damaged there.
+            let replaced = again && destination.hasPrefix(prefix) && savedJournal.copiedStamps[destination] == nil
+            if replaced || forceCopy.contains(destination) || savedJournal.dirty.contains(destination) {
                 old = have?.date ?? info.date
             } else if !sizeOnly, !isVolatileSource(destination),
                       let sent = savedJournal.copiedStamps[destination],
@@ -327,6 +476,8 @@ enum GameFiles {
             // Only the store's: the copy marker covers those, and nothing else would be left empty by a stop.
             // One listed with another size or second is copied without that.
             copy.looksSent = old != nil && (why == nil || why == .missing) && isStore(copy)
+            // One that went since and isn't there any more, too.
+            copy.redated = again && destination.hasPrefix(prefix) && !isStore(copy) ? savedJournal.again : nil
             copies.append(copy)
         }
         let current = flavors.filter { !newer.contains($0.product) }
@@ -439,7 +590,7 @@ enum GameFiles {
                         sourceDate: attributes(url)?.date)
         }
         let sorted = try ordered(copies, includeMarker: !unfinished, marker: { try marker(copyMarkerCopying) })
-        let stale = copyStore ? staleIndexes(onDevice: onDevice, data: data, compactedDataDir: activeCompactedDir,
+        var stale = copyStore ? staleIndexes(onDevice: onDevice, data: data, compactedDataDir: activeCompactedDir,
                                              before: min(mac!.date, deviceDate ?? .distantPast)) : []
         let missingChosen = flavors.filter { !chosenInstalled.contains($0) }
         let keptArchives = archives != nil && !missingChosen.isEmpty
@@ -447,8 +598,17 @@ enum GameFiles {
         let own = archives == nil && copyStore ? Set(macData.compactMap {
             $0.relative.wholeMatch(of: /data\/data\.([0-9]{3})/).flatMap { Int($0.1) }
         }) : nil
-        let unused = keptArchives ? [] : (archives ?? own).map { unusedArchives(onDevice: onDevice, using: $0, data: data) } ?? []
-        let bytes = { (paths: [String]) in paths.reduce(Int64(0)) { $0 + (onDevice[$1]?.size ?? 0) } }
+        var unused = keptArchives ? [] : (archives ?? own).map { unusedArchives(onDevice: onDevice, using: $0, data: data) } ?? []
+        // With everything sent again, the store on the device is what was sent and nothing else, as on a new
+        // device: not the archives and indexes its client made, whose blocks went with the store they were in.
+        let left = again ? listed.keys.filter { $0.hasPrefix(prefix) && !namedByContent(String($0.dropFirst(prefix.count))) }
+            : Array(leftovers.keys)
+        for path in left.sorted() where !considered.contains(path) {
+            if path.contains(/^Documents\/Data\/data\/data\.[0-9]{3}$/) {
+                if !unused.contains(path) { unused.append(path) }
+            } else if !stale.contains(path) { stale.append(path) }
+        }
+        let bytes = { (paths: [String]) in paths.reduce(Int64(0)) { $0 + (listed[$1]?.size ?? 0) } }
         let snapshot = if !copyStore {
             Transfer.StoreSnapshot()
         } else if activeCompactedDir != nil {
@@ -462,7 +622,30 @@ enum GameFiles {
                     storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
                     // Also when nothing of the store is left to copy: a copy stopped after its last file.
                     markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil,
-                    storeSnapshot: snapshot)
+                    storeSnapshot: snapshot, again: again)
+        let deviceRows = deviceText.flatMap(GameStore.BuildInfo.init)?.byProduct ?? [:]
+        if copyStore, !unfinished, !again, activeCompactedDir == nil {
+            plan.freeable = freeable(unused, onDevice: onDevice, mac: macData.map(\.relative), copies: sorted,
+                                     sameBuilds: chosenInstalled.allSatisfy { game in
+                                         deviceRows[game.product].map { $0["Build Key"] == macRows[game.product]?["Build Key"] } ?? true
+                                     })
+            plan.freeableBytes = bytes(plan.freeable)
+        }
+        // Only when some of the store goes: with nothing to copy, this sync's own list replaces it all the same. This Mac's
+        // word for it counts too, though a list it sent has mostly been acted on by the next Play.
+        plan.wanted = considered
+        plan.replaced = leftovers.keys.filter { !considered.contains($0) }.sorted()
+        plan.listWaits = plan.markDone != nil && ((library[(deleteList as NSString).lastPathComponent]?.size ?? 0) > 0
+            || UserDefaults.standard.bool(forKey: deleteListKey(device.udid)))
+        let planned = Set(sorted.map(\.destination))
+        plan.presentIndexes = macData.compactMap { url, relative, info in
+            let copy = Copy(source: url, destination: prefix + relative, size: info.size, replacing: 0, sourceDate: info.date,
+                            redated: again ? savedJournal.again : nil)
+            return isCDNIndex(copy) && !planned.contains(copy.destination) ? copy : nil
+        }
+        if again {
+            for path in plan.deletions { plan.leftovers[path] = listed[path].map { .init(size: $0.size, date: $0.date) } }
+        }
         plan.usesMacData = !plan.deletions.isEmpty || plan.markDone != nil
             || sorted.contains { $0.source.path.hasPrefix(data.path + "/") || copyStore && $0.destination == "Documents/.build.info" }
         return plan
@@ -592,6 +775,28 @@ enum GameFiles {
         }
     }
 
+    /// Which of the `unused` archives can go with nothing copied. They're unused by the Mac's indexes and its builds of
+    /// the ticked games, which says nothing about a store that has others: after a patch, or with the Mac's archives
+    /// where compacted ones are to go, the device's own indexes may still need them. So all of them or none: only
+    /// when the device's indexes are the Mac's, every one and no other, and its rows for the games are the same builds.
+    private static func freeable(_ unused: [String], onDevice: Device.Files, mac: [String], copies: [Copy], sameBuilds: Bool) -> [String] {
+        let isIndex = { (path: String) in path.hasPrefix("Documents/Data/data/") && path.hasSuffix(".idx") }
+        let device = Set(onDevice.keys.filter(isIndex)), wanted = Set(mac.map { "Documents/Data/" + $0 }.filter(isIndex))
+        return sameBuilds && !device.isEmpty && device == wanted && !copies.contains { isIndex($0.destination) } ? unused : []
+    }
+
+    /// About how many devicectl calls copying all of the install's Data/ again takes: the CDN's indexes in folders, two
+    /// calls each (Transfer.run), a config's one, and a file of the store's three (send). A compacted store has fewer.
+    static func callsToCopyAgain() -> Int { callsToCopyAgain(macFiles(Flavor.installRoot.appending(path: "Data")).map { ($0.relative, $0.info.size) }) }
+
+    static func callsToCopyAgain(_ files: [(relative: String, size: Int64)]) -> Int {
+        let indexes = files.filter { $0.relative.hasPrefix("indices/") }, store = files.filter { !namedByContent($0.relative) }.count
+        let full = max((indexes.count + indexBatchFiles - 1) / max(indexBatchFiles, 1),
+                       Int((indexes.reduce(0) { $0 + $1.size } + indexBatchBytes - 1) / indexBatchBytes))
+        // The first by itself and the first folder a small one.
+        return min(indexes.count, 1 + 2 * (full + 1)) + files.count - indexes.count - store + 3 * store
+    }
+
     /// What the flavors need on a device, from the Mac's install: when copying a compacted subset
     /// saves at least 4 GB, returns the compacted footprint (~51 GB for Forever instead of ~147 GB
     /// shared with Retail); otherwise sums the archives they use, the rest of Data/, and .build.info.
@@ -692,8 +897,13 @@ enum GameFiles {
         return deletions
     }
 
-    /// The paths the launcher deletes at its next start, and then the list itself.
+    /// The paths the launcher deletes, and then the list itself, as soon as Slashplayed is opened on the device: before
+    /// it reads the copy marker, and whether or not a game is started. So a list is only ever there when the store that's
+    /// there can do without what it names, whatever happens next: it goes after the last file and before `done`.
     static let deleteList = "Library/spdelete.txt"
+
+    /// Set while the last list this Mac sent the device named anything: a listing can leave the list out.
+    static func deleteListKey(_ udid: String) -> String { "deleteListSent.\(udid)" }
 
     /// Writes the delete list for the launcher, replacing any older one, which may name a file the Mac has again.
     /// Sent with nothing to delete too: whether an older one is there can't be asked. devicectl leaves files out of
@@ -704,11 +914,31 @@ enum GameFiles {
     /// and the launcher deleted what that one named. An empty list is never as long as one that isn't, so neither
     /// copy is skipped over a list that names other files. The first is done, its retries too, before the second
     /// starts, and a stop in between leaves a list that deletes nothing.
+    ///
+    /// Among them may be what a store that was replaced left behind (CopyJournal.leftovers): indexes the game would read
+    /// instead of the ones sent. So a list that names any has to be seen there, whole, or, if Slashplayed was opened
+    /// meanwhile and took it, those files gone; else it goes once more, and then this fails, before `done`.
     static func sendDeletions(_ paths: [String], to device: Device) async throws {
+        try await writeDeletions(paths, to: device)
+        let old = CopyJournal.Store(udid: device.udid).load().leftovers.filter { paths.contains($0.key) }
+        guard !old.isEmpty else { return }
+        let size = Int64(paths.reduce(0) { $0 + $1.utf8.count + 1 })
+        func arrived() async throws -> Bool {
+            if let there = try await device.files(in: "Library", recursive: false)[(deleteList as NSString).lastPathComponent] { return there.size == size }
+            let files = try await device.files(in: "Documents", recursive: true)
+            return !files.isEmpty && !files.contains { path, file in old["Documents/" + path] == Transfer.Stamp(size: file.size, date: file.date) }
+        }
+        if try await arrived() { return }
+        try await writeDeletions(paths, to: device)
+        guard try await arrived() else { throw Failure("The list didn't arrive on the \(device.noun). Press Play again to finish.") }
+    }
+
+    private static func writeDeletions(_ paths: [String], to device: Device) async throws {
         let list = try staging("spdelete.txt"), empty = try staging("spdelete-empty.txt")
         try paths.map { $0 + "\n" }.joined().write(to: list, atomically: true, encoding: .utf8)
         try Data().write(to: empty, options: .atomic)
         try await device.copy(empty, to: deleteList)
+        UserDefaults.standard.set(paths.isEmpty ? nil : true, forKey: deleteListKey(device.udid))
         if !paths.isEmpty { try await device.copy(list, to: deleteList) }
     }
 
@@ -841,6 +1071,14 @@ enum GameFiles {
         var copiedStamps: [String: Transfer.Stamp] = [:]
         /// Destinations known to have changed on the Mac before an interrupted sync finished.
         var dirty: Set<String> = []
+        /// When the person asked for everything to be copied again (Pipeline.copyEverythingAgain), until a copy
+        /// has done it: every file of Data/ that isn't in `copiedStamps` goes, whatever the device's looks like, from
+        /// a store packed since then.
+        var again: Date?
+        /// The files of the store that copy replaced that the launcher was told to delete (as they were listed). It
+        /// does when the app is next opened, and until then every sync's delete list, which replaces the last one, names
+        /// them. Kept once the copy is done: a file there with another size or date is a new one.
+        var leftovers: [String: Transfer.Stamp] = [:]
 
         private struct Stored: Codable {
             struct Entry: Codable {
@@ -849,6 +1087,8 @@ enum GameFiles {
             }
             var copied: [String: Entry]
             var dirty: [String]
+            var again: Double?
+            var leftovers: [String: Entry]?
         }
 
         private static func key(for udid: String) -> String { "copyJournal.\(udid)" }
@@ -859,24 +1099,35 @@ enum GameFiles {
             let stamps = decoded.copied.mapValues {
                 Transfer.Stamp(size: $0.size, date: Date(timeIntervalSinceReferenceDate: $0.referenceTime))
             }
-            return CopyJournal(copiedStamps: stamps, dirty: Set(decoded.dirty))
+            return CopyJournal(copiedStamps: stamps, dirty: Set(decoded.dirty),
+                               again: decoded.again.map(Date.init(timeIntervalSinceReferenceDate:)),
+                               leftovers: (decoded.leftovers ?? [:]).mapValues {
+                                   Transfer.Stamp(size: $0.size, date: Date(timeIntervalSinceReferenceDate: $0.referenceTime))
+                               })
         }
 
         func save(for udid: String, defaults: UserDefaults = .standard) {
-            if copiedStamps.isEmpty && dirty.isEmpty {
+            if self == CopyJournal() {
                 defaults.removeObject(forKey: Self.key(for: udid))
                 return
             }
             let stored = Stored(
                 copied: copiedStamps.mapValues { .init(size: $0.size, referenceTime: $0.date.timeIntervalSinceReferenceDate) },
-                dirty: dirty.sorted())
+                dirty: dirty.sorted(), again: again?.timeIntervalSinceReferenceDate,
+                leftovers: leftovers.isEmpty ? nil : leftovers.mapValues { .init(size: $0.size, referenceTime: $0.date.timeIntervalSinceReferenceDate) })
             if let data = try? JSONEncoder().encode(stored) {
                 defaults.set(data, forKey: Self.key(for: udid))
             }
         }
 
+        /// A copy finished: all but the leftovers goes.
         static func clear(for udid: String, defaults: UserDefaults = .standard) {
-            defaults.removeObject(forKey: key(for: udid))
+            CopyJournal(leftovers: load(for: udid, defaults: defaults).leftovers).save(for: udid, defaults: defaults)
+        }
+
+        /// Everything is to go again. One asked for before and not done is carried on with, not begun again.
+        mutating func askAgain(at date: Date = Date()) {
+            if again == nil { self = CopyJournal(again: date, leftovers: leftovers) }
         }
 
         mutating func recordCopied(_ stamps: [String: Transfer.Stamp]) {
@@ -1194,7 +1445,8 @@ enum GameFiles {
         /// file immediately before returning (and before throwing `PartialFailure` or `CancellationError`),
         /// `journal` persists copied stamps and dirty destinations continuously as each file finishes or
         /// changes (surviving failures, cancellations, `markDone` drops, and unexpected exits), and
-        /// `CancellationError` is always rethrown unwrapped.
+        /// `CancellationError` is always rethrown unwrapped. `indexes` (nil: every file
+        /// goes by itself) sends CDN indexes together and says what the device then has.
         static func run(
             _ copies: [Copy],
             storeSnapshot: StoreSnapshot = StoreSnapshot(),
@@ -1205,6 +1457,7 @@ enum GameFiles {
             rateEpoch: @escaping @Sendable () -> Int = { 0 },
             sourceStamp: @escaping @Sendable (URL) -> Stamp? = { GameFiles.fileStamp($0) },
             onProgress: (@Sendable (Progress) -> Void)? = nil,
+            indexes: IndexFolder? = nil,
             copyFile: (_ copy: Copy,
                        _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void,
                        _ onCommandStart: @escaping @Sendable () -> Void) async throws -> Void
@@ -1248,8 +1501,151 @@ enum GameFiles {
                 return diff.added
             }
 
-            for copy in copies {
+            /// The CDN indexes that arrived in a batch, those that were in one (never put in another), and whether
+            /// batches still go: not before one index went by itself, which makes sure of the device's folder.
+            var arrived: Set<String> = [], batched: Set<String> = [], batching = false
+            /// The Mac's CDN indexes known to be on the device: the plan's, and those this run confirmed.
+            var present = Dictionary((indexes?.present ?? []).map { ($0.destination, $0) }) { $1 }
+            /// A stop already cut indexes short once. A folder that can't get through mustn't stop every Play.
+            let stoppedBefore = activeJournal.dirty.contains { $0.hasPrefix(GameFiles.indexFolder + "/") }
+            /// What's left to send, `next` being the first: `copies`, and any index a folder turned out to delete.
+            var queue = copies, next = 0
+
+            /// Sends the CDN indexes from `next` on together, as many as go in a batch, and counts as copied only
+            /// those the device then lists as they should be. Any other is left for the loop below, which sends it by
+            /// itself or finds what changed on the Mac. They're all dirty in the journal until they're seen there: a
+            /// stop in between, even a kill, leaves none taken for sent. One sent whatever the device has (Copy.redated)
+            /// has to be listed with the very date it went with: its size was right before it went. The indexes that were there before must be
+            /// there still, or they're put in the queue, ahead of everything else, and no more folders go.
+            func sendBatch(_ folder: IndexFolder) async throws {
+                var batch: [(copy: Copy, stamp: Stamp, date: Date?)] = [], bytes: Int64 = 0
+                let limit = min(GameFiles.indexBatchFiles, batched.isEmpty ? GameFiles.indexBatchLeast : .max)
+                for c in queue[next...] {
+                    guard batch.count < limit, GameFiles.isCDNIndex(c) else { break }
+                    guard !batched.contains(c.destination), bytes + c.size <= GameFiles.indexBatchBytes,
+                          let stamp = sourceStamp(c.source), stamp.size == c.size,
+                          c.sourceDate.map({ $0 == stamp.date }) ?? true else { continue }
+                    batch.append((c, stamp, c.newDate))
+                    bytes += c.size
+                }
+                guard batch.count >= GameFiles.indexBatchLeast else { return }
+                let names = batch.map(\.copy.destination)
+                // Ones a stop left unsure: the size alone says nothing of those, so their date has to be right too.
+                let unsure = activeJournal.dirty.intersection(names)
+                batched.formUnion(names)
+                activeJournal.markDirty(names)
+                persistJournal()
+
+                let epoch = rateEpoch(), started = Locked(now())
+                let (doneFiles, doneBytes, doneGone) = (confirmed.count, confirmed.bytes, gone.count)
+                let (allFiles, allBytes) = (totalFiles, totalBytes)
+                let report: @Sendable (Device.DropEvent?) -> Void = { event in
+                    onProgress?(Progress(
+                        sequence: nextSeq(), rateEpoch: epoch, completedFiles: doneFiles, goneFiles: doneGone,
+                        totalFiles: allFiles, completedBytes: doneBytes, inFlightBytes: 0, totalBytes: allBytes,
+                        currentFile: ActiveFile(index: doneFiles + 1, destination: names[0]),
+                        retrying: event?.retryDetail == nil ? nil : event, measuredRate: nil))
+                }
+                report(nil)
+
+                func have(_ c: Copy, in files: Device.Files) -> (size: Int64, date: Date)? {
+                    files[String(c.destination.dropFirst(GameFiles.indexFolder.count + 1))]
+                }
+                /// A listing can leave files out without an error, so it's asked once more when it does: a call
+                /// instead of one for each of them.
+                func look() async throws -> Device.Files {
+                    var files = try await folder.list { report($0) }
+                    if !(batch.map(\.copy) + present.values).allSatisfy({ have($0, in: files)?.size == $0.size }) {
+                        files.merge(try await folder.list { report($0) }) { $1 }
+                    }
+                    return files
+                }
+                var listed: Device.Files?, sent = false
+                do {
+                    try await folder.send(batch.map { ($0.copy, $0.date) }, { report($0) }, { started.value = now() })
+                    sent = true
+                    listed = try await look()
+                    try Task.checkCancellation()
+                } catch {
+                    let cancelled = error is CancellationError || Task.isCancelled
+                    // A drop stops the copy, as at any file; the next Play's plan lists what's there.
+                    let dropped = (error as? Signing.Problem)?.isConnectionDrop == true
+                    if cancelled || dropped && !stoppedBefore {
+                        let added = mergeSnapshotDiff(validateSnapshot(storeSnapshot, extraCopied: copiedWatched, sourceStamp: sourceStamp))
+                        persistJournal()
+                        if cancelled { throw CancellationError() }
+                        throw PartialFailure(
+                            destination: names[0], underlying: error,
+                            completedFiles: confirmed.count, totalFiles: totalFiles,
+                            completedBytes: confirmed.bytes, totalBytes: totalBytes,
+                            confirmed: confirmed, copiedStamps: copiedStamps, gone: gone, changed: changed, added: added)
+                    }
+                    // Whatever else is wrong, the next file sent by itself meets it too, or it was the folder.
+                    batching = false
+                    Device.log("[companion] couldn't send \(names.count) CDN indexes together (\(error.localizedDescription)); sending them one by one")
+                    // It may have deleted what was there all the same. Without an answer, all of that goes again.
+                    if !sent { listed = try? await look() }
+                    try Task.checkCancellation()
+                    sent = false
+                }
+                let elapsed = max(0, now() - started.value)
+
+                let lost = present.values.filter { GameFiles.whyCopy(have: have($0, in: listed ?? [:]), source: ($0.size, .distantPast), sizeOnly: true) != nil }
+                    .sorted { $0.destination < $1.destination }
+                if !lost.isEmpty {
+                    batching = false
+                    let again = lost.map(\.destination)
+                    Device.log("[companion] \(lost.count) CDN indexes that were on the device aren't listed after a folder of them was sent; sending them again, one by one")
+                    let ahead = Set(queue[next...].map(\.destination)), planned = Set(queue.map(\.destination))
+                    for c in lost where !planned.contains(c.destination) {
+                        totalFiles += 1
+                        totalBytes += c.size
+                    }
+                    queue.insert(contentsOf: lost.filter { !ahead.contains($0.destination) }, at: next)
+                    batched.formUnion(again)
+                    arrived.subtract(again)
+                    confirmed.invalidate(again)
+                    for destination in again { copiedStamps[destination] = nil }
+                    activeJournal.markDirty(again)
+                    persistJournal()
+                }
+                guard sent, let listed else { return }
+
+                var came: [String: Stamp] = [:], cameBytes: Int64 = 0
+                for (c, stamp, date) in batch {
+                    guard GameFiles.whyCopy(have: have(c, in: listed), source: (stamp.size, date ?? stamp.date),
+                                            sizeOnly: date == nil && !unsure.contains(c.destination)) == nil,
+                          sourceStamp(c.source) == stamp else { continue }
+                    came[c.destination] = stamp
+                    cameBytes += c.size
+                    confirmed.record(c.destination, bytes: c.size)
+                    copiedWatched.append(WatchedSource(source: c.source, destination: c.destination, stamp: stamp))
+                    present[c.destination] = c
+                }
+                arrived.formUnion(came.keys)
+                copiedStamps.merge(came) { $1 }
+                activeJournal.recordCopied(came)
+                persistJournal()
+                if came.count < batch.count {
+                    if came.isEmpty { batching = false }
+                    Device.log("[companion] \(batch.count - came.count) of \(batch.count) CDN indexes sent together didn't show up as they should; sending \(batching ? "those" : "them all") one by one")
+                }
+                copyDuration += elapsed
+                if rateEpoch() == epoch, epoch == currentRateEpoch {
+                    rateBytes += cameBytes
+                    rateDuration += elapsed
+                }
+            }
+
+            while next < queue.count {
                 try Task.checkCancellation()
+                if batching, let indexes, GameFiles.isCDNIndex(queue[next]), !batched.contains(queue[next].destination) {
+                    try await sendBatch(indexes)
+                    try Task.checkCancellation()
+                }
+                let copy = queue[next]
+                next += 1
+                if arrived.contains(copy.destination) { continue }
                 let marker = isMarker(copy)
                 let volatile = GameFiles.isVolatileSource(copy.destination)
 
@@ -1429,12 +1825,17 @@ enum GameFiles {
 
                 let elapsed = max(0, now() - attemptState.value.started)
                 confirmed.record(copy.destination, bytes: copy.size)
+                activeJournal.leftovers[copy.destination] = nil
                 if !volatile {
                     copiedStamps[copy.destination] = afterStamp
                     copiedWatched.append(WatchedSource(source: copy.source, destination: copy.destination, stamp: afterStamp))
                     activeJournal.recordCopied([copy.destination: afterStamp])
-                    persistJournal()
                 }
+                if GameFiles.isCDNIndex(copy) {
+                    present[copy.destination] = copy
+                    if batched.isEmpty { batching = true }
+                }
+                persistJournal()
                 try Task.checkCancellation()
                 copyDuration += elapsed
                 let epochAfter = rateEpoch()

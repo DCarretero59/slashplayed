@@ -74,7 +74,7 @@ What an answer can't be trusted for costs another question:
 - **A listing of `Library/` cut short.** `devicectl` can leave files out without an error. One that's empty,
   or lacks a file known to be there (the disk image's version, just read or written; then the companion's
   files the listing before had), is asked for again (`Device.library`).
-- **Whether a delete list is waiting.** The launcher takes `Library/spdelete.txt` at its next start, whoever sent
+- **Whether a delete list is waiting.** The launcher takes `Library/spdelete.txt` when the app is next opened, whoever sent
   it and whenever, and a list from before may name an archive the Mac has again. Two listings can both leave
   it out, fetching it fails the same way when it isn't there as for other reasons, and a note on this Mac wouldn't
   know of another Mac's. So the files step doesn't ask: it always sends its own list, empty when there's nothing
@@ -256,7 +256,9 @@ of new blocks) still sends most of the store.
 
 Overwriting a cloned block takes new space, so with a set, Battle.net's update needs room for what it overwrites
 too. The set is therefore only kept while 30 GB is free (`minWholeFreeBytes`; that month's patches wrote 25 GB
-at most, all together), by what's really free and not what macOS could clear. That's looked at by every Play and
+at most, all together), by what's really free and not what macOS could clear. So **a large Battle.net update can need more
+free space while a set is held than it did before there was one**: up to as much again as it overwrites in the
+Mac's archives, on top of what it adds. That's looked at by every Play and
 every 15 s while the companion is idle (`Pipeline.dropWholeStore`); below it the set is deleted and the Mac's own
 archives are sent, as they were before. An update that writes more than what was free when the companion was last
 open can still run out of room sooner than it would have. The same look deletes the set when no device is sent it: a
@@ -266,9 +268,44 @@ Time Machine, which would back up all of it.
 Anything else that goes wrong starts the set over from the Mac's store as it is, which takes no space, or
 leaves the Mac's own files to be sent: another volume than the companion's or one that isn't APFS (looked at before
 any index is read), a full disk, or a set that was changed. A device without room for the added
-archives gets the set started over too (`startOver`). A Play with nothing new only compares names, sizes, and dates
+archives gets the set started over too (`startOver`). If that doesn't fit either, nothing the device has is listed for
+deletion (`Plan.freeable`): its indexes need the added archives until others have replaced them. A Play with nothing new only compares names, sizes, and dates
 (`hasWhole`), and asks the device nothing more. Some games ticked with compacting off, or where it saves under
 4 GB, still get the archives those games use, whole.
+**Copy Everything Again** (Settings > Games, `Pipeline.copyEverythingAgain`) is the way back when a game
+can't read a store that was copied. A sync can't see a damaged file whose size and date are right, and
+`devicectl` skips copying over one while reporting success. The same bytes always get the same date, so
+packing again changes nothing about that by itself. The request is therefore kept on the Mac first
+(`CopyJournal.again`), and until a copy has written `done`, every sync that copies the store works by it:
+
+- The compacted store must have been packed whole since the request (`ready.json`'s `packed`, `packedSince`):
+  one with kept archives, or from before, is packed again. A copy that stopped goes on with the same one.
+  The whole store's set must have been started from the Mac's store as it is since then: nothing of an older one is kept, not its
+  clones either, as the damage may be in them, or the Mac's own archives put right since.
+- Every file of the device's `Data/`, its configs and CDN indexes too, goes once, unless `copiedStamps` says it
+  went since the request. A file of the store that looks the same gets an empty one first (`Copy.looksSent`), and
+  the device is asked whether that's there. The configs and CDN indexes, most of the files (1,500) and few of
+  the bytes, are compared by size alone, so they go without that, from a clone dated as it's sent
+  (`Copy.redated`, `newDate`): never skipped, and never left empty by a stop. The indexes still go in folders, about
+  27 calls instead of 1,500. One listed after its folder counts only with the very date it went with, since the
+  one it replaces mostly has the right size, and one a folder turned out to delete goes again dated the same way.
+  Any could still be cut short, so `copying` is written before all of them.
+- Before `done` the device's files are listed: each must have the size it was sent with, and the store's
+  their date, the others one from since the request (`GameFiles.notReplaced`). So whatever `devicectl` skipped or
+  cut short while saying it worked, the copy counts as not finished, no game starts, and the next Play sends those
+  files again. A listing that leaves files out is asked for twice.
+- What else is in the device's store is deleted: the game's own indexes and archives, which would outrank or
+  outlive the new ones. That's also why an index the game wrote doesn't stop this copy. The delete list goes
+  after the last file and before `done`, and only for these files is it looked for: it has to be in `Library/`
+  with its full size, or, when Slashplayed was opened and took it, those files gone (`GameFiles.sendDeletions`).
+  Otherwise it goes once more, and then the copy stops, unfinished.
+- The launcher deletes when the app is next opened, and another sync may come before that and replace its list. So the Mac
+  keeps what was listed, with sizes and dates (`CopyJournal.leftovers`): such a file counts as gone, and goes on
+  every list until it is, the one sent before a copy or when one doesn't fit too (`Plan.replaced`). One the game writes later under the same name has another date, and stays.
+
+The old store is replaced file by file, never deleted first, so the device is without a game for as long as a
+first copy takes. Until `copying` is written nothing there has changed, and if there's no room, nothing does.
+The other reasons to leave a store alone (above) still hold: the request then waits for a Play that can.
 
 The Mac's build of a game is its row in the install's `.build.info`, or, for an installed game the file
 doesn't list, the build config in `Data/config/` whose `build-uid` is the game's product and whose
@@ -298,6 +335,29 @@ redundant `copying` marker write and skips files already matching on the device 
 `Library/spmacregion-*` files dated to the install's `.build.info`). The launcher won't load a game over
 `copying`: it says the copy stopped and that a Play finishes it, before the sign-in, and it deletes a
 `done` marker.
+
+The CDN indexes go many to a call. A first copy has about 1,500, most under 0.2 MB, and a `devicectl` call
+takes 0.2 s to 2 s whatever it carries. So the first goes by itself, which makes sure of the device's folder (a
+listing of one that isn't there fails as a dropped connection does), and the rest go in folders of clones, at
+most 128 files and 32 MB each (`GameFiles.sendIndexes`, `indexBatchFiles`): about a second of data, which is
+what a drop can lose. A copy's first folder is only 8, and fewer than that go one by one. What `devicectl` does
+with a folder is only known from its help, so each is checked: the device's folder is listed after it (once more
+if anything is missing from the answer), and
+
+- only a file listed with its name and size counts as sent; any other goes by itself, as every file used to;
+- the indexes that were there before it (the plan's `presentIndexes`, and those this run sent) must be there
+  still. Any that aren't go again in the same run, ahead of the copy marker, and no more folders do. One only the
+  device's client had isn't on the Mac to send, and the client fetches it again;
+- if nothing of it shows up, or it fails other than by a drop (a full disk on either side too), the rest of that
+  copy goes one by one, and the log says so.
+
+A drop stops the copy as at any file. The next Play may try folders again, but if one drops then too its files go
+one by one, so a folder that can't get through never stops every Play. A folder's files are dirty in the
+`CopyJournal` from before it goes until they're seen on the device, so a killed companion leaves none taken for
+sent, and one that was dirty already must have the right date there too. The clones a killed companion leaves
+(`indexes-<pid>-<uuid>` in the staging folder) are deleted by the next plan. Only these files go together: they're
+named by their content, and they're outside what the copy marker covers. The archives, their indexes,
+`.build.info`, the marker, and the delete list go one by one, in the order above.
 
 Transient Wi-Fi `devicectl` tunnel drops during file listings, app installs, and copies are retried by
 `Device.retryingDrops`, and drops during launches by `ClientLauncher`; both emit operation-scoped
@@ -341,6 +401,38 @@ copy then looks the same, or its listing leaves the file out, it sends an empty 
 (`Copy.looksSent`). It's one call more, for such a file alone, or for the one a copy stopped on when the
 device has it or doesn't list it. What it knows is in this Mac's `CopyJournal`, so a companion without it
 (another Mac's, or this one's settings gone) finishing the copy can't tell.
+
+### What the delete list may name
+
+The launcher acts on `Library/spdelete.txt` as soon as the app is opened: before it looks at the copy
+marker, and whether or not a game is started. It does so again just before it loads a game, for a list that came
+while the start screen was up. A file it can't delete stays on the list for the next start, and if that's an
+index the game would read (listed, still there, and the newest of its bucket in its folder,
+`sp_listed_index_left`), no game is loaded: the store it belonged to is gone. An index with a newer one beside
+it does no harm, and neither it nor an archive stops a game. So the marker protects nothing from the list, and
+a list is only ever there when the store beside it can do without everything it names:
+
+- **It goes after the last file and before `done`** (`markDone` in `Pipeline.syncGameFiles`). A copy that
+  stops leaves `copying` and no list of its own.
+- **A list from an earlier sync is emptied before the first file.** It may name an archive this copy
+  sends, and Slashplayed, opened during the copy or after it stopped, would delete it. The device is then
+  listed and planned for again, for what the launcher had deleted by then. This happens only when store
+  files are to go, and the listing shows a list with something in it or the last list this Mac sent named
+  anything (`deleteListSent.<udid>` in the settings: a listing can leave the list out). A Play with
+  nothing to copy makes no extra call, nor does a copy after an empty list. Not covered: another Mac's
+  list that the listing leaves out.
+- **When the copy doesn't fit, nothing of it was copied**, so the store there stays the one the games
+  read. An old index's newer version never went, an archive the Mac's indexes don't use may be used by
+  the device's, and a whole store has archives past a compacted one's last. The list is then empty, in
+  place of any earlier one, but for one case (`Plan.freeable`): the unticked games' archives go, all of
+  them, when the device's indexes are exactly the Mac's, its rows of the ticked games are the same
+  builds, no copy was left unfinished, and the store isn't a compacted one. An index never goes.
+
+The message then says only what does free room (`Pipeline.noRoom`): open Slashplayed and press Play again
+in that one case; or untick the game just added, press Play, and tick it again, since a Play that copies all it
+needs sends the full list. That second one is only said when there are archives to free that way: a compacted
+store is replaced archive by archive, so what an unticked game took there is counted already. `NoRoomTests` runs each against a store whose blocks are looked up through
+the device's own indexes.
 
 ## Addons and profiles sync
 

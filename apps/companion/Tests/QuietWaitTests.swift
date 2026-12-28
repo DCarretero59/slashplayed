@@ -106,29 +106,13 @@ final class QuietWaitTests: PlayHarness {
     func testACompactedStoreIsBuiltAfterTheWait() async throws {
         try installOnMac([.classicEra, .anniversary], build: 1)
         let made = try SyntheticGameStore(root: root.appending(path: "made"), foreverBytes: 200_000, archiveCap: 100_000)
-        /// The made-up store as the Mac's, its first archive big enough (and empty) for compacting to pay.
-        func putOnMac(age: TimeInterval) throws {
-            let data = mac.appending(path: "Data/data")
-            try FileManager.default.removeItem(at: data)
-            try FileManager.default.copyItem(at: made.data, to: data)
-            let big = try FileHandle(forWritingTo: data.appending(path: "data.000"))
-            try big.truncate(atOffset: 6_000_000_000)
-            try big.close()
-            let key = try XCTUnwrap(GameStore.installTable(mac).byProduct[Flavor.classicEra.product]?["Build Key"])
-            let config = made.root.appending(path: "Data/" + GameFiles.configPath(try XCTUnwrap(made.buildKeys[SyntheticGameStore.forever])))
-            try write(mac.appending(path: "Data/" + GameFiles.configPath(key)), data: Data(contentsOf: config), age: 90_000)
-            for name in try FileManager.default.contentsOfDirectory(atPath: data.path) {
-                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)],
-                                                      ofItemAtPath: data.appending(path: name).path)
-            }
-        }
-        try putOnMac(age: 0)
+        try useStore(made, age: 0)
         try await openCompanion()
         var builtEarly = false
         let (played, waited) = try await playWaiting {
             builtEarly = try !FileManager.default.contentsOfDirectory(atPath: Paths.compactedStore.path).isEmpty
             try made.patch(bytes: 20_000)
-            try putOnMac(age: self.quiet)
+            try self.useStore(made, age: self.quiet)
         }
         XCTAssertNil(played.failure)
         XCTAssertTrue(waited)

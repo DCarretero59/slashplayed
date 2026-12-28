@@ -17,9 +17,10 @@ final class WholeStoreTests: XCTestCase {
     }
 
     @discardableResult
-    private func build(held: Int64 = .max, free: Int64 = -1, startOver: Bool = false, disk: C.Disk = .init()) throws -> C.Result {
+    private func build(held: Int64 = .max, free: Int64 = -1, startOver: Bool = false, since: Date? = nil,
+                       disk: C.Disk = .init()) throws -> C.Result {
         try C.prepareWhole(root: mac.root, cacheBase: cache, maxArchiveBytes: cap, maxHeldBytes: held, minFreeBytes: free,
-                           startOver: startOver, disk: disk)
+                           startOver: startOver, packedSince: since, disk: disk)
     }
     /// What a set takes on this Mac: its added archives, and what Battle.net has overwritten in the others since.
     private func held(_ r: C.Result) throws -> Int64 {
@@ -295,6 +296,40 @@ final class WholeStoreTests: XCTestCase {
         XCTAssertEqual(try archives(d.store), try archives(mac.data))
         try mac.patch(bytes: 5_000)
         XCTAssertGreaterThan(try build().keptArchives, 0)
+    }
+
+    /// For a device that's sent everything again, nothing of a set from before that was asked for: neither the archives
+    /// added to it nor its clones. One started since is used, until the Mac's store changes.
+    func testStartedSince() throws {
+        try build()
+        try mac.patch(bytes: 60_000)
+        let old = try build()
+        XCTAssertGreaterThan(old.addedArchives, 0)
+        for name in try archives(old.dataDir) {
+            let url = old.dataDir.appending(path: name), date = try XCTUnwrap(GameFiles.fileStamp(url)).date
+            try Data(Data(contentsOf: url).map { ~$0 }).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        }
+        // Nothing shows it: without the request it's used.
+        XCTAssertTrue(try build().fromCache)
+        let asked = Date()
+        XCTAssertTrue(C.hasWhole(root: mac.root, cacheBase: cache))
+        XCTAssertFalse(C.hasWhole(root: mac.root, cacheBase: cache, packedSince: asked))
+        let fresh = try build(since: asked)
+        XCTAssertFalse(fresh.fromCache)
+        XCTAssertEqual([fresh.addedArchives, try bad(fresh), names().count], [0, 0, 1])
+        for name in try archives(mac.data) { XCTAssertEqual(try Data(contentsOf: fresh.dataDir.appending(path: name)), try Data(contentsOf: mac.archive(Int(name.suffix(3))!)), name) }
+        XCTAssertTrue(try build(since: asked).fromCache)
+        XCTAssertTrue(C.hasWhole(root: mac.root, cacheBase: cache, packedSince: asked))
+        XCTAssertFalse(try build(since: Date()).fromCache)
+        // A patch before it's done: started again, not built on.
+        try mac.patch(bytes: 5_000)
+        let next = try build(since: asked)
+        XCTAssertEqual([next.addedArchives, try bad(next)], [0, 0])
+        // Built on one started since, a set isn't.
+        try mac.patch(bytes: 5_000)
+        XCTAssertGreaterThan(try build().addedArchives, 0)
+        XCTAssertFalse(try build(since: asked).fromCache)
     }
 
     /// Short of space, a set isn't made, and one that's there goes, whether a Play or a look in between finds it.

@@ -1300,6 +1300,7 @@ NSString *sp_delete_listed(NSString *home) {
     if (!text) return nil;
     unsigned long deleted = 0, skipped = 0;
     unsigned long long bytes = 0;
+    NSMutableString *left = [NSMutableString string];
     NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
     // What follows the last newline: nothing, or a line cut short.
     if (lines.lastObject.length) skipped++;
@@ -1319,8 +1320,31 @@ NSString *sp_delete_listed(NSString *home) {
         if ([fm removeItemAtPath:path error:nil]) {
             deleted++;
             bytes += file.fileSize;
+        } else {
+            [left appendFormat:@"%@\n", line];
         }
     }
-    [fm removeItemAtPath:list error:nil];
-    return [NSString stringWithFormat:@"deleted %lu listed files (%.1f MB), skipped %lu", deleted, bytes / 1e6, skipped];
+    if (left.length) [left writeToFile:list atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    else [fm removeItemAtPath:list error:nil];
+    return [NSString stringWithFormat:@"deleted %lu listed files (%.1f MB), skipped %lu%@", deleted, bytes / 1e6, skipped,
+                                      left.length ? [@", couldn't delete:\n" stringByAppendingString:left] : @""];
+}
+
+NSString *sp_listed_index_left(NSString *home) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *text = [NSString stringWithContentsOfFile:[home stringByAppendingPathComponent:@"Library/spdelete.txt"]
+                                               encoding:NSUTF8StringEncoding error:nil];
+    // <bucket, 2 digits><version, 8 digits>.idx: of a bucket's, the game reads the one with the highest version.
+    BOOL (^isIndex)(NSString *) = ^(NSString *name) { return (BOOL)(name.length == 14 && [name hasSuffix:@".idx"]); };
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSString *name = line.lastPathComponent, *folder = [home stringByAppendingPathComponent:line.stringByDeletingLastPathComponent];
+        if (![line hasPrefix:@"Documents/Data/"] || !isIndex(name) || ![fm fileExistsAtPath:[folder stringByAppendingPathComponent:name]]) continue;
+        BOOL read = YES;
+        for (NSString *other in [fm contentsOfDirectoryAtPath:folder error:nil]) {
+            if (isIndex(other) && [[other substringToIndex:2] caseInsensitiveCompare:[name substringToIndex:2]] == NSOrderedSame
+                && [other caseInsensitiveCompare:name] == NSOrderedDescending) read = NO;
+        }
+        if (read) return line;
+    }
+    return nil;
 }
