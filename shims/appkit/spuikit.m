@@ -21,12 +21,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "spstack.h"
+
 // libspSystem's dladdr, which also names the frames of a client dyld didn't load (sp_set_client); the
 // plain one without it.
 static int sp_frame_dladdr(const void *pc, Dl_info *info) {
     static int (*f)(const void *, Dl_info *);
     if (!f) f = (int (*)(const void *, Dl_info *))dlsym(RTLD_DEFAULT, "sp_dladdr") ?: dladdr;
     return f(pc, info);
+}
+
+// A stack frame as a log line has it: image+offset and the symbol, or the bare address.
+static void sp_frame_name(uintptr_t pc, char *out, size_t size) {
+    Dl_info info;
+    if (!sp_frame_dladdr((void *)pc, &info) || !info.dli_fname) {
+        snprintf(out, size, "0x%lx", pc);
+        return;
+    }
+    const char *slash = strrchr(info.dli_fname, '/');
+    snprintf(out, size, "%s+0x%lx (%s)", slash ? slash + 1 : info.dli_fname, pc - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?");
 }
 
 // ---- coroutines: callee-saved registers, sp, and the autorelease pool TSD slot
@@ -423,36 +436,18 @@ static void *sp_stall_watch(void *arg) {
             last = now;
             continue;
         }
-        arm_thread_state64_t st;
-        mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
-        uintptr_t pcs[64];
-        int n = 0;
-        if (thread_suspend(main_thread) != KERN_SUCCESS) continue;
-        if (thread_get_state(main_thread, ARM_THREAD_STATE64, (thread_state_t)&st, &count) == KERN_SUCCESS) {
-            pcs[n++] = (uintptr_t)arm_thread_state64_get_pc(st);
-            pcs[n++] = (uintptr_t)arm_thread_state64_get_lr(st);
-            uintptr_t *fp = (uintptr_t *)arm_thread_state64_get_fp(st);
-            while (fp && n < 64 && !((uintptr_t)fp & 7)) {
-                vm_size_t got;
-                uintptr_t frame[2];
-                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof frame, (vm_address_t)frame, &got))
-                    break;
-                if (!frame[1]) break;
-                pcs[n++] = frame[1];
-                if (frame[0] <= (uintptr_t)fp) break;
-                fp = (uintptr_t *)frame[0];
-            }
-        }
-        thread_resume(main_thread);
+        static uint8_t page[SP_STACK_PAGE] __attribute__((aligned(16)));
+        memset(page, 1, sizeof page);  // touched before the main thread is stopped (spstack.h)
+        uintptr_t pcs[SP_STACK_FRAMES];
+        uint64_t held;
+        int n = sp_stack_sample(main_thread, pcs, page, &held);
+        if (!n) continue;
         @autoreleasepool {
             NSMutableString *msg = [NSMutableString stringWithFormat:@"main thread hasn't pumped events for 3 s:"];
+            char name[256];
             for (int i = 0; i < n; i++) {
-                Dl_info info;
-                if (sp_frame_dladdr((void *)pcs[i], &info) && info.dli_fname)
-                    [msg appendFormat:@"\n    %2d %s+0x%lx (%s)", i, strrchr(info.dli_fname, '/') + 1,
-                                      pcs[i] - (uintptr_t)info.dli_fbase, info.dli_sname ?: "?"];
-                else
-                    [msg appendFormat:@"\n    %2d 0x%lx", i, pcs[i]];
+                sp_frame_name(pcs[i], name, sizeof name);
+                [msg appendFormat:@"\n    %2d %s", i, name];
             }
             sp_stub_log(msg.UTF8String);
         }

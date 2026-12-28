@@ -67,6 +67,7 @@ none of them ever reaches a player. Its header says what each does in full.
 | `SP_THERMAL_SAVER=0\|1` | Overrides Settings > Display's Thermal Saver toggle (inactive with `SP_HOVER_OFF=1`). |
 | `SP_PERF_HUD=0\|1` | Overrides Settings > Display's Performance Overlay toggle on iPhone and iPad. |
 | `SP_GPU_DUMP=<seconds>` | Writes down what two whole frames ask of the GPU, that often (`1`: every 60 s), into the console log; `scripts/gpudump.py` reads it ([the shims](internals/shims.md#what-a-frame-asks-of-the-gpu)). |
+| `SP_HITCH_STACKS=<ms>` | Logs what the main thread was doing in each frame longer than that (`1`: 80 ms; at least 50), with stacks: for a private log only ([the shims](internals/shims.md#what-a-long-frame-was-doing)). |
 | `SP_INPUT_LOG_MAX=<n>` | Logs `n` input events (0 for no cap) and every key with what it types: never type a real password on such a run. |
 
 ## After a game patch
