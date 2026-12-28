@@ -586,6 +586,20 @@ what tracking might miss (a heap, an argument buffer, an untracked resource, a p
 last line counts those with the reason. A buffer's address handed over as a plain number is the one thing it can't see: in a
 free frame such a dependency between two dispatches would be lost.
 
+**What each draw was given.** A pass that reads the same as in the frame before draws the same, and might be kept instead.
+The client writes each frame's constants to another place in a shared buffer, so what's bound can't say so. A full dump
+has an `inputs` line for each render pass of up to 64 draws, in two frames in a row (`shims/metal/spgpuinputs.m`): a hash for each
+draw of its call, viewport, pipeline, textures, private buffers, and the bytes it reads of shared ones, taken at the commit; with one
+or two draws, also a short hash for each few rows of its constants. The reader compares the two frames and says which
+passes repeat and which rows change in the others. What differs is certain. The same is only a lead: of an array behind a pointer only
+the first element counts, samplers, depth, blending, and culling aren't in it, and what the GPU made is known by its number
+only, so the reader names it. A pass with a gap that's known is marked.
+
+**A pass in parts.** A tile GPU keeps a pass's transformed geometry in memory until its fragments are drawn. A pass
+with too much of it is cut into parts, each with a load and a store of every target. Its `F=` then begins before its `V=` ends,
+which the reader lists as a suspect; on an M4 every pass that Metal itself refused for "too much geometry" showed it. Metal
+gives the buffer more room after the first time.
+
 Off, it's one `getenv`, and nothing is hooked. `apps/client/run.sh` passes it on. For an ordinary install, start
 the companion with it, `open --env DEVICECTL_CHILD_SP_GPU_DUMP=60 -a "Slashplayed Companion"`, and use its Play: the
 companion's `devicectl` inherits it. Any later launch without it, from the home screen too, has it off. Then, on a

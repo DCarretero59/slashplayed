@@ -160,6 +160,7 @@ typedef struct { uint8_t kind; uint32_t src, dst, pso, a[3], b[3], extra, barrie
 @implementation SPDBound
 @end
 
+@class SPIPass;
 @interface SPDEnc : NSObject {
 @public
     os_unfair_lock lock;  // a parallel encoder's children share one
@@ -181,6 +182,7 @@ typedef struct { uint8_t kind; uint32_t src, dst, pso, a[3], b[3], extra, barrie
     uint16_t auxHow[SPD_AUX];
     uint32_t psos[SPD_PSOS];
     SPDOp *op;            // SPD_OPS of them, in a printed frame only: thousands of encoders are watched
+    SPIPass *in;          // what a render pass's draws read (spgpuinputs.m)
 }
 @end
 @implementation SPDEnc
@@ -475,15 +477,35 @@ static void spd_store(id enc, int what, MTLStoreAction s) {
     static void (*p##_s_o)(id, SEL, MTLStoreAction); static void p##_s(id self, SEL _cmd, MTLStoreAction s) { spd_store(self, 9, s); p##_s_o(self, _cmd, s); }
 SPD_STORES(spd_rst) SPD_STORES(spd_pst)
 
+// Whether a struct a shader reads has another resource in it: an argument buffer.
+static BOOL spd_points(MTLStructType *s) {
+    for (MTLStructMember *m in s.members) {
+        MTLDataType d = m.dataType;
+        MTLStructType *in = m.structType;
+        for (MTLArrayType *a = m.arrayType; a; a = a.elementArrayType) { d = a.elementType; in = a.elementStructType; }
+        switch (d) {
+            case MTLDataTypeStruct: if (!in || spd_points(in)) return YES; break;
+            case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler: case MTLDataTypeRenderPipeline: case MTLDataTypeComputePipeline:
+            case MTLDataTypeIndirectCommandBuffer: case MTLDataTypeVisibleFunctionTable: case MTLDataTypeIntersectionFunctionTable:
+            case MTLDataTypePrimitiveAccelerationStructure: case MTLDataTypeInstanceAccelerationStructure: return YES;
+            default: break;
+        }
+    }
+    return NO;
+}
+
+#include "spgpuinputs.m"
+
 // ---- what goes on in one
 
+#define SPD_STAGE(how) ((how) == SPD_V ? 0 : (how) == SPD_F ? 1 : -1)
 #define SPD_BIND(name, how) \
     static void (*name##_o)(id, SEL, id, NSUInteger); \
-    static void name(id self, SEL _cmd, id t, NSUInteger i) { if (t) spd_use(spd_enc(self), t, how); spd_inside++; name##_o(self, _cmd, t, i); spd_inside--; } \
+    static void name(id self, SEL _cmd, id t, NSUInteger i) { SPDEnc *e = spd_enc(self); if (t) spd_use(e, t, how); if (SPD_STAGE(how) >= 0) spi_texture(e, SPD_STAGE(how), i, t); spd_inside++; name##_o(self, _cmd, t, i); spd_inside--; } \
     static void (*name##_all_o)(id, SEL, const id __unsafe_unretained *, NSRange); \
     static void name##_all(id self, SEL _cmd, const id __unsafe_unretained *t, NSRange r) { \
         SPDEnc *e = spd_enc(self); \
-        for (NSUInteger i = 0; e && i < r.length; i++) spd_use(e, t[i], how); \
+        for (NSUInteger i = 0; e && i < r.length; i++) { spd_use(e, t[i], how); if (SPD_STAGE(how) >= 0) spi_texture(e, SPD_STAGE(how), r.location + i, t[i]); } \
         spd_inside++; name##_all_o(self, _cmd, t, r); spd_inside--; \
     }
 SPD_BIND(spd_vs, SPD_V) SPD_BIND(spd_fs, SPD_F) SPD_BIND(spd_ts, SPD_TILE) SPD_BIND(spd_os, SPD_MESH) SPD_BIND(spd_ms, SPD_MESH) 
@@ -491,11 +513,11 @@ SPD_BIND(spd_vs, SPD_V) SPD_BIND(spd_fs, SPD_F) SPD_BIND(spd_ts, SPD_TILE) SPD_B
 // The same of buffers.
 #define SPD_BUFFERS(name, how) \
     static void (*name##_o)(id, SEL, id, NSUInteger, NSUInteger); \
-    static void name(id self, SEL _cmd, id b, NSUInteger o, NSUInteger i) { if (b) spd_use_any(spd_enc(self), b, YES, how); spd_inside++; name##_o(self, _cmd, b, o, i); spd_inside--; } \
+    static void name(id self, SEL _cmd, id b, NSUInteger o, NSUInteger i) { SPDEnc *e = spd_enc(self); if (b) spd_use_any(e, b, YES, how); if (SPD_STAGE(how) >= 0) spi_buffer(e, SPD_STAGE(how), i, b, o); spd_inside++; name##_o(self, _cmd, b, o, i); spd_inside--; } \
     static void (*name##_all_o)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange); \
     static void name##_all(id self, SEL _cmd, const id __unsafe_unretained *b, const NSUInteger *o, NSRange r) { \
         SPDEnc *e = spd_enc(self); \
-        for (NSUInteger i = 0; e && i < r.length; i++) spd_use_any(e, b[i], YES, how); \
+        for (NSUInteger i = 0; e && i < r.length; i++) { spd_use_any(e, b[i], YES, how); if (SPD_STAGE(how) >= 0) spi_buffer(e, SPD_STAGE(how), r.location + i, b[i], o[i]); } \
         spd_inside++; name##_all_o(self, _cmd, b, o, r); spd_inside--; \
     }
 SPD_BUFFERS(spd_vb, SPD_V) SPD_BUFFERS(spd_fb, SPD_F) SPD_BUFFERS(spd_tib, SPD_TILE)
@@ -588,10 +610,14 @@ static void spd_pso(SPDEnc *e, id p, BOOL compute) {
     spd_pipelines[@(n)] = line;
     os_unfair_lock_unlock(&spd_lock);
 }
-SPD_VOID(spd_rpso, (id self, SEL _cmd, id p), (self, _cmd, p), if (p) spd_pso(e, p, NO))
+SPD_VOID(spd_vb_off, (id self, SEL _cmd, NSUInteger o, NSUInteger i), (self, _cmd, o, i), spi_offset(e, 0, i, o))
+SPD_VOID(spd_fb_off, (id self, SEL _cmd, NSUInteger o, NSUInteger i), (self, _cmd, o, i), spi_offset(e, 1, i, o))
+SPD_VOID(spd_vbytes, (id self, SEL _cmd, const void *p, NSUInteger n, NSUInteger i), (self, _cmd, p, n, i), spi_bytes(e, 0, i, p, n))
+SPD_VOID(spd_fbytes, (id self, SEL _cmd, const void *p, NSUInteger n, NSUInteger i), (self, _cmd, p, n, i), spi_bytes(e, 1, i, p, n))
+SPD_VOID(spd_rpso, (id self, SEL _cmd, id p), (self, _cmd, p), if (p) { spd_pso(e, p, NO); spi_pipeline(e, p); })
 SPD_VOID(spd_cpso, (id self, SEL _cmd, id p), (self, _cmd, p), if (p) spd_pso(e, p, YES))
-SPD_VOID(spd_viewport, (id self, SEL _cmd, MTLViewport v), (self, _cmd, v), e->vw = MAX(e->vw, (uint32_t)MAX(v.originX + v.width, 0)); e->vh = MAX(e->vh, (uint32_t)MAX(v.originY + v.height, 0)))
-SPD_VOID(spd_scissor, (id self, SEL _cmd, MTLScissorRect s), (self, _cmd, s), if (e->natt && (s.width < e->atts[0].w || s.height < e->atts[0].h)) e->scissored++)
+SPD_VOID(spd_viewport, (id self, SEL _cmd, MTLViewport v), (self, _cmd, v), e->vw = MAX(e->vw, (uint32_t)MAX(v.originX + v.width, 0)); e->vh = MAX(e->vh, (uint32_t)MAX(v.originY + v.height, 0)); spi_state(e, &v, sizeof v))
+SPD_VOID(spd_scissor, (id self, SEL _cmd, MTLScissorRect s), (self, _cmd, s), if (e->natt && (s.width < e->atts[0].w || s.height < e->atts[0].h)) e->scissored++; spi_state(e, &s, sizeof s))
 SPD_VOID(spd_visible, (id self, SEL _cmd, NSUInteger m, NSUInteger o), (self, _cmd, m, o), if (m) e->occlusion++)
 
 static void spd_draw(SPDEnc *e, NSUInteger vertices, NSUInteger instances) {
@@ -601,14 +627,14 @@ static void spd_draw(SPDEnc *e, NSUInteger vertices, NSUInteger instances) {
 }
 #define SPD_COUNT(field) do { os_unfair_lock_lock(&e->lock); e->field++; os_unfair_lock_unlock(&e->lock); } while (0)
 typedef NSUInteger U;
-SPD_VOID(spd_d1, (id self, SEL _cmd, U p, U s, U n), (self, _cmd, p, s, n), spd_draw(e, n, 1))
-SPD_VOID(spd_d2, (id self, SEL _cmd, U p, U s, U n, U i), (self, _cmd, p, s, n, i), spd_draw(e, n, i))
-SPD_VOID(spd_d3, (id self, SEL _cmd, U p, U s, U n, U i, U b), (self, _cmd, p, s, n, i, b), spd_draw(e, n, i))
-SPD_VOID(spd_d4, (id self, SEL _cmd, U p, U n, U t, id b, U o), (self, _cmd, p, n, t, b, o), spd_draw(e, n, 1))
-SPD_VOID(spd_d5, (id self, SEL _cmd, U p, U n, U t, id b, U o, U i), (self, _cmd, p, n, t, b, o, i), spd_draw(e, n, i))
-SPD_VOID(spd_d6, (id self, SEL _cmd, U p, U n, U t, id b, U o, U i, NSInteger v, U bi), (self, _cmd, p, n, t, b, o, i, v, bi), spd_draw(e, n, i))
-SPD_VOID(spd_d7, (id self, SEL _cmd, U p, id b, U o), (self, _cmd, p, b, o), SPD_COUNT(indirect); spd_use_any(e, b, YES, SPD_V))
-SPD_VOID(spd_d8, (id self, SEL _cmd, U p, U t, id x, U xo, id b, U o), (self, _cmd, p, t, x, xo, b, o), SPD_COUNT(indirect); spd_use_any(e, b, YES, SPD_V))
+SPD_VOID(spd_d1, (id self, SEL _cmd, U p, U s, U n), (self, _cmd, p, s, n), spd_draw(e, n, 1); spi_draw(e, (SPICall){.primitive = p, .first = s, .count = n, .instances = 1}, nil))
+SPD_VOID(spd_d2, (id self, SEL _cmd, U p, U s, U n, U i), (self, _cmd, p, s, n, i), spd_draw(e, n, i); spi_draw(e, (SPICall){.primitive = p, .first = s, .count = n, .instances = i}, nil))
+SPD_VOID(spd_d3, (id self, SEL _cmd, U p, U s, U n, U i, U b), (self, _cmd, p, s, n, i, b), spd_draw(e, n, i); spi_draw(e, (SPICall){.primitive = p, .first = s, .count = n, .instances = i, .base = b}, nil))
+SPD_VOID(spd_d4, (id self, SEL _cmd, U p, U n, U t, id b, U o), (self, _cmd, p, n, t, b, o), spd_draw(e, n, 1); spi_draw(e, (SPICall){.primitive = p, .count = n, .instances = 1, .indexType = t, .indexAt = o}, b))
+SPD_VOID(spd_d5, (id self, SEL _cmd, U p, U n, U t, id b, U o, U i), (self, _cmd, p, n, t, b, o, i), spd_draw(e, n, i); spi_draw(e, (SPICall){.primitive = p, .count = n, .instances = i, .indexType = t, .indexAt = o}, b))
+SPD_VOID(spd_d6, (id self, SEL _cmd, U p, U n, U t, id b, U o, U i, NSInteger v, U bi), (self, _cmd, p, n, t, b, o, i, v, bi), spd_draw(e, n, i); spi_draw(e, (SPICall){.primitive = p, .count = n, .instances = i, .base = bi, .vertex = v, .indexType = t, .indexAt = o}, b))
+SPD_VOID(spd_d7, (id self, SEL _cmd, U p, id b, U o), (self, _cmd, p, b, o), SPD_COUNT(indirect); spd_use_any(e, b, YES, SPD_V); spi_draw(e, (SPICall){.primitive = p, .indirect = YES}, nil))
+SPD_VOID(spd_d8, (id self, SEL _cmd, U p, U t, id x, U xo, id b, U o), (self, _cmd, p, t, x, xo, b, o), SPD_COUNT(indirect); spd_use_any(e, b, YES, SPD_V); spi_draw(e, (SPICall){.primitive = p, .indirect = YES}, nil))
 SPD_VOID(spd_icb, (id self, SEL _cmd, id b, NSRange r), (self, _cmd, b, r), SPD_COUNT(icb))
 SPD_VOID(spd_icb_i, (id self, SEL _cmd, id b, id r, U o), (self, _cmd, b, r, o), SPD_COUNT(icb))
 SPD_VOID(spd_cicb, (id self, SEL _cmd, id b, NSRange r), (self, _cmd, b, r), SPD_COUNT(icb))
@@ -973,6 +999,7 @@ static void spd_commit(id self, SEL _cmd) {
             if (phase == SPD_TIMING) dispatch_group_enter(group = spd_d.gpu);
         }
         os_unfair_lock_unlock(&spd_lock);
+        if (group) for (SPDEnc *e in b->encs) spi_read(e);
         if (group) [self addCompletedHandler:^(id<MTLCommandBuffer> done) {
             b->t0 = done.GPUStartTime; b->t1 = done.GPUEndTime; b->status = (int)done.status;
             dispatch_group_leave(group);
@@ -1190,6 +1217,7 @@ static void spd_write(NSArray<SPDBuf *> *bufs, NSArray<NSNumber *> *starts, NSUI
             if (e->uploads) [o appendFormat:@" uploads=%llu:%llu", e->uploads, e->uploadBytes];
             spd_put(o);
         }
+        if (f < frame0 + 2) for (SPDEnc *e in b->encs) { NSString *in = e->in ? spi_line(e) : nil; if (in) spd_put(in); }  // of two frames in a row
         if (!atomic_load(&spd_full) || (spd_splits && f > frame0)) {  // only the times, a buffer a line
             NSMutableString *o = [NSMutableString stringWithFormat:@"times F%dB%lu gpu=%.3f-%.3f", f, (unsigned long)(i - [starts[f] unsignedIntegerValue]), (b->t0 - zero) * 1e3, (b->t1 - zero) * 1e3];
             for (NSUInteger k = 0; k < b->encs.count; k++) {
@@ -1588,22 +1616,6 @@ static NSString *spd_clean(NSString *s) {  // one word of a line
     }
     return o;
 }
-// Whether a struct a shader reads has another resource in it: an argument buffer.
-static BOOL spd_points(MTLStructType *s) {
-    for (MTLStructMember *m in s.members) {
-        MTLDataType d = m.dataType;
-        MTLStructType *in = m.structType;
-        for (MTLArrayType *a = m.arrayType; a; a = a.elementArrayType) { d = a.elementType; in = a.elementStructType; }
-        switch (d) {
-            case MTLDataTypeStruct: if (!in || spd_points(in)) return YES; break;
-            case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler: case MTLDataTypeRenderPipeline: case MTLDataTypeComputePipeline:
-            case MTLDataTypeIndirectCommandBuffer: case MTLDataTypeVisibleFunctionTable: case MTLDataTypeIntersectionFunctionTable:
-            case MTLDataTypePrimitiveAccelerationStructure: case MTLDataTypeInstanceAccelerationStructure: return YES;
-            default: break;
-        }
-    }
-    return NO;
-}
 static void spd_name(id p, NSString *label, id<MTLFunction> f, id<MTLFunction> g, MTLComputePipelineReflection *of) {
     if (!p) return;
     SPDPso *n = [SPDPso new];
@@ -1629,17 +1641,32 @@ typedef MTLComputePipelineDescriptor KD;
 typedef void (^SPDDone)(id, NSError *);
 typedef void (^SPDDoneR)(id, id, NSError *);
 #define SPD_NEW(name, args, body) static id (*name##_o) args NS_RETURNS_RETAINED; NS_RETURNS_RETAINED static id name args body
-SPD_NEW(spd_nr, (id self, SEL _cmd, RD *d, NSError **err), { id p = spd_nr_o(self, _cmd, d, err); spd_name(p, d.label, d.vertexFunction, d.fragmentFunction, nil); return p; })
-SPD_NEW(spd_nr_r, (id self, SEL _cmd, RD *d, U opt, void *ref, NSError **err), { id p = spd_nr_r_o(self, _cmd, d, opt, ref, err); spd_name(p, d.label, d.vertexFunction, d.fragmentFunction, nil); return p; })
-static void (*spd_nr_a_o)(id, SEL, RD *, SPDDone);
-static void spd_nr_a(id self, SEL _cmd, RD *d, SPDDone done) {
-    NSString *l = d.label; id<MTLFunction> v = d.vertexFunction, f = d.fragmentFunction;  // the descriptor may change before it's done
-    spd_nr_a_o(self, _cmd, d, ^(id p, NSError *e) { spd_name(p, l, v, f, nil); done(p, e); });
-}
+// A render pipeline's reflection is asked for with it too, and says what its draws read (spgpuinputs.m).
+#define SPD_REFLECT_R (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo)
+SPD_NEW(spd_nr_r, (id self, SEL _cmd, RD *d, U opt, MTLRenderPipelineReflection *__autoreleasing *ref, NSError **err), {
+    MTLRenderPipelineReflection *__autoreleasing mine = nil;
+    SPIPso *in = spi_layout(d.vertexDescriptor);
+    id p = spd_nr_r_o(self, _cmd, d, opt | SPD_REFLECT_R, &mine, err);
+    if (ref) *ref = mine;
+    spd_name(p, d.label, d.vertexFunction, d.fragmentFunction, nil);
+    spi_known(p, in, mine);
+    return p;
+})
+SPD_NEW(spd_nr, (id self, SEL _cmd, RD *d, NSError **err), {
+    if (!spd_nr_r_o) { id p = spd_nr_o(self, _cmd, d, err); spd_name(p, d.label, d.vertexFunction, d.fragmentFunction, nil); return p; }
+    return spd_nr_r(self, @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:), d, 0, NULL, err);
+})
 static void (*spd_nr_ra_o)(id, SEL, RD *, U, SPDDoneR);
 static void spd_nr_ra(id self, SEL _cmd, RD *d, U opt, SPDDoneR done) {
+    NSString *l = d.label; id<MTLFunction> v = d.vertexFunction, f = d.fragmentFunction;  // the descriptor may change before it's done
+    SPIPso *in = spi_layout(d.vertexDescriptor);
+    spd_nr_ra_o(self, _cmd, d, opt | SPD_REFLECT_R, ^(id p, id r, NSError *e) { spd_name(p, l, v, f, nil); spi_known(p, in, r); done(p, r, e); });
+}
+static void (*spd_nr_a_o)(id, SEL, RD *, SPDDone);
+static void spd_nr_a(id self, SEL _cmd, RD *d, SPDDone done) {
     NSString *l = d.label; id<MTLFunction> v = d.vertexFunction, f = d.fragmentFunction;
-    spd_nr_ra_o(self, _cmd, d, opt, ^(id p, id r, NSError *e) { spd_name(p, l, v, f, nil); done(p, r, e); });
+    if (spd_nr_ra_o) spd_nr_ra(self, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:), d, 0, ^(id p, id r, NSError *e) { done(p, e); });
+    else spd_nr_a_o(self, _cmd, d, ^(id p, NSError *e) { spd_name(p, l, v, f, nil); done(p, e); });
 }
 // A compute pipeline's reflection is asked for with it, and says what it writes; the pipeline is the same one.
 // With ,split it also says what's in its buffers.
@@ -1743,6 +1770,8 @@ static void spd_install(id<MTLDevice> dev) {
             SPD_HOOK(c, "setMeshTexture:atIndex:", spd_ms);       SPD_HOOK(c, "setMeshTextures:withRange:", spd_ms_all);
             SPD_HOOK(c, "setVertexBuffer:offset:atIndex:", spd_vb);     SPD_HOOK(c, "setVertexBuffers:offsets:withRange:", spd_vb_all);
             SPD_HOOK(c, "setFragmentBuffer:offset:atIndex:", spd_fb);   SPD_HOOK(c, "setFragmentBuffers:offsets:withRange:", spd_fb_all);
+            SPD_HOOK(c, "setVertexBufferOffset:atIndex:", spd_vb_off);  SPD_HOOK(c, "setFragmentBufferOffset:atIndex:", spd_fb_off);
+            SPD_HOOK(c, "setVertexBytes:length:atIndex:", spd_vbytes);  SPD_HOOK(c, "setFragmentBytes:length:atIndex:", spd_fbytes);
             SPD_HOOK(c, "setTileBuffer:offset:atIndex:", spd_tib);      SPD_HOOK(c, "setTileBuffers:offsets:withRange:", spd_tib_all);
             SPD_HOOK(c, "waitForFence:beforeStages:", spd_rfw);         SPD_HOOK(c, "updateFence:afterStages:", spd_rfu);
             SPD_HOOK(c, "setColorStoreAction:atIndex:", spd_rst_c);

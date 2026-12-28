@@ -27,6 +27,8 @@ static NSString *const source = @"#include <metal_stdlib>\n using namespace meta
     "vertex L vl(uint i [[vertex_id]], uint n [[instance_id]], constant float &t [[buffer(0)]]) { L v; float2 a[3] = {{-1,-1},{3,-1},{-1,3}}; v.p = float4(a[i], .5, 1); v.u = a[i] * .5 + .5; v.layer = n; return v; }\n"
     "fragment float4 fs(V v [[stage_in]], texture2d<float> x [[texture(0)]], constant float &t [[buffer(0)]]) { constexpr sampler s(filter::linear); return fract(x.sample(s, v.u) * .7 + float4(v.u, sin(t) * .5 + .5, .25)); }\n"
     "fragment void fw(V v [[stage_in]], device atomic_uint &n [[buffer(1)]]) { atomic_fetch_add_explicit(&n, 1, memory_order_relaxed); }\n"
+    "struct In { float2 p [[attribute(0)]]; };\n"
+    "vertex V vm(In i [[stage_in]], constant float &t [[buffer(1)]]) { V v; v.p = float4(i.p * t, .5, 1); v.u = i.p; return v; }\n"
     "kernel void ks(texture2d<float, access::read> a [[texture(0)]], texture2d<float, access::write> b [[texture(1)]], uint2 g [[thread_position_in_grid]]) { b.write(fract(a.read(g) * 1.3 + .1), g); }\n";
 
 enum { W = 192, H = 128 };
@@ -1076,5 +1078,110 @@ static NSArray *cases(void) {
     XCTAssertFalse(spd_plan_take(60, 'r'));
     spd_said = SPD_LOG_STOP;
     XCTAssertTrue(spd_plan_over());
+}
+
+// A pass that ran out of room for its geometry starts to draw before its vertices are done. On an M4 that was so for
+// every pass Metal itself failed for it (memoryless targets, "Too much geometry").
+- (void)testReaderSeesAPassInParts {
+    NSArray *(^dump)(NSString *) = ^(NSString *fragment) {
+        return @[ @"dump 1 begin at=60.0 thermal=0 full=1", @"buffer F2B0 queue=1 gpu=0.000-9.000 status=4 encoders=1 waits=0 signals=0",
+                  [NSString stringWithFormat:@"render F2B0E0 V=0.000-4.000 F=%@ sig=aa draws=9 inst=9 vtx=9000000 pso=1/1 view=8x8 scissored=0 c0=T1.0.0:f80:8x8:clear<-:store>unused", fragment], @"dump 1 end" ];
+    };
+    lines = [dump(@"2.500-9.000") mutableCopy];
+    [lines setArray:@[ [self read:@[]] ]];
+    [self want:@"F2B0E0 drew before its 9000000 vertices were done"];
+    lines = [dump(@"4.000-9.000") mutableCopy];
+    XCTAssertFalse([[self read:@[]] containsString:@"drew before"]);
+}
+
+// Passes whose inputs repeat or not, from one ring of shared memory that every frame writes at another place.
+enum { RING = 65536, STILL = 0, MOVES, MESH, MESH_MOVES, PRIVATE, MANY, INPUT_PASSES };
+- (NSArray<NSData *> *)inputFrames:(int)n {
+    id<MTLRenderPipelineState> full = [self pipeline:@"vs" :@"fs" change:nil], meshed = [self pipeline:@"vm" :@"fs" change:^(MTLRenderPipelineDescriptor *d) {
+        d.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat2;
+        d.vertexDescriptor.layouts[0].stride = 8;
+    }];
+    id<MTLBuffer> ring = [dev newBufferWithLength:RING * 4 options:0], pictures = [dev newBufferWithLength:W * H * 4 * INPUT_PASSES options:0];
+    const float corners[] = {-1, -1, 3, -1, -1, 3};
+    id<MTLBuffer> fixed = [dev newBufferWithLength:24 options:MTLResourceStorageModePrivate], from = [dev newBufferWithBytes:corners length:24 options:0];
+    const uint16_t order[] = {0, 1, 2};
+    NSMutableArray *r = [NSMutableArray array];
+    for (int f = 0; f < n; f++) @autoreleasepool {
+        id<CAMetalDrawable> d = [layer nextDrawable];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromBuffer:bytes sourceOffset:0 sourceBytesPerRow:W * 4 sourceBytesPerImage:W * H * 4 sourceSize:MTLSizeMake(W, H, 1) toTexture:asset destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b copyFromBuffer:from sourceOffset:0 toBuffer:fixed destinationOffset:0 size:24];
+        [b endEncoding];
+        NSUInteger base = (f % 4) * RING;
+        uint8_t *to = (uint8_t *)ring.contents + base;
+        memset(to, f, RING);  // what no draw reads is never the same
+        for (int p = 0; p < INPUT_PASSES; p++) {
+            const NSUInteger at = base + p * 4096;
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(color, MTLLoadActionClear, MTLStoreActionStore)];
+            BOOL mesh = p == MESH || p == MESH_MOVES || p == PRIVATE;
+            [e setRenderPipelineState:mesh ? meshed : full];
+            [e setFragmentTexture:asset atIndex:0];
+            [e setFragmentBuffer:ring offset:0 atIndex:0];
+            [e setFragmentBufferOffset:at atIndex:0];
+            if (mesh) {
+                [e setVertexBuffer:p == PRIVATE ? fixed : ring offset:p == PRIVATE ? 0 : at + 1024 atIndex:0];
+                [e setVertexBytes:&(float){1} length:4 atIndex:1];
+                [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:ring indexBufferOffset:at + 2048];
+            } else {
+                [e setVertexBuffer:ring offset:at atIndex:0];
+                for (int i = 0; i < (p == MANY ? SPI_DRAWS + 1 : 1); i++) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [e endEncoding];
+            b = [cb blitCommandEncoder];
+            [b copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:pictures destinationOffset:W * H * 4 * p destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+            [b endEncoding];
+        }
+        [cb presentDrawable:d];
+        for (int p = 0; p < INPUT_PASSES; p++) {  // only now, as a client may: what counts is what's there at the commit
+            *(float *)(void *)(to + p * 4096) = p == MOVES ? f * .37f : .5f;
+            memcpy(to + p * 4096 + 1024, corners, 24);
+            if (p == MESH_MOVES) *(float *)(void *)(to + p * 4096 + 1024) += f % 7 * .1f;
+            memcpy(to + p * 4096 + 2048, order, 6);
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        XCTAssertEqual(cb.status, MTLCommandBufferStatusCompleted, @"%@", cb.error);
+        [r addObject:[NSData dataWithBytes:pictures.contents length:pictures.length]];
+    }
+    return r;
+}
+- (void)testInputs {
+    XCTSkipUnless([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary], @"no GPU times here");
+    const int n = SPD_TIMED + SPD_WATCH + 20;
+    NSArray<NSData *> *before = [self inputFrames:n];
+    for (const char *const *s = (const char *const[]){"0.001", "0.001,split", NULL}; *s; s++) {
+        [self install:*s];
+        NSArray<NSData *> *with = [self inputFrames:n];
+        for (int i = 0; i < n; i++) XCTAssertTrue([before[i] isEqual:with[i]], @"frame %d", i);
+        [self waitForDump:1];
+        NSMutableDictionary<NSString *, NSString *> *given = [NSMutableDictionary dictionary];
+        for (NSString *l in lines) if ([l hasPrefix:@"inputs "]) given[[l componentsSeparatedByString:@" "][1]] = [l componentsSeparatedByString:@" "][2];
+        XCTAssertEqual(given.count, 2u * (INPUT_PASSES - 1), @"%@", given);  // two frames, and not the pass of too many draws
+        // A blit after each pass, and one first. The pictures are the witness: a pass is the same where its picture is.
+        for (int p = 0; p < MANY; p++) {
+            NSString *a = given[[NSString stringWithFormat:@"F2B0E%d", 1 + 2 * p]], *b = given[[NSString stringWithFormat:@"F3B0E%d", 1 + 2 * p]];
+            XCTAssertNotNil(a);
+            BOOL moves = p == MOVES || p == MESH_MOVES;
+            XCTAssertEqual([a isEqual:b], !moves, @"pass %d: %@ and %@", p, a, b);
+            XCTAssertFalse([a containsString:@"?"], @"%@", a);
+            NSRange part = NSMakeRange(W * H * 4 * p, W * H * 4);
+            XCTAssertEqual([[before[2] subdataWithRange:part] isEqual:[before[3] subdataWithRange:part]], !moves);
+        }
+        [self want:@"inputs F2B0E1 [0-9a-f]{8}:P\\d+,ft0/T\\d+,v0/4/[0-9a-f]{4},f0/4/[0-9a-f]{4}\n"];
+        [self want:@"inputs F2B0E5 [0-9a-f]{8}:P\\d+,ft0/T\\d+,i0/6/[0-9a-f]{4},v0/24/[0-9a-f]{4}\\.[0-9a-f]{4},v1/4/[0-9a-f]{4},f0/4/[0-9a-f]{4}\n"];
+        [self want:@"inputs F2B0E9 [0-9a-f]{8}:P\\d+,v0/U\\d+\\+0,ft0/"];
+        [lines setArray:@[ [self read:@[]] ]];
+        [self want:@"given the same as in the frame before, over 1 pairs of frames"];
+        [self want:@"same in 1 of 1  render 192x128 RGBA8, 1 draws, 3 vertices[^\n]*\n"];
+        [self want:@"same in 0 of 1  render [^\n]*, number 2 of these; differs: v0: 1 of 1 rows of its 4 bytes \\(0\\); f0: 1 of 1 rows of its 4 bytes \\(0\\)\n"];
+        [self want:@"same in 0 of 1  render [^\n]*, number 4 of these; differs: v0: 1 of 2 rows of its 24 bytes \\(0\\)\n"];
+        [self tearDown];
+    }
 }
 @end
