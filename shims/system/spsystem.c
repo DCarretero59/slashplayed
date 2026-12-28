@@ -53,6 +53,7 @@
 #include "spnet_links.h"
 #include "spnet_tune.h"
 #include "spmemory.h"
+#include "spalias.h"
 
 #define PAGE 0x4000
 
@@ -73,7 +74,7 @@ static void vlog(const char *fmt, ...) {
 // The client's __TEXT, and the RW alias it was copied in through. The client is the game's unchanged
 // executable, which the launcher's loader maps itself (apps/client/spguest.c): dyld never lists it, so the
 // loader says where it is (sp_set_client), with __TEXT already prepared by the on-device JIT helper.
-static uintptr_t text, text_len, text_w;
+// Its __TEXT, the alias, and writing through it: spalias.h.
 static int tracing;  // SP_SYSTEM_TRACE=1
 
 static void find_text(const struct mach_header *h, intptr_t slide) {
@@ -93,14 +94,14 @@ __attribute__((visibility("default"))) uintptr_t sp_client_text(void) { return t
 
 static void ensure_redirect(void);
 
-// Two "memory parts" lines at the client's start, for whether the rewrite of its own code through the alias has
-// both mappings counted in the footprint: one once it's loaded, one after the rewrite. The client's thread only
-// posts a semaphore; the figures are read and logged on a thread of their own, which then ends.
+// Once the client has rewritten its code, its pages stop counting twice in the footprint (spa_release). "memory
+// parts" lines say what that came to: once the client is loaded, after the rewrite, and right after the release.
+// The client's thread only posts a semaphore; the rest is on a thread of its own, which then ends.
 static dispatch_semaphore_t memory_marks;
 static _Atomic bool rewrite_open;  // the client has a range of its __TEXT open for writing
 
 static void memory_mark_log(const task_vm_info_data_t *vm, const char *when) {
-    char line[320];
+    char line[448];
     spm_text(vm, when, line, sizeof line);
     vlog("%s\n", line);
 }
@@ -116,14 +117,25 @@ static void *memory_marks_run(void *unused) {
     }
     // The client rewrites a range at a time, one right after the other: the figures read at the last one's end
     // count, and it was the last when none follows for half a second. A client that rewrites nothing in a
-    // minute gets no second line.
+    // minute gets no second line and keeps its alias as it is.
     bool have = false;
     for (;;) {
         if (!dispatch_semaphore_wait(memory_marks, dispatch_time(DISPATCH_TIME_NOW, have ? NSEC_PER_SEC / 2 : 60 * NSEC_PER_SEC)))
             have |= spm_read(&vm);
         else if (!atomic_load(&rewrite_open)) break;
     }
-    if (have) memory_mark_log(&vm, "client's code rewritten");
+    if (!have) return NULL;
+    memory_mark_log(&vm, "client's code rewritten");
+    // By now the client has allocated more, so the release is told by the figures just before and after it.
+    if (!spm_read(&vm)) return NULL;
+    uint64_t footprint = vm.phys_footprint, internal = vm.internal, t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bool released = spa_release();
+    t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t;
+    if (!spm_read(&vm)) return NULL;
+    char what[160];
+    snprintf(what, sizeof what, "code's alias %s in %.1f ms (just before: footprint %llu, internal %llu)",
+             released ? "released" : "NOT released", t / 1e6, spm_mb((int64_t)footprint), spm_mb((int64_t)internal));
+    memory_mark_log(&vm, what);
     return NULL;
 }
 
@@ -160,8 +172,6 @@ __attribute__((visibility("default"))) int sp_dladdr(const void *addr, Dl_info *
     }
     return dladdr(addr, info);
 }
-
-static int in_text(uintptr_t a, size_t len) { return a >= text && len <= text_len && a - text <= text_len - len; }
 
 static int traced(void) {
     struct kinfo_proc kp;
@@ -201,11 +211,7 @@ static int sp_mprotect(void *addr, size_t len, int prot) {
 
 // Handed out by dlsym as "memcpy". Writes into __TEXT go to the same offset in the alias.
 static void *sp_memcpy(void *dst, const void *src, size_t n) {
-    if (text_w && in_text((uintptr_t)dst, n)) {
-        memcpy((void *)(text_w + ((uintptr_t)dst - text)), src, n);
-        return dst;
-    }
-    return memcpy(dst, src, n);
+    return spa_write(dst, src, n) ? dst : memcpy(dst, src, n);
 }
 
 // The client binds this directly; dlsym hides it. There's no MAP_JIT memory to toggle on visionOS.

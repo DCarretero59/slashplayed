@@ -35,6 +35,8 @@ shim (`shims/system/spsystem.c`):
   `mprotect`/`memcpy` path, and hands out the shim's own `mprotect` and `memcpy`.
 - `mprotect` inside `__TEXT` returns 0 without doing anything, and the shim's `memcpy` writes into
   `__TEXT` through the alias. `__TEXT` itself is never writable.
+- Once the rewrite is done, the shim drops the alias's page table entries, so the code doesn't count twice in the app's
+  memory limit ([What the footprint is made of](shims.md#what-the-footprint-is-made-of)). The alias stays writable.
 
 A `brk` with no debugger kills the process, so the launcher waits for the helper's attach and checks
 `P_TRACED` before the stop. The debugger is needed at every launch (the prepare can't happen after

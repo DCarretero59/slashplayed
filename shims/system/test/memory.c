@@ -1,4 +1,4 @@
-// The "memory parts" lines (../spmemory.h) on the Mac: the line itself, and the two libspSystem writes at the
+// The "memory parts" lines (../spmemory.h) on the Mac: the line itself, and the three libspSystem writes at the
 // client's start, from the real library and a made-up client whose code is prepared, copied in through an alias,
 // and rewritten as the real one's is. Built against shims/system/build.sh macos's output:
 //   shims/system/build.sh macos <dir> @executable_path/
@@ -6,6 +6,7 @@
 //   <dir>/memory    # exits 1 with a line on stdout on a failure
 #include <dlfcn.h>
 #include <mach-o/loader.h>
+#include <libkern/OSCacheControl.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -20,7 +21,7 @@
 #define FIRST 3000  // in the first range; the rest are the second's
 
 static FILE *out;
-#define CHECK(ok, ...) do { fprintf(out, __VA_ARGS__); fputs((ok) ? "\n" : ": FAIL\n", out); if (!(ok)) exit(1); } while (0)
+#define CHECK(ok, ...) do { bool good = (ok); fprintf(out, __VA_ARGS__); fputs(good ? "\n" : ": FAIL\n", out); if (!good) exit(1); } while (0)
 
 void sp_set_client(const struct mach_header *h, intptr_t slide, const char *name, uintptr_t alias);
 
@@ -112,10 +113,29 @@ int main(void) {
     // Not the rewrite's mappings changed by the look at them: what's there is what was written.
     CHECK(text[PAGE] == 1 && text[size - 1] == 2, "the code is as written");
     fprintf(out, "footprint %d MB loaded, %d MB rewritten, for 52 MB of code\n", before, after);
+    CHECK(wait_for(fd, OURS ", code's alias released in ") == 1, "the third line");
+    char *third = strstr(log_text, "memory parts, code's alias");
+    int had = footprint(third), has = footprint(strstr(third, "): "));
+    CHECK(had - has >= (after - before > 40 ? 50 : 0), "released: %d to %d MB", had, has);
+    // The code still runs, and a write long after the release goes through and counts only what it touched.
+    static const uint32_t returns[2][2] = {{0x52800540, 0xd65f03c0}, {0x528000e0, 0xd65f03c0}};  // mov w0, #42 or #7; ret
+    for (int i = 0; i < 2; i++) {
+        uint8_t *f = text + 2000 * PAGE;
+        protect(f, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC);
+        copy(f, returns[i], sizeof returns[i]);
+        protect(f, PAGE, PROT_READ | PROT_EXEC);
+        sys_icache_invalidate(f, sizeof returns[i]);
+        int got = ((int (*)(void))f)();
+        CHECK(got == (i ? 7 : 42), "rewritten after the release, it returns %d", got);
+    }
+    for (size_t i = 1; i < PAGES; i++)
+        if (i != 2000 && text[i * PAGE + 100] != (i < FIRST ? 1 : 2)) CHECK(false, "page %zu", i);
+    spm_read(&vm);
+    CHECK((int)(vm.phys_footprint >> 20) - has < 4, "and counts little: %llu MB", vm.phys_footprint >> 20);
     protect(text, PAGE, PROT_READ | PROT_WRITE);
     protect(text, PAGE, PROT_READ | PROT_EXEC);
     usleep(700000);
-    CHECK(count(read_log(fd), OURS) == 2, "a later write says nothing more");
+    CHECK(count(read_log(fd), OURS) == 3, "a later write says nothing more");
     for (char *l = strtok(log_text, "\n"); l; l = strtok(NULL, "\n"))
         if (!strncmp(l, &OURS[1], strlen(OURS) - 1)) {
             CHECK(!strstr(l, "0x") && !strchr(l, '/') && !strstr(l, "toy"), "no address, path, or name: %s", l);

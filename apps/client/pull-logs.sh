@@ -65,7 +65,11 @@ for log in $D/spconsole.log $D/spconsole.[1-5].log; do
 import re, sys
 rows = [l for l in sys.stdin]
 if not rows: print("  no stats lines"); sys.exit()
-fps = [float(re.search(r"([0-9.]+) fps", l).group(1)) for l in rows]
+# As DeviceLogs.swift: the fps of play, 15 s or longer, when there are any. Older lines do not say, and count.
+def play(l):
+    m = re.search(r"\| ([0-9.]+) s (active|inactive|background|mixed)", l)
+    return not m or (m.group(2) == "active" and float(m.group(1)) >= 15)
+fps = [float(re.search(r"([0-9.]+) fps", l).group(1)) for l in [l for l in rows if play(l)] or rows]
 worst = max(int(re.search(r"worst (\d+) ms", l).group(1)) for l in rows)
 slow = sum(int(re.search(r"(\d+) over 50 ms", l).group(1)) for l in rows)
 peak = max(int(re.search(r"peak (\d+)", l).group(1)) for l in rows)

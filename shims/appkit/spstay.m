@@ -11,6 +11,7 @@
 // parked at it and the main thread stays in UIKit: the client's own loop doesn't run. Whether its network threads
 // answer the server without it is what this is here to find out, so the log says for each trip how long the game
 // was kept running, what ended that, and what became of each server connection ("away:" lines, no addresses).
+// The stats' windows go on beside them, marked background: footprint, memory left, and battery are theirs to say.
 //
 // Why the client's loop doesn't run too: docs/internals/shims.md, "Staying connected".
 #import <UIKit/UIKit.h>
@@ -22,14 +23,12 @@
 
 #if TARGET_OS_VISION
 static void sp_stay_scene(spstay_event event) { (void)event; }
-static BOOL sp_stay_quiet(void) { return NO; }
 #else
 
 static spstay sp_stay_trip;  // all of it on the main thread, which is in UIKit's run loop while away
 static spstay_links sp_stay_links;
 static spstay_facts sp_stay_left;  // when it began
 static BOOL sp_stay_warned, sp_stay_interrupted;
-static _Atomic BOOL sp_stay_running;  // sp_stay_quiet's, which the stats' thread asks
 static dispatch_source_t sp_stay_timer;
 static double sp_stay_next_line, sp_stay_returned;
 static int sp_stay_battery_left;
@@ -65,7 +64,7 @@ static BOOL sp_stay_other_audio(void) {
     return [[session valueForKey:@"secondaryAudioShouldBeSilencedHint"] boolValue];
 }
 
-// In percent; -1: not known.
+// In percent; -1: not known. spstats.m has turned monitoring on by then. Its own copy is up to 30 s old.
 static int sp_stay_battery(void) {
     float level = UIDevice.currentDevice.batteryLevel;
     return level < 0 ? -1 : (int)lroundf(level * 100);
@@ -111,7 +110,6 @@ static NSString *sp_stay_links_line(void) {
 }
 
 static void sp_stay_rest(const spstay_facts *f) {
-    sp_stay_running = NO;
     sp_stay_say([NSString stringWithFormat:@"no longer kept running after %.0f s: %s | %@", f->now - sp_stay_trip.left,
                  spstay_why_text(sp_stay_trip.why), sp_stay_links_line()]);
     sp_stay_silence(NO);
@@ -141,9 +139,8 @@ static void sp_stay_tick(void) {
     if (spstay_tick(&sp_stay_trip, &f) != SPSTAY_GO) return sp_stay_rest(&f);
     if (!sp_stay_trip.awake || now - sp_stay_trip.left < sp_stay_next_line) return;
     sp_stay_next_line += SP_STAY_LINE_S;
-    sp_stay_say([NSString stringWithFormat:@"%.0f s, still running | CPU time %.1f s | battery %d%% | footprint %llu MB, %zu MB left | %@",
-                 now - sp_stay_trip.left, f.cpu - sp_stay_left.cpu, sp_stay_battery(), sp_aside_footprint() >> 20,
-                 (size_t)sp_aside_available() >> 20, sp_stay_links_line()]);
+    sp_stay_say([NSString stringWithFormat:@"%.0f s, still running | CPU time %.1f s | %@", now - sp_stay_trip.left,
+                 f.cpu - sp_stay_left.cpu, sp_stay_links_line()]);
 }
 
 static void sp_stay_begin_timer(void) {
@@ -159,7 +156,6 @@ static void sp_stay_begin_timer(void) {
 // iOS lets any app start audio; if the player doesn't leave, it stops when the scene is active again.
 static void sp_stay_leaving(void) {
     if (sp_stay_trip.away) return;
-    UIDevice.currentDevice.batteryMonitoringEnabled = YES;
     sp_stay_warned = NO;
     sp_net_link now[SP_STAY_MAX_LINKS];
     spstay_links_begin(&sp_stay_links, now, MAX(sp_stay_read_links(now, SP_STAY_MAX_LINKS), 0));
@@ -181,12 +177,10 @@ static void sp_stay_leave(void) {
     spstay_why why = spstay_leave(&sp_stay_trip, &sp_stay_left);
     if (why == SPSTAY_GO && !sp_stay_silence(YES)) spstay_stop(&sp_stay_trip, why = SPSTAY_NO_AUDIO, sp_stay_left.now);
     if (why != SPSTAY_GO) sp_stay_silence(NO);
-    sp_stay_running = why == SPSTAY_GO;
     NSString *what = why == SPSTAY_GO ? [NSString stringWithFormat:@"kept running for up to %.0f s", SPSTAY_LIMIT]
                                       : [NSString stringWithFormat:@"not kept running: %s", spstay_why_text(why)];
-    sp_stay_say([NSString stringWithFormat:@"left, %@ | mode awake | battery %d%% | footprint %llu MB, the background's limit %llu MB | "
-                 "%d server connections, %d for downloads%s", what, sp_stay_battery_left, sp_stay_footprint_left >> 20,
-                 (unsigned long long)sp_aside_lowest >> 20, sp_stay_links.n, web, n < 0 ? " (not tracked: SP_NET_TUNE=0)" : ""]);
+    sp_stay_say([NSString stringWithFormat:@"left, %@ | mode awake | %d server connections, %d for downloads%s", what,
+                 sp_stay_links.n, web, n < 0 ? " (not tracked: SP_NET_TUNE=0)" : ""]);
     sp_stay_begin_timer();
 }
 
@@ -195,7 +189,6 @@ static void sp_stay_back(void) {
     sp_stay_look("leaving", sp_stay_now() - sp_stay_trip.left);
     spstay_facts f = sp_stay_facts();
     double awake = spstay_back(&sp_stay_trip, f.now);
-    sp_stay_running = NO;
     char text[256];
     spstay_back_text(&sp_stay_trip, f.now, awake, text, sizeof text);
     sp_stay_say([NSString stringWithFormat:@"%s | mode awake | CPU time %.1f s | battery %d%% -> %d%% | footprint %llu -> %llu MB | %@", text,
@@ -239,7 +232,4 @@ static void sp_stay_scene(spstay_event event) {
         return;
     }
 }
-
-// Whether the game is being kept running in the background, where it draws nothing (spstats.m).
-static BOOL sp_stay_quiet(void) { return sp_stay_running; }
 #endif

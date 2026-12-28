@@ -271,8 +271,10 @@ that reports progress, with a Live Activity on the screen.
 The log answers for each trip, in lines that start with "away:". They're made not to match what the companion's log
 summary and `pull-logs.sh` count, and hold no address, host, or port:
 
-- *left*: whether it's kept running, or why not; battery, footprint, and how many server connections are open.
-- *still running*: every 30 s, so there's something to go by if iOS ends the game.
+- *left*: whether it's kept running, or why not, and how many server connections are open.
+- *still running*: every 30 s, so there's something to go by if iOS ends the game. The `stats:` lines go on beside
+  it, as [windows](#a-window-with-an-interruption) of `background` with 0 fps, which the summaries leave out of theirs: they have the
+  footprint, the memory left, and the battery.
 - *server connection #1 closed 62 s after leaving, by the server or the network*: who, from its TCP state just
   before the client closed its socket.
 - *no longer kept running after 300 s*: with the reason.
@@ -654,15 +656,19 @@ scripts/gpudump.py <spconsole.log> [--dump N] [--trace <folder of an Instruments
 ```
 
 It prints GPU ms by pass, load and store traffic, and suspects: targets stored and never read, passes split in two,
-loads of what's drawn over, usage flags that can turn compression off, copies whose source could be read
-in place. Then the costliest compute pass and the render pass before it in full (or `--pass F2B3E14`), and which
-passes after it need nothing it made. Last, over every dump in the log: each dispatch's cost, the split frames less the
-control ones of the same dump, and each pass by thermal state, the ones that grew most first. A suspect is a place to look, not a proof: the dump doesn't see blending, draws inside indirect command
-buffers, or a texture reached through a heap or an argument buffer with no `useResource`; its last line counts those.
-Metal is never called with the dump's lock held: it may ask the device a question inside, and those are hooked.
-The companion's `GpuDumpTests` draw the same frames with and without it, through every kind of pass, and
-compare the pixels; the same of split encoders with every kind of binding, and by the timestamps that the ordered ones
-do wait.
+loads of what's drawn over, usage flags that can turn compression off, copies whose source could be read in place. Then
+the costliest compute pass and the render pass before it in full (or `--pass F2B3E14`), and which passes after it need
+nothing it made. Last, over every dump in the log: each dispatch's cost, the split frames less the control ones of the
+same dump, and each pass by thermal state, the ones that grew most first. Whole frames are compared only if no other
+frame ran beside them: after a late one, two or more overlap, and each looks longer than it is. The report names the
+ones it left out (it can't see the frame before a dump's first). iOS also changes the GPU's clock, so a frame's ms
+don't measure its work: beside each frame's time is that of the single triangles that every frame has and that ran
+alone, and only the quotient compares two frames. A suspect is a place to look, not a proof: the dump doesn't see
+blending, draws inside indirect command buffers, or a texture reached through a heap or an argument buffer with no
+`useResource`; its last line counts those. Metal is never called with the dump's lock held: it may ask the device a
+question inside, and those are hooked. The companion's `GpuDumpTests` draw the same frames with and without it, through
+every kind of pass, and compare the pixels; the same of split encoders with every kind of binding, and by the
+timestamps that the ordered ones do wait.
 
 ### A depth copy, drawn (SP_DEPTH_DRAW)
 
@@ -840,11 +846,11 @@ presents aren't hooked, so FPS displays `-- fps` while memory and thermal state 
 
 ## What limits a frame
 
-`spstats.m` writes three lines every 30 s, always, and one for each gap over 150 ms between presents
+`spstats.m` writes three lines every 30 s, always ([sooner](#a-window-with-an-interruption) when the app is interrupted), and one for each gap over 150 ms between presents
 (`spframe.h` has the arithmetic, `spframe.m` the collecting). The figures here are made up:
 
 ```
-[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal
+[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | 30.1 s active, 5210 pages decompressed, battery 81% unplugged, brightness 59%
 [sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | gaps: gpu busy 9, main busy 44, main waiting 7
 [sp:AppKit] memory parts: footprint 6207 MB | graphics 2411 (compressed 3), internal 3650, compressed 140, purgeable in use 12 | not in it: external 260, reusable 9
 [sp:AppKit] gap: 237 ms, main busy | gpu 12, main cpu 221, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
@@ -890,6 +896,32 @@ half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
 
+### A window with an interruption
+
+A stats window ends when the app goes inactive (Control Center, a call, the app switcher), to the background, or comes
+back, so none mixes play with an interruption. It ends with its length and mode: `active`, `inactive`, `background`, or
+`mixed`, when the app changed more than once before the stats thread, which has the lowest priority, got to run. `(ended
+0.8 s late)` is how much of the next mode is in it, when that's half a second or more. Under a second there's no rate to
+give, only a `short window:` line with the counts. What the system or another app draws shares the GPU, so an
+`inactive` window's GPU time may not be all the game's: compare the `active` ones before and after. The summaries
+(`DeviceLogs.swift`, `pull-logs.sh`) take their fps from `active` windows of 15 s or more.
+
+The rest is what could make the same frame cost more afterwards:
+
+- **`capture`** is the scene's `sceneCaptureState` (recorded or mirrored), **`window`** its size in points, and **`drawable`** the
+  client's, in pixels. They're read at each lifecycle event and window, on the main thread and never in a frame. A change has a
+  `lifecycle: display changed, was …` line.
+- **`pages decompressed`** is the gross count over the window (the first window's is since the app's start). `compressed` in
+  `memory parts:` is only the net.
+
+### What a session costs the battery
+
+A `stats:` line ends with the battery's level, whether it's charging, and the screen's brightness, read on the main thread
+as that window started. What the system doesn't give is left out. The level moves in steps, so percent an hour comes from the
+time between two of them: each has its own `battery: was battery 81% unplugged, now battery 80% unplugged, …` line, up to a
+window (30 s) after the step. Take the first step to the last, unplugged throughout and at one brightness. The first step
+only starts the clock, since the level it left was already partly used.
+
 ### What the footprint is made of
 
 The `memory parts:` line has the kernel's own accounts of the app (`task_info`; `shims/system/spmemory.h`), in MB:
@@ -901,13 +933,20 @@ The `memory parts:` line has the kernel's own accounts of the app (`task_info`; 
   `graphics` (measured on an M4). So don't add them up: the footprint less `graphics` is what isn't Metal's.
 - **`external`** (pages backed by files) and `reusable` (freed, but still there) aren't in the footprint.
 
-libspSystem writes the same line twice at a game's start: `memory parts, client loaded (52 MB of code)` and
-`memory parts, client's code rewritten`. The client writes its code through an alias
-([Executable memory](loading.md#executable-memory-under-txm)), so two mappings share each page. On an M4 the kernel
-charges both to the footprint once a debugger has written the pages first, as the helper does: the test goes from 53 to 105 MB
-over the rewrite. If the second line's `internal` is higher than the first's by about the code's size, it does so on that device
-too. If it's higher by a few MB, compare the first line with what the start screen's line said: both mappings may be counted by then. That's
-accounting, not memory: the pages are there once.
+libspSystem writes the same line at a game's start: `memory parts, client loaded (52 MB of code)`, `memory parts, client's
+code rewritten`, and `memory parts, code's alias released` (with the figures from just before it), for what the next
+paragraph is about.
+
+**The client's code counted twice.** It's written through an alias ([Executable memory](loading.md#executable-memory-under-txm)),
+so two mappings share each page, and once a debugger has written the pages first, as the helper does, the kernel charges
+both to the footprint. In the test on an M4, 52 MB of code takes it from 53 to 105 MB; on the iPhone Duo it went from 129 to 182
+over the rewrite, which fits. So once the client has rewritten its code and written nothing for half a second, `spa_release`
+(`shims/system/spalias.h`) takes all access from the alias and gives read-write straight back. That drops its page table entries, and on the
+M4 the footprint is back at 53. The alias is still there: a later write goes through as before and counts only the pages
+it touches. A lock keeps a write and the release apart. It takes about 5 ms, once, off the main thread; another thread's
+page fault waited 0.05 to 0.13 ms on it. If the last line's footprint isn't lower than the one just before by about the code's size, the
+device didn't count the code twice. This is the app's memory limit only, about 1% of what Forever uses: the pages were there
+once all along, so it frees no RAM.
 
 **No malloc figures.** `malloc_zone_statistics` would tell memory in use from memory malloc only holds on to, but it keeps
 malloc's locks while it counts. On a busy M4 with a fragmented heap (1.9 of 3.2 GB in use), a call took 7 to 11 ms, and threads
