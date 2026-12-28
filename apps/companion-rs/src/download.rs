@@ -29,6 +29,8 @@ struct Policy {
     retry_after: Duration,
     /// No try starts this long after the last one that got further. A try already going has its own timeouts.
     patience: Duration,
+    /// Nor this long after the first, however far they got: a link this bad ends the download at its next drop.
+    longest: Duration,
 }
 
 /// A dead link costs three connects or two stalls, two and a half minutes at the very worst; a server saying
@@ -42,6 +44,7 @@ const POLICY: Policy = Policy {
     longest_wait: Duration::from_secs(4),
     retry_after: Duration::from_secs(30),
     patience: Duration::from_secs(90),
+    longest: Duration::from_secs(15 * 60),
 };
 
 /// What a try has to add to the file to count as getting further: a server that hands out a few bytes a try
@@ -88,8 +91,10 @@ pub struct Downloads {
 #[derive(Default)]
 struct Partial {
     got: Vec<u8>,
-    /// The whole file's length and ETag, as the server gave them with its first byte.
+    /// The whole file's length, as the server gave it with its first byte.
     total: Option<usize>,
+    /// Its ETag, when it's a strong one: the same one later is the server's word that it's the same bytes.
+    /// Without it nothing is joined, and a dropped file starts over.
     etag: Option<header::HeaderValue>,
     /// The server answered a range wrongly: only whole files are asked of it from then on.
     whole_only: bool,
@@ -111,7 +116,8 @@ impl Downloads {
     pub async fn get(&mut self, url: &str, size: Size) -> Result<Vec<u8>, String> {
         let mut file = Partial::default();
         let (mut furthest, mut idle, mut tries) = (0, 0, 0);
-        let mut moved = Instant::now();
+        let started = Instant::now();
+        let mut moved = started;
         loop {
             tries += 1;
             let (why, retry_after) = match self.attempt(url, size, &mut file).await {
@@ -130,7 +136,11 @@ impl Downloads {
             if wait > self.policy.retry_after {
                 return Err(format!("{why}, and it asked for {} s before another try: try again later", wait.as_secs()));
             }
-            if idle >= self.policy.idle_tries || tries >= self.policy.tries || moved.elapsed() + wait > self.policy.patience {
+            if idle >= self.policy.idle_tries
+                || tries >= self.policy.tries
+                || moved.elapsed() + wait > self.policy.patience
+                || started.elapsed() + wait > self.policy.longest
+            {
                 let here = match (file.got.len(), file.total) {
                     (0, _) => String::new(),
                     (n, Some(total)) => format!(", with {n} of {total} bytes here"),
@@ -152,13 +162,11 @@ impl Downloads {
         };
         let mut request = client.get(url);
         let from = file.got.len();
-        let resuming = from > 0 && !file.whole_only;
-        if resuming {
-            request = request.header(header::RANGE, format!("bytes={from}-"));
-            // A file that changed since then comes whole (200) instead. Only a strong ETag may say so.
-            if let Some(etag) = file.etag.as_ref().filter(|e| !e.as_bytes().starts_with(b"W/")) {
-                request = request.header(header::IF_RANGE, etag);
-            }
+        let etag = file.etag.as_ref().filter(|_| from > 0 && !file.whole_only);
+        let resuming = etag.is_some();
+        if let Some(etag) = etag {
+            // A file that changed since then comes whole (200) instead.
+            request = request.header(header::RANGE, format!("bytes={from}-")).header(header::IF_RANGE, etag);
         }
         let mut response = match request.send().await {
             Ok(r) => r,
@@ -168,7 +176,8 @@ impl Downloads {
             // The whole file, asked for or not.
             StatusCode::OK => {
                 let total = response.content_length().map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-                *file = Partial { total, etag: response.headers().get(header::ETAG).cloned(), whole_only: file.whole_only, got: Vec::new() };
+                let etag = response.headers().get(header::ETAG).filter(|e| !e.as_bytes().starts_with(b"W/")).cloned();
+                *file = Partial { total, etag, whole_only: file.whole_only, got: Vec::new() };
             }
             StatusCode::PARTIAL_CONTENT if resuming && file.goes_on(&response) => {}
             StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
@@ -218,13 +227,11 @@ impl Downloads {
 }
 
 impl Partial {
-    /// Whether a 206 is the rest of this very file, from the byte asked for.
+    /// Whether a 206 is the rest of this very file (it has to say so, with the same ETag: a server can ignore
+    /// If-Range), from the byte asked for.
     fn goes_on(&mut self, response: &Response) -> bool {
         let headers = response.headers();
-        let same = match (&self.etag, headers.get(header::ETAG)) {
-            (Some(ours), Some(theirs)) => ours == theirs,
-            _ => true,
-        };
+        let same = self.etag.is_some() && headers.get(header::ETAG) == self.etag.as_ref();
         let range = headers.get(header::CONTENT_RANGE).and_then(|v| content_range(v.to_str().ok()?));
         let Some((start, total)) = range.filter(|_| same) else { return false };
         let total = total.or(self.total);

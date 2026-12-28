@@ -56,6 +56,10 @@ impl File {
     pub fn cut_at(self, cut: usize) -> Self {
         Self { cut, ..self }
     }
+    /// From a server that knows nothing of ranges.
+    pub fn whole_only(self) -> Self {
+        Self { ranges: false, etag: None, ..self }
+    }
 }
 
 /// What a request asked for: its Range and If-Range.
@@ -221,21 +225,24 @@ async fn a_server_without_ranges_starts_over() {
 }
 
 /// A file that changed between tries is taken whole, never as the start of one and the end of the other: with
-/// If-Range the server sends it whole, and one that ignores If-Range shows its new ETag.
+/// If-Range the server sends it whole, and one that ignores If-Range shows its new ETag, or none.
 #[tokio::test]
 async fn a_changed_file_is_never_mixed() {
     let (old, new) = (bytes(MB, 5), bytes(MB, 6));
-    for if_range in [true, false] {
-        let changed = File { etag: Some("\"b\""), if_range, ..Reply::file(&new) };
+    for (etag, if_range) in [(Some("\"b\""), true), (Some("\"b\""), false), (None, false)] {
+        let changed = File { etag, if_range, ..Reply::file(&new) };
         let server = Server::start(vec![Reply::file(&old).cut_at(300_000), changed]).await;
-        assert!(quick().get(&server.url, LIMIT).await.unwrap() == new, "if_range={if_range}");
+        assert!(quick().get(&server.url, LIMIT).await.unwrap() == new, "{etag:?}, if_range={if_range}");
         assert_eq!(server.requests().len(), if if_range { 2 } else { 3 });
     }
-    // A weak ETag can't go in If-Range, and still tells the two apart.
-    let weak = |data: &[u8], etag| File { etag: Some(etag), ..Reply::file(data) };
-    let server = Server::start(vec![weak(&old, "W/\"a\"").cut_at(300_000), weak(&new, "W/\"b\"")]).await;
-    assert!(quick().get(&server.url, LIMIT).await.unwrap() == new);
-    assert!(server.requests().iter().all(|(_, if_range)| if_range.is_none()));
+    // With a weak ETag, or none, nobody can say it's the same file (here it isn't, though its length is and the
+    // weak ETag didn't change): no range is asked for, and it starts over.
+    for etag in [Some("W/\"a\""), None] {
+        let file = |data: &[u8]| File { etag, ..Reply::file(data) };
+        let server = Server::start(vec![file(&old).cut_at(300_000), file(&new)]).await;
+        assert!(quick().get(&server.url, LIMIT).await.unwrap() == new, "{etag:?}");
+        assert_eq!(server.requests(), [(None, None), (None, None)]);
+    }
 }
 
 /// A range the server refuses (416), or answers from the wrong byte, isn't asked for again.
@@ -320,6 +327,25 @@ async fn a_dead_server_ends_the_download() {
     let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
     let e = quick().get(&format!("http://{gone}/file"), LIMIT).await.unwrap_err();
     assert!(e.contains("couldn't connect: ") && e.contains("gave up after"), "{e}");
+}
+
+/// Getting further each time doesn't keep it going for good.
+#[tokio::test]
+async fn a_link_that_keeps_dropping_ends_in_time() {
+    let server = Server::start(vec![Reply::file(&bytes(MB, 11)).cut_at(70_000)]).await;
+    let mut downloads = quick();
+    downloads.policy.longest = Duration::ZERO;
+    let e = downloads.get(&server.url, LIMIT).await.unwrap_err();
+    assert!(e.contains("gave up after 1 try, with 70000 of 1048576 bytes here"), "{e}");
+}
+
+/// A redirect that goes round in circles is an answer that won't change.
+#[tokio::test]
+async fn a_redirect_loop_ends_at_once() {
+    let server = Server::start(vec![Reply::status("302 Found", "location: /file\r\n")]).await;
+    let e = failure(&server, LIMIT).await;
+    assert!(!e.contains("gave up"), "{e}");
+    assert_eq!(server.requests().len(), 11, "reqwest's ten redirects, once");
 }
 
 /// Stopping the run (its future dropped) stops the tries too.

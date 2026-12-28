@@ -97,6 +97,45 @@ final class QuietWaitTests: PlayHarness {
         XCTAssertTrue(waited)
     }
 
+    /// Battle.net writing a store that's compacted for the device: the wait comes before the build, which
+    /// reads all of it, and what's built and sent is the store as the wait left it.
+    func testACompactedStoreIsBuiltAfterTheWait() async throws {
+        try installOnMac([.classicEra, .anniversary], build: 1)
+        let made = try SyntheticGameStore(root: root.appending(path: "made"), foreverBytes: 200_000, archiveCap: 100_000)
+        /// The made-up store as the Mac's, its first archive big enough (and empty) for compacting to pay.
+        func putOnMac(age: TimeInterval) throws {
+            let data = mac.appending(path: "Data/data")
+            try FileManager.default.removeItem(at: data)
+            try FileManager.default.copyItem(at: made.data, to: data)
+            let big = try FileHandle(forWritingTo: data.appending(path: "data.000"))
+            try big.truncate(atOffset: 6_000_000_000)
+            try big.close()
+            let key = try XCTUnwrap(GameStore.installTable(mac).byProduct[Flavor.classicEra.product]?["Build Key"])
+            let config = made.root.appending(path: "Data/" + GameFiles.configPath(try XCTUnwrap(made.buildKeys[SyntheticGameStore.forever])))
+            try write(mac.appending(path: "Data/" + GameFiles.configPath(key)), data: Data(contentsOf: config), age: 90_000)
+            for name in try FileManager.default.contentsOfDirectory(atPath: data.path) {
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)],
+                                                      ofItemAtPath: data.appending(path: name).path)
+            }
+        }
+        try putOnMac(age: 0)
+        try await openCompanion()
+        var builtEarly = false
+        let (played, waited) = try await playWaiting {
+            builtEarly = try !FileManager.default.contentsOfDirectory(atPath: Paths.compactedStore.path).isEmpty
+            try made.patch(bytes: 20_000)
+            try putOnMac(age: self.quiet)
+        }
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(waited)
+        XCTAssertFalse(builtEarly)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: Paths.compactedStore.path).count, 1)
+        XCTAssertEqual(try FakeDevice.unreadable(in: device("Documents/Data/data"), made, SyntheticGameStore.forever), 0)
+        let again = try await play()
+        XCTAssertEqual(try sent(again), [])
+    }
+
     func testAClientStartedDuringTheWaitIsStoppedBeforeAnyWrite() async throws {
         try write("mac/Data/data/data.001", "an update", age: 0)
         let (played, waited) = try await playWaiting {

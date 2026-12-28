@@ -74,6 +74,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- After a game update, **Copy Game Files from This Mac** now sends mostly what's new when it copies only
+  some of your Mac's games, instead of everything again (about 51 GB, close to half an hour over USB, for
+  Forever, even for a small update). Now and then, once enough old data has piled up, it still sends
+  everything. Until then, the game can take up to 10% more space on your iPad, iPhone, or Vision Pro.
 - **Settings > Signing** now checks your saved Apple token's expiry, signing-certificate limits, and
   recorded renewal failures, keeping **Sign In to Apple…** available and showing matching guidance when a
   token has expired, expires before the next 5-day renewal window, or cannot extend an expiring signing
@@ -106,6 +110,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- **Copy Game Files from This Mac**, when it copies only some of your Mac's games, no longer skips a game
+  file that changed since the last copy. The copy could say it finished while the game was left with data it
+  couldn't read, if Battle.net had moved files around on the Mac without updating the game. The next Play
+  that copies sends those games' files once in full (about 51 GB for Forever), which also repairs an iPad,
+  iPhone, or Vision Pro this happened to.
 - Pausing and switching away from Slashplayed (for example, to reply to a message) no longer triggers
   background Metal GPU rejection errors (`DeviceLost`), asset flickering, or a missing UI on return:
   the AppKit shim now flushes deferred frame-paced drawables, drains in-flight command buffers before
@@ -156,6 +165,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Starting a game while its addons are updating now stops the downloads, instead of letting them run on into
   the game. The updates left are picked up the next time you open Slashplayed, where before they could wait up
   to 3 hours.
+- When GitHub gives no clear answer about an addon you added from it, Settings > Addons now names the addon it
+  couldn't check, instead of looking as if there's no update.
+- An automatic addon update that makes Slashplayed quit is no longer tried again every time you open it, only
+  after 3 hours.
 - Checking addons you added from GitHub is faster when you have several, and reuses release details
   across games. If GitHub does refuse, Settings now says so and when to try again, instead
   of leaving updates out without a word.
@@ -164,7 +177,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 - The Windows and Linux companion no longer gives up when a download drops or a server is busy for a moment.
   It goes on where the download stopped, and tries again for a while before it shows an error.
 - If the Windows and Linux companion can't download the developer disk image, your device still gets what it
-  needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in.
+  needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in, and the
+  error now says so.
+- If you unplug your device, or it runs out of space, while the Windows and Linux companion copies the developer
+  disk image to it, the next setup, or the next **Play** from the Mac companion, now always copies it again.
 - The Windows and Linux companion's window uses less of the processor while it installs or waits for your
   device, which can take minutes.
 

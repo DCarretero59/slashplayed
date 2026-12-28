@@ -96,3 +96,8 @@ idevice = { git = "https://github.com/jkcoxson/idevice", rev = "d32c8189c51c2789
 debug = false
 strip = true
 lto = "thin"
+
+# idevice asserts, in debug builds only, that every file was closed, which one on an unplugged device can't be.
+# Without it a dev or test build gets the error a release does (live/tests.rs unplugs one everywhere).
+[profile.dev.package.idevice]
+debug-assertions = false
