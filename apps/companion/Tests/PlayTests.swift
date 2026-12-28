@@ -181,6 +181,84 @@ final class PlayTests: PlayHarness {
         XCTAssertEqual(text("Documents/Data/data/data.000"), "build 1 data/data.000")
     }
 
+    /// Battle.net saving an archive while devicectl reads it, the last time in the same second: the device has the
+    /// file half written, with the size and second of the whole one, which devicectl then skips. An empty file sent
+    /// first has it copied, in the same Play, or in the next whichever of the two stops. The other archive, changed
+    /// too, goes once.
+    func testAnArchiveSavedTwiceInASecondIsSentAgain() async throws {
+        copying(true)
+        try await settle()
+        for name in ["data.000", "data.001"] { try write("mac/Data/data/" + name, "an update", age: 86_000) }
+        try keepPhone()
+        let archive = "copy to Documents/Data/data/data.000", other = "copy to Documents/Data/data/data.001"
+        let source = mac.appending(path: "Data/data/data.000"), kept = root.appending(path: "archive")
+        try FileManager.default.copyItem(at: source, to: kept)
+        let saved = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: source.path)[.modificationDate] as? Date)
+        let plain = try await play()
+        XCTAssertEqual(plain.calls.filter { $0 == archive }.count, 1)
+        let n = try XCTUnwrap(plain.calls.firstIndex(of: archive)) + 1
+        func save(_ text: String, call: Int, at seconds: Double) throws {
+            let ns = (Int(saved.timeIntervalSince1970) + 6000) * 1_000_000_000 + Int(seconds * 1e9)
+            try before(call: call, "/usr/bin/python3 -c \"import os;p='\(source.path)';open(p,'w').write('\(text)');os.utime(p,ns=(\(ns),\(ns)))\"")
+        }
+        func start(failing: ClosedRange<Int>? = nil) async throws -> Played {
+            try putPhoneBack()
+            try FileManager.default.removeItem(at: source)
+            try FileManager.default.copyItem(at: kept, to: source)
+            try save("half", call: n, at: 0.1)
+            try save("full", call: n + 1, at: 0.6)
+            if let failing { try fail(failing, "Something else went wrong") }
+            return try await play()
+        }
+        let played = try await start()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+        XCTAssertEqual(played.calls.filter { $0.hasPrefix("copy to") },
+                       ["copy to Library/spcopying.txt", archive, other, archive, archive, "copy to Library/spcopying.txt", Self.sendsList])
+        XCTAssertEqual(text("Documents/Data/data/data.000"), "full")
+        let right = try files()
+        let nothing = try await play()
+        XCTAssertEqual(try sent(nothing), [])
+
+        let last = try XCTUnwrap(played.calls.lastIndex(of: archive)) + 1
+        // From each call on; and only the empty file's three tries.
+        for failing in [n + 1, last - 1, last, last + 1].map({ $0...($0 + 500) }) + [(last - 1)...(last + 1)] {
+            let cut = try await start(failing: failing)
+            XCTAssertNotNil(cut.failure, "\(failing)")
+            XCTAssertFalse(cut.launched)
+            XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying, "\(failing)")
+            if failing.lowerBound == last { XCTAssertEqual(text("Documents/Data/data/data.000"), "") }
+            let next = try await play()
+            XCTAssertNil(next.failure, "\(failing)")
+            XCTAssertTrue(next.launched)
+            XCTAssertEqual(try files(), right, "\(failing)")
+        }
+    }
+
+    /// The same between two Plays: the first copied the archive and stopped, and what it noted of the file sent
+    /// (its date in full) tells the next that this isn't it.
+    func testAnArchiveSavedAgainAfterACopyStoppedIsSentAgain() async throws {
+        copying(true)
+        try await settle()
+        for name in ["data.000", "data.001"] { try write("mac/Data/data/" + name, "an update", age: 86_000) }
+        try keepPhone()
+        let archive = "copy to Documents/Data/data/data.000"
+        let plain = try await play()
+        let n = try XCTUnwrap(plain.calls.firstIndex(of: archive)) + 1
+        try putPhoneBack()
+        try fail((n + 1)...(n + 500), "Something else went wrong")
+        let cut = try await play()
+        XCTAssertNotNil(cut.failure)
+        let source = mac.appending(path: "Data/data/data.000")
+        let date = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: source.path)[.modificationDate] as? Date)
+        try Data("AN UPDATE".utf8).write(to: source)
+        try FileManager.default.setAttributes([.modificationDate: date.addingTimeInterval(0.5)], ofItemAtPath: source.path)
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertEqual(next.calls.filter { $0 == archive }.count, 2)
+        XCTAssertEqual(text("Documents/Data/data/data.000"), "AN UPDATE")
+    }
+
     // MARK: A delete list no listing mentions
 
     private var archive: String { "Documents/Data/data/data.000" }
@@ -639,6 +717,83 @@ final class PlayTests: PlayHarness {
         // The free space is read for the window when the device changes: a listing and its file.
         XCTAssertEqual(firstPlay.calls.filter { !$0.contains("spfree") && $0 != "info files Library" }, Self.nothingToDo.filter { $0 != "info files Library" })
         XCTAssertEqual(try sent(firstPlay), [])
+    }
+
+    // MARK: The player's settings
+
+    /// A listing that leaves out a game's Config.wtf, once or every time, never has it replaced: with copying on and
+    /// off, a patch half written on the Mac, and by the actions that send every game's files.
+    func testAConfigNoListingMentionsIsKept() async throws {
+        let both: [Flavor] = [.classicEra, .anniversary]
+        games(both)
+        try installOnMac(both, build: 1)
+        let mine = "SET portal \"us\"\nSET textLocale \"enUS\"\nSET audioLocale \"enUS\"\nSET graphicsQuality \"7\"\n"
+        for patching in [false, true] {
+            if patching {
+                try publish(build: 2)
+                try write("mac/Data/data/data.001", "half an update", age: 0)
+            }
+            for on in [true, false] {
+                copying(on)
+                try await openCompanion()
+                try await settle()
+                let phone = try XCTUnwrap(pipeline.devices.first { $0.udid == Self.phone })
+                let first = try XCTUnwrap(Self.nothingToDo.firstIndex(of: "info files Documents -r")) + 1
+                let actions: [(String, (Pipeline) -> Void)] = [("Play", { $0.play() }), ("Copy Game Files", { $0.copyGameFiles() }), ("setup", { $0.installForSetup(on: phone) })]
+                for (action, run) in actions where action != "Copy Game Files" || on {
+                    // Its call of a Play with nothing to do is within these whatever the action asks first.
+                    for calls in [first...first + 6, 1...500] {
+                        for game in both { try write(device("Documents/\(game.folder)/WTF/Config.wtf"), data: Data(mine.utf8), age: 60) }
+                        try short(calls, "_")
+                        let played = try await play(run)
+                        let what = "\(action), copying \(on), patching \(patching), calls \(calls)"
+                        XCTAssertNil(played.failure, what)
+                        XCTAssertEqual(played.launched, action == "Play", what)
+                        XCTAssertFalse(played.calls.contains { $0.contains("Config.wtf") }, what)
+                        for game in both { XCTAssertEqual(text("Documents/\(game.folder)/WTF/Config.wtf"), mine, "\(game) \(what)") }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A game new to the device still gets its first Config.wtf in the Mac's region and languages, from the launcher:
+    /// Play sends none, and what it does send makes the launcher write the file the companion used to.
+    func testANewGameGetsItsFirstConfigFromWhatPlaySends() async throws {
+        try keepPhone()
+        for (region, tags, config) in [
+            ("us", "OSX x86_64 US? enUS speech?:OSX x86_64 US? enUS text?", ["us", "enUS", "enUS"]),
+            ("eu", "OSX x86_64 EU? acct-FRA? geoip-FR? frFR speech?:OSX x86_64 EU? acct-FRA? geoip-FR? frFR text?", ["eu", "frFR", "frFR"]),
+            ("eu", "OSX x86_64 EU? deDE speech?:OSX x86_64 EU? enGB text?", ["eu", "enUS", "deDE"]),
+            ("kr", "OSX x86_64 KR?", ["kr", "koKR", "koKR"]),
+            ("tw", "OSX x86_64 TW?", ["tw", "zhTW", "zhTW"]),
+        ] {
+            try installOnMac([.classicEra], build: 1, region: region)
+            let table = try String(contentsOf: mac.appending(path: ".build.info"), encoding: .utf8)
+            try write("mac/.build.info", table.replacingOccurrences(of: "OSX \(region) enUS text?", with: tags))
+            for on in [true, false] {
+                try putPhoneBack()
+                copying(on)
+                try await openCompanion()
+                let played = try await play()
+                let what = "\(tags), copying \(on)"
+                XCTAssertNil(played.failure, what)
+                XCTAssertTrue(played.launched, what)
+                let file = "Documents/\(Flavor.classicEra.folder)/WTF/Config.wtf"
+                XCTAssertNil(text(file), what)
+                // launcher.m's sp_game_region_now and game_region, for a device in another region than the Mac's.
+                let choice = sp_game_region(Flavor.classicEra.product, nil, text("Library/spmacregion-classic_era"), nil, "BR", ["pt-BR"])
+                var problem: NSString?
+                XCTAssertTrue(sp_config_transform_in_root(device("Documents").path, "classic_era", { text, existed, writeOut in
+                    XCTAssertFalse(existed, what)
+                    var set: NSArray?
+                    let next = sp_config_with_region(existed ? text : nil, choice, &set)
+                    writeOut.pointee = ObjCBool((set?.count ?? 0) > 0)
+                    return next
+                }, &problem), "\(what) \(problem ?? "")")
+                XCTAssertEqual(text(file), "SET portal \"\(config[0])\"\nSET textLocale \"\(config[1])\"\nSET audioLocale \"\(config[2])\"\n", what)
+            }
+        }
     }
 
     // MARK: Failures

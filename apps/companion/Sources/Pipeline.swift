@@ -1896,7 +1896,9 @@ final class Pipeline {
                     }
                 },
                 copyFile: { file, onDrop, onCommandStart in
-                    try await transferDevice.copy(file.source, to: file.destination, onDrop: onDrop, onCommandStart: onCommandStart)
+                    try await GameFiles.send(file) {
+                        try await transferDevice.copy($0, to: file.destination, onDrop: onDrop, onCommandStart: onCommandStart)
+                    }
                 })
         } catch let e as CancellationError {
             throw e

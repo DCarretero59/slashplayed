@@ -3,9 +3,9 @@ import Foundation
 
 /// Brings the game files in the device app's Documents/ up to date with the Mac install, laid out as
 /// apps/client/seed.sh lays them out: Documents/.build.info and Data/ (the Mac's World of Warcraft/,
-/// shared by every flavor), and each flavor's own folder (.flavor.info and a first-run Config.wtf; the
-/// addons come with the device app, whose launcher places them). A file is copied when the device's copy is missing or differs in size
-/// or mtime: devicectl keeps the Mac's mtime, so after a patch only the files Battle.net touched are
+/// shared by every flavor), and each flavor's own folder (.flavor.info; its Config.wtf is the device's
+/// own, and the addons come with the device app, whose launcher places them). A file is copied when the
+/// device's copy is missing or differs in size or mtime: devicectl keeps the Mac's mtime, so after a patch only the files Battle.net touched are
 /// copied. devicectl can't delete files, so the index files a patch replaced are listed for the device's
 /// launcher to delete at its next start (Library/spdelete.txt, apps/client/launcher.m).
 /// A device that holds only some of the installed flavors gets only the data.NNN archives their builds
@@ -28,6 +28,21 @@ enum GameFiles {
         var reason: Reason = .missing
         /// Modification date of `source` when planned, so Transfer can detect same-path replacements mid-copy.
         var sourceDate: Date? = nil
+        /// A store file the device has an old copy of that `devicectl` takes for this one (the same size and second):
+        /// it would skip this copy, so an empty file goes first (send).
+        var looksSent = false
+    }
+
+    /// Sends a planned file. An empty one is another size than any, so the file after it isn't skipped. A stop
+    /// between the two leaves what any stop in a copy does: the copy marker says `copying`, so the launcher won't
+    /// load a game over it, and the next Play sends the file, its size being wrong.
+    static func send(_ file: Copy, _ copy: (URL) async throws -> Void) async throws {
+        if file.looksSent {
+            let empty = try staging("empty")
+            try Data().write(to: empty)
+            try await copy(empty)
+        }
+        try await copy(file.source)
     }
 
     /// Why a file is copied: the device has none, its copy is another size, or (a file not named by its
@@ -297,19 +312,23 @@ enum GameFiles {
                 : onDevice[destination]
             guard considered.insert(destination).inserted, let info = attributes(source) else { return }
             let reason: Reason
+            var looksSent = false
             if let why = whyCopy(have: have, source: info, sizeOnly: sizeOnly) {
                 reason = why
             } else if forceCopy.contains(destination) || savedJournal.dirty.contains(destination) {
-                reason = .date(device: have?.date ?? info.date)
+                (reason, looksSent) = (.date(device: have?.date ?? info.date), true)
             } else if !sizeOnly, !isVolatileSource(destination),
                       let sent = savedJournal.copiedStamps[destination],
                       (info.size != sent.size || info.date != sent.date) {
-                reason = .date(device: sent.date)
+                (reason, looksSent) = (.date(device: sent.date), true)
             } else {
                 return
             }
-            copies.append(Copy(source: source, destination: destination, size: info.size,
-                               replacing: have?.size ?? 0, reason: reason, sourceDate: info.date))
+            var copy = Copy(source: source, destination: destination, size: info.size,
+                            replacing: have?.size ?? 0, reason: reason, sourceDate: info.date)
+            // Only the store's: the copy marker covers those, and nothing else would be left empty by a stop.
+            copy.looksSent = looksSent && isStore(copy)
+            copies.append(copy)
         }
         let current = flavors.filter { !newer.contains($0.product) }
         // The configs the builds' rows name, from Blizzard: named by their content, so one the device
@@ -398,7 +417,7 @@ enum GameFiles {
             consider(url, "Documents/.build.info")
         }
         for flavor in current {
-            try planFlavor(flavor, onDevice: onDevice, consider: { consider($0, $1, sizeOnly: $2) })
+            try planFlavor(flavor, consider: { consider($0, $1, sizeOnly: $2) })
         }
         // The Mac's region for each game (macRegion), when the device's isn't it: the launcher follows it unless a
         // region was picked on the device. "us" and "eu" files are the same size, so the date says which one the
@@ -716,19 +735,15 @@ enum GameFiles {
     /// table.
     static func flavorInfo(_ flavor: Flavor) -> String { "Product Flavor!STRING:0\n\(flavor.product)\n" }
 
-    private static func planFlavor(_ flavor: Flavor, onDevice: [String: (size: Int64, date: Date)],
-                                   consider: (URL, String, Bool) -> Void) throws {
+    private static func planFlavor(_ flavor: Flavor, consider: (URL, String, Bool) -> Void) throws {
         let folder = "Documents/\(flavor.folder)"
         let info = try staging(".flavor-\(flavor.rawValue).info")
         try flavorInfo(flavor).write(to: info, atomically: true, encoding: .utf8)
         consider(info, "\(folder)/.flavor.info", true)
 
-        // The region and locale the Battle.net launcher would set, only if the device has no Config.wtf.
-        if onDevice["\(folder)/WTF/Config.wtf"] == nil {
-            let url = try staging("Config-\(flavor.rawValue).wtf")
-            try firstConfig(region: flavor.region, tags: flavor.tags).write(to: url, atomically: true, encoding: .utf8)
-            consider(url, "\(folder)/WTF/Config.wtf", false)
-        }
+        // Never its Config.wtf, the player's settings: a listing that leaves the file out looks like a device
+        // without one, and a file sent on that word replaces theirs. The launcher makes a missing one itself before
+        // every start, from the same row (spmacregion-<flavor>; launcher.m's game_region), and it can see the disk.
         // Not the addons: the device app carries them (ClientAssembly.addonFiles), and its launcher puts them
         // in the game's folder before each start (apps/client/spcdn.m's sp_addons_place), so a game the
         // device installed itself has them too.
@@ -754,24 +769,6 @@ enum GameFiles {
     static func contentDate(_ text: String) -> Date {
         let n = SHA256.hash(data: Data(text.utf8)).prefix(4).reduce(0) { $0 << 8 | Int($1) }
         return Date(timeIntervalSince1970: TimeInterval(1_000_000_000 + n % (1 << 28) * 2))
-    }
-
-    /// A game's first Config.wtf on the device: the Mac install's region (its row's Branch, Flavor.region) as the
-    /// portal, and its row's text and speech locales (Flavor.tags), as the launcher reads them for a game the Mac
-    /// copied (spcdn.m's sp_game_region). Without Battle.net the client signs in to the portal's account server,
-    /// so a fixed "us" sent a Mac in Europe's game to the Americas, where its account may have no game (issue #94).
-    /// Europe's English is enUS: the clients have no enGB (issue #88).
-    static func firstConfig(region: String, tags: String) -> String {
-        var locales: [String: String] = [:]
-        for group in tags.split(separator: ":") {
-            let words = group.split(separator: " ").map(String.init)
-            guard let kind = words.last(where: { $0 == "text?" || $0 == "speech?" }),
-                  let locale = words.first(where: { $0.wholeMatch(of: /[a-z]{2}[A-Z]{2}/) != nil }) else { continue }
-            locales[kind] = locale == "enGB" ? "enUS" : locale
-        }
-        let text = locales["text?"] ?? locales["speech?"] ?? ["kr": "koKR", "tw": "zhTW"][region] ?? "enUS"
-        let speech = locales["speech?"] ?? text
-        return "SET portal \"\(region)\"\nSET textLocale \"\(text)\"\nSET audioLocale \"\(speech)\"\n"
     }
 
     // MARK: Files
@@ -1569,7 +1566,7 @@ enum GameFiles {
     /// Where files made for a copy wait for it (a var for the tests: two processes' would be the same files).
     static var stagingFolder = FileManager.default.temporaryDirectory.appending(path: "spstaging")
 
-    /// A scratch file for generated content (Config.wtf, the addon TOC, spidentity).
+    /// A scratch file for generated content (.flavor.info, the addon TOC, spidentity).
     private static func staging(_ name: String) throws -> URL {
         try FileManager.default.createDirectory(at: stagingFolder, withIntermediateDirectories: true)
         return stagingFolder.appending(path: name)
