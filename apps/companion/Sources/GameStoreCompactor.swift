@@ -144,6 +144,10 @@ enum GameStoreCompactor {
         var clone: (URL, URL) throws -> Void = { from, to in
             guard clonefile(from.path, to.path, 0) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
+        /// How much is written at once, but for a larger block, which goes by itself. Two of these are in memory.
+        var chunkBytes = 16 << 20
+        /// Writes a chunk of an archive.
+        var write: @Sendable (FileHandle, UnsafeRawBufferPointer) throws -> Void = { try $0.write(contentsOf: $1) }
         /// Called before each change to the cache folder.
         var willChange: (String) throws -> Void = { _ in }
     }
@@ -520,47 +524,16 @@ enum GameStoreCompactor {
             let totalBlockBytes = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
             let srcDataDir = root.appending(path: "Data/data")
 
-            /// The archive being written: its bytes go out a buffer at a time, hashed for its date and with
-            /// each block checked against its key at the same time as they're written.
-            var dst: (name: String, number: Int, offset: Int, handle: FileHandle, hash: SHA256)?
-            var buffer = Data(), unchecked: [(key: GameStore.KeyPrefix, range: Range<Int>, archive: Int, offset: Int)] = []
+            /// The archive being written, hashed for its date as it's written.
+            var dst: (name: String, handle: FileHandle, hash: SHA256)?
             var damaged: [String] = []
-            buffer.reserveCapacity(Self.bufferBytes + (4 << 20))
-
-            func flush() throws {
-                guard !buffer.isEmpty, var hash = dst?.hash, let handle = dst?.handle else { return }
-                try disk.willChange("write \(dst!.name)")
-                let failure = Locked<Error?>(nil), bad = Locked<[GameStore.KeyPrefix]>([]), blocks = unchecked
-                buffer.withUnsafeBytes { raw in
-                    withUnsafeMutablePointer(to: &hash) { hash in
-                        DispatchQueue.concurrentPerform(iterations: blocks.count + 2) { i in
-                            if i == 0 {
-                                do { try handle.write(contentsOf: raw) } catch { failure.value = error }
-                            } else if i == 1 {
-                                hash.pointee.update(bufferPointer: raw)
-                            } else {
-                                let b = blocks[i - 2]
-                                if !isWhole(UnsafeRawBufferPointer(rebasing: raw[b.range]), key: b.key, archive: b.archive, offset: b.offset) {
-                                    bad.withLock { $0.append(b.key) }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let failure = failure.value { throw failure }
-                damaged += bad.value.map(hexKey)
-                dst!.hash = hash
-                buffer.removeAll(keepingCapacity: true)
-                unchecked.removeAll(keepingCapacity: true)
-            }
 
             func closeArchive() throws {
                 guard let done = dst else { return }
-                try flush()
                 // On the disk before the build that names it is published: later builds keep this archive.
                 try done.handle.synchronize()
                 try done.handle.close()
-                try setDate(contentDate(dst!.hash.finalize()), of: done.name)
+                try setDate(contentDate(done.hash.finalize()), of: done.name)
                 dst = nil
             }
 
@@ -579,12 +552,7 @@ enum GameStoreCompactor {
                 guard fm.createFile(atPath: url.path, contents: nil) else {
                     throw Failure("Couldn't create compacted archive \(name).")
                 }
-                let (sentinelBytes, sentinelKeys) = makeArchiveSentinels(index: number, srcDataDir: srcDataDir)
-                dst = (name, number, archiveHeaderBytes, try FileHandle(forWritingTo: url), SHA256())
-                buffer.append(sentinelBytes)
-                for bucket in 0..<16 {
-                    outBuckets[bucket].append(OutIndexEntry(key: sentinelKeys[bucket], archive: number, offset: bucket * 30, size: 30))
-                }
+                dst = (name, try FileHandle(forWritingTo: url), SHA256())
             }
 
             // The numbers `base` left free first (the small last archive it writes again), then the next ones.
@@ -595,96 +563,104 @@ enum GameStoreCompactor {
                 return next - 1
             }
 
-            if base == nil || !blocks.isEmpty { try openArchive(nextNumber()) }
-
-            var currentSrcArch = -1
-            var srcHandle: FileHandle?
-            defer {
-                try? srcHandle?.close()
-                try? dst?.handle.close()
+            // Where every block goes, before any is read: the archives one after another, each a chunk at a time.
+            var chunks: [Chunk] = []
+            if base == nil || !blocks.isEmpty {
+                chunks.append(Chunk(archive: nextNumber(), offset: 0, size: archiveHeaderBytes, limit: disk.chunkBytes, isFirst: true))
+            }
+            for (i, block) in blocks.enumerated() {
+                let size = Int(block.size), end = chunks[chunks.count - 1].end
+                if end + size > maxArchiveBytes && end > archiveHeaderBytes {
+                    chunks.append(Chunk(archive: nextNumber(), offset: 0, size: archiveHeaderBytes, limit: disk.chunkBytes, isFirst: true))
+                } else if !chunks[chunks.count - 1].takes(block) {
+                    chunks.append(Chunk(archive: chunks[chunks.count - 1].archive, offset: end, size: 0, limit: disk.chunkBytes, isFirst: false))
+                }
+                chunks[chunks.count - 1].add(block, at: i)
             }
 
-            var readBuf = [UInt8]()
-            var bytesWritten: Int64 = 0
-            var lastReportedBytes: Int64 = 0
-            let reportStride: Int64 = 16 << 20  // 16 MiB
-            var newArchives = 1
-
+            var sources: [Int: FileHandle] = [:]
+            defer {
+                for h in sources.values { try? h.close() }
+                try? dst?.handle.close()
+            }
+            var bytesWritten: Int64 = 0, newArchives = 1
             onProgress?(Progress(bytesWritten: 0, totalBytes: totalBlockBytes, archivesWritten: 0,
                                  totalBlocks: blocks.count, blocksWritten: 0))
 
-            for (blockIdx, block) in blocks.enumerated() {
-                if (blockIdx & 1023) == 0 {
-                    try Task.checkCancellation()
-                }
+            // A chunk is written and hashed while the next one is read and checked, so there are two in memory.
+            var (filled, spare) = (ChunkBuffer(usual: disk.chunkBytes), ChunkBuffer(usual: disk.chunkBytes))
+            for i in 0..<(chunks.isEmpty ? 0 : chunks.count + 1) {
+                try Task.checkCancellation()
+                // The pool: what Foundation autoreleases would otherwise stay until the whole build is done.
+                try autoreleasepool {
+                    let written = i > 0 ? chunks[i - 1] : nil, read = i < chunks.count ? chunks[i] : nil
+                    if let written {
+                        if written.isFirst { try openArchive(written.archive) }
+                        try disk.willChange("write \(dst!.name)")
+                    }
+                    if let read {
+                        spare.resize(read.size)
+                        if read.isFirst {
+                            let (bytes, keys) = makeArchiveSentinels(index: read.archive, srcDataDir: srcDataDir)
+                            bytes.copyBytes(to: spare.bytes)
+                            for bucket in 0..<16 {
+                                outBuckets[bucket].append(OutIndexEntry(key: keys[bucket], archive: read.archive, offset: bucket * 30, size: 30))
+                            }
+                        }
+                        for (n, h) in sources where !read.sources.contains(n) {
+                            try h.close()
+                            sources[n] = nil
+                        }
+                        for n in read.sources where sources[n] == nil {
+                            sources[n] = try FileHandle(forReadingFrom: srcDataDir.appending(path: String(format: "data.%03d", n)))
+                        }
+                    }
 
-                let blockSize = Int(block.size)
-                if dst!.offset + blockSize > maxArchiveBytes && dst!.offset > archiveHeaderBytes {
-                    try closeArchive()
-                    try openArchive(nextNumber())
-                    newArchives += 1
-                }
+                    let open = sources.mapValues(\.fileDescriptor)
+                    let reads = read?.reads ?? [], target = spare.bytes, source = UnsafeRawBufferPointer(filled.bytes)
+                    let writeFailure = Locked<Error?>(nil), readFailure = Locked<Error?>(nil), bad = Locked<[GameStore.KeyPrefix]>([])
+                    let handle = dst?.handle
+                    var hash = dst?.hash ?? SHA256()
+                    withUnsafeMutablePointer(to: &hash) { hash in
+                        DispatchQueue.concurrentPerform(iterations: reads.count + 2) { job in
+                            if job == 0 {
+                                guard written != nil, let handle else { return }
+                                do { try disk.write(handle, source) } catch { writeFailure.value = error }
+                            } else if job == 1 {
+                                if written != nil { hash.pointee.update(bufferPointer: source) }
+                            } else {
+                                do {
+                                    let damaged = try copy(blocks[reads[job - 2].blocks], from: open, to: target, of: read!, at: reads[job - 2].offset)
+                                    if !damaged.isEmpty { bad.withLock { $0 += damaged } }
+                                } catch { readFailure.value = error }
+                            }
+                        }
+                    }
+                    if let failure = writeFailure.value ?? readFailure.value { throw failure }
+                    damaged += bad.value.map(hexKey)
 
-                if block.srcArchive != currentSrcArch {
-                    try srcHandle?.close()
-                    let srcURL = srcDataDir.appending(path: String(format: "data.%03d", block.srcArchive))
-                    srcHandle = try FileHandle(forReadingFrom: srcURL)
-                    currentSrcArch = block.srcArchive
-                }
-
-                guard let sh = srcHandle else {
-                    throw Failure("Missing source archive handle for data.\(String(format: "%03d", block.srcArchive)).")
-                }
-                try sh.seek(toOffset: UInt64(block.srcOffset))
-                let chunk = try sh.read(upToCount: blockSize) ?? Data()
-                guard chunk.count == blockSize else {
-                    throw Failure("Source archive data.\(String(format: "%03d", block.srcArchive)) ended early at offset \(block.srcOffset).")
-                }
-
-                let archive = dst!.number, placedOffset = dst!.offset, start = buffer.count
-                if !block.isPair30 && blockSize >= 30 {
-                    if readBuf.count < blockSize { readBuf = [UInt8](repeating: 0, count: blockSize) }
-                    chunk.copyBytes(to: &readBuf, count: blockSize)
-                    patchChecksumBIfNeeded(&readBuf, count: blockSize, archive: archive, offset: placedOffset)
-                    buffer.append(contentsOf: readBuf.prefix(blockSize))
-                } else {
-                    buffer.append(chunk)
-                }
-                unchecked.append((block.key, start..<buffer.count, archive, placedOffset))
-
-                outBuckets[block.bucket].append(OutIndexEntry(
-                    key: block.key,
-                    archive: archive,
-                    offset: placedOffset,
-                    size: block.size
-                ))
-                if block.isPair30 && block.size >= 30 {
-                    outBuckets[block.bucket].append(OutIndexEntry(
-                        key: block.key,
-                        archive: archive,
-                        offset: placedOffset + 30,
-                        size: block.size - 30
-                    ))
-                }
-
-                dst!.offset += blockSize
-                bytesWritten += Int64(blockSize)
-                if buffer.count >= Self.bufferBytes {
-                    try flush()
-                }
-
-                if bytesWritten - lastReportedBytes >= reportStride {
-                    lastReportedBytes = bytesWritten
-                    try Task.checkCancellation()
-                    onProgress?(Progress(bytesWritten: bytesWritten, totalBytes: totalBlockBytes,
-                                         archivesWritten: newArchives, totalBlocks: blocks.count,
-                                         blocksWritten: blockIdx + 1))
+                    if let written {
+                        dst!.hash = hash
+                        if i == chunks.count || read!.isFirst { try closeArchive() }
+                        if written.isFirst && i > 1 { newArchives += 1 }
+                        bytesWritten += blocks[written.blocks].reduce(Int64(0)) { $0 + Int64($1.size) }
+                        onProgress?(Progress(bytesWritten: bytesWritten, totalBytes: totalBlockBytes,
+                                             archivesWritten: newArchives, totalBlocks: blocks.count,
+                                             blocksWritten: written.blocks.upperBound))
+                    }
+                    if let read {
+                        var offset = read.firstBlockOffset
+                        for block in blocks[read.blocks] {
+                            outBuckets[block.bucket].append(OutIndexEntry(key: block.key, archive: read.archive, offset: offset, size: block.size))
+                            if block.isPair30 && block.size >= 30 {
+                                outBuckets[block.bucket].append(OutIndexEntry(key: block.key, archive: read.archive, offset: offset + 30, size: block.size - 30))
+                            }
+                            offset += Int(block.size)
+                        }
+                    }
+                    swap(&filled, &spare)
                 }
             }
-
-            try srcHandle?.close()
-            srcHandle = nil
-            try closeArchive()
             // No archive may be missing between two others.
             guard numbers.isEmpty else { throw TooManyArchives() }
             let archiveCount = next
@@ -704,6 +680,11 @@ enum GameStoreCompactor {
                 try disk.willChange("write \(name)")
                 try idxData.write(to: outDataDir.appending(path: name), options: .atomic)
                 try setDate(contentDate(SHA256.hash(data: idxData)), of: name)
+            }
+
+            if base != nil {
+                try disk.willChange("read back")
+                try readBack(outDataDir, archives: archiveCount, damaged: Set(damaged))
             }
 
             let totalBytes = files.values.reduce(Int64(0)) { $0 + $1.size }
@@ -759,8 +740,199 @@ enum GameStoreCompactor {
             )
         }
 
-        /// How much is read before it's written, hashed, and checked at once: enough blocks to share out.
-        private static let bufferBytes = 16 << 20
+        /// The Mac's archives a chunk may be from: they're open together, and an app may have 256 files open.
+        private static let maxSources = 16
+
+        /// A piece of an archive written at once (Disk.chunkBytes): its header if it's the first, then blocks.
+        private struct Chunk {
+            var archive: Int
+            var offset: Int
+            var size: Int
+            let limit: Int
+            var isFirst: Bool
+            var blocks = 0..<0
+            /// Blocks to read in one go, next to each other in the Mac's store, and where they go in the archive:
+            /// a 16th of a chunk at most, so there are enough to share out over the cores.
+            struct Read {
+                var blocks: Range<Int>
+                var offset: Int
+                var size: Int
+            }
+            var reads: [Read] = []
+            private(set) var sources: Set<Int> = []
+            private var next = (srcArchive: -1, srcOffset: 0)
+
+            var end: Int { offset + size }
+            var firstBlockOffset: Int { offset + (isFirst ? archiveHeaderBytes : 0) }
+
+            init(archive: Int, offset: Int, size: Int, limit: Int, isFirst: Bool) {
+                (self.archive, self.offset, self.size, self.limit, self.isFirst) = (archive, offset, size, limit, isFirst)
+            }
+
+            func takes(_ block: BlockPlan) -> Bool {
+                size + Int(block.size) <= limit && (sources.count < maxSources || sources.contains(block.srcArchive))
+            }
+
+            mutating func add(_ block: BlockPlan, at i: Int) {
+                let bytes = Int(block.size)
+                if next == (block.srcArchive, block.srcOffset), reads[reads.count - 1].size + bytes <= limit / 16 {
+                    reads[reads.count - 1].blocks = reads[reads.count - 1].blocks.lowerBound..<(i + 1)
+                    reads[reads.count - 1].size += bytes
+                } else {
+                    reads.append(Read(blocks: i..<(i + 1), offset: end, size: bytes))
+                }
+                next = (block.srcArchive, block.srcOffset + bytes)
+                sources.insert(block.srcArchive)
+                blocks = (blocks.isEmpty ? i : blocks.lowerBound)..<(i + 1)
+                size += bytes
+            }
+        }
+
+        /// Memory for a chunk, kept for the next one unless a large block made it large.
+        private final class ChunkBuffer {
+            private(set) var bytes = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+            private var memory = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+            private let usual: Int
+
+            init(usual: Int) { self.usual = usual }
+
+            func resize(_ size: Int) {
+                if size > memory.count || memory.count > usual {
+                    memory.deallocate()
+                    memory = .allocate(byteCount: max(size, usual), alignment: 16_384)
+                }
+                bytes = UnsafeMutableRawBufferPointer(rebasing: memory[..<size])
+            }
+
+            deinit { memory.deallocate() }
+        }
+
+        /// Reads blocks that are next to each other in the Mac's store into their place in `chunk`, `offset` in its
+        /// archive, with their headers made right for it. Returns the keys of those that aren't whole (`isWhole`).
+        private func copy(_ blocks: ArraySlice<BlockPlan>, from sources: [Int: Int32], to buffer: UnsafeMutableRawBufferPointer,
+                          of chunk: Chunk, at offset: Int) throws -> [GameStore.KeyPrefix] {
+            let first = blocks.first!, name = String(format: "data.%03d", first.srcArchive)
+            let size = blocks.reduce(0) { $0 + Int($1.size) }
+            let target = UnsafeMutableRawBufferPointer(rebasing: buffer[(offset - chunk.offset)..<(offset - chunk.offset + size)])
+            guard let source = sources[first.srcArchive] else { throw Failure("Missing source archive handle for \(name).") }
+            var done = 0
+            while done < size {
+                let n = pread(source, target.baseAddress! + done, size - done, off_t(first.srcOffset + done))
+                if n < 0 && errno == EINTR { continue }
+                guard n >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard n > 0 else {
+                    let short = blocks.first { $0.srcOffset + Int($0.size) > first.srcOffset + done }!
+                    throw Failure("Source archive \(name) ended early at offset \(short.srcOffset).")
+                }
+                done += n
+            }
+            var damaged: [GameStore.KeyPrefix] = [], at = 0
+            for block in blocks {
+                let bytes = UnsafeMutableRawBufferPointer(rebasing: target[at..<(at + Int(block.size))])
+                // A dual-indexed block's header is zeros, but for a few of the game's, which have a real one.
+                patchChecksumBIfNeeded(bytes.bindMemory(to: UInt8.self), archive: chunk.archive, offset: offset + at)
+                if !isWhole(UnsafeRawBufferPointer(bytes), key: block.key, archive: chunk.archive, offset: offset + at) {
+                    damaged.append(block.key)
+                }
+                at += Int(block.size)
+            }
+            return damaged
+        }
+
+        /// Reads a build on the last one back from its files, as the game would find it, and fails unless it holds
+        /// what a store packed whole would: nothing the build kept in memory is used but the list of blocks.
+        /// Every index is sound, every block is found through them once, no two share a byte or pass their
+        /// archive's end, and each starts with the header of its key, size, and place. The bytes after that were
+        /// checked as they were written, in this build or the one that wrote the archive, which hasn't changed.
+        private func readBack(_ dataDir: URL, archives: Int, damaged: Set<String>) throws {
+            struct Entry {
+                var key: GameStore.KeyPrefix
+                var archive: Int
+                var offset: Int
+                var size: Int
+            }
+            var extents: [[Range<Int>]] = Array(repeating: [], count: archives)
+            var places: [(entry: Entry, checked: Bool)] = []
+            places.reserveCapacity(blocks.count)
+            let byBucket = Dictionary(grouping: blocks, by: \.bucket)
+            for bucket in 0..<16 {
+                try Task.checkCancellation()
+                let name = String(format: "%02x%08x.idx", bucket, indexVersions[bucket] ?? 1)
+                func bad(_ why: String) -> Failure { Failure("The compacted \(name) \(why).") }
+                let entries = try Data(contentsOf: dataDir.appending(path: name)).withUnsafeBytes { raw -> [Entry] in
+                    let p = raw.bindMemory(to: UInt8.self)
+                    guard p.count >= 0x28, Int(p[10]) == bucket,
+                          le32(p, 4) == hashlittle2(UnsafeBufferPointer(rebasing: p[8..<24])).c else { throw bad("has a wrong header") }
+                    let bytes = Int(le32(p, 0x20))
+                    guard bytes % 18 == 0, 0x28 + bytes <= p.count else { throw bad("is cut short") }
+                    var out: [Entry] = [], hash: (c: UInt32, b: UInt32) = (0, 0)
+                    out.reserveCapacity(bytes / 18)
+                    for q in stride(from: 0x28, to: 0x28 + bytes, by: 18) {
+                        hash = hashlittle2(UnsafeBufferPointer(rebasing: p[q..<(q + 18)]), pc: hash.c, pb: hash.b)
+                        let at = p[(q + 9)..<(q + 14)].reduce(0) { $0 << 8 | Int($1) }
+                        out.append(Entry(key: GameStore.KeyPrefix(p[q..<(q + 9)]), archive: at >> 30, offset: at & 0x3FFF_FFFF, size: Int(le32(p, q + 14))))
+                    }
+                    guard hash.c == le32(p, 0x24) else { throw bad("has a wrong checksum") }
+                    return out
+                }
+                let wanted = (byBucket[bucket] ?? []).sorted { ($0.key.high, $0.key.low) < ($1.key.high, $1.key.low) }
+                var next = 0, i = 0
+                while i < entries.count {
+                    let e = entries[i]
+                    var end = i + 1
+                    while end < entries.count, entries[end].key == e.key { end += 1 }
+                    guard end == entries.count || (e.key.high, e.key.low) < (entries[end].key.high, entries[end].key.low) else { throw bad("is out of order") }
+                    let isPair = end == i + 2 && entries[i + 1].archive == e.archive && entries[i + 1].offset == e.offset + 30
+                        && entries[i + 1].size + 30 == e.size
+                    guard end == i + 1 || isPair, extents.indices.contains(e.archive) else { throw bad("has an entry in a wrong place") }
+                    extents[e.archive].append(e.offset..<(e.offset + e.size))
+                    if next < wanted.count, wanted[next].key == e.key {
+                        guard Int(wanted[next].size) == e.size, wanted[next].isPair30 == isPair else { throw bad("has a block of another size") }
+                        places.append((e, !damaged.contains(hexKey(e.key))))
+                        next += 1
+                    }
+                    i = end
+                }
+                guard next == wanted.count else { throw bad("lacks a block") }
+            }
+
+            var handles: [FileHandle] = []
+            defer { for h in handles { try? h.close() } }
+            for (n, extents) in extents.enumerated() {
+                let name = String(format: "data.%03d", n)
+                handles.append(try FileHandle(forReadingFrom: dataDir.appending(path: name)))
+                let size = Int(try handles[n].seekToEnd()), sorted = extents.sorted { $0.lowerBound < $1.lowerBound }
+                guard sorted.prefix(16) == (0..<16).map({ ($0 * 30)..<($0 * 30 + 30) })[...], sorted.last!.upperBound <= size,
+                      zip(sorted, sorted.dropFirst()).allSatisfy({ $0.upperBound <= $1.lowerBound }) else {
+                    throw Failure("The compacted \(name) has blocks in wrong places.")
+                }
+            }
+
+            places.sort { ($0.entry.archive, $0.entry.offset) < ($1.entry.archive, $1.entry.offset) }
+            let files = handles.map(\.fileDescriptor), all = places, share = 1_000, wrong = Locked<Entry?>(nil)
+            for group in stride(from: 0, to: all.count, by: 64 * share) {
+                try Task.checkCancellation()
+                let shares = (min(all.count - group, 64 * share) + share - 1) / share
+                DispatchQueue.concurrentPerform(iterations: shares) { n in
+                    var start = [UInt8](repeating: 0, count: 4_096)
+                    for (e, checked) in all[(group + n * share)..<min(all.count, group + (n + 1) * share)] where checked {
+                        func read(_ count: Int) -> Bool { pread(files[e.archive], &start, count, off_t(e.offset)) == count }
+                        var count = min(e.size, 4_096), isRight = read(count)
+                        if isRight, let header = start.withUnsafeBytes({ blteHeaderSize($0) }), 30 + header > count, 30 + header <= e.size {
+                            count = 30 + header
+                            start = [UInt8](repeating: 0, count: count)
+                            isRight = read(count)
+                        }
+                        if !isRight || !start.withUnsafeBytes({
+                            startsRight(UnsafeRawBufferPointer(rebasing: $0[..<count]), size: e.size, key: e.key, archive: e.archive, offset: e.offset)
+                        }) { wrong.value = e }
+                    }
+                }
+                if let e = wrong.value {
+                    throw Failure(String(format: "The block at %d in the compacted data.%03d isn't the one its index says.", e.offset, e.archive))
+                }
+            }
+        }
 
         /// Has a file, and everything written before it, on the disk itself, so a power cut can't leave a
         /// published build with archives that never got there.
@@ -885,7 +1057,16 @@ enum GameStoreCompactor {
             for e in entries { base.buckets[e.bucket].append(OutIndexEntry(key: block.key, archive: e.archive, offset: e.offset, size: e.size)) }
         }
         var sentinels = 0
+        let written = Set(zip(wanted, places).lazy.filter { $0.1 == nil }.map(\.0.key))
         for (key, entries) in index.entriesByKey {
+            // A block no longer used stays in the indexes, so the build is a store like the Mac's own, filled
+            // from end to end with indexed blocks, some of them another game's. Not one that wasn't whole: it
+            // would be taken as good if it were used again, since the new build's list doesn't have it.
+            if !base.keys.contains(key), !written.contains(key), damaged.isEmpty || !damaged.contains(hexKey(key)) {
+                for e in entries where e.offset >= archiveHeaderBytes && kept.contains(e.archive) {
+                    base.buckets[e.bucket].append(OutIndexEntry(key: key, archive: e.archive, offset: e.offset, size: e.size))
+                }
+            }
             for e in entries where e.offset < archiveHeaderBytes && kept.contains(e.archive) {
                 base.buckets[e.bucket].append(OutIndexEntry(key: key, archive: e.archive, offset: e.offset, size: e.size))
                 sentinels += 1
@@ -903,37 +1084,52 @@ enum GameStoreCompactor {
 
     private static func hexKey(_ key: GameStore.KeyPrefix) -> String { String(format: "%016llx%02x", key.high, key.low) }
 
-    /// Whether a block as written at `(archive, offset)` is all there and its key's: the local header (or 30 zero
-    /// bytes) is right for its key, size, and place, the key is the MD5 of the BLTE header (of the whole
-    /// block when it has none), and every chunk matches the MD5 the header has for it.
+    /// Whether a block as written at `(archive, offset)` is all there and its key's: it starts right
+    /// (`startsRight`), the key is the MD5 of the whole of it when it has no BLTE header, and every chunk
+    /// matches the MD5 the header has for it.
     static func isWhole(_ block: UnsafeRawBufferPointer, key: GameStore.KeyPrefix, archive: Int, offset: Int) -> Bool {
-        let p = block.bindMemory(to: UInt8.self)
-        guard p.count > 38 else { return false }
+        guard startsRight(block, size: block.count, key: key, archive: archive, offset: offset),
+              let header = blteHeaderSize(block) else { return false }
+        let blte = UnsafeRawBufferPointer(rebasing: block[30...])
+        if header == 0 { return GameStore.KeyPrefix(Array(Insecure.MD5.hash(data: blte).prefix(9))) == key }
+        var at = header
+        for entry in stride(from: 12, to: header, by: 24) {
+            let size = be32(blte, entry)
+            guard Insecure.MD5.hash(data: UnsafeRawBufferPointer(rebasing: blte[at..<(at + size)]))
+                .elementsEqual(blte[(entry + 8)..<(entry + 24)]) else { return false }
+            at += size
+        }
+        return true
+    }
+
+    /// Whether the start of a block of `size` bytes, its headers at least, is right for its key and place: the
+    /// local header (or 30 zero bytes) for its key, size, and place, the key as the MD5 of the BLTE header,
+    /// and that header's chunks as long as the block. Without a BLTE header, the key says nothing yet.
+    private static func startsRight(_ start: UnsafeRawBufferPointer, size: Int, key: GameStore.KeyPrefix, archive: Int, offset: Int) -> Bool {
+        guard size > 38, let header = blteHeaderSize(start) else { return false }
+        let p = start.bindMemory(to: UInt8.self)
         if !p[0..<30].allSatisfy({ $0 == 0 }) {
             let local = UnsafeBufferPointer(rebasing: p[0..<30])
-            guard GameStore.KeyPrefix(local[7..<16].reversed()) == key, Int(le32(local, 16)) == p.count,
+            guard GameStore.KeyPrefix(local[7..<16].reversed()) == key, Int(le32(local, 16)) == size,
                   le32(local, 22) == checksumA(local), le32(local, 26) == checksumB(local, archive: archive, offset: offset)
             else { return false }
         }
-        let blte = UnsafeRawBufferPointer(rebasing: block[30...])
-        func be(_ at: Int, _ count: Int) -> Int { blte[at..<(at + count)].reduce(0) { $0 << 8 | Int($1) } }
-        guard be(0, 4) == 0x424C_5445 else { return false }  // BLTE
-        let header = be(4, 4)
-        guard header <= blte.count, header == 0 || header >= 12 else { return false }
-        let hashed = header == 0 ? blte : UnsafeRawBufferPointer(rebasing: blte[..<header])
-        guard GameStore.KeyPrefix(Array(Insecure.MD5.hash(data: hashed).prefix(9))) == key else { return false }
         if header == 0 { return true }
-        let chunks = be(9, 3)
-        guard 12 + chunks * 24 == header else { return false }
-        var at = header
-        for i in 0..<chunks {
-            let entry = 12 + i * 24, size = be(entry, 4)
-            guard at + size <= blte.count,
-                  Insecure.MD5.hash(data: UnsafeRawBufferPointer(rebasing: blte[at..<(at + size)]))
-                      .elementsEqual(blte[(entry + 8)..<(entry + 24)]) else { return false }
-            at += size
-        }
-        return at == blte.count
+        guard header >= 12, 30 + header <= start.count else { return false }
+        let blte = UnsafeRawBufferPointer(rebasing: start[30..<(30 + header)])
+        guard 12 + (be32(blte, 8) & 0xFF_FFFF) * 24 == header,
+              GameStore.KeyPrefix(Array(Insecure.MD5.hash(data: blte).prefix(9))) == key else { return false }
+        return stride(from: 12, to: header, by: 24).reduce(30 + header) { $0 + be32(blte, $1) } == size
+    }
+
+    /// The size of a block's BLTE header (0: it has none, and is one chunk), or nil when it isn't BLTE.
+    private static func blteHeaderSize(_ start: UnsafeRawBufferPointer) -> Int? {
+        guard start.count >= 38, be32(start, 30) == 0x424C_5445 else { return nil }
+        return be32(start, 34)
+    }
+
+    private static func be32(_ p: UnsafeRawBufferPointer, _ at: Int) -> Int {
+        Int(p[at]) << 24 | Int(p[at + 1]) << 16 | Int(p[at + 2]) << 8 | Int(p[at + 3])
     }
 
     // MARK: Binary Format Helpers
@@ -1002,24 +1198,18 @@ enum GameStoreCompactor {
 
     /// Recomputes `ChecksumB` in-place when `buf[0..<30]` is a valid non-zero CASC 30-byte local
     /// data header (verified via `ChecksumA`). Headerless or zero-header blocks are untouched.
-    static func patchChecksumBIfNeeded(_ buf: inout [UInt8], count: Int, archive: Int, offset: Int) {
-        guard count >= 30 else { return }
+    static func patchChecksumBIfNeeded(_ buf: UnsafeMutableBufferPointer<UInt8>, archive: Int, offset: Int) {
+        guard buf.count >= 30 else { return }
         // Fast skip for raw BLTE or 30-byte zero-padded headers.
         if buf[0] == UInt8(ascii: "B") && buf[1] == UInt8(ascii: "L") &&
             buf[2] == UInt8(ascii: "T") && buf[3] == UInt8(ascii: "E") {
             return
         }
-        var allZero = true
-        for i in 0..<30 { if buf[i] != 0 { allZero = false; break } }
-        if allZero { return }
+        if (0..<30).allSatisfy({ buf[$0] == 0 }) { return }
 
-        let (validA, newB): (Bool, UInt32) = buf.withUnsafeBufferPointer { ptr in
-            let storedA = le32(ptr, 22)
-            let calcA = checksumA(ptr)
-            guard storedA == calcA else { return (false, 0) }
-            return (true, checksumB(ptr, archive: archive, offset: offset))
-        }
+        let header = UnsafeBufferPointer(buf), validA = le32(header, 22) == checksumA(header)
         guard validA else { return }
+        let newB = checksumB(header, archive: archive, offset: offset)
         buf[26] = UInt8(truncatingIfNeeded: newB)
         buf[27] = UInt8(truncatingIfNeeded: newB >> 8)
         buf[28] = UInt8(truncatingIfNeeded: newB >> 16)

@@ -97,6 +97,21 @@ final class SyntheticGameStore {
         free(old)
     }
 
+    /// A patch that only drops blocks, and one that brings back what it dropped. They keep their places.
+    func drop(_ dropped: [Block], _ product: String = forever) throws {
+        blocks[product]!.removeAll { dropped.contains($0) }
+        changedBuckets.formUnion(dropped.map { bucket($0.key) })
+        try writeEncoding(product)
+        try commit()
+    }
+
+    func restore(_ dropped: [Block], _ product: String = forever) throws {
+        blocks[product]! += dropped
+        changedBuckets.formUnion(dropped.map { bucket($0.key) })
+        try writeEncoding(product)
+        try commit()
+    }
+
     /// Rewrites two indexes with nothing in them changed.
     func touchIndexes(newBuild: Bool = true) throws {
         changedBuckets.formUnion([3, 10])
@@ -163,7 +178,8 @@ final class SyntheticGameStore {
         let h = try FileHandle(forUpdating: archive(at.archive))
         defer { try? h.close() }
         try h.seek(toOffset: UInt64(at.offset))
-        try h.write(contentsOf: (paired ? [UInt8](repeating: 0, count: 30)
+        // Most dual-indexed blocks have zeros for a header, but not all.
+        try h.write(contentsOf: (paired && key[0] % 8 != 0 ? [UInt8](repeating: 0, count: 30)
             : localHeader(key, size: size, flags: 0, archive: at.archive, offset: at.offset)) + blte)
         changedArchives.insert(at.archive)
         changedBuckets.insert(bucket(key))
@@ -286,6 +302,10 @@ final class FakeDevice {
     /// `compacted` nil: the Mac's own archives, all of them (which of them a subset needs is read from the
     /// person's real install, not `installRoot`).
     func plan(_ mac: SyntheticGameStore, _ compacted: URL?) async throws -> GameFiles.Plan {
+        // Not the companion's own, which a Play on this Mac, or another run of these tests, may be using.
+        let staging = GameFiles.stagingFolder
+        GameFiles.stagingFolder = root.appending(path: "staging")
+        defer { GameFiles.stagingFolder = staging }
         let key = mac.buildKeys[SyntheticGameStore.forever]!
         let line = BlizzardCDN.buildInfoLine(
             product: SyntheticGameStore.forever,
@@ -362,7 +382,7 @@ final class FakeDevice {
             // The header's first 26 bytes don't depend on where the block is; its last four do.
             guard got.prefix(26) == want.prefix(26), got.dropFirst(30) == want.dropFirst(30) else { return true }
             let end = Array(got.dropFirst(26).prefix(4))
-            if b.paired { return end != [0, 0, 0, 0] }
+            if want.prefix(30).allSatisfy({ $0 == 0 }) { return end != [0, 0, 0, 0] }
             let sum = Array(got.prefix(30)).withUnsafeBufferPointer { GameStoreCompactor.checksumB($0, archive: at.archive, offset: at.offset) }
             return end != (0..<4).map { UInt8(truncatingIfNeeded: sum >> (8 * $0)) }
         }.count
