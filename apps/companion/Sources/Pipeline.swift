@@ -209,7 +209,7 @@ final class Pipeline {
     private var libraryNames: Set<String> = []
     /// The device's Library as the step before listed it, for the next step alone, which takes it (takeLibrary):
     /// setUpHelper's for the games' clients, and the files step's for the login files. Dropped by whatever
-    /// the files step sends, so it's only gone by when nothing was sent since.
+    /// the files step sends but the delete list, so it's only gone by when nothing else was sent since.
     private var listed: Device.Files?
     /// Blocks the plan's compacted store no longer uses, kept so the archives they're in aren't sent again
     /// (planGameFiles).
@@ -218,14 +218,14 @@ final class Pipeline {
     /// The step before's listing of Library, gone by once, or else Library listed now.
     private func takeLibrary() async throws -> Device.Files {
         defer { listed = nil }
-        return if let listed { listed } else { try await listLibrary(recursive: true).files }
+        return if let listed { listed } else { try await listLibrary(recursive: true) }
     }
 
-    /// The device's Library, listed now, and whether that's all of it for sure (Device.library).
-    private func listLibrary(recursive: Bool) async throws -> (files: Device.Files, whole: Bool) {
+    /// The device's Library, listed now (Device.library).
+    private func listLibrary(recursive: Bool) async throws -> Device.Files {
         let answer = try await device.library(recursive: recursive, having: libraryNames)
         libraryNames = !answer.whole ? [] : Set(answer.files.keys.filter { $0.hasPrefix("sp") && !$0.contains("/") })
-        return answer
+        return answer.files
     }
 
     /// The log, and each step's outcome, for this run of the app.
@@ -1652,7 +1652,7 @@ final class Pipeline {
         }
         do {
             // Missing, or emptied (a headset's Pair Again, or an iPad or iPhone whose launcher found it rejected).
-            if device.kind != .headset { listed = try await listLibrary(recursive: true).files }
+            if device.kind != .headset { listed = try await listLibrary(recursive: true) }
             if let library = listed, (library[(Pairing.devicePath as NSString).lastPathComponent]?.size ?? 0) == 0 {
                 listed = nil
                 set(.install, .active, title: "Pairing with the \(device.noun) over USB…")
@@ -1716,10 +1716,8 @@ final class Pipeline {
         // After the copies, so the indexes that replace the deleted ones are on the device.
         func sendDeletions() async throws {
             do {
-                if plan.sendsDeletions {
-                    listed = nil
-                    try await GameFiles.sendDeletions(plan.deletions, to: device)
-                }
+                // Always (GameFiles.sendDeletions). The plan's listing is still good for the login files after it.
+                try await GameFiles.sendDeletions(plan.deletions, to: device)
             } catch let e as CancellationError {
                 throw e
             } catch {
@@ -2033,9 +2031,9 @@ final class Pipeline {
             let finishFix = "The last copy of game files to the \(device.noun) stopped before it finished, and finishing it reads the install. Press Play again once the drive answers."
             // Listed by the plan itself, whatever an earlier step saw: what's sent goes by this alone.
             return .success(try await GameFiles.plan(flavors, on: device, listLibrary: {
-                let answer = try await self.listLibrary(recursive: false)
-                self.listed = answer.files
-                return answer
+                let library = try await self.listLibrary(recursive: false)
+                self.listed = library
+                return library
             }, copy: asked, builds: builds,
                                                       clients: clients, ahead: aheadProducts, forceCopy: forceCopy,
                                                       compactedDataDir: compactedDataDir,

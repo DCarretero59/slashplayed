@@ -315,9 +315,12 @@ class PlayHarness: XCTestCase {
         settled = [:]
     }
 
-    /// What a Play wrote to the device.
+    static let sendsList = "copy to Library/spdelete.txt"
+
+    /// What a Play wrote to the device, but for the delete list, which every one sends.
     func sent(_ played: Played) throws -> [String] {
         XCTAssertNil(played.failure)
-        return played.calls.filter { $0.hasPrefix("copy to ") }.map { String($0.dropFirst("copy to ".count)) }
+        XCTAssertEqual(played.count(Self.sendsList), 1)
+        return played.calls.filter { $0.hasPrefix("copy to ") && $0 != Self.sendsList }.map { String($0.dropFirst("copy to ".count)) }
     }
 }

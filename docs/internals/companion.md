@@ -53,15 +53,16 @@ they've chosen for the device, whether or not the game is installed on the Mac:
 ### What Play asks the device
 
 Every question to the device is a `devicectl` run of its own, about 0.2 s each, one after another. With
-nothing to do and one game Play asks eleven: the paired devices, the app, the disk image's version, all of
+nothing to do and one game Play makes twelve: the paired devices, the app, the disk image's version, all of
 `Library/`, the client's stamp and source, the running processes, all of `Documents/`,
-`Library/` again, `.build.info`, and the lock (each game more is two more). `PlayTests` pins the list, running `Pipeline`
-itself against a made-up device (`PlayHarness`, `fake-devicectl.py`).
+`Library/` again, `.build.info`, the delete list (sent), and the lock (each game more is two more). `PlayTests`
+pins the list, running `Pipeline` itself against a made-up device (`PlayHarness`, `fake-devicectl.py`).
 
 An answer is never kept for later. Two are used twice, by the step that asked and, once, by the one right
 after it (`Pipeline.takeLibrary`): the pairing check's listing of `Library/` also finds the clients
-(`setUpHelper`), and the files step's, after which it only reads `.build.info`, also says whether the
-identity file is there (`syncGameFiles`). Either step having sent anything has it listed again.
+(`setUpHelper`), and the files step's, after which it only reads `.build.info` and sends the delete list, also
+says whether the identity file is there (`syncGameFiles`). Either step having sent anything else has it
+listed again.
 The files step always lists for itself, so what changed since the clients were looked at (another Mac's
 companion, the game, a person) is seen.
 
@@ -72,9 +73,12 @@ What an answer can't be trusted for costs another question:
   (`installBuild`).
 - **A listing of `Library/` cut short.** `devicectl` can leave files out without an error. One that's empty,
   or lacks a file known to be there (the disk image's version, just read or written; then the companion's
-  files the listing before had), is asked for again (`Device.library`). `Library/spdelete.txt` is sent only
-  when it names something or the device still holds an earlier list, but when the listing still isn't sure to
-  be whole, it's sent anyway.
+  files the listing before had), is asked for again (`Device.library`).
+- **Whether a delete list is waiting.** The launcher takes `Library/spdelete.txt` at its next start, whoever sent
+  it and whenever, and a list from before may name an archive the Mac has again. Two listings can both leave
+  it out, fetching it fails the same way when it isn't there as for other reasons, and a note on this Mac wouldn't
+  know of another Mac's. So the files step doesn't ask: it always sends its own list, empty when there's nothing
+  to delete (`GameFiles.sendDeletions`). If that fails, Play stops before the launch.
 
 Whether the client is running is asked before a client's copy and before the files step. Which team's
 Slashplayed it is (the app listing) is asked only when one runs. `Library/spmacregion-<flavor>` is dated by its

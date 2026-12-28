@@ -48,6 +48,9 @@ final class QuietWaitTests: PlayHarness {
     func testAPlayThatCopiesNothingOfTheStoreDoesntWait() async throws {
         try publish(build: 2)
         try write("mac/Data/data/data.001", "half an update", age: 0)
+        // An earlier delete list, left out of every listing: it's replaced without a wait too.
+        try write(device("Library/spdelete.txt"), data: Data((archive + "\n").utf8))
+        try short(1...100, "spdelete")
         let (played, waited) = try await playWaiting()
         XCTAssertNil(played.failure)
         XCTAssertFalse(waited)
