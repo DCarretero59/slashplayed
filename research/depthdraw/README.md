@@ -4,7 +4,7 @@ The game copies its whole depth and stencil texture, and the next pass loads the
 is stored to memory and at once loaded back into the GPU's tiles. Can the pass draw the copy itself instead, with the
 same bits, and is that cheaper?
 
-**Yes on an M4, by about 0.23 ms of GPU time a frame. Not measured on a phone.** The shim can do it with
+**Yes on an M4, by about 0.22 ms of GPU time a frame. Not measured on a phone.** The shim can do it with
 `SP_DEPTH_DRAW=1`, off by default ([how](../../docs/internals/shims.md#a-depth-copy-drawn-sp_depth_draw)).
 
 `main.m` makes the same calls around made-up passes, with our own shaders, at the size, formats, usage bits, and load
@@ -13,16 +13,19 @@ hooks at all, the hooks with nothing taken, and the copy drawn, in turn. `./run.
 
 ## Results
 
-Apple M4, macOS 27.3. Medians; in brackets the quartiles of the pairs' differences from no hooks.
+Apple M4, macOS 27.3, command buffers that don't retain what they use, as the game has calls to make (`RETAINED=1` for the
+other kind: the same, -0.223 and -0.230 ms). Medians; in brackets the quartiles of the pairs' differences from no hooks.
 
 | | No hooks | Hooks, off | Copy drawn |
 |---|---|---|---|
-| GPU ms, four passes around the copy, smooth surfaces (41 rounds) | 1.379 | 1.376 | 1.153: **-0.230** [-0.251, -0.199] |
-| the same, noise that doesn't compress (41) | 1.974 | 2.010 | 1.736: **-0.244** [-0.292, -0.208] |
-| GPU mJ, smooth (15 rounds of 240) | 9.71 | 9.57 | 8.31: **-1.33** [-1.70, -1.09] |
-| GPU mJ, noise (15) | 14.82 | 14.89 | 11.81: **-3.24** [-3.44, -1.75] |
-| CPU us, a frame of 78 render, 9 compute, and 5 copy passes (3 runs of 251) | 442 to 468 | +5.6 to +7.4 | +12.9 to +13.8 |
+| GPU ms, four passes around the copy, smooth surfaces (41 rounds, the first of 3 runs) | 1.372 | 1.368 | 1.145: **-0.219** [-0.252, -0.203] |
+| the same, noise that doesn't compress (41, the first of 3) | 1.736 | 1.734 | 1.519: **-0.228** [-0.246, -0.202] |
+| GPU mJ, smooth (15 rounds of 240) | 8.15 | 7.82 | 6.13: **-1.9** [-2.5, -1.2] |
+| GPU mJ, noise (15) | 10.07 | 10.58 | 9.16: **-1.5** [-2.4, -0.4] |
+| CPU us, a frame of 78 render, 9 compute, and 5 copy passes (3 runs of 251) | 377 to 383 | +9.0 to +9.9 | +13.5 to +14.4 |
 
+- The other two GPU runs gave -0.223 and -0.227 ms smooth, and -0.232 and -0.225 noise.
+- The Mac wasn't idle for the energy: hooks that take nothing came out 0.4 to 0.5 mJ below none, so it's good to about that.
 - The energy is the chip's own count (IOReport's `GPU Energy`), and doesn't have the memory's in it.
 - The CPU's quartiles are wider than its difference; the three runs agree on the medians.
 - An iPhone's GPU is another one, with other clocks and memory: none of this says what it saves there.

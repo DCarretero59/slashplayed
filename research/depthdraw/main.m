@@ -106,8 +106,14 @@ static void copies(id<MTLCommandBuffer> cb, int n) {
     full_screen(e, use);
     [e endEncoding];
 }
+// As the game has the calls to: from a descriptor, retaining nothing. RETAINED=1 for the other kind.
+static id<MTLCommandBuffer> buffer(void) {
+    static MTLCommandBufferDescriptor *d;
+    if (!d) d = [MTLCommandBufferDescriptor new], d.retainedReferences = getenv("RETAINED") != NULL;
+    return [queue commandBufferWithDescriptor:d];
+}
 static id<MTLCommandBuffer> run(int reps) {
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLCommandBuffer> cb = buffer();
     for (int i = 0; i < reps; i++) copies(cb, i);
     [cb commit];
     [cb waitUntilCompleted];
@@ -121,7 +127,7 @@ static double frame_cpu(void) {
     uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     id<MTLCommandBuffer> cb = nil;
     for (int i = 0; i < 16; i++) @autoreleasepool {
-        cb = [queue commandBuffer];
+        cb = buffer();
         for (int k = 0; k < 5 - (i > 13); k++) {
             id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(small, MTLLoadActionLoad, k & 1 ? half_z : nil, MTLLoadActionLoad)];
             if (!(k & 1)) for (int d = 0; d < 6; d++) full_screen(e, tiny);
@@ -240,7 +246,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 6; i++) { run(1); usleep(50000); }
             uint32_t before = atomic_load(&spdd_count[SPDD_TAKEN]);
             run(REP);
-            if (atomic_load(&spdd_count[SPDD_TAKEN]) - before != REP) { printf("the copies weren't taken: %s\n", spdd_counts().UTF8String); return 1; }
+            if (atomic_load(&spdd_count[SPDD_TAKEN]) - before != REP) { printf("the copies weren't taken: %s\n", spdd_counts((uint32_t[SPDD_WAYS]){0}).UTF8String); return 1; }
 
             enum { TIMED = 41, PACED = 15 };
             for (int r = -4; gpu && r < TIMED; r++) for (int i = 0; i < ARMS; i++) @autoreleasepool {

@@ -47,31 +47,47 @@ static NSString *const source = @"#include <metal_stdlib>\n using namespace meta
     "struct Two { float4 a [[color(0)]]; float b [[color(1)]]; };\n"
     "fragment Two two(V v [[stage_in]], texture2d<float> x [[texture(0)]], texture2d<float> y [[texture(1)]]) { Two t; t.a = v.c + v.p.z + (is_null_texture(x) ? 0 : 3) + (is_null_texture(y) ? 0 : 5); t.b = v.p.z; return t; }\n"
     "fragment Two bare(V v [[stage_in]]) { Two t; t.a = v.c + v.p.z; t.b = v.p.z; return t; }\n"
+    "struct Four { float a [[color(0)]]; float4 b [[color(1)]], c [[color(2)]], d [[color(3)]]; };\n"
+    "fragment Four four(V v [[stage_in]]) { Four f; f.a = v.p.z; f.b = v.c; f.c = v.c * 2; f.d = v.c + v.p.z; return f; }\n"
+    "kernel void sum(texture2d<float> x [[texture(0)]], texture2d<float> y [[texture(1)]], device float4 *o [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { o[p.x] = x.read(p) + y.read(p).x; }\n"
     "kernel void add(device uint *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] += i; }\n";
 
 typedef NS_ENUM(int, Case) {
     Plain, Region, Slices, LaterBufferCopy, Labels, ColourAfter, SecondCopy, ReadInBlit, SourceWrittenInBlit, FenceInBlit, SignpostInBlit, ManyArguments,
     ComputeNext, BlitNext, CommitNext, SignalNext, HandlerNext, StatusNext, PresentNext, ParallelNext, OtherPassNext, DepthOnly, ClearedAfter, NotStored, CountedPass, CountedBlit,
     SmallerPass, SmallerColour, LayeredPass, NewPipeline, Unretained, Cropped, TwoMips, TwoLayers, Heap, HeapTo, Untracked, FromView, NoReadUsage, NegativeZero, TooBig, FromBuffer, NeverCleared,
-    LoadLost, FromBadCopy, IndirectCommands, IndirectDraw, NextCommandBuffer, Dropped, Cases
+    LoadLost, FromBadCopy, IndirectCommands, IndirectDraw, NextCommandBuffer, ToView, Dropped, Cases
 };
 static const int expected[Cases] = {
     [LaterBufferCopy] = SPDD_TAKEN, [ColourAfter] = SPDD_BLIT_CALL, [SecondCopy] = SPDD_BLIT_CALL, [ReadInBlit] = SPDD_BLIT_CALL, [SourceWrittenInBlit] = SPDD_BLIT_CALL,
     [FenceInBlit] = SPDD_BLIT_CALL, [SignpostInBlit] = SPDD_BLIT_CALL, [ManyArguments] = SPDD_BLIT_CALL, [ComputeNext] = SPDD_BUFFER_CALL, [BlitNext] = SPDD_BUFFER_CALL,
     [CommitNext] = SPDD_BUFFER_CALL, [SignalNext] = SPDD_BUFFER_CALL, [HandlerNext] = SPDD_BUFFER_CALL, [StatusNext] = SPDD_BUFFER_CALL, [PresentNext] = SPDD_BUFFER_CALL,
     [ParallelNext] = SPDD_BUFFER_CALL, [OtherPassNext] = SPDD_TARGET, [DepthOnly] = SPDD_TARGET, [ClearedAfter] = SPDD_ACTIONS, [NotStored] = SPDD_ACTIONS, [CountedPass] = SPDD_COUNTERS,
-    [CountedBlit] = SPDD_BUFFER, [SmallerPass] = SPDD_SHAPE, [SmallerColour] = SPDD_SHAPE, [LayeredPass] = SPDD_SHAPE, [NewPipeline] = SPDD_NOT_READY, [Unretained] = SPDD_BUFFER,
-    [Cropped] = SPDD_PART, [TwoMips] = SPDD_TEXTURE, [TwoLayers] = SPDD_TEXTURE, [Heap] = SPDD_TEXTURE, [HeapTo] = SPDD_TEXTURE, [Untracked] = SPDD_TEXTURE, [FromView] = SPDD_TEXTURE, [NoReadUsage] = SPDD_TEXTURE,
+    [CountedBlit] = SPDD_COUNTED_BLIT, [SmallerPass] = SPDD_SHAPE, [SmallerColour] = SPDD_SHAPE, [LayeredPass] = SPDD_SHAPE, [NewPipeline] = SPDD_NOT_READY,
+    [Cropped] = SPDD_PART, [TwoMips] = SPDD_TEXTURE, [TwoLayers] = SPDD_TEXTURE, [Heap] = SPDD_TEXTURE, [HeapTo] = SPDD_TEXTURE, [Untracked] = SPDD_TEXTURE, [NoReadUsage] = SPDD_TEXTURE,
     [NegativeZero] = SPDD_VALUES, [TooBig] = SPDD_VALUES, [FromBuffer] = SPDD_VALUES, [NeverCleared] = SPDD_VALUES, [LoadLost] = SPDD_VALUES, [FromBadCopy] = SPDD_VALUES,
     [NextCommandBuffer] = SPDD_BUFFER_CALL, [Dropped] = -1,
 };
 
+// The ways to ask for a command buffer. The arm64 clients have the calls for the first and the last.
+enum { Retains, RetainsNot, RetainsNotByDescriptor, Kinds };
+static id<MTLCommandBuffer> buffer(id<MTLCommandQueue> q, int kind) {
+    if (kind == Retains) return [q commandBuffer];
+    if (kind == RetainsNot) return [q commandBufferWithUnretainedReferences];
+    MTLCommandBufferDescriptor *d = [MTLCommandBufferDescriptor new];
+    d.retainedReferences = NO;
+    d.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    return [q commandBufferWithDescriptor:d];
+}
+#define KEPT __attribute__((objc_precise_lifetime))  // to the end of its scope: the command buffer may not retain it
+
 @interface DepthDrawTests : XCTestCase @end
 @implementation DepthDrawTests {
+    int kind;
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> into, one, cover, two, twoFull, indirect;
-    id<MTLComputePipelineState> add;
+    id<MTLRenderPipelineState> into, one, cover, two, twoFull, indirect, four;
+    id<MTLComputePipelineState> add, sum;
     id<MTLDepthStencilState> write;
     id<MTLCounterSampleBuffer> samples;
 }
@@ -104,8 +120,15 @@ static const int expected[Cases] = {
     d.fragmentFunction = [lib newFunctionWithName:@"bare"];
     d.supportIndirectCommandBuffers = YES;
     indirect = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [lib newFunctionWithName:@"four"];
+    d.supportIndirectCommandBuffers = NO;
+    d.colorAttachments[0].blendingEnabled = NO;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+    for (int i = 1; i < 4; i++) d.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA16Float;
+    four = [dev newRenderPipelineStateWithDescriptor:d error:&e];
     add = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add"] error:&e];
-    XCTAssertTrue(into && one && cover && two && twoFull && indirect && add, @"%@", e);
+    sum = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"sum"] error:&e];
+    XCTAssertTrue(into && one && cover && two && twoFull && indirect && four && add && sum, @"%@", e);
     MTLDepthStencilDescriptor *s = [MTLDepthStencilDescriptor new];
     s.depthCompareFunction = MTLCompareFunctionGreaterEqual;
     s.depthWriteEnabled = YES;
@@ -141,6 +164,8 @@ static const int expected[Cases] = {
     for (int i = 0; i < SPDD_PIPES; i++) spdd_pipes[i].pipe = nil;
     for (int i = 0; i < SPDD_FRAMES; i++) { for (int k = 0; k < spdd_ring[i].n; k++) CFRelease(spdd_ring[i].cb[k]); spdd_ring[i].n = 0; }
     spdd_frames = 0;
+    spdd_said = 0;
+    for (int i = 0; i < SPDD_WAYS; i++) atomic_store(&spdd_count[i], 0), atomic_store(&spdd_last[i], NULL), spdd_logged[i] = 0;
 }
 
 - (id<MTLTexture>)texture:(MTLPixelFormat)f usage:(MTLTextureUsage)u from:(id)maker with:(void (^)(MTLTextureDescriptor *))change {
@@ -183,12 +208,13 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
         if (c == TwoLayers) d.textureType = MTLTextureType2DArray, d.arrayLength = 2;
         if (c == Untracked) d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     };
-    id<MTLTexture> a = [self texture:zf usage:c == NoReadUsage ? MTLTextureUsageRenderTarget : all from:source with:odd], b = [self texture:zf usage:MTLTextureUsageRenderTarget from:target with:odd];
-    id<MTLTexture> c0 = [self texture:MTLPixelFormatRGBA16Float usage:all from:dev with:nil], c1 = [self texture:MTLPixelFormatR32Float usage:all from:dev with:nil];
-    id<MTLTexture> copy0 = [self texture:MTLPixelFormatRGBA16Float usage:all from:dev with:nil], extra = [self texture:zf usage:all from:dev with:nil];
-    id<MTLBuffer> buf = [dev newBufferWithLength:W * H * 8 options:0], vis = [dev newBufferWithLength:64 options:0], out = [dev newBufferWithLength:W * H * 32 options:0];
+    KEPT NSMutableArray *keep = [NSMutableArray array];
+    KEPT id<MTLTexture> a = [self texture:zf usage:c == NoReadUsage ? MTLTextureUsageRenderTarget : all from:source with:odd], b = [self texture:zf usage:MTLTextureUsageRenderTarget from:target with:odd];
+    KEPT id<MTLTexture> c0 = [self texture:MTLPixelFormatRGBA16Float usage:all from:dev with:nil], c1 = [self texture:MTLPixelFormatR32Float usage:all from:dev with:nil];
+    KEPT id<MTLTexture> copy0 = [self texture:MTLPixelFormatRGBA16Float usage:all from:dev with:nil], extra = [self texture:zf usage:all from:dev with:nil];
+    KEPT id<MTLBuffer> buf = [dev newBufferWithLength:W * H * 8 options:0], vis = [dev newBufferWithLength:64 options:0], out = [dev newBufferWithLength:W * H * 32 options:0];
     for (int i = 0; i < W * H * 2; i++) ((uint32_t *)buf.contents)[i] = (uint32_t)i * 2654435761u >> 3 & 0x3f7fffff;
-    id<MTLCommandBuffer> cb = c == Unretained ? [queue commandBufferWithUnretainedReferences] : [queue commandBuffer];
+    id<MTLCommandBuffer> cb = buffer(queue, c == Unretained ? RetainsNot : kind);
     __block id<MTLCommandBuffer> last = cb;
 
     // What the copy copies: drawn depth and stencil. Everything the frame reads back is cleared first.
@@ -202,7 +228,8 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
         MTLDepthStencilDescriptor *s = [MTLDepthStencilDescriptor new];
         s.depthWriteEnabled = YES;
         [r setRenderPipelineState:cover];
-        [r setDepthStencilState:[dev newDepthStencilStateWithDescriptor:s]];
+        [keep addObject:[dev newDepthStencilStateWithDescriptor:s]];
+        [r setDepthStencilState:keep[0]];
         [r setVertexBytes:(float[]){.3} length:4 atIndex:0];
         [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
@@ -239,12 +266,12 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
         if (c == FromBadCopy) { int on = atomic_exchange(&spdd_on, 0); [e copyFromTexture:extra toTexture:a]; atomic_store(&spdd_on, on); }
     }
     [e copyFromTexture:c0 toTexture:copy0];
-    id<MTLTexture> from = c == FromView ? [a newTextureViewWithPixelFormat:zf] : a;
+    KEPT id<MTLTexture> from = c == FromView ? [a newTextureViewWithPixelFormat:zf] : a;
     if (c == Region || c == Cropped)
         [e copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:c == Cropped ? MTLSizeMake(W, H / 2, 1) : whole toTexture:b destinationSlice:0 destinationLevel:0 destinationOrigin:o];
     else if (c == Slices) [e copyFromTexture:from sourceSlice:0 sourceLevel:0 toTexture:b destinationSlice:0 destinationLevel:0 sliceCount:1 levelCount:1];
     else [e copyFromTexture:from toTexture:b];
-    id<MTLFence> fence = [dev newFence];
+    KEPT id<MTLFence> fence = [dev newFence];
     switch (c) {
         case Labels: e.label = @"copies"; [e pushDebugGroup:@"x"]; [e popDebugGroup]; break;
         case ColourAfter: [e copyFromTexture:copy0 toTexture:c0]; break;
@@ -260,13 +287,13 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
             break;
         case FenceInBlit: [e updateFence:fence]; break;
         case SignpostInBlit: [e insertDebugSignpost:@"here"]; break;
-        case Dropped: [e endEncoding]; cb = [queue commandBuffer]; last = cb; e = nil; break;
+        case Dropped: [e endEncoding]; cb = buffer(queue, kind); last = cb; e = nil; break;
         default: break;
     }
     if (c == LaterBufferCopy || c == Plain) [e copyFromBuffer:buf sourceOffset:64 toBuffer:vis destinationOffset:32 size:16];
     [e endEncoding];
 
-    id<MTLSharedEvent> event = [dev newSharedEvent];
+    KEPT id<MTLSharedEvent> event = [dev newSharedEvent];
     CAMetalLayer *layer;
     __block BOOL handled = NO;
     switch (c) {
@@ -278,8 +305,8 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
             break;
         }
         case BlitNext: e = [cb blitCommandEncoder]; [e copyFromTexture:b toTexture:extra]; [e endEncoding]; break;
-        case CommitNext: [cb commit]; cb = [queue commandBuffer]; break;
-        case NextCommandBuffer: { id<MTLCommandBuffer> before = cb; cb = [queue commandBuffer]; [before enqueue]; [before commit]; break; }
+        case CommitNext: [cb commit]; cb = buffer(queue, kind); break;
+        case NextCommandBuffer: { id<MTLCommandBuffer> before = cb; cb = buffer(queue, kind); [before enqueue]; [before commit]; break; }
         case SignalNext: [cb encodeSignalEvent:event value:3]; break;
         case HandlerNext: [cb addCompletedHandler:^(id<MTLCommandBuffer> x) { handled = YES; }]; break;
         case StatusNext: XCTAssertEqual(cb.status, MTLCommandBufferStatusNotEnqueued); break;
@@ -296,8 +323,9 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
     }
 
     // The pass that loads the copy.
-    id<MTLTexture> small = c == SmallerColour ? [self texture:MTLPixelFormatR32Float usage:all from:dev with:^(MTLTextureDescriptor *d) { d.width = W / 2; }] : c1;
-    p = pass(b, MTLLoadActionLoad, c == LayeredPass ? @[] : c == NewPipeline ? @[ c0, c1, [self texture:MTLPixelFormatRG16Float usage:all from:dev with:nil] ] : @[ c0, small ]);
+    KEPT id<MTLTexture> small = c == SmallerColour ? [self texture:MTLPixelFormatR32Float usage:all from:dev with:^(MTLTextureDescriptor *d) { d.width = W / 2; }] : c1;
+    KEPT id<MTLTexture> third = [self texture:MTLPixelFormatRG16Float usage:all from:dev with:nil], onto = c == ToView ? [b newTextureViewWithPixelFormat:zf] : b;
+    p = pass(onto, MTLLoadActionLoad, c == LayeredPass ? @[] : c == NewPipeline ? @[ c0, c1, third ] : @[ c0, small ]);
     p.visibilityResultBuffer = vis;
     if (c == DepthOnly) p.stencilAttachment.texture = extra, p.stencilAttachment.loadAction = MTLLoadActionLoad;
     if (c == DepthOnly) p.depthAttachment.texture = extra;
@@ -329,11 +357,13 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
         [r setStencilReferenceValue:n & 255];
         if (c == IndirectDraw) {
             id<MTLBuffer> args = [dev newBufferWithBytes:(uint32_t[]){15, 1, 3, 0} length:16 options:0];
+            [keep addObject:args];
             [r drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:args indirectBufferOffset:0];
         } else if (c == IndirectCommands) {
             MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
             d.commandTypes = MTLIndirectCommandTypeDraw; d.inheritBuffers = YES; d.inheritPipelineState = YES;
             id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:1 options:0];
+            [keep addObject:icb];
             [[icb indirectRenderCommandAtIndex:0] drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:15 instanceCount:1 baseInstance:0];
             [r setRenderPipelineState:indirect];
             [r executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
@@ -355,7 +385,7 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
     at = W * H * 16;
     [e copyFromTexture:c0 sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:whole toBuffer:out destinationOffset:at destinationBytesPerRow:W * 8 destinationBytesPerImage:W * H * 8];
     [e endEncoding];
-    id<MTLBuffer> second = [dev newBufferWithLength:W * H * 4 options:0];
+    KEPT id<MTLBuffer> second = [dev newBufferWithLength:W * H * 4 options:0];
     e = [cb blitCommandEncoder];
     [e copyFromTexture:c1 sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:whole toBuffer:second destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
     [e endEncoding];
@@ -392,13 +422,15 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
 - (void)testEveryWayGivesTheSameBits {
     [self start:"1"];
     [self warm];
-    for (int c = 0; c < Cases; c++) {
+    for (kind = 0; kind < Kinds; kind++) for (int c = 0; c < Cases; c++) {
         if ((c == CountedPass || c == CountedBlit) && !samples) continue;
         for (uint32_t seed = 1; seed < 4; seed++) {
-            if (c == NewPipeline && seed > 1) break;
+            if (c == NewPipeline && (kind || seed > 1)) break;
             int way = [self compare:c seed:seed];
             if (c == SecondCopy || c == BlitNext) continue;  // two copies, two ways: the bits say it
-            XCTAssertEqual(way, expected[c], @"case %d went \"%s\"", c, way < 0 ? "nowhere" : spdd_ways[way]);
+            // Metal's validation asks a command buffer that retains nothing about each object that goes.
+            if (c == Dropped && kind && way == SPDD_BUFFER_CALL && !strcmp(atomic_load(&spdd_last[way]), "testObjectReferenced:wasInternallyRetained:")) continue;
+            XCTAssertEqual(way, expected[c], @"kind %d, case %d went \"%s\" (%s)", kind, c, way < 0 ? "nowhere" : spdd_ways[way], way < 0 ? "" : atomic_load(&spdd_last[way]) ?: "");
         }
     }
 }
@@ -410,6 +442,7 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
     for (uint32_t i = 0; i < 300; i++) @autoreleasepool {
         Case c = i % 3 ? Plain : (i * 7919u >> 2) % Dropped;
         if (((c == CountedPass || c == CountedBlit) && !samples)) c = Plain;
+        kind = i / 3 % Kinds;
         [self compare:c seed:100 + i];
     }
     XCTAssertGreaterThan(atomic_load(&spdd_count[SPDD_TAKEN]) - taken, 200u);
@@ -491,10 +524,237 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> depth, MTLLoadAction l, NSAr
     for (int i = 0; i < 4; i++) want[i] = [self frame:Plain seed:50 + i][0];
     atomic_store(&spdd_on, 1);
     NSData *__strong *w = want;
-    dispatch_apply(64, dispatch_get_global_queue(0, 0), ^(size_t i) { @autoreleasepool {
+    for (kind = 0; kind < Kinds; kind++) dispatch_apply(64, dispatch_get_global_queue(0, 0), ^(size_t i) { @autoreleasepool {
         NSArray *g = [self frame:i % 5 ? Plain : (Case)(ColourAfter + i / 5 % 8) seed:50 + i % 4];
         if (i % 5) XCTAssertEqualObjects(g[0], w[i % 4]);
     } });
+}
+
+// ---- a frame of the captured game's shape
+
+// What the GPU dump says of the frame with the copy, with our own draws: its size, formats, usage bits, actions, and order,
+// in two command buffers, twice over with the same textures. by: the copies' method. All that's left, and how many were drawn.
+- (NSData *)gameFrames:(BOOL)on by:(SEL)by drawn:(uint32_t *)drawn {
+    enum { GW = 1902, GH = 1338, N = GW * GH };
+    void (^big)(MTLTextureDescriptor *) = ^(MTLTextureDescriptor *d) { d.width = GW, d.height = GH; };
+    MTLPixelFormat zf = MTLPixelFormatDepth32Float_Stencil8, f16 = MTLPixelFormatRGBA16Float;
+    KEPT id<MTLTexture> scene = [self texture:f16 usage:7 from:dev with:big], sceneCopy = [self texture:f16 usage:5 from:dev with:big];
+    KEPT id<MTLTexture> z = [self texture:zf usage:0x15 from:dev with:big], zCopy = [self texture:zf usage:4 from:dev with:big];
+    KEPT NSMutableArray<id<MTLTexture>> *g = [NSMutableArray array];
+    for (int i = 0; i < 4; i++) [g addObject:[self texture:i ? f16 : MTLPixelFormatR32Float usage:5 from:dev with:big]];
+    KEPT id<MTLBuffer> constants = [dev newBufferWithLength:4096 options:0], other = [dev newBufferWithLength:4096 options:0], vis = [dev newBufferWithLength:64 options:0];
+    KEPT id<MTLBuffer> sums = [dev newBufferWithLength:GW * 16 options:0], out = [dev newBufferWithLength:N * 98 options:0];
+    memset(constants.contents, 7, 4096);
+    uint32_t before = atomic_load(&spdd_count[SPDD_TAKEN]);
+    atomic_store(&spdd_on, on);
+    void (^draws)(id<MTLRenderCommandEncoder>, id, uint32_t, int, int) = ^(id<MTLRenderCommandEncoder> r, id pipe, uint32_t seed, int n, int vertices) {
+        [r setRenderPipelineState:pipe];
+        [r setDepthStencilState:self->write];
+        for (int i = 0; i < n; i++) {
+            uint32_t k = seed + i;
+            [r setStencilReferenceValue:k * 37 & 255];
+            [r setVertexBytes:&k length:4 atIndex:0];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertices];
+        }
+        [r endEncoding];
+    };
+    id<MTLCommandBuffer> cb;
+    for (uint32_t frame = 0; frame < 2; frame++) @autoreleasepool {
+        cb = buffer(queue, kind);
+        MTLRenderPassDescriptor *p = pass(z, MTLLoadActionClear, @[ scene ]);
+        p.colorAttachments[0].loadAction = MTLLoadActionClear;
+        p.depthAttachment.clearDepth = 0;
+        draws([cb renderCommandEncoderWithDescriptor:p], one, frame * 100, 40, 12);
+        [cb commit];
+        cb = buffer(queue, kind);
+        draws([cb renderCommandEncoderWithDescriptor:pass(z, MTLLoadActionLoad, @[ scene ])], one, frame * 100 + 50, 20, 9);
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        for (int i = 0; i < 2; i++) {
+            id<MTLTexture> from = i ? z : scene, to = i ? zCopy : sceneCopy;
+            if (by == @selector(copyFromTexture:toTexture:)) [e copyFromTexture:from toTexture:to];
+            else [e copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(GW, GH, 1) toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        [e copyFromBuffer:constants sourceOffset:256 toBuffer:other destinationOffset:512 size:464];
+        [e endEncoding];
+        p = pass(zCopy, MTLLoadActionLoad, g);
+        p.colorAttachments[0].loadAction = MTLLoadActionClear;
+        p.visibilityResultBuffer = vis;
+        id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:p];
+        [r setVisibilityResultMode:MTLVisibilityResultModeCounting offset:frame * 8];
+        draws(r, four, frame * 100 + 80, 8, 6);
+        id<MTLComputeCommandEncoder> k = [cb computeCommandEncoder];
+        [k setComputePipelineState:sum];
+        [k setTexture:sceneCopy atIndex:0]; [k setTexture:g[0] atIndex:1]; [k setBuffer:sums offset:0 atIndex:0];
+        [k dispatchThreads:MTLSizeMake(GW, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [k endEncoding];
+        draws([cb renderCommandEncoderWithDescriptor:pass(z, MTLLoadActionLoad, @[ scene ])], one, frame * 100 + 90, 2, 6);
+        [cb commit];
+    }
+    atomic_store(&spdd_on, 0);
+    cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    __block NSUInteger at = 0;
+    void (^read)(id<MTLTexture>, int, MTLBlitOption) = ^(id<MTLTexture> t, int bytes, MTLBlitOption o) {
+        [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(GW, GH, 1) toBuffer:out destinationOffset:at destinationBytesPerRow:GW * bytes
+            destinationBytesPerImage:N * bytes options:o];
+        at += (N * bytes + 255) & ~255;
+    };
+    for (id<MTLTexture> t in @[ z, zCopy ]) { read(t, 4, MTLBlitOptionDepthFromDepthStencil); read(t, 1, MTLBlitOptionStencilFromDepthStencil); }
+    for (id<MTLTexture> t in [g arrayByAddingObjectsFromArray:@[ scene, sceneCopy ]]) read(t, t.pixelFormat == f16 ? 8 : 4, 0);
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    XCTAssertEqual(cb.status, MTLCommandBufferStatusCompleted, @"%@", cb.error);
+    *drawn = atomic_load(&spdd_count[SPDD_TAKEN]) - before;
+    NSMutableData *all = [NSMutableData dataWithBytes:out.contents length:at];
+    for (id<MTLBuffer> b in @[ other, vis, sums ]) [all appendBytes:b.contents length:b.length];
+    return all;
+}
+- (void)testTheGamesFrame {
+    [self start:"1"];
+    SEL ways[] = {@selector(copyFromTexture:toTexture:), @selector(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:)};
+    uint32_t drawn = 0;
+    for (int i = 0; i < 400 && !drawn; i++) @autoreleasepool { [self gameFrames:YES by:ways[0] drawn:&drawn]; }  // its pipeline's made
+    for (kind = 0; kind < Kinds; kind++) for (int w = 0; w < 2; w++) @autoreleasepool {
+        NSData *off = [self gameFrames:NO by:ways[w] drawn:&drawn];
+        XCTAssertEqual(drawn, 0u);
+        NSData *on = [self gameFrames:YES by:ways[w] drawn:&drawn];
+        XCTAssertEqual(drawn, 2u, @"kind %d, way %d: %@", kind, w, spdd_counts((uint32_t[SPDD_WAYS]){0}));
+        XCTAssertTrue([off isEqualToData:on], @"kind %d, way %d", kind, w);
+        const uint64_t *seen = (const uint64_t *)((const char *)on.bytes + on.length - 1902 * 16 - 64);
+        XCTAssertTrue(seen[0] && seen[1], @"the pass's draws pass the depth test somewhere");
+    }
+}
+
+// ---- how long what's ours lives
+
+static NSPointerArray *views;  // weakly, every view made
+static id (*view_o)(id, SEL, MTLPixelFormat) NS_RETURNS_RETAINED;
+NS_RETURNS_RETAINED static id view_made(id self, SEL _cmd, MTLPixelFormat f) {
+    id v = view_o(self, _cmd, f);
+    @synchronized (NSProcessInfo.processInfo) { [views addPointer:(__bridge void *)v]; }
+    return v;
+}
+static int views_alive(void) {
+    @autoreleasepool { @synchronized (NSProcessInfo.processInfo) { return (int)views.allObjects.count; } }
+}
+- (void)countViews {
+    views = [NSPointerArray weakObjectsPointerArray];
+    KEPT id<MTLTexture> t = [self texture:MTLPixelFormatDepth32Float_Stencil8 usage:0x15 from:dev with:nil];
+    Method m = class_getInstanceMethod(object_getClass(t), @selector(newTextureViewWithPixelFormat:));
+    view_o = (void *)method_getImplementation(m);
+    remember(m, (IMP *)&view_o);
+    method_setImplementation(m, (IMP)view_made);
+}
+
+// A copy drawn, in a command buffer that waits for the event (if any). What the client has of it goes in mine; out gets the depth.
+- (id<MTLCommandBuffer>)drawn:(uint32_t)seed after:(id<MTLSharedEvent>)event mine:(NSMutableArray *)mine out:(id<MTLBuffer>)out {
+    id<MTLTexture> a = [self texture:MTLPixelFormatDepth32Float_Stencil8 usage:0x15 from:dev with:nil], b = [self texture:MTLPixelFormatDepth32Float_Stencil8 usage:4 from:dev with:nil];
+    [mine addObjectsFromArray:@[ a, b ]];
+    id<MTLCommandBuffer> cb = buffer(queue, kind);
+    if (event) [cb encodeWaitForEvent:event value:1];
+    id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:pass(a, MTLLoadActionClear, @[])];
+    [r setRenderPipelineState:into];
+    [r setDepthStencilState:write];
+    [r setVertexBytes:&seed length:4 atIndex:0];
+    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:30];
+    [r endEncoding];
+    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    [e copyFromTexture:a toTexture:b];
+    [e endEncoding];
+    [[cb renderCommandEncoderWithDescriptor:pass(b, MTLLoadActionLoad, @[])] endEncoding];
+    e = [cb blitCommandEncoder];
+    [e copyFromTexture:b sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4
+               options:MTLBlitOptionDepthFromDepthStencil];
+    [e endEncoding];
+    return cb;
+}
+- (NSData *)startLifetimes:(id<MTLBuffer>)out {
+    [self start:"1"];
+    [self countViews];
+    atomic_store(&spdd_on, 0);
+    NSMutableArray *mine KEPT = [NSMutableArray array];
+    id<MTLCommandBuffer> cb = [self drawn:5 after:nil mine:mine out:out];
+    [cb commit]; [cb waitUntilCompleted];
+    NSData *want = [NSData dataWithBytes:out.contents length:out.length];
+    atomic_store(&spdd_on, 1);
+    for (int i = 0; i < 400 && !atomic_load(&spdd_count[SPDD_TAKEN]); i++) @autoreleasepool {
+        NSMutableArray *m KEPT = [NSMutableArray array];
+        cb = [self drawn:5 after:nil mine:m out:out];
+        [cb commit]; [cb waitUntilCompleted];
+        usleep(5000);
+    }
+    XCTAssertGreaterThan(atomic_load(&spdd_count[SPDD_TAKEN]), 0u);
+    return want;
+}
+static BOOL soon(BOOL (^so)(void)) {
+    for (int i = 0; i < 1000 && !so(); i++) usleep(1000);
+    return so();
+}
+
+// The view lives while the GPU may read it, and no longer: not even when the client keeps the command buffer. The client lets
+// go of its textures as early as it may with a real copy: right after the commit if the command buffer retains them, else
+// as it completes, in a handler of its own that's called before ours or after.
+- (void)testViewLivesUntilTheGPUIsDone {
+    KEPT id<MTLBuffer> out = [dev newBufferWithLength:W * H * 4 options:0];
+    NSData *want = [self startLifetimes:out];
+    for (kind = 0; kind < Kinds; kind++) for (int first = 0; first < 2; first++) for (int i = 0; i < 5; i++) {
+        XCTAssertTrue(soon(^{ return (BOOL)(views_alive() == 0); }), @"kind %d: %d left", kind, views_alive());
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        __weak id source;
+        id<MTLCommandBuffer> cb;
+        NSMutableArray *mine = [NSMutableArray array];
+        @autoreleasepool {
+            uint32_t before = atomic_load(&spdd_count[SPDD_TAKEN]);
+            cb = [self drawn:5 after:event mine:mine out:out];
+            XCTAssertEqual(atomic_load(&spdd_count[SPDD_TAKEN]), before + 1);
+            source = mine[0];
+            if (kind != Retains) [cb addCompletedHandler:^(id<MTLCommandBuffer> x) { [mine removeAllObjects]; }];
+            memset(out.contents, 0, out.length);
+            [cb commit];
+            if (kind == Retains) [mine removeAllObjects];
+        }
+        usleep(2000);
+        XCTAssertEqual(views_alive(), 1, @"kind %d: the view is gone before the GPU has run", kind);
+        XCTAssertNotNil(source);
+        event.signaledValue = 1;
+        [cb waitUntilCompleted];
+        XCTAssertEqual(cb.status, MTLCommandBufferStatusCompleted, @"%@", cb.error);
+        XCTAssertEqual(memcmp(out.contents, want.bytes, want.length), 0);
+        XCTAssertTrue(soon(^{ return (BOOL)(views_alive() == 0); }), @"kind %d: the view outlives the GPU's work, with the command buffer", kind);
+        XCTAssertTrue(soon(^{ return (BOOL)(source == nil); }), @"kind %d: and so does the client's texture", kind);
+        XCTAssertNotNil(cb);
+    }
+}
+
+// Thousands of frames, three on the GPU at a time, and command buffers never committed: nothing's left of any.
+- (void)testNothingIsLeftOfThousands {
+    KEPT id<MTLBuffer> out = [dev newBufferWithLength:W * H * 4 options:0];
+    NSData *want = [self startLifetimes:out];
+    NSUInteger size = 0;
+    for (kind = 0; kind < Kinds; kind++) {
+        dispatch_semaphore_t room = dispatch_semaphore_create(3);
+        for (int i = 0; i < 1500; i++) @autoreleasepool {
+            NSMutableArray *mine = [NSMutableArray array];
+            BOOL dropped = i % 10 == 9;
+            if (!dropped) dispatch_semaphore_wait(room, DISPATCH_TIME_FOREVER);
+            id<MTLCommandBuffer> cb = [self drawn:5 after:nil mine:mine out:out];
+            if (dropped) continue;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> x) {
+                XCTAssertEqual(x.status, MTLCommandBufferStatusCompleted, @"%@", x.error);
+                [mine removeAllObjects];
+                dispatch_semaphore_signal(room);
+            }];
+            [cb commit];
+            if (i == 100 && !size) { [cb waitUntilCompleted]; size = dev.currentAllocatedSize; }
+        }
+        for (int i = 0; i < 3; i++) dispatch_semaphore_wait(room, DISPATCH_TIME_FOREVER);
+        for (int i = 0; i < 3; i++) dispatch_semaphore_signal(room);
+        XCTAssertTrue(soon(^{ return (BOOL)(views_alive() == 0); }), @"kind %d: %d views left", kind, views_alive());
+        XCTAssertEqual(memcmp(out.contents, want.bytes, want.length), 0);
+    }
+    XCTAssertGreaterThan(atomic_load(&spdd_count[SPDD_TAKEN]), 4400u);
+    XCTAssertLessThan(dev.currentAllocatedSize, size + (16 << 20));
 }
 
 // Command buffers thrown away with a copy held, and one that fails to be made anything of, leave nothing behind.
@@ -570,6 +830,95 @@ static void late_commit(id self, SEL _cmd) {
     method_setImplementation(m, (IMP)late_commit_o);
 }
 
+// sphover.m hooks the presents after this has hooked its calls, and reads the drawable's last rows in the client's command
+// buffer just before one: every 4th frame, or every frame after a touch, with a pass on the drawable or, as here too, a blit.
+enum { ROWS = 3, SIDE = 64 };
+static void (*strip_o)(id, SEL, id);
+static id<MTLBuffer> strip_rows;
+static int strip_now, strip_reads;  // strip_now: 0 none, 1 a blit, 2 a pass, then the blit
+static void strip_present(id self, SEL _cmd, id<CAMetalDrawable> d) {
+    XCTAssertFalse(strstr(object_getClassName(self), "SPDDHeld_") != NULL);
+    id<MTLCommandBuffer> cb = self;
+    if (strip_now == 2) {
+        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+        p.colorAttachments[0].texture = d.texture;
+        p.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        p.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:p] endEncoding];
+    }
+    if (strip_now) {
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        [e copyFromTexture:d.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, SIDE - ROWS, 0) sourceSize:MTLSizeMake(SIDE, ROWS, 1) toBuffer:strip_rows destinationOffset:0
+            destinationBytesPerRow:SIDE * 4 destinationBytesPerImage:SIDE * 4 * ROWS];
+        [e endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> x) { strip_reads++; }];
+    }
+    strip_o(self, _cmd, d);
+}
+- (void)testNextToTheStripsRead {
+    [self start:"1"];
+    [self warm];
+    Method m = class_getInstanceMethod(object_getClass([queue commandBuffer]), @selector(presentDrawable:));
+    strip_o = (void *)method_getImplementation(m);
+    remember(m, (IMP *)&strip_o);
+    method_setImplementation(m, (IMP)strip_present);
+    XCTAssertTrue(soon(^{ return (BOOL)(spdd_pipe((spdd_key){{0}}) != nil); }));  // these passes have no colour
+    strip_rows = [dev newBufferWithLength:SIDE * 4 * ROWS options:0];
+    strip_reads = 0;
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = dev, layer.drawableSize = CGSizeMake(SIDE, SIDE), layer.framebufferOnly = NO;
+    KEPT id<MTLBuffer> out = [dev newBufferWithLength:W * H * 4 options:0];
+    enum { SameBuffer, BesideBlit, BesideBuffer, Places };
+    int reads = 0;
+    for (kind = 0; kind < Kinds; kind++) for (int place = 0; place < Places; place++) {
+        NSData *want;
+        // Off, then on: idle, when the strip is read every 4th frame, then just touched, when it's every one.
+        for (int i = 0; i < 17; i++) @autoreleasepool {
+            KEPT id<MTLTexture> a = [self texture:MTLPixelFormatDepth32Float_Stencil8 usage:0x15 from:dev with:nil], b = [self texture:MTLPixelFormatDepth32Float_Stencil8 usage:4 from:dev with:nil];
+            KEPT id<CAMetalDrawable> d = [layer nextDrawable];
+            XCTAssertNotNil(d);
+            strip_now = i <= 8 && i % 4 ? 0 : 1 + i / 4 % 2;
+            reads += strip_now != 0;
+            atomic_store(&spdd_on, i > 0);
+            uint32_t drawn = atomic_load(&spdd_count[SPDD_TAKEN]), let_go = atomic_load(&spdd_count[SPDD_BUFFER_CALL]), seed = 77;
+            id<MTLCommandBuffer> cb = buffer(queue, kind), shown = place == SameBuffer ? cb : buffer(queue, kind);
+            id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:pass(a, MTLLoadActionClear, @[])];
+            [r setRenderPipelineState:into]; [r setDepthStencilState:write];
+            [r setVertexBytes:&seed length:4 atIndex:0];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:30];
+            [r endEncoding];
+            MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+            p.colorAttachments[0].texture = d.texture;
+            p.colorAttachments[0].loadAction = MTLLoadActionClear;
+            p.colorAttachments[0].storeAction = MTLStoreActionStore;
+            p.colorAttachments[0].clearColor = MTLClearColorMake(i / 255., 1, 0, 1);
+            [[shown renderCommandEncoderWithDescriptor:p] endEncoding];
+            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e copyFromTexture:a toTexture:b];
+            if (place != BesideBlit) [e endEncoding];
+            [shown presentDrawable:d];  // with the copy held
+            if (place == BesideBlit) [e endEncoding];
+            [[cb renderCommandEncoderWithDescriptor:pass(b, MTLLoadActionLoad, @[])] endEncoding];
+            e = [cb blitCommandEncoder];
+            [e copyFromTexture:b sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4
+                destinationBytesPerImage:W * H * 4 options:MTLBlitOptionDepthFromDepthStencil];
+            [e endEncoding];
+            if (shown != cb) { [shown commit]; [shown waitUntilCompleted]; XCTAssertEqual(shown.status, MTLCommandBufferStatusCompleted, @"%@", shown.error); }
+            [cb commit]; [cb waitUntilCompleted];
+            XCTAssertEqual(cb.status, MTLCommandBufferStatusCompleted, @"%@", cb.error);
+            if (i) {
+                XCTAssertEqual(memcmp(out.contents, want.bytes, want.length), 0, @"kind %d, place %d, frame %d", kind, place, i);
+                XCTAssertEqual(atomic_load(&spdd_count[SPDD_TAKEN]) - drawn, place != SameBuffer);
+                XCTAssertEqual(atomic_load(&spdd_count[SPDD_BUFFER_CALL]) - let_go, place == SameBuffer);
+            } else want = [NSData dataWithBytes:out.contents length:out.length];
+            const uint8_t *px = strip_rows.contents;  // BGRA
+            if (strip_now) for (int k = 0; k < SIDE * ROWS; k++) if (px[k * 4 + 2] != i || px[k * 4 + 1] != 255) { XCTFail(@"the strip of frame %d has %d", i, px[k * 4 + 2]); break; }
+        }
+    }
+    XCTAssertEqual(strip_reads, reads);
+    strip_rows = nil;
+}
+
 // The dump writes down frames of these, with their times, while they're drawn both ways.
 - (void)testWithTheGPUDump {
     for (int split = 0; split < 2; split++) {
@@ -634,6 +983,27 @@ static BOOL no_family(id self, SEL _cmd, NSInteger f) { return NO; }
     method_setImplementation(m, was);
     XCTAssertEqual(nundo, 0);
     XCTAssertEqual(atomic_load(&spdd_ready), -1);
+}
+
+// A session that draws nothing says so, and why, after a few hundred copies; one that draws says that, once.
+- (void)testSaysWhetherAnythingIsDrawn {
+    [self start:"ab"];
+    [said_by removeAllObjects];
+    for (int i = 0; i < SPDD_ENOUGH - 1; i++) spdd_did(SPDD_TEXTURE, "heap");
+    spdd_tell();
+    XCTAssertEqual(said_by.count, 0u);
+    spdd_did(SPDD_BUFFER_CALL, "status");
+    spdd_tell(); spdd_tell();
+    XCTAssertEqualObjects(said_by, (@[ @"NOTHING IS DRAWN, so this session compares nothing: 200 copies, and why: kind of texture 199 (last heap), another call after the blit 1 (last status)" ]));
+    spdd_did(SPDD_TAKEN, NULL);
+    spdd_tell(); spdd_tell();
+    XCTAssertEqual(said_by.count, 2u);
+    XCTAssertEqualObjects(said_by.lastObject, @"copies are being drawn");
+    [self tearDown];
+    [self start:"1"];
+    [said_by removeAllObjects];
+    for (int i = 0; i <= SPDD_LOG; i++) spdd_frame();
+    XCTAssertEqualObjects(said_by, (@[ @"copies in 1800 frames: none", @"NOTHING IS DRAWN yet: no copy of a depth texture in 1800 frames" ]));
 }
 
 - (void)testOnAndOffInTurn {

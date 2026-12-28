@@ -43,6 +43,8 @@ def main():
     p.add_argument("log")
     kept, left, ways = read(p.parse_args().log)
     print(f"{len(kept)} fours of blocks compared, {left} left out (few frames, or none with the copy)")
+    if not ways["drawn"]:
+        print("NOTHING WAS DRAWN: this session compares nothing. Why is in the copies below, and in the log's \"NOTHING IS DRAWN\" line")
     print("copies: " + (", ".join(f"{w} {n}" for w, n in ways.most_common()) or "none"))
     for name, rows in [("all", kept)] + [(HEAT[min(h, 3)], [k for k in kept if k[0] == h]) for h in sorted({k[0] for k in kept})]:
         if len(rows) < 5:

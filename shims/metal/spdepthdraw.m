@@ -37,14 +37,17 @@ typedef NSUInteger SPDDU;
 
 // ---- what became of each copy of a depth texture
 
-enum { SPDD_TAKEN, SPDD_NOT_READY, SPDD_PART, SPDD_TEXTURE, SPDD_VALUES, SPDD_BUFFER, SPDD_BLIT_CALL, SPDD_BUFFER_CALL, SPDD_TARGET,
+enum { SPDD_TAKEN, SPDD_NOT_READY, SPDD_PART, SPDD_TEXTURE, SPDD_VALUES, SPDD_COUNTED_BLIT, SPDD_BLIT_CALL, SPDD_BUFFER_CALL, SPDD_TARGET,
        SPDD_ACTIONS, SPDD_SHAPE, SPDD_COUNTERS, SPDD_NO_OBJECT, SPDD_WAYS };
 static const char *const spdd_ways[SPDD_WAYS] = {
-    "drawn", "not ready", "not a whole texture", "kind of texture", "values not known", "kind of command buffer", "another call in the blit",
+    "drawn", "not ready", "not a whole texture", "kind of texture", "values not known", "blit with counters", "another call in the blit",
     "another call after the blit", "pass with another depth target", "pass's load or store", "pass's shape", "pass with counters", "no view or encoder"};
 static _Atomic uint32_t spdd_count[SPDD_WAYS];
-static _Atomic(SEL) spdd_last_call;  // what the last copy let go by a call was let go by
-static void spdd_did(int way) { atomic_fetch_add_explicit(&spdd_count[way], 1, memory_order_relaxed); }
+static _Atomic(const char *) spdd_last[SPDD_WAYS];  // what it was about the last copy that went that way: the call, or what didn't fit
+static void spdd_did(int way, const char *why) {
+    if (why) atomic_store_explicit(&spdd_last[way], why, memory_order_relaxed);
+    atomic_fetch_add_explicit(&spdd_count[way], 1, memory_order_relaxed);
+}
 
 static _Atomic int spdd_on;     // the arm: whether copies are held now
 static _Atomic int spdd_ready;  // 1: the draw gave the right bits on this GPU; -1: never
@@ -65,7 +68,7 @@ static void spdd_hook(Class c, const char *sel, IMP fn, IMP *orig) {
 // ---- where a depth texture's values came from
 
 enum { SPDD_UNKNOWN, SPDD_GOOD, SPDD_BAD };  // BAD is for good: another thread's clear may run before it on the GPU
-static char spdd_from_key, spdd_cb_key, spdd_held_key;
+static char spdd_from_key, spdd_cb_key, spdd_held_key, spdd_kept_key;
 // Small numbers kept as associations: no object, nothing retained.
 static uintptr_t spdd_from(id t) { return (uintptr_t)((void *(*)(void *, const void *))objc_getAssociatedObject)((__bridge void *)t, &spdd_from_key); }
 static void spdd_set_from(id t, uintptr_t v) {
@@ -74,7 +77,10 @@ static void spdd_set_from(id t, uintptr_t v) {
     ((void (*)(void *, const void *, void *, uintptr_t))objc_setAssociatedObject)((__bridge void *)t, &spdd_from_key, (void *)v, OBJC_ASSOCIATION_ASSIGN);
 }
 static BOOL spdd_is_depth(id<MTLTexture> t) { return t && t.pixelFormat == SPDD_FORMAT; }
-static id<MTLTexture> spdd_root(id<MTLTexture> t) { return t.parentTexture ?: t; }
+static id<MTLTexture> spdd_root(id<MTLTexture> t) {
+    for (id<MTLTexture> p; (p = t.parentTexture); ) t = p;
+    return t;
+}
 static BOOL spdd_fine(double v) { float f = v; return v <= 1 && f >= 0 && !signbit(f); }
 
 // A pass's depth attachment, before it's encoded.
@@ -96,7 +102,7 @@ static void spdd_note_write(id<MTLTexture> t) { if (spdd_is_depth(t)) spdd_set_f
 // A whole copy has its source's values; one the source isn't known for could have any.
 static void spdd_note_copy(id<MTLTexture> from, id<MTLTexture> to, BOOL whole) {
     if (!spdd_is_depth(to)) return;
-    spdd_set_from(spdd_root(to), whole && spdd_from(from) == SPDD_GOOD ? SPDD_GOOD : SPDD_BAD);
+    spdd_set_from(spdd_root(to), whole && spdd_from(spdd_root(from)) == SPDD_GOOD ? SPDD_GOOD : SPDD_BAD);
 }
 
 // ---- the draw
@@ -206,8 +212,7 @@ static IMP spdd_other(id self, SEL cmd) {
     SPDDHeld *h = spdd_let_go(self);
     if (h->on_buffer) spdd_encode_on_buffer(h, self);
     else spdd_encode(h, self);
-    atomic_store_explicit(&spdd_last_call, cmd, memory_order_relaxed);
-    spdd_did(h->on_buffer ? SPDD_BUFFER_CALL : SPDD_BLIT_CALL);
+    spdd_did(h->on_buffer ? SPDD_BUFFER_CALL : SPDD_BLIT_CALL, sel_getName(cmd));
     return class_getMethodImplementation(object_getClass(self), cmd);
 }
 // Every argument register, and x8 for a result in memory, is as the caller left it; so is the stack.
@@ -290,31 +295,40 @@ static BOOL spdd_hold(SPDDHeld *h, id object, BOOL on_buffer) {
 
 // ---- deciding
 
-// A texture of one image, all its own: no view, no heap (which may alias it), nothing of the CPU's or another process's,
-// and one Metal orders by itself, since the pass reads it where the blit did.
-static BOOL spdd_simple(id<MTLTexture> t, MTLTextureUsage needs) {
-    return t.pixelFormat == SPDD_FORMAT && t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 && t.arrayLength == 1 && t.sampleCount == 1 &&
-           t.depth == 1 && t.storageMode == MTLStorageModePrivate && (t.usage & needs) == needs && !t.parentTexture && !t.buffer && !t.iosurface &&
-           !t.heap && !t.isShareable && t.hazardTrackingMode == MTLHazardTrackingModeTracked;
+// NULL for a texture of one image, all its own: no heap (which may alias it), nothing of the CPU's or another process's,
+// and one Metal orders by itself, since the pass reads it where the blit did. Or a view of all of such a one in its own
+// format, which is the same memory by another name. Else what's odd about it.
+static const char *spdd_odd(id<MTLTexture> t, MTLTextureUsage needs) {
+    if (t.textureType != MTLTextureType2D) return "type";
+    if (t.parentTexture) t = spdd_root(t);
+    if (t.pixelFormat != SPDD_FORMAT) return "format";
+    if (t.textureType != MTLTextureType2D || t.depth != 1) return "type";
+    if (t.mipmapLevelCount != 1 || t.arrayLength != 1) return "mips or layers";
+    if (t.sampleCount != 1) return "samples";
+    if (t.storageMode != MTLStorageModePrivate) return "storage";
+    if ((t.usage & needs) != needs) return "usage";
+    if (t.heap) return "heap";
+    if (t.buffer || t.iosurface || t.isShareable) return "shared memory";
+    return t.hazardTrackingMode == MTLHazardTrackingModeTracked ? NULL : "untracked";
 }
 
 // A copy between two depth textures. NO: encode it now.
 static BOOL spdd_take(id self, SEL how, id<MTLTexture> a, id<MTLTexture> b, BOOL whole) {
     if (!spdd_is_depth(a) || !atomic_load_explicit(&spdd_on, memory_order_relaxed)) return NO;
     int way = 0;
-    id<MTLCommandBuffer> cb = nil;
+    const char *why = NULL;
     if (atomic_load_explicit(&spdd_ready, memory_order_acquire) != 1) way = SPDD_NOT_READY;
     else if (!whole || a == b || a.width != b.width || a.height != b.height) way = SPDD_PART;
-    else if (!spdd_simple(a, MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView) || !spdd_simple(b, MTLTextureUsageRenderTarget)) way = SPDD_TEXTURE;
-    else if (spdd_from(a) != SPDD_GOOD) way = SPDD_VALUES;
-    else if (!(cb = objc_getAssociatedObject(self, &spdd_cb_key)) || !cb.retainedReferences) way = SPDD_BUFFER;
+    else if ((why = spdd_odd(a, MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) || (why = spdd_odd(b, MTLTextureUsageRenderTarget))) way = SPDD_TEXTURE;
+    else if (spdd_from(spdd_root(a)) != SPDD_GOOD) way = SPDD_VALUES, why = spdd_from(spdd_root(a)) == SPDD_BAD ? "cleared or copied to" : "never cleared";
+    else if (!objc_getAssociatedObject(self, &spdd_cb_key)) way = SPDD_COUNTED_BLIT;
     if (!way) {
         SPDDHeld *h = [SPDDHeld new];
         h->from = a, h->to = b, h->how = how;
         if (spdd_hold(h, self, NO)) return YES;
         way = SPDD_NO_OBJECT;
     }
-    spdd_did(way);
+    spdd_did(way, why);
     return NO;
 }
 
@@ -348,52 +362,77 @@ static void spdd_h_end(id self, SEL _cmd) {
     SPDDHeld *h = spdd_let_go(self);
     id<MTLCommandBuffer> cb = objc_getAssociatedObject(self, &spdd_cb_key);
     Class held = spdd_held_class(object_getClass(cb));
-    if (!held) { spdd_encode(h, self); spdd_did(SPDD_NO_OBJECT); }
+    if (!held) { spdd_encode(h, self); spdd_did(SPDD_NO_OBJECT, NULL); }
     [(id<MTLBlitCommandEncoder>)self endEncoding];
     if (held) spdd_hold(h, cb, YES);
 }
 
 // Whether the pass is the one: 0, with its pipeline, or why not.
-static int spdd_pass(SPDDHeld *h, MTLRenderPassDescriptor *d, id<MTLRenderPipelineState> __strong *pipe) {
+static int spdd_pass(SPDDHeld *h, MTLRenderPassDescriptor *d, id<MTLRenderPipelineState> __strong *pipe, const char **why) {
     MTLRenderPassDepthAttachmentDescriptor *z = d.depthAttachment;
     MTLRenderPassStencilAttachmentDescriptor *s = d.stencilAttachment;
-    if (z.texture != h->to || s.texture != h->to || z.level || z.slice || z.depthPlane || s.level || s.slice || s.depthPlane) return SPDD_TARGET;
-    if (z.loadAction != MTLLoadActionLoad || s.loadAction != MTLLoadActionLoad || z.storeAction != MTLStoreActionStore || s.storeAction != MTLStoreActionStore ||
-        z.resolveTexture || s.resolveTexture) return SPDD_ACTIONS;
-    SPDDU w = h->to.width, t = h->to.height;
-    if (d.renderTargetArrayLength || (d.renderTargetWidth && d.renderTargetWidth != w) || (d.renderTargetHeight && d.renderTargetHeight != t) || d.rasterizationRateMap ||
-        d.defaultRasterSampleCount > 1 || d.imageblockSampleLength || d.threadgroupMemoryLength || d.tileWidth || d.tileHeight || [d getSamplePositions:NULL count:0]) return SPDD_SHAPE;
+    id<MTLTexture> to = spdd_root(h->to);
+#define SPDD_NOT(way, what) return *why = what, way
+    if (!z.texture || !s.texture) SPDD_NOT(SPDD_TARGET, z.texture ? "no stencil" : "no depth");
+    if (spdd_root(z.texture) != to || spdd_root(s.texture) != to || z.level || z.slice || z.depthPlane || s.level || s.slice || s.depthPlane) SPDD_NOT(SPDD_TARGET, "another texture");
+    if (z.texture.pixelFormat != SPDD_FORMAT || s.texture.pixelFormat != SPDD_FORMAT) SPDD_NOT(SPDD_TARGET, "a view");
+    if (z.loadAction != MTLLoadActionLoad || s.loadAction != MTLLoadActionLoad) SPDD_NOT(SPDD_ACTIONS, "not loaded");
+    if (z.storeAction != MTLStoreActionStore || s.storeAction != MTLStoreActionStore || z.resolveTexture || s.resolveTexture) SPDD_NOT(SPDD_ACTIONS, "not stored");
+    SPDDU w = to.width, t = to.height;
+    if (d.renderTargetArrayLength) SPDD_NOT(SPDD_SHAPE, "layers");
+    if ((d.renderTargetWidth && d.renderTargetWidth != w) || (d.renderTargetHeight && d.renderTargetHeight != t)) SPDD_NOT(SPDD_SHAPE, "size");
+    if (d.rasterizationRateMap || d.defaultRasterSampleCount > 1) SPDD_NOT(SPDD_SHAPE, "rate or samples");
+    if ([d getSamplePositions:NULL count:0]) SPDD_NOT(SPDD_SHAPE, "sample positions");  // Metal takes none for one sample anyway
+    if (d.imageblockSampleLength || d.threadgroupMemoryLength || d.tileWidth || d.tileHeight) SPDD_NOT(SPDD_SHAPE, "tiles");
     spdd_key k = {{0}};
     for (int i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
         id<MTLTexture> x = c.texture;
         if (!x) continue;
-        if (x.textureType != MTLTextureType2D || x.sampleCount != 1 || c.resolveTexture || MAX(x.width >> c.level, 1u) != w || MAX(x.height >> c.level, 1u) != t) return SPDD_SHAPE;
+        if (x.textureType != MTLTextureType2D || x.sampleCount != 1 || c.resolveTexture) SPDD_NOT(SPDD_SHAPE, "a colour target's kind");
+        if (MAX(x.width >> c.level, 1u) != w || MAX(x.height >> c.level, 1u) != t) SPDD_NOT(SPDD_SHAPE, "a colour target's size");
         k.color[i] = (uint16_t)x.pixelFormat;
     }
     for (int i = 0; i < 4; i++) if (d.sampleBufferAttachments[i].sampleBuffer) return SPDD_COUNTERS;
-    return (*pipe = spdd_pipe(k)) ? 0 : SPDD_NOT_READY;
+    if (!(*pipe = spdd_pipe(k))) SPDD_NOT(SPDD_NOT_READY, "pipeline");
+    return 0;
+}
+
+// The client's command buffers may not retain what they use. It keeps its own textures until the GPU is done, as it must
+// for a real copy too, but it knows nothing of the view, so the command buffer has that: until it completes, or if it's
+// never committed until it's gone, which is after Metal is done with its passes (as spgpudump.m's spd_hold). Not the
+// texture: a view retains it, so neither would ever go. The pipelines and the depth states are never freed.
+static void spdd_keep(id<MTLCommandBuffer> cb, id view) {
+    if (cb.retainedReferences) return;
+    NSMutableArray *kept = objc_getAssociatedObject(cb, &spdd_kept_key);
+    if (!kept) {
+        objc_setAssociatedObject(cb, &spdd_kept_key, kept = [NSMutableArray new], OBJC_ASSOCIATION_RETAIN);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { objc_setAssociatedObject(done, &spdd_kept_key, nil, OBJC_ASSOCIATION_RETAIN); }];
+    }
+    [kept addObject:view];
 }
 
 static id spdd_h_render(id self, SEL _cmd, MTLRenderPassDescriptor *d) {
     SPDDHeld *h = spdd_let_go(self);
     id<MTLRenderPipelineState> pipe;
-    int way = spdd_pass(h, d, &pipe);
+    const char *why = NULL;
+    int way = spdd_pass(h, d, &pipe, &why);
     if (!way) {
-        id<MTLTexture> stencil = [h->from newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+        id<MTLTexture> from = spdd_root(h->from), stencil = [from newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
         MTLRenderPassDescriptor *mine = [d copy];  // the client's stays as it is
         mine.depthAttachment.loadAction = mine.stencilAttachment.loadAction = MTLLoadActionDontCare;
         // Not through spdd_render: the pass's depth isn't unknown, it's the source's.
         id<MTLRenderCommandEncoder> e = stencil ? spdd_render_o(self, _cmd, mine) : nil;
         if (e) {
-            spdd_draw(e, pipe, h->from, stencil);
-            spdd_did(SPDD_TAKEN);
+            spdd_keep(self, stencil);
+            spdd_draw(e, pipe, from, stencil);
+            spdd_did(SPDD_TAKEN, NULL);
             return e;
         }
         way = SPDD_NO_OBJECT;
     }
     spdd_encode_on_buffer(h, self);
-    spdd_did(way);
+    spdd_did(way, why);
     return [(id<MTLCommandBuffer>)self renderCommandEncoderWithDescriptor:d];
 }
 
@@ -455,16 +494,36 @@ static void spdd_commit(id self, SEL _cmd) {
     spdd_commit_o(self, _cmd);
 }
 
-static NSString *spdd_counts(void) {
-    static uint32_t before[SPDD_WAYS];
+static NSString *spdd_counts(uint32_t *since) {
     NSMutableString *s = [NSMutableString string];
     for (int i = 0; i < SPDD_WAYS; i++) {
         uint32_t n = atomic_load_explicit(&spdd_count[i], memory_order_relaxed);
-        if (n != before[i]) [s appendFormat:@"%s%s %u", s.length ? ", " : "", spdd_ways[i], n - before[i]];
-        if (n != before[i] && (i == SPDD_BLIT_CALL || i == SPDD_BUFFER_CALL)) [s appendFormat:@" (last %@)", NSStringFromSelector(atomic_load(&spdd_last_call))];
-        before[i] = n;
+        const char *last = atomic_load_explicit(&spdd_last[i], memory_order_relaxed);
+        if (n != since[i]) [s appendFormat:@"%s%s %u", s.length ? ", " : "", spdd_ways[i], n - since[i]];
+        if (n != since[i] && last) [s appendFormat:@" (last %s)", last];
+        since[i] = n;
     }
     return s.length ? s : @"none";
+}
+static uint32_t spdd_logged[SPDD_WAYS];
+
+// Once each, and early: that a copy is drawn, or that none is, which makes the session worth nothing.
+enum { SPDD_ENOUGH = 200, SPDD_LOG = 1800, SPDD_SAID_DRAWN = 1, SPDD_SAID_NONE = 2, SPDD_SAID_NO_COPY = 4 };
+static int spdd_said;
+static void spdd_tell(void) {
+    if (spdd_said & SPDD_SAID_DRAWN) return;
+    uint32_t all = 0, zero[SPDD_WAYS] = {0};
+    for (int i = 0; i < SPDD_WAYS; i++) all += atomic_load_explicit(&spdd_count[i], memory_order_relaxed);
+    if (atomic_load_explicit(&spdd_count[SPDD_TAKEN], memory_order_relaxed)) {
+        spdd_said |= SPDD_SAID_DRAWN;
+        spdd_say(@"copies are being drawn");
+    } else if (all >= SPDD_ENOUGH && !(spdd_said & SPDD_SAID_NONE)) {
+        spdd_said |= SPDD_SAID_NONE;
+        spdd_say([NSString stringWithFormat:@"NOTHING IS DRAWN, so this session compares nothing: %u copies, and why: %@", all, spdd_counts(zero)]);
+    } else if (!all && spdd_frames >= SPDD_LOG && !(spdd_said & SPDD_SAID_NO_COPY)) {
+        spdd_said |= SPDD_SAID_NO_COPY;
+        spdd_say([NSString stringWithFormat:@"NOTHING IS DRAWN yet: no copy of a depth texture in %d frames", SPDD_LOG]);
+    }
 }
 
 // One frame's GPU time, clipped to what no frame before it had. NO: a buffer of it isn't done, or failed.
@@ -492,8 +551,9 @@ static BOOL spdd_measure(CFTypeRef *cbs, int n, double *ms) {
 static void spdd_frame(void) {
     double now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6, wall = spdd_frame_at ? now - spdd_frame_at : 0;
     spdd_frame_at = now;
+    spdd_tell();
     if (!spdd_ab) {
-        if (++spdd_frames % 1800 == 0) spdd_say([NSString stringWithFormat:@"copies in 1800 frames: %@", spdd_counts()]);
+        if (++spdd_frames % SPDD_LOG == 0) spdd_say([NSString stringWithFormat:@"copies in %d frames: %@", SPDD_LOG, spdd_counts(spdd_logged)]);
         return;
     }
     CFTypeRef cbs[SPDD_CBS];
@@ -518,7 +578,7 @@ static void spdd_frame(void) {
 #define SPDD_MEAN(i, what) (b[i].n ? b[i].what / b[i].n : 0)
     spdd_say([NSString stringWithFormat:@"ab %lld: gpu on %.3f %.3f off %.3f %.3f frame on %.2f %.2f off %.2f %.2f ms, frames %d %d %d %d, heat %ld, copies %@", old / (4 * SPDD_BLOCK),
               SPDD_MEAN(0, gpu), SPDD_MEAN(3, gpu), SPDD_MEAN(1, gpu), SPDD_MEAN(2, gpu), SPDD_MEAN(0, wall), SPDD_MEAN(3, wall), SPDD_MEAN(1, wall), SPDD_MEAN(2, wall),
-              b[0].n, b[3].n, b[1].n, b[2].n, (long)NSProcessInfo.processInfo.thermalState, spdd_counts()]);
+              b[0].n, b[3].n, b[1].n, b[2].n, (long)NSProcessInfo.processInfo.thermalState, spdd_counts(spdd_logged)]);
     memset(spdd_block, 0, sizeof spdd_block);
 }
 static id (*spdd_drawable_o)(id, SEL);
