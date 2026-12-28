@@ -38,8 +38,10 @@ function CreateFrame()
     for _, name in ipairs({ "SetFrameStrata", "SetFrameLevel", "EnableMouse", "SetPoint", "RegisterEvent" }) do
         f[name] = function() end
     end
-    function f:SetHeight() end
-    function f:GetWidth() return unitsWide() end
+    -- The game's rule: a frame anchored by its bottom corners alone has no rect until it's given a height, so
+    -- its width reads 0 and nothing anchored in it is drawn.
+    function f:SetHeight(h) self.h = h end
+    function f:GetWidth() return self.h and unitsWide() or 0 end
     function f:SetScript(name, fn) self.scripts[name] = fn end
     function f:CreateTexture()
         local t = setmetatable({ shown = true }, Texture)
@@ -160,7 +162,8 @@ local function frame(what, seq, box, calls, elapsed)
     for _, t in ipairs(strip.textures) do
         if ui.shown and t.shown then drawn = drawn + 1 end
     end
-    local got = draw(strip.textures, frameCount)
+    local textures = strip.h and strip.textures or {}
+    local got = draw(textures, frameCount)
     if dump then dump:write(what, " ", drawn, " ", table.concat(got, " "), "\n") end
     if not seq then return end
     local kind = box and "focused" or "idle"
@@ -180,7 +183,7 @@ local function frame(what, seq, box, calls, elapsed)
     checked = checked + 1
     -- Where the shim samples (sphover.m), however the game rounds to pixels.
     for _, snap in ipairs({ "edges", "size" }) do
-        got, want = draw(strip.textures, frameCount, snap), draw(reference, frameCount, snap)
+        got, want = draw(textures, frameCount, snap), draw(reference, frameCount, snap)
         for i = 0, N - 1 do
             local x = floor((i + 0.5) * ui.physW / N)
             for c = 1, 3 do

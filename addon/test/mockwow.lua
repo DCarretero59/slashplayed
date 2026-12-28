@@ -40,7 +40,12 @@ function Frame:GetRect()
     if not self.rect then return nil end
     return (unpack or table.unpack)(self.rect)
 end
-function Frame:GetWidth() return self.rect and self.rect[3] or 0 end
+-- needsHeight: the strips, anchored by their bottom corners alone. The game gives such a frame no rect until
+-- it has a height, so its width reads 0 and nothing anchored in it is drawn.
+function Frame:GetWidth()
+    if self.needsHeight and not self.height then return 0 end
+    return self.rect and self.rect[3] or 0
+end
 function Frame:GetHeight() return self.rect and self.rect[4] or 0 end
 function Frame:DoesClipChildren() return self.clips or false end
 function Frame:SetFrameStrata() end
@@ -73,7 +78,7 @@ UIParent.mouse = false
 -- ran before UIParent settled and no DISPLAY_SIZE_CHANGED event fired afterwards).
 local loadStripW = SCREEN_W
 function CreateFrame(kind, name, parent)
-    local f = newFrame(kind, parent, { 0, 0, loadStripW, 1 })
+    local f = newFrame(kind, parent, { 0, 0, loadStripW, 1 }, { needsHeight = true })
     f.mouse = true
     return f
 end

@@ -47,6 +47,7 @@ for i = 1, N_BLOCKS do
     runLengths[i] = i == 1 and N_BLOCKS or 0
 end
 
+local stripHeight  -- the strip's own, set before there's a width to lay out
 local laidOutWidth, laidOutHeight
 local layoutElapsed = 0
 local function layout()
@@ -54,12 +55,18 @@ local function layout()
     if not physH or physH <= 0 then return end
     local scale = UIParent:GetEffectiveScale()
     if not scale or scale <= 0 then return end
+    local height = STRIP_PIXELS * 768 / physH / scale
+    -- The height before the width is read: only the strip's bottom corners are anchored, and the game gives a
+    -- frame with no height no rect at all, so until then its width is 0 and nothing in it is drawn. Giving up on
+    -- that 0 first would leave it without a height, and so without a strip, for good.
+    if height ~= stripHeight then
+        stripHeight = height
+        strip:SetHeight(height)
+    end
     local width = strip:GetWidth()
     if not width or width <= 0 then return end
-    local height = STRIP_PIXELS * 768 / physH / scale
     if width == laidOutWidth and height == laidOutHeight then return end
     laidOutWidth, laidOutHeight = width, height
-    strip:SetHeight(height)
     for i = 1, N_BLOCKS do
         local t = blocks[i]
         t:ClearAllPoints()

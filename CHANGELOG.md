@@ -125,6 +125,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- On an iPad or iPhone, tapping one of the game's text boxes brings the on-screen keyboard up again, and the
+  keyboard button in the top right corner goes away once you enter the world. Slashplayed had stopped
+  noticing the game's text boxes, so the button was the only way to type.
 - With GPU timing enabled, ending a capture could release counters while Metal still needed them to
   finish a render pass. The profiler now keeps them alive for the lifetime of the command buffer.
 - On an iPhone that allows a game less memory in the background than in front, leaving a game as large as
