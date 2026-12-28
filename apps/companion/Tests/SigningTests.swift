@@ -286,8 +286,7 @@ final class SigningTests: XCTestCase {
         XCTAssertTrue(Signing.hasTunnel(dropped: Signing.dropped(for: Self.paid)))
         // A paid team Apple refused it: its build went without the tunnel, which is what that build's record
         // (isComplete) compares against, for that team only, while a new build still asks for it (wanted).
-        let saved = UserDefaults.standard.object(forKey: Signing.noTunnelKey)
-        defer { UserDefaults.standard.set(saved, forKey: Signing.noTunnelKey) }
+        defer { UserDefaults.standard.removeObject(forKey: Signing.noTunnelKey) }
         Signing.setWithoutTunnel(Self.paid.id, true)
         XCTAssertEqual(Signing.dropped(for: Self.paid), ["com.apple.developer.networking.networkextension"])
         XCTAssertEqual(Signing.dropped(for: Self.paid2), [])

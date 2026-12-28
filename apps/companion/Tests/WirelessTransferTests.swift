@@ -410,9 +410,8 @@ final class WirelessTransferTests: XCTestCase {
             line: "us|1|\(buildKey)|1.15.9.70003|wow_classic_era|OSX arm64 enUS text?",
             configs: [:])
 
-        let suiteName = "sp-prod-resume-\(UUID().uuidString)"
+        let suiteName = TestIsolation.suite()
         let journalStore = GameFiles.CopyJournal.Store(udid: ipad.udid, suiteName: suiteName)
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
 
         func makePlan() async throws -> GameFiles.Plan {
             try await GameFiles.plan(
@@ -983,9 +982,8 @@ final class WirelessTransferTests: XCTestCase {
             product: "wow_classic_era", buildKey: buildKey,
             line: "us|1|\(buildKey)|1.15.9.70003|wow_classic_era|OSX arm64 enUS text?",
             configs: [:])
-        let suiteName = "sp-mixed-store-\(UUID().uuidString)"
+        let suiteName = TestIsolation.suite()
         let journalStore = GameFiles.CopyJournal.Store(udid: ipad.udid, suiteName: suiteName)
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
         func makePlan(forceCopy: Set<String> = []) async throws -> GameFiles.Plan {
             try await GameFiles.plan(
                 [.classicEra], on: ipad, copy: true, builds: [build],
@@ -1141,9 +1139,8 @@ final class WirelessTransferTests: XCTestCase {
             line: "eu|1|\(buildKey)|1.15.9.70003|wow_classic_era|OSX arm64 enUS text?",
             configs: [:])
 
-        let suiteName = "sp-lazy-region-\(UUID().uuidString)"
+        let suiteName = TestIsolation.suite()
         let journalStore = GameFiles.CopyJournal.Store(udid: ipad.udid, suiteName: suiteName)
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
 
         // Snapshot starts nil and is ONLY populated inside `macInstall()` (mirroring GameInstall.known).
         var discoveredSnapshot: (rows: [String: [String: String]], date: Date?)? = nil
@@ -1248,9 +1245,8 @@ final class WirelessTransferTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
 
-        let suiteName = "sp-journal-defaults-\(UUID().uuidString)"
+        let suiteName = TestIsolation.suite()
         let journalStore = GameFiles.CopyJournal.Store(udid: ipad.udid, suiteName: suiteName)
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
 
         let base = Date(timeIntervalSince1970: 1_800_000_000)
         let buildKey = "0123456789abcdef"
@@ -1422,9 +1418,8 @@ final class WirelessTransferTests: XCTestCase {
     /// or while a later file is in flight) persists the changed file as dirty in CopyJournal so the next
     /// fresh Play re-copies it instead of skipping a possibly torn file.
     func testCancellationAfterPostCopyRewritePersistsDirtyInJournal() async throws {
-        let suiteName = "sp-cancel-journal-\(UUID().uuidString)"
+        let suiteName = TestIsolation.suite()
         let journalStore = GameFiles.CopyJournal.Store(udid: ipad.udid, suiteName: suiteName)
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
 
         // Case 1: file A is rewritten during its copy AND cancellation arrives right as A returns.
         let (_, copies1) = try makeFixtures([
@@ -1572,9 +1567,8 @@ final class WirelessTransferTests: XCTestCase {
         try writeMac("Data/data/0000000001.idx", bytes: Data(repeating: 0x20, count: 128), at: base)
         try writeMac("_classic_era_/Logs/Client.log", bytes: Data("ok".utf8), at: base.addingTimeInterval(60))
 
-        let suiteName = "sp-added-idx-\(UUID().uuidString)"
+        let suiteName = TestIsolation.suite()
         let journalStore = GameFiles.CopyJournal.Store(udid: ipad.udid, suiteName: suiteName)
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
 
         let build = GameFiles.Build(
             product: "wow_classic_era", buildKey: buildKey,

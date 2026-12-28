@@ -63,9 +63,7 @@ final class BindCheckTests: XCTestCase {
     /// The drills (drillImport, deviceDrill) are honoured in Debug builds and pre-release versions only: a
     /// release companion ignores the setting.
     func testDrillsAreIgnoredInARelease() throws {
-        let suite = "com.strawdynamics.slashplayed.companion.tests.drill-\(getpid())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try scratchDefaults()
         for key in ["SPPatchDrillImport", "SPDevicePatchDrill"] {
             XCTAssertNil(BindCheck.drill(key, in: defaults, version: "0.1.0-rc5", debug: true), "unset")
             defaults.set("_NSApp", forKey: key)

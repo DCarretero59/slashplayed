@@ -181,6 +181,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.strawdynamics.slashplayed.companion.tests
         SWIFT_OBJC_BRIDGING_HEADER: Tests/SPCompanionTests-Bridging-Header.h
+        # Made before any test runs: it keeps the tests off the real preferences (Tests/TestIsolation.swift).
+        INFOPLIST_KEY_NSPrincipalClass: SPTestIsolation
         CLANG_ENABLE_OBJC_ARC: YES
         OTHER_LDFLAGS: -lz
         SWIFT_VERSION: "5.0"

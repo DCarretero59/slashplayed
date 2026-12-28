@@ -35,8 +35,7 @@ class PlayHarness: XCTestCase {
         defer { free(temporary) }
         root = URL(fileURLWithPath: String(cString: temporary)).appending(path: "sp-play-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        // The app's settings, in a file of this test's: the real domain is every test process's on this Mac, and
-        // two at once (another worktree's) changed each other's teams and installs halfway through a Play.
+        // The app's settings, in a file of this test's, not the run's (TestIsolation): each begins with none.
         Self.defaults = try XCTUnwrap(UserDefaults(suiteName: root.appending(path: "defaults").path))
         let standard = try XCTUnwrap(class_getClassMethod(UserDefaults.self, NSSelectorFromString("standardUserDefaults")))
         let shared = method_setImplementation(standard, imp_implementationWithBlock({ _ in Self.defaults } as @convention(block) (AnyObject) -> UserDefaults?))

@@ -184,9 +184,7 @@ final class CopyGameFilesTests: XCTestCase {
     /// A device first seen now doesn't copy (the client streams); ones known before copying became a
     /// choice keep copying; a choice made sticks, and the settling runs once.
     func testCopyingIsOptIn() throws {
-        let name = "sp-copy-tests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let defaults = try scratchDefaults()
         let known = Device(name: "Known", udid: "known", kind: .iPhone)
         let chose = Device(name: "Chose", udid: "chose", kind: .iPad)
         let new = Device(name: "New", udid: "new", kind: .headset)
@@ -325,9 +323,7 @@ final class CopyGameFilesTests: XCTestCase {
 
     /// What the main window shows is what the last action stored, per device; unknown games are dropped.
     func testUpdatesAheadAreKeptPerDevice() throws {
-        let name = "sp-ahead-tests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let defaults = try scratchDefaults()
         let phone = Device(name: "Phone", udid: "phone", kind: .iPhone), pad = Device(name: "Pad", udid: "pad", kind: .iPad)
         XCTAssertEqual(ClientBuild.aheadOnDevice(phone, defaults), [:])
         defaults.set(["classic_era": "1.15.9.70003", "gone": "1.0"], forKey: ClientBuild.aheadKey(phone))

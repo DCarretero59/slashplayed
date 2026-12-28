@@ -27,9 +27,7 @@ final class GameInstallTests: XCTestCase {
 
     /// A GameInstall of its own, kept in scratch defaults (never the app's snapshot).
     private func makeGameInstall() throws -> (GameInstall, UserDefaults) {
-        let name = "sp-install-tests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let defaults = try scratchDefaults()
         return (GameInstall(defaults: defaults), defaults)
     }
 
