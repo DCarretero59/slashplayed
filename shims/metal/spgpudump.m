@@ -622,7 +622,10 @@ static void spd_arg(id self, SEL _cmd, id t, NSUInteger i) { SPDTex *r = spd_tex
 static void (*spd_args_o)(id, SEL, SPDIds, NSRange);
 static void spd_args(id self, SEL _cmd, SPDIds t, NSRange n) { for (NSUInteger i = 0; i < n.length; i++) { SPDTex *r = spd_tex(t[i]); if (r) r->taken = 1; } spd_args_o(self, _cmd, t, n); }
 static MTLResourceID (*spd_handle_o)(id, SEL);
-static MTLResourceID spd_handle(id self, SEL _cmd) { SPDTex *r = spd_tex(self); if (r) r->taken = 1; return spd_handle_o(self, _cmd); }
+static MTLResourceID spd_handle(id self, SEL _cmd) {
+    if (!spd_inside) { SPDTex *r = spd_tex(self); if (r) r->taken = 1; }  // Metal takes one itself for every bind
+    return spd_handle_o(self, _cmd);
+}
 
 // ---- command buffers
 
@@ -1026,6 +1029,18 @@ static int spd_ask(SEL sel) {
     for (int i = 0; i < spd_nasks; i++) if (spd_asks[i].sel == sel) return i;
     abort();  // only a selector in the table has these hooks
 }
+// Whether this question with this argument is new, with no lock and no string: the driver itself asks some of them
+// many times a frame. A full table says new, and spd_told's own set then decides.
+static BOOL spd_new(int i, uint64_t n) {
+    static _Atomic uint64_t seen[1024];
+    uint64_t key = ((uint64_t)(i + 1) << 48) ^ n;
+    for (uint64_t k = 0, at = key * 0x9e3779b97f4a7c15 >> 54; k < 16; k++, at = (at + 1) & 1023) {
+        uint64_t was = atomic_load_explicit(&seen[at], memory_order_relaxed);
+        if (!was && atomic_compare_exchange_strong(&seen[at], &was, key)) return YES;
+        if (was == key) return NO;
+    }
+    return YES;
+}
 // The client is mapped without dyld, so an address dyld doesn't know is the client's.
 static void spd_told(int i, NSString *arg, NSString *answer, void *caller) {
     static NSMutableSet<NSString *> *told;
@@ -1062,13 +1077,13 @@ static MTLSize spd_ask_s(id self, SEL _cmd) {
 static BOOL spd_ask_bn(id self, SEL _cmd, NSInteger n) {
     int i = spd_ask(_cmd);
     BOOL r = ((BOOL (*)(id, SEL, NSInteger))spd_asks[i].orig)(self, _cmd, n);
-    spd_told(i, @(n).stringValue, @(r).stringValue, __builtin_return_address(0));
+    if (spd_new(i, (uint64_t)n)) spd_told(i, @(n).stringValue, @(r).stringValue, __builtin_return_address(0));
     return r;
 }
 static NSUInteger spd_ask_nn(id self, SEL _cmd, NSUInteger n) {
     int i = spd_ask(_cmd);
     NSUInteger r = ((NSUInteger (*)(id, SEL, NSUInteger))spd_asks[i].orig)(self, _cmd, n);
-    spd_told(i, @(n).stringValue, @(r).stringValue, __builtin_return_address(0));
+    if (spd_new(i, (uint64_t)n)) spd_told(i, @(n).stringValue, @(r).stringValue, __builtin_return_address(0));
     return r;
 }
 
