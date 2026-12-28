@@ -252,6 +252,11 @@ class PlayHarness: XCTestCase {
         func count(_ call: String) -> Int { calls.filter { $0 == call }.count }
     }
 
+    /// Slashplayed opened on the phone itself, from the home screen: what the launcher does with the companion's files.
+    func openOnPhone() throws {
+        _ = try TestShell.check(Device.xcrun, ["devicectl", "device", "process", "launch", "--device", Self.phone], mergingStderr: true)
+    }
+
     /// Runs an action (Play) to its end: the client starts, and quits at once.
     @discardableResult
     func play(_ action: ((Pipeline) -> Void)? = nil, during: (() async throws -> Void)? = nil) async throws -> Played {

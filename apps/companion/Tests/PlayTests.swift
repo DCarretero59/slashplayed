@@ -237,6 +237,137 @@ final class PlayTests: PlayHarness {
         XCTAssertEqual(text(archive), "build 2 data/data.000")
     }
 
+    private let good = "Documents/Data/data/0000000005.idx", stale = "Documents/Data/data/0000000004.idx"
+
+    /// The next Play has an old index to delete, and the device a list from before, as long as its own, that names
+    /// the current index instead (and no listing shows).
+    private func hideListOfTheSameSize() throws {
+        try write(device(stale), data: Data("old index".utf8), age: 180_000)
+        try write(device("Library/spdelete.txt"), data: Data((good + "\n").utf8), age: 90_000)
+        try short(1...100, "spdelete")
+    }
+
+    /// devicectl skips a copy of the same size and date as the file there. So what's there is given the date of what's
+    /// sent just before each copy of the list in turn, and of both: only their sizes can tell them apart.
+    func testDeleteListWithSameSizeAndTime() async throws {
+        copying(true)
+        try await settle()
+        let list = GameFiles.stagingFolder.appending(path: "spdelete.txt"), empty = GameFiles.stagingFolder.appending(path: "spdelete-empty.txt")
+        let there = device("Library/spdelete.txt"), beforeText = try XCTUnwrap(text(good))
+        try keepPhone()
+        try hideListOfTheSameSize()
+        let plain = try await play()
+        XCTAssertEqual(plain.calls.count, Self.nothingToDo.count + 1, "\(plain.calls)")
+        let first = try XCTUnwrap(plain.calls.firstIndex(of: Self.sendsList)) + 1
+        for sends in [first...first, first + 1...first + 1, first...first + 1] {
+            try putPhoneBack()
+            try hideListOfTheSameSize()
+            for n in sends {
+                let source = n == first ? empty : list
+                // The sizes of what's there and what's sent, once their dates are the same.
+                try before(call: n, "/usr/bin/touch -r '\(source.path)' '\(there.path)'; /usr/bin/stat -f '%m %z' '\(there.path)' '\(source.path)' > met-\(n)")
+            }
+            let result = try await play()
+            XCTAssertNil(result.failure)
+            XCTAssertTrue(result.launched)
+            XCTAssertEqual(result.calls, plain.calls)
+            for n in sends {
+                let met = try String(contentsOf: home.appending(path: "met-\(n)"), encoding: .utf8).split(separator: "\n").map { $0.split(separator: " ") }
+                XCTAssertEqual(met.count, 2)
+                XCTAssertEqual(met.first?.first, met.last?.first, "the dates at call \(n)")
+                XCTAssertNotEqual(met.first?.last, met.last?.last, "the sizes at call \(n)")
+            }
+            XCTAssertEqual(try String(contentsOf: list, encoding: .utf8), stale + "\n")
+            XCTAssertEqual(text(good), beforeText, "\(sends)")
+            XCTAssertNil(text(stale), "\(sends)")
+        }
+        // Whatever number of copies there are, the list that's there has the new one's date at each.
+        for n in first...first + 1 {
+            try putPhoneBack()
+            try hideListOfTheSameSize()
+            try before(call: n, "/usr/bin/touch -r '\(list.path)' '\(there.path)'")
+            try await play()
+            XCTAssertEqual(text(good), beforeText, "call \(n)")
+            XCTAssertNil(text(stale), "call \(n)")
+        }
+    }
+
+    /// Stopped at either copy of the list or between them, Play doesn't launch, and the next one puts it right. What
+    /// Slashplayed opened on the device itself does meanwhile: only when the first copy failed is the old list still
+    /// there to act on.
+    func testAListCutShortAtEitherCopy() async throws {
+        copying(true)
+        try await settle()
+        let beforeText = try XCTUnwrap(text(good)), fm = FileManager.default
+        let first = try XCTUnwrap(Self.nothingToDo.firstIndex(of: Self.sendsList)) + 1
+        let phone = home.appending(path: Self.phone), stopped = root.appending(path: "stopped")
+        try keepPhone()
+        // Three tries is all a call gets (Device.retrying), so the third case has only the first copy fail.
+        for (what, faults) in [("first", first...500), ("second", first + 1...500), ("first alone", first...first + 2), ("between", nil)] as [(String, ClosedRange<Int>?)] {
+            for text in ["Something else went wrong", "Connection interrupted"] where text.hasPrefix("S") || faults?.upperBound == 500 {
+                try putPhoneBack()
+                try hideListOfTheSameSize()
+                let played: Played
+                if let faults {
+                    try fail(faults, text)
+                    played = try await play()
+                    XCTAssertNotNil(played.failure, what)
+                } else {
+                    // Stopped once the first copy is done, before the second does anything.
+                    try before(call: first + 1, "touch reached; sleep 1")
+                    played = try await play(during: {
+                        for _ in 0..<2000 where !fm.fileExists(atPath: self.home.appending(path: "reached").path) {
+                            try await Task.sleep(for: .milliseconds(2))
+                        }
+                        self.pipeline.cancel()
+                    })
+                }
+                XCTAssertFalse(played.launched, what)
+                let left = what.hasPrefix("first")
+                XCTAssertEqual(self.text("Library/spdelete.txt"), left ? good + "\n" : "", what)
+                try? fm.removeItem(at: stopped)
+                try fm.copyItem(at: phone, to: stopped)
+                for opened in [false, true] {
+                    try fm.removeItem(at: phone)
+                    try fm.copyItem(at: stopped, to: phone)
+                    if opened {
+                        try openOnPhone()
+                        XCTAssertEqual(self.text(good), left ? nil : beforeText, what)
+                        XCTAssertNotNil(self.text(stale), what)
+                    }
+                    try short(1...100, "spdelete")
+                    let next = try await play()
+                    XCTAssertNil(next.failure, what)
+                    XCTAssertTrue(next.launched, what)
+                    XCTAssertEqual(self.text(good), beforeText, what)
+                    XCTAssertNil(self.text(stale), what)
+                }
+            }
+        }
+    }
+
+    /// A copy of the list that's tried again is done before the next one starts.
+    func testAListTriedAgainKeepsItsOrder() async throws {
+        copying(true)
+        try await settle()
+        let beforeText = try XCTUnwrap(text(good))
+        let first = try XCTUnwrap(Self.nothingToDo.firstIndex(of: Self.sendsList)) + 1
+        try keepPhone()
+        for n in first...first + 1 {
+            for text in ["Something else went wrong", "Connection interrupted"] {
+                try putPhoneBack()
+                try hideListOfTheSameSize()
+                try fail(n...n, text)
+                let played = try await play()
+                XCTAssertNil(played.failure)
+                XCTAssertTrue(played.launched)
+                XCTAssertEqual(played.count(Self.sendsList), 3)
+                XCTAssertEqual(self.text(good), beforeText)
+                XCTAssertNil(self.text(stale))
+            }
+        }
+    }
+
     /// The device refuses the list, or goes while it's sent: nothing starts, and there's nothing to retry but Play.
     func testAListThatCantBeSentStopsPlay() async throws {
         copying(true)

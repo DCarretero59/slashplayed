@@ -55,7 +55,7 @@ they've chosen for the device, whether or not the game is installed on the Mac:
 Every question to the device is a `devicectl` run of its own, about 0.2 s each, one after another. With
 nothing to do and one game Play makes twelve: the paired devices, the app, the disk image's version, all of
 `Library/`, the client's stamp and source, the running processes, all of `Documents/`,
-`Library/` again, `.build.info`, the delete list (sent), and the lock (each game more is two more). `PlayTests`
+`Library/` again, `.build.info`, the delete list (sent, empty), and the lock (each game more is two more). `PlayTests`
 pins the list, running `Pipeline` itself against a made-up device (`PlayHarness`, `fake-devicectl.py`).
 
 An answer is never kept for later. Two are used twice, by the step that asked and, once, by the one right
@@ -78,7 +78,9 @@ What an answer can't be trusted for costs another question:
   it and whenever, and a list from before may name an archive the Mac has again. Two listings can both leave
   it out, fetching it fails the same way when it isn't there as for other reasons, and a note on this Mac wouldn't
   know of another Mac's. So the files step doesn't ask: it always sends its own list, empty when there's nothing
-  to delete (`GameFiles.sendDeletions`). If that fails, Play stops before the launch.
+  to delete (`GameFiles.sendDeletions`). If that fails, Play stops before the launch. A list that names anything
+  goes after an empty one, a call more: `devicectl` skips a copy of the same size and date as the file there, and
+  an older list can match a new one in both, but never an empty one in size.
 
 Whether the client is running is asked before a client's copy and before the files step. Which team's
 Slashplayed it is (the app listing) is asked only when one runs. `Library/spmacregion-<flavor>` is dated by its
