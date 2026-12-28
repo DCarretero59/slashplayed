@@ -722,7 +722,8 @@ types the text into the focused box (leading and trailing spaces are trimmed, li
 spaces, and text caps at up to 256 characters; pasting from another app may ask first unless **Paste from
 Other Apps** is set to **Allow** in Settings > Slashplayed). On an iPhone the game zooms onto the box
 while you type and goes back when the keyboard closes; taps land on what you see. The keyboard's
-microphone key dictates.
+microphone key dictates. It doesn't capitalize sentences for you: tap Shift for a capital, or double-tap
+it for caps lock.
 
 To open chat without the speech bubble, or to bring the keyboard back after **Done**, hold two fingers
 still on the game for a moment and lift them, then tap **Keyboard** in the menu that opens. With no box

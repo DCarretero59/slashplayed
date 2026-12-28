@@ -120,6 +120,9 @@ All notable changes to Slashplayed are documented here. The format is based on
   each texture the game loads.
 - Setup with the Windows and Linux companion starts sooner: the app it downloads first is about half the
   size, now that it leaves out the Vision Pro version, which that companion can't install.
+- On an iPad or iPhone, the game's on-screen keyboard no longer capitalizes the start of a sentence by itself,
+  on the login screen or in chat: tap Shift when you want a capital. Shift, caps lock, autocorrect, and dictation
+  still work. This takes away work that could make the game stutter as you type.
 - Scrolling and animations in the start screen and its Settings are smoother: Slashplayed's own screens were
   skipping frames. Nothing changes in the game itself.
 

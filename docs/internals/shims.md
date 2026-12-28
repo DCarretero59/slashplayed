@@ -353,13 +353,21 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   so it isn't typed only to be deleted. Its beginning sorts before the buffer's first character, since
   the box may hold text from before the buffer: UIKit stops a held Delete's repeat once the caret is at
   the beginning. A full `UITextInput` gets the keyboard's mic key; the app itself never asks for the
-  microphone. On an iPhone the input view's transform magnifies the box (2x, or less to fit its width)
-  above the keyboard, and UIKit maps touches through it. The menu's Keyboard brings the keyboard up for
-  the focused box, presses Return when none has focus (opening chat), and with no strip (the login and
-  character screens, where addons don't run) brings it up at the hold. Since the menu is out of sight
-  there and a tap on a box brings nothing up (GitHub issue #158, an authenticator's code), a Keyboard
-  button sits in the game's top right until the strip first shows, while no keyboard is up and none is
-  connected; it opens the keyboard at the last touch on the game, or the game's middle.
+  microphone. The view turns automatic capitals off (`autocapitalizationType`, `None`; a view that doesn't
+  answer gets sentence capitals), at the login screen and in chat alike: each time the keyboard turns Shift
+  on or off by itself, UIKit lays out all its keys again on the main thread, which the game's frames share.
+  With capitals it did so after the first letter, twice around each new sentence, and whenever the buffer
+  emptied; without, only as the keyboard opens and when the person presses Shift. In a hitch's stacks
+  (below) that work is `updateShiftState` over `setShift` and `createLayoutFromName:`. Autocorrect,
+  predictions, Shift, and caps lock are the system's. `shims/appkit/test/keyboard.m` checks it on the Mac
+  (`KeyboardTraitsTests` in the companion's tests). On an iPhone the input view's transform magnifies the
+  box (2x, or less to fit its width) above the keyboard, and UIKit maps touches through it. The menu's
+  Keyboard brings the keyboard up for the focused box, presses Return when none has focus (opening chat),
+  and with no strip (the login and character screens, where addons don't run) brings it up at the hold.
+  Since the menu is out of sight there and a tap on a box brings nothing up (GitHub issue #158, an
+  authenticator's code), a Keyboard button sits in the game's top right until the strip first shows, while
+  no keyboard is up and none is connected; it opens the keyboard at the last touch on the game, or the
+  game's middle.
 - **Mouselook.** The client hides the cursor, dissociates it from the mouse and reads drag deltas. The
   CoreGraphics shim's cursor calls go to the AppKit shim; while dissociated, deltas come from
   `GCMouse`'s raw movement and the position stays put. iPadOS honours pointer lock, so it's on by
