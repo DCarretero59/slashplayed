@@ -19,6 +19,8 @@
 #define SPDChain SPOwnershipDChain
 #define SPDBound SPOwnershipDBound
 #define SPDPso SPOwnershipDPso
+#define SPDStep SPOwnershipDStep
+#define SPDSplit SPOwnershipDSplit
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcomma"            // a, b, c on one line, as spbc.m writes them
 #pragma clang diagnostic ignored "-Wunused-function"  // what only the client's calls use
