@@ -56,7 +56,7 @@ targets:
       base:
         PRODUCT_NAME: Slashplayed Companion
         PRODUCT_BUNDLE_IDENTIFIER: com.strawdynamics.slashplayed.companion
-        MARKETING_VERSION: "1.13.1"
+        MARKETING_VERSION: "1.15.1"
         CURRENT_PROJECT_VERSION: "1"
         # ../client/icons/AppIcon.icon (sources above).
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -137,6 +137,7 @@ targets:
       - Sources/ClientAssembly.swift
       - Sources/ClientStop.swift
       - Sources/ClientBuild.swift
+      - Sources/ClientLauncher.swift
       - Sources/DeveloperDiskImage.swift
       - Sources/Device.swift
       - Sources/DeviceLogs.swift
@@ -146,6 +147,7 @@ targets:
       - Sources/GameInstall.swift
       - Sources/GameStore.swift
       - Sources/GameStoreCompactor.swift
+      - Sources/Pipeline.swift
       - Sources/SetupStatus.swift
       - Sources/Shell.swift
       - Sources/Signing.swift
@@ -155,10 +157,11 @@ targets:
       # The launcher's start-screen status formatting (Foundation only), tested in StartScreenStatusTests.
       - ../client/spstartstatus.swift
       # The launcher's CDN client and bind check (Foundation only), tested against BlizzardCDN and BindCheck,
-      # its addon manager, and its per-game Config.wtf CVar manager.
+      # its addon manager, the VPN wait and its per-game Config.wtf CVar manager.
       - ../client/spaddons.m
       - ../client/spbind.m
       - ../client/spcdn.m
+      - ../client/spconnect.m
       - ../client/spconfig.m
       # The on-screen keyboard's paste sanitization and key queue (Foundation only), tested in KeyboardPasteTests.
       - ../../shims/appkit/spkeyboardpaste.m

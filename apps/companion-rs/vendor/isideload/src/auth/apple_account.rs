@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::util::callbacks::TwoFactorCallback;
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     anisette::{AnisetteData, AnisetteDataGenerator},
     auth::{
         builder::AppleAccountBuilder,
-        grandslam::{GrandSlam, GrandSlamErrorChecker, unavailable_status},
+        grandslam::{Busy, GrandSlam, GrandSlamErrorChecker, identity_refused, unavailable_status},
     },
     util::plist::{PlistDataExtract, SensitivePlistAttachment},
 };
@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use srp::{ClientVerifier, groups::G2048};
 use tracing::{debug, error, info, warn};
+use web_time::Instant;
 
 pub struct AppleAccount {
     pub email: String,
@@ -48,10 +49,39 @@ const LOGIN_AGAIN_RUNS: u32 = 3;
 // few runs, the first resend's 0.2 to 0.4 s could spend them all inside one short burst of 503s.
 const LOGIN_RESTART_WAIT: u32 = 5;
 
-/// Slashplayed: one SRP exchange's end: Apple's answer, or GrandSlam unavailable for its "complete".
+// Slashplayed: how many anisette identities one login may use, the first included, and how long it may go on
+// starting new ones (issues #188 and #200). GrandSlam takes the first one provisioned with a serial number
+// (remote_v3's PROVISIONING_SERIAL), so these limits are for when it stops: it refuses most provisioned without
+// one with -29004, at random, and keeps refusing the same ones (158 of 177 made on 2026-12-26, on every server
+// tried). Others counted 11 in 12, at which a login takes 12 on average, and 60 all fail about once in 200. One
+// takes about a second on a fast server, but new.ani.sidestore.io took 13, hence the time. The refusal comes at
+// SRP init, before anything made from the password is sent, so trying again can't count toward locking the account.
+const LOGIN_IDENTITIES: u32 = 60;
+const LOGIN_IDENTITIES_TIME: Duration = Duration::from_secs(180);
+// Slashplayed: how many times in a row making a new identity may fail before the login does. A server that
+// fails now and then (that one failed at 5 of 30) would otherwise end most logins, with so many to make.
+const NEW_IDENTITY_FAILURES: u32 = 3;
+// Slashplayed: how many identities GrandSlam may refuse before the login's next ones are provisioned without the
+// serial number: every tool sends the same one, so Apple may have blocked it. Sidelight's number too.
+const SERIAL_REFUSALS: u32 = 2;
+
+/// Slashplayed: the app the password exchange (SRP init and complete) comes from. Since 2026-12-25 GrandSlam
+/// answers an init that names none with -20970, "Your account information was entered incorrectly", whatever
+/// the account (issue #200). Any name will do, in either header. Only those two requests need one, and the
+/// token request keeps going without: a name Apple doesn't know might not be given Xcode's token.
+fn app_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Apple-Client-App-Name", HeaderValue::from_static("Slashplayed"));
+    headers.insert("X-Apple-I-Client-Bundle-Id", HeaderValue::from_static("com.strawdynamics.slashplayed"));
+    headers
+}
+
+/// Slashplayed: one SRP exchange's end: Apple's answer, GrandSlam unavailable for its "complete", or the
+/// anisette identity refused at its init.
 enum LoginPair {
     Done(LoginState),
     CompleteUnavailable(Report),
+    IdentityRefused(Report),
 }
 
 #[derive(Debug, Clone)]
@@ -799,13 +829,41 @@ impl AppleAccount {
     // was too busy for its "complete", which is never resent (Apple may have acted on it before answering).
     // Both the first login and the one after a 2FA code (NeedsLogin) come through here. A wrong password Apple
     // answers is a 200 with an error code, so it's never retried; one behind a 503 is, up to max_runs.
+    // An identity refused at init is replaced by a new one, up to LOGIN_IDENTITIES, but only until Apple has
+    // accepted the password with one (spd): a 2FA code vouches for the identity it was typed for, and a new one
+    // would need another code.
     async fn login_inner(&mut self, password: &str, max_runs: u32) -> Result<LoginState, Report> {
         let mut runs = 0;
+        let (mut identities, mut refusals, started) = (1, 0, Instant::now());
         loop {
-            runs += 1;
             match self.login_pair(password).await? {
                 LoginPair::Done(state) => return Ok(state),
+                LoginPair::IdentityRefused(e) => {
+                    if self.spd.is_some() {
+                        return Err(e);
+                    }
+                    refusals += 1;
+                    let mut failures = 0;
+                    loop {
+                        if identities >= LOGIN_IDENTITIES || started.elapsed() >= LOGIN_IDENTITIES_TIME {
+                            return Err(e);
+                        }
+                        identities += 1;
+                        warn!("GrandSlam refused the anisette identity, making a new one");
+                        self.grandslam_client.say_busy(Busy::NewIdentity(identities));
+                        match self.anisette_generator.new_identity(&self.grandslam_client, refusals < SERIAL_REFUSALS).await {
+                            Ok(()) => break,
+                            Err(e) => {
+                                failures += 1;
+                                if failures >= NEW_IDENTITY_FAILURES {
+                                    return Err(e.context("Failed to make a new anisette identity").into_dynamic());
+                                }
+                            }
+                        }
+                    }
+                }
                 LoginPair::CompleteUnavailable(e) => {
+                    runs += 1;
                     if runs >= max_runs || !self.grandslam_client.wait_busy(LOGIN_RESTART_WAIT, None).await {
                         return Err(e);
                     }
@@ -848,9 +906,14 @@ impl AppleAccount {
                 .await
                 .context("Failed to send resynced init request")?;
         }
-        let response = raw_response
+        let response = match raw_response
             .check_grandslam_error()
-            .context("GrandSlam error during initial login request")?;
+            .context("GrandSlam error during initial login request")
+            .map_err(Report::into_dynamic)
+        {
+            Err(e) if identity_refused(&e) => return Ok(LoginPair::IdentityRefused(e)),
+            response => response?,
+        };
 
         debug!("Login step 1 completed");
 
@@ -910,7 +973,7 @@ impl AppleAccount {
 
         debug!("Sending proof login request");
 
-        let mut close_headers = HeaderMap::new();
+        let mut close_headers = app_headers();
         close_headers.insert("Connection", HeaderValue::from_static("close"));
 
         let sent = self
@@ -1122,7 +1185,7 @@ impl AppleAccount {
 
         Ok(self
             .grandslam_client
-            .plist_request(gs_service_url, &req1, None, self.err_429_retries, true)
+            .plist_request(gs_service_url, &req1, Some(app_headers()), self.err_429_retries, true)
             .await
             .context("Failed to send initial login request")?)
     }

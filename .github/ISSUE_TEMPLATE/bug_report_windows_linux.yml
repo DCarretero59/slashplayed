@@ -1,7 +1,8 @@
 # For the Windows and Linux companion (apps/companion-rs): bug_report.yml asks for what only the Mac
 # companion has (its About box, macOS and Xcode, Export Diagnostics), which someone setting up from a PC
 # can't give. The window's Copy Details (gui/front.rs, Shared::details) already carries the version, the
-# device kit, the OS, and every step's line through secret::safe_error, so it's the log asked for here.
+# device kit, the OS, and every step's line, and leaves out the team's and the device's names, so it's the log
+# asked for here.
 name: Bug report (Windows or Linux)
 description: The Slashplayed Companion for Windows and Linux, or slashplayed-cli, doesn't work the way it should.
 labels: [bug]
@@ -47,7 +48,7 @@ body:
     attributes:
       label: Companion version
       description: The release you downloaded, or `slashplayed-cli --version` in the same folder. Copy Details also ends with it.
-      placeholder: 1.5.0
+      placeholder: 1.15.1
     validations:
       required: true
   - type: input
@@ -94,6 +95,6 @@ body:
     attributes:
       label: Copy Details
       description: |
-        In the window, **Copy Details** under the error, then paste it here. If it didn't stop with an error, copy what's under **Details** instead. With slashplayed-cli, paste what it printed.
-        It holds the steps the companion took and its version, never your password. Look through it first if you like.
+        In the window, **Copy Details** under the error or on the last screen, then paste it here. With slashplayed-cli, paste what it printed, without your team's and device's names if they hold yours.
+        Copy Details holds the steps the companion took and its version, never your password, and leaves those names out. Look through it first if you like.
       render: text

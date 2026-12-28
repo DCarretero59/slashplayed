@@ -57,6 +57,8 @@ the owner asks for it.
   `spguestlaunch.m` is the launcher's load step and its preflight), `guesttest/` (spguest's test: a toy
   guest of our own, `build.sh mac` on the Mac, which CI runs, and `build.sh device`/`run.sh` on a device;
   `research/guestloadtest/README.md` has the research and the device runs),
+  `vpntest/` (the whole VPN wait, `spvpn.m` and `spconnect.m`, on the Mac against a made-up device; the companion's
+  `VPNWaitTests` runs it),
   `helper/` (the
   on-device JIT helper, a classic app extension on idevice, `Pair.swift` its pair-setup;
   `build-helper.sh`; jittest builds the same source), Info.plist and
@@ -70,7 +72,8 @@ the owner asks for it.
   screen with made-up data, `SP_GUI_SHOT=<png>` saves it, `SP_GUI_KIT` names a kit for a dev build) and
   `slashplayed-cli` (`src/main.rs`). `src/flow.rs` (one install's steps and questions, behind a `Frontend` (each
   program's prompts or screens) and a `Backend` (`live.rs`: the device and Apple)), `kit.rs` (the device kit, the unsigned app
-  `scripts/release/device-kit.sh` makes at release), `device.rs` (usbmuxd, trust, Developer Mode, install,
+  `scripts/release/device-kit.sh` makes at release), `download.rs` (the kit's and the disk image's downloads:
+  resuming, and trying again), `device.rs` (usbmuxd, trust, Developer Mode, install,
   house_arrest, the RemotePairing record), `account.rs` (the Apple ID sign-in, memory only), `provision.rs`
   (device, App IDs, capabilities, certificate, profiles), `keystore.rs` (the signing key, in the OS's
   credential store), `sign.rs` with `zsign/` (spzsign, its own crate: zsign and OpenSSL compiled in), `ddi.rs` (the pinned

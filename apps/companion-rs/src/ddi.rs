@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     device,
+    download::{Downloads, Size},
     flow::Frontend,
-    kit::{http_client, http_error},
 };
 
 pub const DEVICE_DIR: &str = "Library/spddi";
@@ -64,6 +64,16 @@ pub fn verify(f: &File, data: &[u8]) -> Result<(), Report> {
     Ok(())
 }
 
+/// One file of the image from `url`, checked: a wrong one is an error, never another try.
+async fn download(downloads: &mut Downloads, f: &File, url: &str) -> Result<Vec<u8>, Report> {
+    let data = downloads
+        .get(url, Size::Exactly(f.size))
+        .await
+        .map_err(|e| report!("couldn't download the developer disk image's {} from {url}: {e}", f.path))?;
+    verify(f, &data)?;
+    Ok(data)
+}
+
 /// Copies the image into the container unless it holds this version already. Returns whether it copied.
 pub async fn send_if_needed(afc: &mut idevice::afc::AfcClient, ui: &dyn Frontend) -> Result<bool, Report> {
     let want = version();
@@ -73,20 +83,10 @@ pub async fn send_if_needed(afc: &mut idevice::afc::AfcClient, ui: &dyn Frontend
         return Ok(false);
     }
     // All of it downloaded and checked before anything goes to the device.
-    let client = http_client()?;
+    let mut downloads = Downloads::new();
     let mut files = Vec::new();
     for f in FILES {
-        let data = client
-            .get(url(f))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| report!("couldn't download the developer disk image's {} ({})", f.path, http_error(&e)))?
-            .bytes()
-            .await
-            .map_err(|e| report!("the developer disk image's {} download broke off ({})", f.path, http_error(&e)))?;
-        verify(f, &data)?;
-        files.push((f, data));
+        files.push((f, download(&mut downloads, f, &url(f)).await?));
     }
     for (f, data) in &files {
         ui.say(&format!("copying the developer disk image's {} ({} bytes)", f.path, data.len()));
@@ -118,5 +118,22 @@ mod tests {
         verify(&f, b"abc").unwrap();
         assert!(verify(&f, b"abd").is_err());
         assert!(verify(&f, b"abcd").is_err());
+    }
+
+    /// A mirror that's busy for a moment is asked again; one with another file is refused at once.
+    #[tokio::test]
+    async fn a_busy_mirror_is_asked_again_and_a_wrong_file_isnt() {
+        use crate::download::tests::{Reply, Server, quick};
+        let f = File { path: "x", size: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
+        let busy = || Reply::status("503 Backend.max_conn reached", "");
+        let server = Server::start(vec![busy(), busy(), busy(), busy(), Reply::file(b"abc").into()]).await;
+        assert_eq!(download(&mut quick(), &f, &server.url).await.unwrap(), b"abc");
+        assert_eq!(server.requests().len(), 5);
+
+        for wrong in [&b"abd"[..], b"ab", b"abcd"] {
+            let server = Server::start(vec![Reply::file(wrong), Reply::file(b"abc")]).await;
+            assert!(download(&mut quick(), &f, &server.url).await.is_err(), "{wrong:?} was taken");
+            assert_eq!(server.requests().len(), 1, "it asked for another after the wrong one");
+        }
     }
 }

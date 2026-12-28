@@ -12,11 +12,12 @@ One run, of the window or of `slashplayed-cli [install]`, which also signs the a
 device can't renew its own profiles:
 
 1. **The device kit** (`src/kit.rs`): the device app, unsigned and, like every build of it, with no game
-   in it, one per platform, which `scripts/release/device-kit.sh` assembles at release from what
+   in it, for iPad and iPhone only, which `scripts/release/device-kit.sh` assembles at release from what
    `bundle-resources.sh` stages, as `ClientAssembly.assemble` does. Only the bundle ID is left to fill in
    (`@BUNDLE_ID@` in the two Info.plists), plus the entitlements templates. A release build has the kit's
    SHA-256 compiled in (`build.rs`, `SP_KIT_SHA256`) and downloads it from its own GitHub Release;
-   `--kit` names a local one. The kit comes first, so a bad download doesn't cost a sign-in.
+   `--kit` names a local one. The kit comes first, so a bad download doesn't cost a sign-in. How it and the
+   disk image are downloaded: **Downloads**, below.
 2. **The device** (`src/device.rs`), over USB through usbmuxd: Apple's driver on Windows (Apple Devices or
    iTunes), the `usbmuxd` service on Linux, macOS's own on a Mac. If this computer isn't trusted, the tool
    pairs (lockdown `Pair`; the person taps Trust) and saves the record with usbmuxd, as Finder or iTunes
@@ -29,16 +30,42 @@ device can't renew its own profiles:
    `slashplayed-cli` ends with them in its closing lines.
 3. **The Apple ID** (`src/account.rs`), through the vendored isideload: GSA over SRP, 2FA, anisette from
    `mac-ani.jkcoxson.com` by default (`--anisette`, or the window's **Anisette server**, for another),
-   claiming iloader 2.4.2's fixed client identity (`<MacBookPro13,3> <Mac OS X;…>`; GrandSlam's login has
-   answered 503 to a `<macOS;…>` one since about 2026-11-20) unless `--server-client-info`. GrandSlam
+   claiming the Mac that server says it is, with two changes (`claim_server_model`) unless
+   `--server-client-info`: the OS name is `Mac OS X`, since GrandSlam's login has answered 503 to a
+   `<macOS;…>` one since about 2026-11-20, and the User-Agent is macOS 27.2's `akd`, since the one most
+   servers name got a 503 on every request tried (44 of 44, against 0 of 74 with four others, 2026-12-24).
+   Since 2026-12-25 it also answers an SRP init that doesn't name the app it comes from with -20970 ("Your
+   account information was entered incorrectly"), whatever the Apple ID (issue #200), so init and "complete"
+   name Slashplayed, in `X-Apple-Client-App-Name` and `X-Apple-I-Client-Bundle-Id` (either is enough, and so is
+   `capp` in the request's `cpd`). An Apple ID with a typo gets -20970 too, so a sign-in that ends with it says to
+   check for one, and not to change the password. The token request and renewals name no app: a token saved on
+   2026-12-23 still got its profiles on the 26th from an app that named none anywhere.
+   Since about 2026-12-21 GrandSlam also refuses new device identities at SRP init with -29004
+   ("possible environment mismatch"), seemingly at random, and a refused one stays refused: 21 of 55 made
+   on the 24th, and 158 of 177 on the 26th, on every server tried and whatever Mac they then claimed. What
+   decides it is the serial number (`X-Apple-I-SRL-NO`) in the two provisioning requests, which the tool didn't
+   send: on the 27th GrandSlam took 38 of 38 identities provisioned with one and 5 of 38 without, alternating on
+   three servers, while sending it at sign-in changed nothing. The tool sends `C02000000000`, a placeholder
+   other tools (isideload 1.0.1, Sidelight 1.4.3) send too, so most logins get by on their first identity. Apple
+   could block a number everyone shares, so after two refusals in a login the next identities are made without
+   it, and so is one whose provisioning GrandSlam answers with an error number. On the
+   24th, a model that isn't the server's was refused more often (11 of 18 new
+   identities, against 4 of 18). A login whose identity is refused makes a new one and tries again, 60
+   in all and none started after 3 minutes, without asking for the password again: nothing made from it has been sent by then. It doesn't
+   once Apple has accepted the password, since a new identity would need another 2FA code. Without the
+   serial number that's about a dozen tries: some 15 s on `mac-ani.jkcoxson.com`, at about a second each, but
+   `new.ani.sidestore.io` took 13 s for each on the 26th and failed at 5 of 30, so three failures in a row end the sign-in, not one. The run
+   counts the tries (in the window as they come; `slashplayed-cli` prints the first and every tenth). An anisette
+   server that takes more than 30 s over a request, or goes quiet that long while an identity is made, ends
+   the sign-in. GrandSlam
    also answers 502, 503, or 504 now and then (issue #188), so the vendored isideload resends what's safe
    to (SRP init, apptokens, startMachineProvisioning), starts the rest over (a busy SRP "complete" from
    init, at most 2 runs before a 2FA code, since a wrong password's could count toward a lock, and 3 after
    it; a busy provisioning from its start, at most 3), never replays the 2FA or developer-services
    requests, and waits 0.4 s doubling to 4 s with jitter (or Retry-After; 2 to 4 s before each login
    restart, for a short burst of 503s to pass), at most 60 s in all; the run
-   says "Apple's server is busy, retrying…" once while it waits, and a sign-in that still fails says it was
-   Apple's server, not the password (VENDORED.md). The password
+   says "Apple's server isn't taking the sign-in yet, retrying…" once while it waits,
+   and a sign-in that still fails says it was Apple's side, not the password (VENDORED.md). The password
    is typed, used for the one login, and zeroed. The whole login lives in memory and ends with the
    process, so each run asks again. No tracing subscriber is installed, and `DEBUG_SENSITIVE` is cleared
    at start.
@@ -61,7 +88,8 @@ device can't renew its own profiles:
    - The profiles (the app's, the helper's, and with the tunnel the tunnel's) are downloaded and checked:
      application-identifier, the device, our certificate, and the entitlements.
    - Free or paid is the profile's call (`IsFreeProvisioningProfile`, or a 7-day life): listTeams has no
-     flag for it.
+     flag for it. The team picker's "free" or "paid" is a hint from the team's type and its membership's
+     name (`DeveloperTeam::is_free`), left out when they don't say, and nothing else depends on it.
 5. **Signing** (`src/sign.rs`, `zsign/`): zsign, compiled in by the spzsign crate (`zsign/build.rs`) from
    the source `scripts/build-zsign.sh source` patches, with OpenSSL 3.5 from openssl-src. It's a crate of
    its own, at a fixed version, so a release's version bump doesn't rebuild OpenSSL.
@@ -74,15 +102,24 @@ device can't renew its own profiles:
    Windows build is the same, through installation_proxy. That updates in place and keeps the container.
 7. **Into the container** (house_arrest, AFC):
    - The RemotePairing record (`Library/sppairing.plist`, as `Pairing.send`), when the app has none.
-   - The developer disk image (below).
    - The Apple token as `Library/spappletoken.json`, every run: the `xcode.auth` app token from this
      sign-in, its adsid, and the anisette server, machine identity, and client identity it was made on
      (`account::device_token`). The launcher imports it into its keychain (`spapple.m`) and gets the app's
      renewed profiles from Apple with it. Not with `--server-client-info`, whose client identity the
-     device doesn't claim.
+     device doesn't claim. It goes before the image, whose download can fail: the token ends with the run, so
+     an image that failed first cost the sign-in's token too, and the app couldn't renew its profiles. Now
+     pairing only (below) brings a missing image, with no new sign-in.
+   - The developer disk image (below), last.
 
    Nothing else: the device installs and updates games with no credential on it. The token is only for
    the app's own profiles.
+
+**The window's frames** (`src/gui`). egui draws only when asked: by input, by the run (`front.rs`'s
+`Gui::with` asks at once for every report and question), or by an animation. The spinner is ours
+(`gui/mod.rs`'s `spinner`), because egui's asks for the next frame at once, for as long as a wait lasts. On an
+M4 Mac that took about 5% of a core, and half a core or more with the display off, when nothing holds the rate
+back (thousands of frames a second). Ours asks for ten a second, about 1% either way, and never delays the
+others.
 
 **Pairing only** (`flow::pair`: `slashplayed-cli --pair-again`, and the window's **Pair Only**, offered at
 the sign-in when the app is installed) is step 2, then step 7's record and image for the installed app,
@@ -126,6 +163,20 @@ is the only way such a slot comes back without a paid team's developer site.
   Slashplayed until it runs again). So without a store it asks first: the window shows the certificates
   with Revoke and Cancel, and `slashplayed-cli` stops at the limit and revokes only with
   `--revoke-oldest`. With a store it revokes without asking, at most once per computer.
+
+**Downloads** (`src/download.rs`: the kit's and the disk image's, one helper).
+- **What's tried again:** a connection that failed, dropped, or went 60 s without a byte, and HTTP 5xx, 408,
+  and 429. The mirror answered 503 (`Backend.max_conn reached`) on 4 of 4 cold runs on 2026-12-27 (one
+  network), and the next tries got through. Any other answer ends the download.
+- **From where it stopped:** with `Range`, and `If-Range` when the server gave a strong ETag. A 200 replaces
+  what was there. A 416, a `Content-Range` that isn't the byte asked for, or another ETag or length starts the
+  file over, without ranges from then on, so two files never mix.
+- **When it stops:** after 10 tries in a row that each brought under 64 KB, 40 in all, or 90 s since the last
+  that brought more. The waits are 0.5 s doubling to 4 s, half of each random, or Retry-After up to 30 s; a
+  longer Retry-After ends it at once. So a server that only says 503 takes about 20 s to fail, and a dead
+  link about two minutes. A slow download that keeps moving is never stopped.
+- **What it doesn't decide:** whether the file is the right one. The kit's and the image's SHA-256 pins are
+  checked over the whole file afterwards, and a mismatch ends the run: the file isn't downloaded again.
 
 **The developer disk image** (`src/ddi.rs`). With no Xcode on the host, the
 iOS cryptex comes from the `doronz88/DeveloperDiskImage` mirror at run time, from a pinned commit, each

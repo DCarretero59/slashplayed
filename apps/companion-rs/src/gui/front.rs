@@ -35,8 +35,8 @@ pub enum Question {
         reply: oneshot::Sender<TwoFactorCallbackResponse>,
     },
     Team {
-        /// Name and team ID.
-        teams: Vec<(String, String)>,
+        /// Each as flow::team_label says it.
+        teams: Vec<String>,
         reply: oneshot::Sender<usize>,
     },
     Revoke {
@@ -51,6 +51,8 @@ pub struct Shared {
     pub step: Option<Step>,
     /// The say() lines, for Details.
     pub lines: Vec<String>,
+    /// The names Copy Details leaves out, each with what it says instead (Event::Name).
+    pub names: Vec<(String, String)>,
     pub wait: Option<Wait>,
     pub progress: Option<u64>,
     /// What's on USB now, while the device is picked.
@@ -71,16 +73,17 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// What Copy Details copies: the error and the lines, which hold no credential.
+    /// What Copy Details copies: the error and the lines, which hold no credential, without the names that can
+    /// be the person's own, since it's pasted into public issues. The screen keeps them.
     pub fn details(&self) -> String {
         let mut out = String::new();
         if let Some(Err(e)) = &self.outcome {
-            out.push_str(e);
+            out.push_str(&without(&self.names, e));
             out.push_str("\n\n");
         }
         for l in &self.lines {
             out.push_str("- ");
-            out.push_str(l);
+            out.push_str(&without(&self.names, l));
             out.push('\n');
         }
         out.push_str(&format!(
@@ -91,6 +94,27 @@ impl Shared {
         ));
         out
     }
+}
+
+/// `text` with each of `names` replaced where it stands as a word of its own: a device called "a" mustn't
+/// take the letter out of every other word.
+fn without(names: &[(String, String)], text: &str) -> String {
+    let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(c) = rest.chars().next() {
+        let name = names.iter().find(|(n, _)| rest.strip_prefix(n.as_str()).is_some_and(|after| !in_word(after.chars().next())));
+        match name {
+            Some((n, instead)) if !in_word(out.chars().next_back()) => {
+                out.push_str(instead);
+                rest = &rest[n.len()..];
+            }
+            _ => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
 }
 
 pub type Handle = Arc<Mutex<Shared>>;
@@ -168,6 +192,15 @@ impl Frontend for Gui {
                 s.wait = None;
                 s.lines.push(line);
             }
+            Event::Name { name, instead } => {
+                let name = name.trim();
+                // An iPhone still called "iPhone" names nobody.
+                if !name.is_empty() && !instead.ends_with(name) && !s.names.iter().any(|(n, _)| n == name) {
+                    s.names.push((name.into(), instead));
+                    // The longest first: a team can be "Alex Example" and the device "Alex".
+                    s.names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+                }
+            }
             Event::Wait(w) => s.wait = Some(w),
             Event::Progress(p) => s.progress = Some(p),
             Event::Done(_) => {}
@@ -220,7 +253,7 @@ impl Frontend for Gui {
     }
 
     fn choose_team<'a>(&'a self, teams: &'a [DeveloperTeam]) -> Ask<'a, usize> {
-        let teams = teams.iter().map(|t| (t.name.clone().unwrap_or_else(|| "?".into()), t.team_id.clone())).collect();
+        let teams = teams.iter().map(flow::team_label).collect();
         Box::pin(async move { self.ask(|reply| Question::Team { teams, reply }).await })
     }
 
@@ -236,5 +269,50 @@ impl Frontend for Gui {
                 )
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::*;
+
+    /// The spinner's next frame can wait; what the run says can't: each report and each question asks for a
+    /// frame at once, over the spinner's later one.
+    #[test]
+    fn the_run_draws_at_once_under_a_spinner() {
+        let ctx = egui::Context::default();
+        let (asked, frames) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |r| {
+            let _ = asked.send(r.delay);
+        });
+        // Until only the spinner asks for the next frame, and that one waits: what's asked for on the way is dropped.
+        let settle = || {
+            let next = (0..5).map(|_| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), super::super::spinner);
+                out.textures_delta.clear();
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            });
+            assert_eq!(next.last(), Some(super::super::SPIN));
+            while frames.try_recv().is_ok() {}
+        };
+        let gui = Gui { shared: Handle::default(), ctx: ctx.clone(), password: Mutex::new(None) };
+        for event in [
+            Event::Step(Step::Install),
+            Event::Say("signed".into()),
+            Event::Wait(Wait::Trust { device: "iPhone".into() }),
+            Event::Progress(50),
+        ] {
+            settle();
+            gui.report(event.clone());
+            assert_eq!(frames.try_recv(), Ok(Duration::ZERO), "{event:?} waited for the spinner");
+        }
+        settle();
+        let mut question = gui.sign_in(PairOnly::NotInstalled);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(question.as_mut().poll(&mut cx).is_pending());
+        assert!(lock(&gui.shared).question.is_some());
+        assert_eq!(frames.try_recv(), Ok(Duration::ZERO), "a question waited for the spinner");
     }
 }

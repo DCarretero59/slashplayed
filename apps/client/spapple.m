@@ -155,6 +155,8 @@ static NSDate *stated_expiry(NSDictionary *t) {
     return [NSDate dateWithTimeIntervalSince1970:[t[@"expiry"] doubleValue] / 1000];
 }
 
+static void signed_in(void);
+
 NSString *sp_apple_token_import(void) {
     NSString *path = home(pushed);
     int err = 0;
@@ -171,6 +173,8 @@ NSString *sp_apple_token_import(void) {
                                           wiped ? "wiped" : "wipe incomplete"];
     } else {
         OSStatus st = keychain_put(blob);
+        // A new token answers "signin" as a sign-in here does: the next renewal uses it.
+        if (st == errSecSuccess) signed_in();
         line = st == errSecSuccess
                    ? [NSString stringWithFormat:@"apple: imported the pushed token into the keychain (this device only); Apple says "
                                                 @"it's good until %@; the pushed file is %s", day(stated_expiry(t)),
@@ -312,9 +316,12 @@ void sp_launch_say(NSString *s);  // launcher.m
 
 static void say(NSString *s) { sp_launch_say([@"renew: " stringByAppendingString:s]); }
 
-// Renew when the app's latest profile has less than this left (owner, 2026-11-03: about 3 days, so a week's
-// free profile renews on any launch in its last 3 days).
-static const double renew_within = 3 * 86400;
+// Renew when the app's latest profile has less than this left: 5 days, so a week's free profile renews on any
+// launch in its last 5 days, three or four chances where the last 3 days often gave one (issue #188). Owner,
+// 2026-12-22, after free-team fetches each got 7 days from the fetch (minutes after the App ID was made and
+// about 2.4 hours before it lapsed), not the old profile's day. Mid-week isn't measured. A fetch makes no
+// App ID (only a lapsed one's remake does, weekly either way), so renewing sooner doesn't spend the quota.
+static const double renew_within = 5 * 86400;
 
 // Copies of the profiles a renewal installed: iOS checks the app against every installed profile, but the
 // app can't read the device's list without the helper's tunnel, so these are what it knows it has.
@@ -472,11 +479,34 @@ NSDate *sp_profile_expiry(void) {
 // last until then), "signin <time>" (renewing needs a new Apple token on this device, and the app stops
 // opening at that time), "signedin <time>" (the person has since signed in to Apple here: the next launch
 // renews), "failed <time>" (it couldn't renew this time; it tries again next launch), or "resign <time>" (the
-// signing certificate runs out then, which no renewal fixes: only a computer can sign the app again). The
-// time is ISO 8601 in UTC, so the note can give the person's own day; "unknown" when it can't be told.
-static void write_state(NSString *word, NSDate *until) {
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n", word, until ? [[NSISO8601DateFormatter new] stringFromDate:until] : @"unknown"];
-    [line writeToFile:home(@"Library/sprenew.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+// signing certificate runs out then, which no renewal fixes: only a computer can sign the app again),
+// "revoked <time>" (Apple's new profiles don't list the certificate the app is signed with: it's no longer on
+// the team, so no renewal keeps the app opening, and iOS may refuse it before then), or "unchanged <time>"
+// (Apple's new profiles last no longer than the old ones, so the date didn't move; the next launch tries
+// again). The time is ISO 8601 in UTC, so the note can give the person's own day; "unknown" when it can't be
+// told.
+static NSString *iso(NSDate *date) { return date ? [[NSISO8601DateFormatter new] stringFromDate:date] : @"unknown"; }
+
+// Documents/sprenew.log: one line per outcome, the newest last, the last 200 kept: when, the word, the date
+// the app stops opening after it and before it, and the reason's kind (never the problem's text, which names
+// team and bundle IDs; Apple's error number and HTTP status are kept). sprenew.txt holds only the last word,
+// in Library, which Files doesn't show; this is in Documents, so a person whose app won't open can still share
+// it from Files, and the console logs' rotation never touches it.
+static void write_history(NSString *word, NSDate *until, NSDate *before, NSString *reason) {
+    NSString *path = home(@"Documents/sprenew.log");
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSString *l in [([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") componentsSeparatedByString:@"\n"])
+        if (l.length) [lines addObject:l];
+    [lines addObject:[NSString stringWithFormat:@"%@ %@ until=%@ before=%@ reason=%@", iso(NSDate.date), word, iso(until), iso(before), reason]];
+    if (lines.count > 200) [lines removeObjectsInRange:NSMakeRange(0, lines.count - 200)];
+    [[[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// The word into sprenew.txt, and into the history with the date before and the reason's kind.
+static void write_state(NSString *word, NSDate *until, NSDate *before, NSString *reason) {
+    [[NSString stringWithFormat:@"%@ %@\n", word, iso(until)] writeToFile:home(@"Library/sprenew.txt") atomically:YES
+                                                                   encoding:NSUTF8StringEncoding error:nil];
+    write_history(word, until, before, reason);
 }
 
 // Library/sprenew.txt's word, and its time in *until (nil when it's "unknown"). Nil when there's none, or
@@ -507,15 +537,30 @@ BOOL sp_profiles_renew_failed(void) {
     return [read_state(&until) isEqual:@"failed"];
 }
 
+// Whether Settings says the app's certificate is no longer on the team: the last renewal found it missing.
+BOOL sp_profiles_certificate_gone(void) {
+    NSDate *until = nil;
+    return [read_state(&until) isEqual:@"revoked"];
+}
+
 // A sign-in here answers a "signin" word, and forgetting the token takes that back.
 static void signed_in(void) {
     NSDate *until = nil;
-    if ([read_state(&until) isEqual:@"signin"]) write_state(@"signedin", until);
+    if ([read_state(&until) isEqual:@"signin"]) write_state(@"signedin", until, until, @"apple-sign-in");
 }
 
 static void signed_out(void) {
     NSDate *until = nil;
-    if ([read_state(&until) isEqual:@"signedin"]) write_state(@"signin", until);
+    if ([read_state(&until) isEqual:@"signedin"]) write_state(@"signin", until, until, @"token-forgotten");
+}
+
+// When the app stops opening, in the person's words and their own day: "later today", "tomorrow", "on <date>".
+static NSString *when_text(NSDate *until) {
+    if (!until) return @"soon";
+    if ([NSCalendar.currentCalendar isDateInToday:until]) return @"later today";
+    if ([NSCalendar.currentCalendar isDateInTomorrow:until]) return @"tomorrow";
+    return [@"on " stringByAppendingString:[NSDateFormatter localizedStringFromDate:until dateStyle:NSDateFormatterMediumStyle
+                                                                        timeStyle:NSDateFormatterNoStyle]];
 }
 
 // What the start screen says under the games about the renewal, from Library/sprenew.txt: nothing when it's
@@ -526,14 +571,18 @@ NSString *sp_profiles_note(void) {
     if (!word || [word isEqual:@"ok"]) return nil;
     if ([word isEqual:@"signedin"])
         return @"You’re signed in to Apple. Slashplayed renews its signing the next time a game starts.";
-    NSString *when = @"soon";
-    if (until && [NSCalendar.currentCalendar isDateInToday:until]) when = @"later today";
-    else if (until && [NSCalendar.currentCalendar isDateInTomorrow:until]) when = @"tomorrow";
-    else if (until) when = [@"on " stringByAppendingString:[NSDateFormatter localizedStringFromDate:until dateStyle:NSDateFormatterMediumStyle
-                                                                                            timeStyle:NSDateFormatterNoStyle]];
+    NSString *when = when_text(until);
     if ([word isEqual:@"resign"])
         return [NSString stringWithFormat:@"Slashplayed’s signing certificate runs out, so it stops opening %@. Before then, "
                                           @"run Slashplayed Companion again on the computer you set it up with.", when];
+    if ([word isEqual:@"revoked"])
+        return [NSString stringWithFormat:@"Slashplayed’s signing certificate is no longer on your Apple team, so renewing can’t "
+                                          @"keep it opening. It may stop opening at any time, and stops %@ at the latest. Run "
+                                          @"Slashplayed Companion again to sign it again.", when];
+    if ([word isEqual:@"unchanged"])
+        return [NSString stringWithFormat:@"Slashplayed renewed its signing, but Apple’s new signing lasts no longer, so it still "
+                                          @"stops opening %@. It tries again the next time a game starts; to be sure, run "
+                                          @"Slashplayed Companion again before then.", when];
     if ([word isEqual:@"signin"])
         return [NSString stringWithFormat:@"Slashplayed can’t renew its signing on its own, so it stops opening %@. Before then, "
                                           @"run Slashplayed Companion again on the computer you set it up with, or sign in to Apple here.", when];
@@ -561,18 +610,35 @@ static BOOL token_refused(NSNumber *code, NSNumber *http) {
     return c == 1100 || c == 1101 || c == 401 || (c <= -22000 && c > -23000);
 }
 
-// Every launch of a game, before the helper attaches: when the app's profiles have less than 3 days left
+// This launch's renewal, for sp_profiles_warn: whether Apple refused the token just now, and the day the app
+// stops opening.
+static BOOL refused_now;
+static NSDate *refused_until;
+
+// Every launch of a game, before the helper attaches: when the app's profiles have less than 5 days left
 // (SP_RENEW=now: whatever's left; SP_RENEW=off: never), new ones from Apple with the keychain's token, installed
 // by the helper, with copies kept in Library/spprofiles. It never stops the launch: the profiles still have
 // days left, and the start screen says when the next launch can't fix it alone (Library/sprenew.txt).
 void sp_profiles_renew(void (^pump)(double)) {
     NSString *mode = NSProcessInfo.processInfo.environment[@"SP_RENEW"];
     if ([mode isEqual:@"off"]) return;
+    refused_now = NO;
     prune_copies();
     NSDate *until = sp_profile_expiry();
     double left = until ? until.timeIntervalSinceNow : 0;
     if (![mode isEqual:@"now"] && until && left > renew_within) {
-        write_state(@"ok", until);
+        // Nothing due says nothing about a problem the last renewal found: a refused token, a failure, a
+        // certificate off the team, or a date that didn't move stays until something answers it (a renewal
+        // that works, a sign-in here or a pushed token, or a new signing, after which read_state finds the word
+        // stale). Only the history hears of this launch then. Before, an "ok" here cleared the warning while
+        // Apple still refused the token (the iPhone 13 Pro, 2026-12-22, after an SP_RENEW=now run).
+        NSDate *was = nil;
+        NSString *word = read_state(&was);
+        if (word && [@[@"signin", @"failed", @"revoked", @"unchanged"] containsObject:word]) {
+            write_history(word, was, until, @"not-due kept");
+            return;
+        }
+        write_state(@"ok", until, until, @"not-due");
         return;
     }
     // New profiles can't outlast the certificate the app is signed with: when it's what ends the app's signing,
@@ -580,20 +646,21 @@ void sp_profiles_renew(void (^pump)(double)) {
     NSDate *cert = certificate_expiry(signer_certificate());
     if (![mode isEqual:@"now"] && until && [cert isEqual:until]) {
         say([NSString stringWithFormat:@"the app's signing certificate runs out %@; only a computer can sign it again", day(cert)]);
-        write_state(@"resign", until);
+        write_state(@"resign", until, until, @"certificate-ends");
         return;
     }
     NSString *appid = sp_app_id();
     NSRange dot = [appid rangeOfString:@"."];
     if (dot.location == NSNotFound) {
         say(@"no App ID in the embedded profile; not renewing");
+        write_history(@"skipped", until, until, @"no-app-id");
         return;
     }
     say([NSString stringWithFormat:@"the app's profiles last until %@ (%.1f days)%@", until ? day(until) : @"an unknown day",
          left / 86400, [mode isEqual:@"now"] ? @"; renewing now (SP_RENEW=now)" : @"; renewing"]);
     if (!sp_apple_token_present()) {
         say(@"no Apple token: renewing needs an Apple sign-in on this device");
-        write_state(@"signin", until);
+        write_state(@"signin", until, until, @"no-token");
         return;
     }
     // Off the main thread (it blocks on the network), with the launch's pump turning meanwhile. Waited for up to
@@ -619,7 +686,7 @@ void sp_profiles_renew(void (^pump)(double)) {
         }
         if (CFAbsoluteTimeGetCurrent() > end) {
             say(@"Apple didn't answer within 60 s; the next launch tries again");
-            write_state(@"failed", until);
+            write_state(@"failed", until, until, @"timeout");
             return;
         }
         pump(0.05);
@@ -629,7 +696,11 @@ void sp_profiles_renew(void (^pump)(double)) {
         say([NSString stringWithFormat:@"Apple's profiles didn't come after %.2f s (%@%@%@)%@", CFAbsoluteTimeGetCurrent() - t, why,
              code ? [NSString stringWithFormat:@", code %@", code] : @"", http ? [NSString stringWithFormat:@", HTTP %@", http] : @"",
              refused ? @": the token no longer works" : @"; the next launch tries again"]);
-        write_state(refused ? @"signin" : @"failed", until);
+        // The reason's kind, and Apple's error number and HTTP status (numbers only: `why` names IDs).
+        NSString *reason = [NSString stringWithFormat:@"%@%@%@", refused ? @"token-refused" : @"request-failed",
+                            code ? [NSString stringWithFormat:@" code=%@", code] : @"", http ? [NSString stringWithFormat:@" http=%@", http] : @""];
+        write_state(refused ? @"signin" : @"failed", until, until, reason);
+        refused_now = refused, refused_until = until;
         return;
     }
     say([NSString stringWithFormat:@"Apple's profiles in %.2f s%@", CFAbsoluteTimeGetCurrent() - t,
@@ -638,13 +709,28 @@ void sp_profiles_renew(void (^pump)(double)) {
     if (got[@"tunnel_problem"]) say([NSString stringWithFormat:@"no renewed profile for the app's VPN (%@); renewing the others", got[@"tunnel_problem"]]);
     NSString *problem = nil;
     NSArray *which = got[@"tunnel"] ? @[@"app", @"helper", @"tunnel"] : @[@"app", @"helper"];
+    // A team profile lists the team's certificates as they are now, so one that doesn't list the app's means
+    // that certificate is no longer on the team (revoked: by another computer's companion at the team's limit,
+    // or another tool on this Apple ID). iOS opens the app on no profile without it, so these would renew
+    // nothing (sp_profile_expiry ignores them, and the date would stay where it was, reported as fine): they
+    // aren't installed, and the person is told only a computer can sign the app again. Unknown when the signer
+    // can't be told.
+    NSData *signer = signer_certificate();
+    for (NSString *w in which) {
+        NSArray *certs = sp_profile_plist(got[w])[@"DeveloperCertificates"];
+        if (!signer || ([certs isKindOfClass:NSArray.class] && [certs containsObject:signer])) continue;
+        say([NSString stringWithFormat:@"Apple's new %@ profile doesn't list the certificate the app is signed with: it's no "
+                                       @"longer on the team, so only a computer can sign the app again; not installing them", w]);
+        write_state(@"revoked", until, until, @"certificate-gone");
+        return;
+    }
     NSMutableArray *install = [NSMutableArray array];
     for (NSString *w in which) [install addObject:got[w]];
     NSArray *mine = sp_jit_profiles(install, pump, &problem);
     if (!mine) {
         // Not the launch's problem: the attach right after says what's wrong with the helper, if anything is.
         say([@"the helper didn't install them: " stringByAppendingString:problem ?: @"no reason"]);
-        write_state(@"failed", until);
+        write_state(@"failed", until, until, @"helper-install");
         return;
     }
     [NSFileManager.defaultManager createDirectoryAtPath:copies_dir() withIntermediateDirectories:YES attributes:nil error:nil];
@@ -654,9 +740,26 @@ void sp_profiles_renew(void (^pump)(double)) {
         if ([uuid isKindOfClass:NSString.class]) [d writeToFile:[copies_dir() stringByAppendingPathComponent:[uuid stringByAppendingPathExtension:@"mobileprovision"]] atomically:YES];
     }
     NSDate *now = sp_profile_expiry();
-    say([NSString stringWithFormat:@"renewed: the app's profiles last until %@", now ? day(now) : @"an unknown day"]);
-    write_state(@"ok", now);
-    return;
+    // A renewal counts only when the date moved. Apple doesn't cap a profile fetched early at the old one's day
+    // (2026-12-22: two free profiles fetched through Xcode 4 minutes apart each ran 7 days from their fetch), so
+    // a date that stayed put is either the certificate's end, which no renewal moves (a paid team's year-long
+    // profiles outlast it; SP_RENEW=now skips the resign check above), or something wrong, its own word: never
+    // taken for a revoked certificate (that's the check above), and the next launch tries again.
+    // (`cert` is the certificate's end, from the resign check above.)
+    if (now && cert && [now isEqual:cert] && until && [now compare:until] != NSOrderedDescending) {
+        say([NSString stringWithFormat:@"installed Apple's profiles, but the app's signing certificate runs out %@; only a computer can sign it again", day(cert)]);
+        write_state(@"resign", now, until, @"certificate-ends");
+        return;
+    }
+    if (!now || (until && [now compare:until] != NSOrderedDescending)) {
+        say([NSString stringWithFormat:@"installed Apple's profiles, but the app's signing still ends %@; the next launch tries again",
+             now ? day(now) : @"on an unknown day"]);
+        write_state(@"unchanged", now ?: until, until, @"same-expiry");
+        return;
+    }
+    say([NSString stringWithFormat:@"renewed: the app's profiles last until %@", day(now)]);
+    write_state(@"ok", now, until, [got[@"remade"] count] ? [NSString stringWithFormat:@"renewed remade=%lu", (unsigned long)[got[@"remade"] count]]
+                                                          : @"renewed");
 }
 
 // ---- The launcher's own Apple sign-in (opt-in: the start screen's note and Settings' Signing offer it)
@@ -723,6 +826,15 @@ static NSString *signin_problem(NSDictionary *reply) {
     long code = [reply[@"code"] isKindOfClass:NSNumber.class] ? [reply[@"code"] longValue] : 0;
     NSString *message = [reply[@"message"] isKindOfClass:NSString.class] ? reply[@"message"] : nil;
     if (code == -20101 || code == -22406) return @"Apple didn’t accept that Apple ID and password.";
+    // Every device identity it tried (isideload's LOGIN_IDENTITIES) was refused, before the password was looked at.
+    if (code == -29004)
+        return @"Apple refused this sign-in every time (error -29004). It does this to some sign-ins from tools like "
+               @"Slashplayed, before it checks the password: it isn’t your password or your account. Try again. If it keeps "
+               @"happening, look for a newer version of Slashplayed.";
+    // Before the password too, whatever Apple's own words for it say (issue #200).
+    if (code == -20970)
+        return @"Apple didn’t recognize this Apple ID (error -20970). Check it for a typo. If it’s right, your password isn’t "
+               @"the problem, so don’t change it: look for a newer version of Slashplayed.";
     if (code == -80045) return @"Apple refused the anisette server. Try again later, or another server.";
     if (message.length) return [NSString stringWithFormat:@"Apple said: %@", message];
     // GrandSlam unavailable once isideload's retries ran out (issue #188). Not "busy" for certain (November's
@@ -787,9 +899,12 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn)) {
             if (screen) sp_apple_screen_show(screen, @{@"step": @"form", @"status": signin_problem(reply)});
             return;
         }
-        // isideload waiting out a busy GrandSlam: said on the screen, then the next step is waited for.
+        // isideload waiting out a busy GrandSlam, or making a new device identity after a refused one: said on
+        // the screen, then the next step is waited for.
         if ([reply[@"step"] isEqual:@"busy"]) {
-            signin_say(@"Apple's server is busy; retrying");
+            id n = reply[@"try"];
+            signin_say([n isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@"Apple refused the device identity; try %@", n]
+                                                        : @"Apple isn't taking the sign-in yet; retrying");
             if (screen) sp_apple_screen_show(screen, reply);
             void (^wait)(NSDictionary *) = again;
             if (wait) wait(@{@"op": @"login_wait"});
@@ -853,4 +968,119 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn)) {
         close, close);
     weak = screen;
     return screen;
+}
+
+// ---- The warning before a game starts
+//
+// Right after this launch's renewal, before the helper attaches: when Apple refused the saved token just now,
+// the person is told before the game starts, not on the start screen they may never see again before the
+// signing runs out (issue #188: a refusal with a day left, the game played, the start screen up for 2 s, and
+// the app gone the next day). The note under the logo says the same, but only on the next start screen. Only
+// a refusal: Apple or the network being slow or down ("failed") retries by itself, and a device with no
+// token at all (a Mac companion's install) renews from the Mac. Not on every launch: the first one that finds
+// the refusal, then each one in the last 2 days: "first" is the first one the alert was seen on for that day
+// (sp_renew_warned in the app's defaults, written once it's up), so an alert that didn't show, or a refusal an
+// older build recorded, is warned of again. The dialog goes up as the Battle.net sign-in's screen does
+// (splogin.m), unanimated, on the scene, starting UIKit first on visionOS when the launch named a game. Sign
+// In to Apple… opens the launcher's own sign-in, and a token it keeps is renewed with at once; Play Anyway
+// goes on. Every way out goes on to the game: nothing here can stop the launch, and nothing is left presented
+// over the screens that follow (the VPN's and the pairing's).
+void (^sp_launch_uikit(void))(double);  // launcher.m
+UIViewController *sp_scene_root(void);  // spvpn.m
+
+static const double warn_daily_within = 2 * 86400;
+static NSString *const warned_key = @"sp_renew_warned";
+
+// Dismisses `vc` if it's still presented and waits for it to go (5 s at most): nothing else can be presented
+// over the scene until it has.
+static void dismiss_wait(UIViewController *vc, void (^pump)(double)) {
+    if (vc.presentingViewController) [vc dismissViewControllerAnimated:NO completion:nil];
+    for (double end = CFAbsoluteTimeGetCurrent() + 5; vc.presentingViewController && CFAbsoluteTimeGetCurrent() < end;) pump(0.05);
+}
+
+// Presents `vc` on `root`, unanimated, and waits for it to be up (5 s at most). NO, with it dismissed again,
+// when UIKit refused it.
+static BOOL present_wait(UIViewController *root, UIViewController *vc, void (^pump)(double)) {
+    __block BOOL shown = NO;
+    [root presentViewController:vc animated:NO completion:^{ shown = YES; }];
+    for (double end = CFAbsoluteTimeGetCurrent() + 5; !shown && CFAbsoluteTimeGetCurrent() < end;) pump(0.05);
+    if (shown && vc.presentingViewController) return YES;
+    dismiss_wait(vc, pump);
+    return NO;
+}
+
+// The alert's title words for the day: "Today", "Tomorrow", "on <date>", "Soon".
+static NSString *stops_title(NSDate *until) {
+    if (!until) return @"Soon";
+    if ([NSCalendar.currentCalendar isDateInToday:until]) return @"Today";
+    if ([NSCalendar.currentCalendar isDateInTomorrow:until]) return @"Tomorrow";
+    return when_text(until);
+}
+
+void sp_profiles_warn(void (^*pump)(double)) {
+    if (!refused_now) return;
+    refused_now = NO;
+    NSDate *until = refused_until;
+    BOOL soon = !until || until.timeIntervalSinceNow < warn_daily_within;
+    NSString *warned = [NSUserDefaults.standardUserDefaults stringForKey:warned_key];
+    if (!soon && until && [warned isEqual:iso(until)]) {
+        say(@"the token is still refused; the start screen says so (this day's alert was already seen)");
+        return;
+    }
+    void (^ui)(double) = sp_launch_uikit();
+    UIViewController *root = ui ? sp_scene_root() : nil;
+    if (!root) {
+        say(@"no screen to warn on that the token is refused");
+        return;
+    }
+    *pump = ui;
+    NSString *noun = sp_device_noun();
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"Slashplayed Stops Opening %@", stops_title(until)]
+                         message:[NSString stringWithFormat:@"Apple no longer accepts the Apple sign-in Slashplayed saved on this %@, so it "
+                                                            @"can’t renew its signing, and stops opening %@. Sign in to Apple again to keep it "
+                                                            @"opening, or before then run Slashplayed Companion again on the computer you set "
+                                                            @"it up with.", noun, when_text(until)]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    // Light, explicitly: Dark's message over the black scene measured 3.15:1 (#6D6D6D on #202020, the iPhone
+    // 13 Pro, 2026-12-23), under 4.5:1, and unset it follows the system's Dark Mode.
+    alert.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+    __block NSString *chose = nil;
+    UIAlertAction *signIn = [UIAlertAction actionWithTitle:@"Sign In to Apple…" style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction *a) { chose = @"sign-in"; }];
+    [alert addAction:signIn];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Play Anyway" style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *a) { chose = @"play"; }]];
+    alert.preferredAction = signIn;
+    if (!present_wait(root, alert, *pump)) {
+        say([NSString stringWithFormat:@"the warning didn't show (the root presents %@); the game starts", root.presentedViewController]);
+        return;
+    }
+    if (until) [NSUserDefaults.standardUserDefaults setObject:iso(until) forKey:warned_key];
+    say([NSString stringWithFormat:@"warning: the token is refused and the app stops opening %@", until ? day(until) : @"on an unknown day"]);
+    while (!chose) (*pump)(0.1);
+    // The alert dismisses itself on a tap; until it's gone, nothing else can be presented.
+    dismiss_wait(alert, *pump);
+    say([@"warning: " stringByAppendingString:[chose isEqual:@"play"] ? @"played anyway" : @"signing in to Apple"]);
+    if ([chose isEqual:@"play"]) return;
+    __block BOOL done = NO, kept = NO;
+    UIViewController *screen = sp_apple_signin(^(BOOL signedIn) { kept = signedIn, done = YES; });
+    if (!present_wait(root, screen, *pump)) {
+        say([NSString stringWithFormat:@"warning: the sign-in didn't show (the root presents %@); the game starts",
+             root.presentedViewController]);
+        [root.view becomeFirstResponder];
+        return;
+    }
+    while (!done) (*pump)(0.1);
+    dismiss_wait(screen, *pump);
+    // The input view (spevent.m) takes the keys back.
+    [root.view becomeFirstResponder];
+    if (!kept) {
+        say(@"warning: the sign-in closed without a token; the game starts");
+        return;
+    }
+    // The new token, at once: the profiles still have days at most, and the helper installs them on the attach's tunnel.
+    // Whatever it finds goes to sprenew.txt and the history as any launch's does, and the game starts either way;
+    // nothing here says it worked (the sign-in's own screen said only that the sign-in did).
+    sp_profiles_renew(*pump);
 }

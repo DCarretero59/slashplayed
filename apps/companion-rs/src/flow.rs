@@ -112,7 +112,7 @@ pub enum Step {
     Provision,
     /// The app signed and installed.
     Install,
-    /// The pairing record, the developer disk image, and the Apple token, into the app's container.
+    /// The pairing record, the Apple token, and the developer disk image, into the app's container.
     Container,
     /// Only when Developer Mode was off: the person turns it on, with Slashplayed installed (issue #140).
     DeveloperMode,
@@ -131,8 +131,10 @@ pub enum Wait {
     Trust { device: String },
     /// Developer Mode is off, with Slashplayed installed: its steps on the device (DEVELOPER_MODE_STEPS).
     DeveloperMode { device: String },
-    /// The sign-in waiting out a busy Apple sign-in server (account.rs; issue #188).
+    /// The sign-in trying again: Apple's server is busy (account.rs; issue #188).
     AppleBusy,
+    /// The sign-in trying again with its `n`th device identity: Apple refused the last one (account.rs).
+    AppleRefusing { n: u32 },
 }
 
 impl Wait {
@@ -151,6 +153,7 @@ impl Wait {
                 format!("Developer Mode is off on {device}. On it: {}", DEVELOPER_MODE_STEPS.join(" "))
             }
             Wait::AppleBusy => crate::account::BUSY.to_string(),
+            Wait::AppleRefusing { n } => crate::account::refusing(*n),
         }
     }
 }
@@ -218,7 +221,7 @@ impl Done {
                     .into(),
             );
             out.push(if self.renews {
-                "Its signing lasts 7 days. It renews itself when a game starts in the last 3; if it can't, its start screen says so, and running this again fixes it.".into()
+                "Its signing lasts 7 days. It renews itself when a game starts in the last 5; if it can't, its start screen says so, and running this again fixes it.".into()
             } else {
                 "Run this again within 7 days, or the app stops opening.".into()
             });
@@ -235,6 +238,9 @@ pub enum Event {
     Step(Step),
     /// One line of what happened (the command line's "- " lines).
     Say(String),
+    /// A name the lines and the error may hold that can be the person's own (the device's, the team's, another
+    /// computer's), before the first of them does, and what Copy Details says in its place.
+    Name { name: String, instead: String },
     /// The device waits for the person.
     Wait(Wait),
     /// The app's install on the device, in percent.
@@ -362,6 +368,17 @@ pub trait Backend {
     async fn send_token(&mut self) -> Result<bool, Report>;
 }
 
+/// A team as the person picks it and as the run says it: its name, ID, and whether it's free or paid, when
+/// Apple's list says.
+pub fn team_label(t: &DeveloperTeam) -> String {
+    let kind = match t.is_free() {
+        Some(true) => ", free",
+        Some(false) => ", paid",
+        None => "",
+    };
+    format!("{} ({}){kind}", t.name.as_deref().unwrap_or("?"), t.team_id)
+}
+
 /// Exactly one team is the one: none is an error, several are the person's to choose.
 pub fn only_team(teams: &[DeveloperTeam]) -> Result<Option<usize>, Report> {
     match teams.len() {
@@ -428,7 +445,10 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
         bail!("not a number from the list");
     }
     let team = teams.remove(i);
-    ui.say(&format!("team {} ({})", team.name.as_deref().unwrap_or("?"), team.team_id));
+    if let Some(name) = &team.name {
+        ui.report(Event::Name { name: name.clone(), instead: "(name left out)".into() });
+    }
+    ui.say(&format!("team {}", team_label(&team)));
     let bundle_id = opts.bundle_id.map(str::to_string).unwrap_or_else(|| format!("{}.slashplayed", team.team_id));
     if !crate::kit::valid_bundle_id(&bundle_id) {
         bail!("{bundle_id} isn't a valid bundle ID (letters, digits, and hyphens, separated by dots)");
@@ -442,8 +462,8 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
     ui.report(Event::Step(Step::Install));
     b.sign_and_install(&d, &team, &bundle_id, free, ui).await?;
 
-    // 6. Into the container: the pairing record, the developer disk image, and the Apple token (with it the
-    // app gets its own renewed profiles from Apple: apps/client/spapple.m).
+    // 6. Into the container: the pairing record, the Apple token (with it the app gets its own renewed profiles
+    // from Apple: apps/client/spapple.m), and the developer disk image.
     ui.report(Event::Step(Step::Container));
     if b.has_pairing(&d, &bundle_id).await? {
         ui.say("the app already has a pairing record");
@@ -451,9 +471,8 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
         let size = b.send_pairing(&d).await?;
         ui.say(&format!("sent {} ({size} bytes)", crate::device::PAIRING_PATH));
     }
-    if !b.send_ddi(ui).await? {
-        ui.say("the app already has this developer disk image");
-    }
+    // Before the image, which is downloaded, from a mirror that can be down: the token is this sign-in's, and
+    // ends with the run, while an image that fails now can be sent by pairing only (pair()), with no sign-in.
     let renews = b.send_token().await?;
     ui.say(if renews {
         "sent the Apple token, for the app to renew its own profiles"
@@ -464,6 +483,9 @@ pub async fn install(b: &mut impl Backend, ui: &dyn Frontend, opts: &Options<'_>
     } else {
         "no Apple token sent: the app can't renew its own profiles"
     });
+    if !b.send_ddi(ui).await? {
+        ui.say("the app already has this developer disk image");
+    }
 
     let (device, developer_mode_off) = turn_on_developer_mode(b, ui, d, developer_mode).await?;
     let done = Done { device, free, renews, pair_only: false, expired: None, developer_mode_off };
@@ -561,6 +583,10 @@ fn anisette_url(text: &str) -> Result<String, Report> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
+fn device_name(d: &DeviceInfo) -> Event {
+    Event::Name { name: d.name.clone(), instead: format!("the {}", d.class) }
+}
+
 /// 2. The device: picked and trusting this computer; and whether Developer Mode is on (if it's off, the device
 ///    is asked to show its switch, and turn_on_developer_mode waits for it at the end).
 async fn device(b: &mut impl Backend, ui: &dyn Frontend) -> Result<(DeviceInfo, bool), Report> {
@@ -572,6 +598,7 @@ async fn device(b: &mut impl Backend, ui: &dyn Frontend) -> Result<(DeviceInfo, 
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
+    ui.report(device_name(&d));
     match d.class.as_str() {
         "iPhone" | "iPad" => {}
         "RealityDevice" | "AppleVision" => bail!(
@@ -622,6 +649,7 @@ async fn turn_on_developer_mode(b: &mut impl Backend, ui: &dyn Frontend, mut d: 
             Ok(devices) => match devices.into_iter().find(|x| x.udid == d.udid) {
                 Some(back) => {
                     d = back;
+                    ui.report(device_name(&d));
                     b.developer_mode(&d, false, ui).await.map(Some)
                 }
                 None => Ok(None),
@@ -664,7 +692,7 @@ pub(crate) mod fake {
     }
 
     pub fn team(id: &str) -> DeveloperTeam {
-        DeveloperTeam { name: Some(format!("Team {id}")), team_id: id.into(), r#type: None, status: None }
+        DeveloperTeam { name: Some(format!("Team {id}")), team_id: id.into(), r#type: None, status: None, memberships: None }
     }
 
     pub fn phone(udid: &str, class: &str) -> DeviceInfo {
@@ -686,10 +714,14 @@ pub(crate) mod fake {
         /// What the device's profiles say about its signing.
         pub expiry: crate::profile::Signing,
         pub token: bool,
+        /// The disk image can't be downloaded.
+        pub ddi_fails: bool,
         /// The person must answer Apple's two-factor step (a text, then the code).
         pub two_factor: bool,
         /// The team's certificate limit is hit, with no store for the key: the revoke is asked.
         pub cert_limit: bool,
+        /// The team's certificates are all another tool's, this one: the run ends there.
+        pub foreign_cert: Option<&'static str>,
         /// The first code is wrong: Apple asks again, with its error.
         pub wrong_code: bool,
         /// What the backend was asked, in order.
@@ -708,8 +740,10 @@ pub(crate) mod fake {
                 installed: Vec::new(),
                 expiry: Default::default(),
                 token: true,
+                ddi_fails: false,
                 two_factor: true,
                 cert_limit: false,
+                foreign_cert: None,
                 wrong_code: false,
                 calls: Arc::default(),
             }
@@ -792,6 +826,10 @@ pub(crate) mod fake {
         }
         async fn provision(&mut self, t: &DeveloperTeam, _: &DeviceInfo, bundle_id: &str, _: &str, ui: &dyn Frontend) -> Result<bool, Report> {
             self.log(format!("provision {} {bundle_id}", t.team_id));
+            if let Some(name) = self.foreign_cert {
+                ui.report(Event::Name { name: name.into(), instead: "another tool's".into() });
+                bail!("the team has all the development certificates Apple allows (\"{name}\")");
+            }
             if self.cert_limit {
                 let oldest = "\"Slashplayed companion\", until 2026-12-01".to_string();
                 ui.confirm_revoke(&CertLimit { certificates: oldest.clone(), oldest }).await?;
@@ -820,6 +858,9 @@ pub(crate) mod fake {
         }
         async fn send_ddi(&mut self, _: &dyn Frontend) -> Result<bool, Report> {
             self.log("ddi".into());
+            if self.ddi_fails {
+                bail!("couldn't download the developer disk image");
+            }
             Ok(true)
         }
         async fn send_token(&mut self) -> Result<bool, Report> {
@@ -905,6 +946,24 @@ mod tests {
         Options { kit: None, team: None, bundle_id: None, anisette: "https://anisette.example", server_client_info: false }
     }
 
+    /// Free or paid in the team list, by Apple's answer to listTeams; nothing when it doesn't say.
+    #[test]
+    fn team_label_says_free_or_paid() {
+        let program = |name: &str| {
+            let membership = plist::Dictionary::from_iter([("name".to_string(), plist::Value::from(name))]);
+            Some(plist::Value::Array(vec![membership.into()]))
+        };
+        for (kind, memberships, label) in [
+            ("Individual", program("Xcode Free Provisioning Program"), "Team T1 (T1), free"),
+            ("Individual", program("Apple Developer Program"), "Team T1 (T1), paid"),
+            ("Company/Organization", None, "Team T1 (T1), paid"),
+            ("Individual", None, "Team T1 (T1)"),
+            ("Individual", Some("odd".into()), "Team T1 (T1)"),
+        ] {
+            assert_eq!(team_label(&DeveloperTeam { r#type: Some(kind.into()), memberships, ..team("T1") }), label);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn one_run_in_order() {
         let mut b = Fake::default();
@@ -915,7 +974,7 @@ mod tests {
             b.calls(),
             [
                 "kit", "trust A", "devmode A", "anisette https://anisette.example", "sms 3", "code 123456 sms=true",
-                "provision T1 T1.slashplayed", "install free=true", "has pairing? T1.slashplayed", "pairing", "ddi", "token",
+                "provision T1 T1.slashplayed", "install free=true", "has pairing? T1.slashplayed", "pairing", "token", "ddi",
             ]
         );
         // One team: never asked. The password once, the code twice (the text, then the code).
@@ -1008,7 +1067,7 @@ mod tests {
             b.calls(),
             [
                 "kit", "trust A", "devmode A", "anisette https://anisette.example", "sms 3", "code 123456 sms=true",
-                "provision T1 T1.slashplayed", "install free=true", "has pairing? T1.slashplayed", "pairing", "ddi", "token",
+                "provision T1 T1.slashplayed", "install free=true", "has pairing? T1.slashplayed", "pairing", "token", "ddi",
                 "devmode A again", "devmode A again", "devmode A again",
             ]
         );
@@ -1023,7 +1082,7 @@ mod tests {
         let mut b = Fake { dev_mode: vec![Ok(false)], ..Default::default() };
         let done = install(&mut b, &Person::default(), &opts()).await.unwrap();
         assert!(done.developer_mode_off);
-        assert_eq!(b.calls().last().map(String::as_str), Some("token"), "{:?}", b.calls());
+        assert_eq!(b.calls().last().map(String::as_str), Some("ddi"), "{:?}", b.calls());
         assert_eq!(b.calls().iter().filter(|c| c.starts_with("devmode")).count(), 1, "{:?}", b.calls());
         let lines = done.lines().join("\n");
         assert!(lines.contains("Developer Mode is off on iPhone A") && lines.contains("Open Slashplayed once"), "{lines}");
@@ -1058,6 +1117,15 @@ mod tests {
         let mut b = Fake { has_pairing: true, ..Default::default() };
         install(&mut b, &Person::default(), &opts()).await.unwrap();
         assert!(!b.calls().contains(&"pairing".to_string()), "{:?}", b.calls());
+    }
+
+    /// A disk image that can't be downloaded doesn't cost the sign-in's token: it's on the device by then, and
+    /// pairing only brings the image, with no Apple ID.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_image_keeps_the_token() {
+        let mut b = Fake { ddi_fails: true, ..Default::default() };
+        assert!(install(&mut b, &Person::default(), &opts()).await.is_err());
+        assert!(b.calls().ends_with(&["token".to_string(), "ddi".to_string()]), "{:?}", b.calls());
     }
 
     /// slashplayed-cli --pair-again: the device, then a new record (even over one that's there) and the image

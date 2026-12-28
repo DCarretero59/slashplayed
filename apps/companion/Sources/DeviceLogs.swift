@@ -6,6 +6,8 @@ import Foundation
 ///     each line stamped with the local time. stats: lines every 30 s, lifecycle: lines as they happen.
 ///   - Documents/<flavor folder>/Logs and Errors: the client's own logs and error reports, for each of
 ///     the device's games.
+///   - The signing renewal's record: Library/sprenew.txt (the last outcome) and Documents/sprenew.log (each
+///     one, newest last), from spapple.m.
 ///   - The system's crash, jetsam and resource reports that mention the app.
 /// Into ~/Library/Logs/Slashplayed/triage/<date-time>/ (app/ and system/ as on the device, summary.txt).
 /// Needs the device reachable; the headset awake.
@@ -38,10 +40,13 @@ enum DeviceLogs {
         // does, so it was tried three times, 3 s apart, about 6 s a folder (the rc6 run's slow pulls). A
         // listing that fails leaves the app's part out, as pull-logs.sh.
         let listing = (try? await device.files(in: "Documents", recursive: true)) ?? [:]
+        // Library's one file here, the renewal's last word: listed first (Library's own files only), since
+        // it's there only once a game has started, and a copy of a missing file reads as a failed one.
+        let renewal = (try? await device.files(in: "Library", recursive: false))?["sprenew.txt"] != nil ? ["Library/sprenew.txt"] : []
         let folders = flavors.flatMap { ["\($0.folder)/Logs/", "\($0.folder)/Errors/"] }
         let app = listing.keys.filter { path in
-            path.wholeMatch(of: /spconsole[.0-9]*log/) != nil || folders.contains { path.hasPrefix($0) }
-        }.map { "Documents/\($0)" }
+            path.wholeMatch(of: /spconsole[.0-9]*log/) != nil || path == "sprenew.log" || folders.contains { path.hasPrefix($0) }
+        }.map { "Documents/\($0)" } + renewal
         let system = (try? await device.files(in: nil, recursive: true, domain: .crashLogs))?.keys
             .filter { $0.range(of: #"wow|slashplayed|jetsam|exc_?resource"#, options: [.regularExpression, .caseInsensitive]) != nil } ?? []
 
@@ -83,6 +88,14 @@ enum DeviceLogs {
             guard let text = try? String(contentsOf: documents.appending(path: name), encoding: .utf8) else { continue }
             summary.append("")
             summary.append(summarize(text, name: name))
+        }
+        if let renew = try? String(contentsOf: dir.appending(path: "app/Library/sprenew.txt"), encoding: .utf8) {
+            summary.append("")
+            summary.append("renewal: \(renew.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        if let history = try? String(contentsOf: documents.appending(path: "sprenew.log"), encoding: .utf8) {
+            summary.append("renewal history (last 10):")
+            summary += history.split(separator: "\n").suffix(10).map { "  \($0)" }
         }
         summary += system.filter(pulled.fetched.contains).sorted().map { "system report: \($0)" }
         summary += app.filter { $0.contains("/Errors/") && pulled.fetched.contains($0) }.sorted().map { "client error report: \($0)" }

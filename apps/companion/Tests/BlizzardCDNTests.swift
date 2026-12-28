@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import XCTest
 import zlib
 
@@ -86,14 +87,23 @@ final class BlizzardCDNTests: XCTestCase {
 
     /// Puts a build of product `product` on `cdn`: its executable loose, or (`loose` false) in the second
     /// of two archives. The encoding file's pages are one stored chunk, as Retail's are.
+    /// `client` is the arm64 slice (nil uses filler). PlayTests also uses this to serve its games' clients.
+    /// The executable is in chunks of `chunk` bytes. If `mangle` changes the encoded file, we use the
+    /// changed header's MD5 as its key.
     @discardableResult
-    private func addBuild(_ cdn: FakeCDN, seed: UInt32, loose: Bool = true) -> Build {
+    func addBuild(_ cdn: FakeCDN, seed: UInt32, loose: Bool = true, client: Data? = nil,
+                  chunk: Int = 8192, mangle: ((inout Data) -> Void)? = nil) -> Build {
         func put(_ kind: String, _ key: String, _ data: Data) { cdn["cdn.test/tpr/wow/" + BlizzardCDN.path(kind, key)] = data }
-        let arm64 = filler(50_000, seed: seed), exe = universal(arm64: arm64, x86: filler(300_000, seed: seed + 1))
+        let arm64 = client ?? filler(50_000, seed: seed), exe = universal(arm64: arm64, x86: filler(300_000, seed: seed + 1))
         let exeContentKey = md5(exe)
-        let exeBlob = blte(stride(from: 0, to: exe.count, by: 8192).enumerated().map { i, at in
-            (i % 2 == 0 ? "Z" : "N", Data(exe[at..<min(at + 8192, exe.count)]))
+        var exeBlob = blte(stride(from: 0, to: exe.count, by: chunk).enumerated().map { i, at in
+            (i % 2 == 0 ? "Z" : "N", Data(exe[at..<min(at + chunk, exe.count)]))
         })
+        if let mangle {
+            let header = exeBlob.data.dropFirst(4).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            mangle(&exeBlob.data)
+            exeBlob.key = md5(exeBlob.data.prefix(header)).hex
+        }
 
         // The install manifest (unchunked): the client for the US and for China, and a Windows file.
         let tags = ["OSX", "Windows", "US", "CN"]
@@ -383,19 +393,55 @@ final class BlizzardCDNTests: XCTestCase {
         }
     }
 
+    /// What became of a streamed request (its number from 0, its range, the body): the bytes that arrive, and
+    /// why it ended if it didn't end whole.
+    typealias Fate = (_ request: Int, _ url: URL, _ range: NSRange, _ body: Data) -> (Data, String?)
+
+    /// `fetch` as the launcher's SPStream, in pieces of `piece` bytes.
+    static func launcherStream(_ fetch: @escaping SPFetch, piece: Int = 1000, asked: Asked = Asked(), fate: Fate? = nil) -> SPStream {
+        { url, range, take, problem in
+            asked.ranges.append(range)
+            guard var body = fetch(url, range, problem) else { return false }
+            var why: String?
+            if let fate { (body, why) = fate(asked.ranges.count - 1, url, range, body) }
+            for at in stride(from: 0, to: body.count, by: piece) {
+                let bytes = [UInt8](body[(body.startIndex + at)..<min(body.startIndex + at + piece, body.endIndex)])
+                if !take(bytes, bytes.count) { why = "stopped"; break }
+            }
+            if let why { problem.pointee = why as NSString }
+            return why == nil
+        }
+    }
+
+    /// The ranges streamed.
+    final class Asked { var ranges: [NSRange] = [] }
+
     /// The launcher's port on `cdn`: the servers it takes from the cdns table, and the slice it writes or
-    /// why it couldn't.
-    private func launcherSlice(_ cdn: FakeCDN, _ product: String, _ build: Build) throws
+    /// why it couldn't. A failure has to leave the file that was there, and no run may use what others left
+    /// (a slice cut short, grown, with a byte wrong, or another build's), or leave anything of its own.
+    private func launcherSlice(_ cdn: FakeCDN, _ product: String, _ build: Build, piece: Int = 1000, asked: Asked = Asked(),
+                               fate: Fate? = nil) throws
         -> (servers: [URL], slice: Data?, problem: String?, tags: [String]?) {
         let cdns = String(decoding: try XCTUnwrap(cdn["service.test/\(product)/cdns"]), as: UTF8.self)
         let servers = sp_cdn_servers(try XCTUnwrap(sp_table_row(cdns, "Name", "us")))
-        let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-port-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: out) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-port-\(UUID().uuidString)")
+        let out = dir.appending(path: "x.arm64"), before = Data("the slice before".utf8)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var flipped = build.arm64
+        flipped[flipped.count / 2] ^= 1
+        let files = ["x.arm64": before, "x.arm64.part": Data(build.arm64.prefix(20_000)), "x.arm64.aaaaaa.part": build.arm64 + Data([0]),
+                     "x.arm64.bbbbbb.part": flipped, "x.arm64.cccccc.part": filler(90_000, seed: 1)]
+        for (name, data) in files { try data.write(to: dir.appending(path: name)) }
         var problem: NSString?
         var tags: NSArray?
-        let ok = sp_cdn_slice(servers, build.buildConfig, build.cdnConfig, Self.exePath, "us", Self.launcherFetch(cdn.fetch),
-                              out.path, &tags, &problem)
-        return (servers, ok ? try Data(contentsOf: out) : nil, problem as String?, tags as? [String])
+        let fetch = Self.launcherFetch(cdn.fetch)
+        let ok = sp_cdn_slice(servers, build.buildConfig, build.cdnConfig, Self.exePath, "us", fetch,
+                              Self.launcherStream(fetch, piece: piece, asked: asked, fate: fate), out.path, &tags, &problem)
+        let written = try Data(contentsOf: out)
+        if !ok { XCTAssertEqual(written, before, "a failed download changed the file") }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted(), files.keys.sorted())
+        return (servers, ok ? written : nil, problem as String?, tags as? [String])
     }
 
     func testLauncherPortFetchesTheSameSlice() async throws {
@@ -416,6 +462,46 @@ final class BlizzardCDNTests: XCTestCase {
         XCTAssertEqual(inArchive.slice, archived.arm64, inArchive.problem ?? "")
     }
 
+    /// Nothing fetched outlives the call. The launcher makes it from main(), whose autorelease pool never
+    /// drains, and then runs the game in the same process: whatever is only autoreleased here stays in the
+    /// game's footprint (it was 170 to 200 MB).
+    func testLauncherPortLeavesNothingInTheCallersPool() throws {
+        let cdn = FakeCDN()
+        let build = addBuild(cdn, seed: 26)
+        publish(cdn, "wow_test", build)
+        let cdns = String(decoding: try XCTUnwrap(cdn["service.test/wow_test/cdns"]), as: UTF8.self)
+        let servers = sp_cdn_servers(try XCTUnwrap(sp_table_row(cdns, "Name", "us")))
+        let fetch = Self.launcherFetch(cdn.fetch), served = Counter(), freed = Counter()
+        let counted: SPFetch = { url, range, problem in
+            guard let d = fetch(url, range, problem) else { return nil }
+            let copy = UnsafeMutableRawPointer.allocate(byteCount: max(d.count, 1), alignment: 1)
+            d.copyBytes(to: copy.assumingMemoryBound(to: UInt8.self), count: d.count)
+            served.add(d.count)
+            return Data(referencing: NSData(bytesNoCopy: copy, length: d.count) { p, n in
+                p.deallocate()
+                freed.add(n)
+            })
+        }
+        let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-pool-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: out) }
+        for gone in [false, true] {
+            if gone { cdn["cdn.test/tpr/wow/" + BlizzardCDN.path("data", build.exeKey)] = nil }
+            autoreleasepool {
+                var problem: NSString?
+                var tags: NSArray?
+                let ok = sp_cdn_slice(servers, build.buildConfig, build.cdnConfig, Self.exePath, "us", counted,
+                                      Self.launcherStream(counted), out.path, &tags, &problem)
+                XCTAssertEqual(ok, !gone)
+                XCTAssertGreaterThan(served.requests, 0)
+                XCTAssertEqual(freed.requests, served.requests, "bodies still held when sp_cdn_slice returns")
+                XCTAssertEqual(freed.bytes, served.bytes)
+                // What it does give back outlives its own pool.
+                XCTAssertEqual(tags as? [String], ["OSX", "Windows", "US", "CN"])
+                XCTAssertEqual((problem as String?)?.contains("doesn't have the client"), gone ? true : nil)
+            }
+        }
+    }
+
     func testLauncherPortRefusesACorruptChunk() throws {
         let cdn = FakeCDN()
         let build = addBuild(cdn, seed: 23)
@@ -427,6 +513,329 @@ final class BlizzardCDNTests: XCTestCase {
         let port = try launcherSlice(cdn, "wow_test", build)
         XCTAssertNil(port.slice)
         XCTAssertTrue(port.problem?.contains("checksum") == true, port.problem ?? "")
+    }
+
+    /// Chunks of any size, whatever pieces they arrive in, loose or in an archive.
+    func testLauncherPortTakesAnyChunkSize() throws {
+        for (n, (chunk, piece)) in [(64, 1000), (333, 1), (8192, 8192), (8191, 65_536), (1 << 20, 7777)].enumerated() {
+            let cdn = FakeCDN()
+            let build = addBuild(cdn, seed: 40 + UInt32(n), loose: n % 2 == 0, chunk: chunk)
+            publish(cdn, "wow_test", build)
+            let port = try launcherSlice(cdn, "wow_test", build, piece: piece)
+            XCTAssertEqual(port.slice, build.arm64, "chunks of \(chunk) in pieces of \(piece): \(port.problem ?? "")")
+        }
+    }
+
+    /// A request that drops is followed by one for the rest: from the first chunk not written yet, on the next
+    /// server (here one that doesn't have the file), so nothing that arrived whole is asked for again.
+    func testLauncherPortGoesOnAfterDrops() throws {
+        for at in [0.1, 0.5, 0.95] {
+            let cdn = FakeCDN()
+            let build = addBuild(cdn, seed: 30, chunk: 1000)
+            publish(cdn, "wow_test", build)
+            let asked = Asked()
+            var drops = 0, arrived = 0
+            let port = try launcherSlice(cdn, "wow_test", build, asked: asked) { _, _, _, body in
+                let keep = drops < 3 ? max(1500, Int(Double(body.count) * at)) : body.count
+                if drops < 3 { drops += 1 }
+                arrived += min(keep, body.count)
+                return (body.prefix(keep), keep < body.count ? "dropped" : nil)
+            }
+            XCTAssertEqual(port.slice, build.arm64, port.problem ?? "")
+            XCTAssertEqual(drops, 3)
+            let run = asked.ranges[0]
+            XCTAssertTrue(zip(asked.ranges, asked.ranges.dropFirst()).allSatisfy { $0.location <= $1.location && NSMaxRange($1) == NSMaxRange(run) })
+            XCTAssertLessThanOrEqual(arrived, run.length + 3 * 1100, "more than the chunk a drop cut was sent again")
+        }
+    }
+
+    /// Wrong bytes from one server, then right ones: the chunk is asked for again, and only the right one is kept.
+    func testLauncherPortTakesABadChunkFromAnotherTry() throws {
+        let cdn = FakeCDN()
+        let build = addBuild(cdn, seed: 31, chunk: 1000)
+        publish(cdn, "wow_test", build)
+        let asked = Asked()
+        let port = try launcherSlice(cdn, "wow_test", build, asked: asked) { request, _, _, body in
+            var body = body
+            if request == 0 { body[body.startIndex + body.count / 2] ^= 0xFF }
+            return (body, nil)
+        }
+        XCTAssertEqual(port.slice, build.arm64, port.problem ?? "")
+        XCTAssertGreaterThan(asked.ranges[1].location, asked.ranges[0].location)
+    }
+
+    /// Tries that bring nothing new end it: a body that's always short, and a server that always refuses.
+    func testLauncherPortGivesUpWithNoProgress() throws {
+        let cdn = FakeCDN()
+        let build = addBuild(cdn, seed: 32)
+        publish(cdn, "wow_test", build)
+        for (keep, why, says) in [(100, nil, "cut short"), (0, "HTTP 500", "HTTP 500")] as [(Int, String?, String)] {
+            let asked = Asked()
+            let port = try launcherSlice(cdn, "wow_test", build, asked: asked) { _, _, _, body in (body.prefix(keep), why) }
+            XCTAssertNil(port.slice)
+            XCTAssertTrue(port.problem?.contains(says) == true, port.problem ?? "")
+            XCTAssertEqual(asked.ranges.count, 3)
+        }
+    }
+
+    /// Chunk tables that lie, each under a key that matches it: refused with a reason, never by asking for the
+    /// memory or the place they claim.
+    func testLauncherPortRefusesATableThatLies() throws {
+        func set(_ value: UInt32, at: Int) -> (inout Data) -> Void {
+            { d in withUnsafeBytes(of: value.bigEndian) { d.replaceSubrange(at..<(at + 4), with: $0) } }
+        }
+        func count(_ d: Data) -> Int { Int(d[9]) << 16 | Int(d[10]) << 8 | Int(d[11]) }
+        let cases: [(String, (inout Data) -> Void)] = [
+            ("a header of 4 GB", set(.max, at: 4)),
+            ("16 million chunks", { d in d.replaceSubrange(9..<12, with: [0xFF, 0xFF, 0xFF]) }),
+            ("no chunks", { d in d.replaceSubrange(9..<12, with: [0, 0, 0]) }),
+            ("a first chunk of 4 GB", set(.max, at: 12)),
+            ("a first chunk that decodes to 4 GB", set(.max, at: 16)),
+            ("a last chunk of 4 GB", { d in set(.max, at: 12 + 24 * (count(d) - 1))(&d) }),
+            ("a last chunk that's empty", { d in set(0, at: 12 + 24 * (count(d) - 1))(&d) }),
+            ("a last chunk that decodes to 4 GB", { d in set(.max, at: 16 + 24 * (count(d) - 1))(&d) }),
+            ("a last chunk that decodes to nothing", { d in set(0, at: 16 + 24 * (count(d) - 1))(&d) }),
+            ("every chunk of 4 GB", { d in for i in 0..<count(d) { set(.max, at: 12 + 24 * i)(&d); set(.max, at: 16 + 24 * i)(&d) } }),
+        ]
+        for (n, (name, mangle)) in cases.enumerated() {
+            let cdn = FakeCDN()
+            let build = addBuild(cdn, seed: 50 + UInt32(n), mangle: mangle)
+            publish(cdn, "wow_test", build)
+            let port = try launcherSlice(cdn, "wow_test", build)
+            XCTAssertNil(port.slice, name)
+            XCTAssertNotNil(port.problem, name)
+        }
+    }
+
+    func testLauncherPortClearsStoppedDownloads() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-parts-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertNil(sp_slice_parts_clear(dir.path))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // classic's stamp went before a download that never finished, so nothing would ever use its slice again.
+        for name in ["retail.arm64", "spbuild-retail", "retail.arm64.part", "retail.arm64.a1B2c3.part", "classic.arm64", ".dat.nosync1"] {
+            try Data("x".utf8).write(to: dir.appending(path: name))
+        }
+        let line = try XCTUnwrap(sp_slice_parts_clear(dir.path))
+        for name in ["retail.arm64.part", "retail.arm64.a1B2c3.part", "classic.arm64", ".dat.nosync1"] { XCTAssertTrue(line.contains(name), line) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted(), ["retail.arm64", "spbuild-retail"])
+        XCTAssertNil(sp_slice_parts_clear(dir.path))
+    }
+
+    /// Two downloads of one file at once (a second copy of the app, say): neither puts the other's unfinished file
+    /// in place.
+    func testLauncherPortTwoDownloadsAtOnce() throws {
+        let cdn = FakeCDN()
+        let build = addBuild(cdn, seed: 33, chunk: 1000)
+        publish(cdn, "wow_test", build)
+        let servers = sp_cdn_servers(try XCTUnwrap(sp_table_row(String(decoding: try XCTUnwrap(cdn["service.test/wow_test/cdns"]), as: UTF8.self), "Name", "us")))
+        let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-two-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: out) }
+        let half = DispatchSemaphore(value: 0), goOn = DispatchSemaphore(value: 0), over = DispatchSemaphore(value: 0)
+        func download(_ stream: @escaping SPStream) -> Bool {
+            var problem: NSString?
+            return sp_cdn_slice(servers, build.buildConfig, build.cdnConfig, Self.exePath, "us", Self.launcherFetch(cdn.fetch), stream, out.path,
+                                nil, &problem)
+        }
+        let whole = Self.launcherStream(Self.launcherFetch(cdn.fetch))
+        // The second stops halfway until the first is done.
+        let second: SPStream = { url, range, take, problem in
+            var arrived = 0
+            return whole(url, range, { bytes, n in
+                if arrived < range.length / 2, arrived + n >= range.length / 2 { half.signal(); goOn.wait() }
+                arrived += n
+                return take(bytes, n)
+            }, problem)
+        }
+        var began = false
+        XCTAssertTrue(download { url, range, take, problem in
+            if !began {
+                began = true
+                Thread { XCTAssertTrue(download(second)); over.signal() }.start()
+                half.wait()
+            }
+            return whole(url, range, take, problem)
+        })
+        XCTAssertEqual(try Data(contentsOf: out), build.arm64)
+        goOn.signal()
+        over.wait()
+        XCTAssertEqual(try Data(contentsOf: out), build.arm64)
+    }
+
+    static var clock: UInt64 = 0
+
+    /// A download that only crawls ends, so a person with a game that works gets to Play Anyway: after 10 minutes
+    /// on one chunk, or 30 in all. Time the app spent suspended isn't counted.
+    func testLauncherPortEndsACrawl() throws {
+        let was = sp_cdn_clock
+        defer { sp_cdn_clock = was }
+        sp_cdn_clock = { BlizzardCDNTests.clock }
+        let cdn = FakeCDN()
+        let build = addBuild(cdn, seed: 34, chunk: 1000)
+        publish(cdn, "wow_test", build)
+        // `seconds` pass before each piece of `piece` bytes.
+        func slice(piece: Int, seconds: @escaping (Int) -> UInt64) throws -> (slice: Data?, problem: String?, took: UInt64, tries: Int) {
+            let start = Self.clock, whole = Self.launcherFetch(cdn.fetch), asked = Asked()
+            var pieces = 0
+            let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-crawl-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: out) }
+            let stream = Self.launcherStream(whole, piece: piece, asked: asked)
+            let servers = [URL(string: "https://cdn.test/tpr/wow")!]
+            var problem: NSString?
+            let ok = sp_cdn_slice(servers, build.buildConfig, build.cdnConfig, Self.exePath, "us", whole, { url, range, take, why in
+                stream(url, range, { bytes, n in
+                    BlizzardCDNTests.clock += seconds(pieces)
+                    pieces += 1
+                    return take(bytes, n)
+                }, why)
+            }, out.path, nil, &problem)
+            return (ok ? try Data(contentsOf: out) : nil, problem as String?, Self.clock - start, asked.ranges.count)
+        }
+        let trickle = try slice(piece: 1) { _ in 10 }  // a chunk is hundreds of pieces
+        XCTAssertNil(trickle.slice)
+        XCTAssertEqual(trickle.tries, 3)  // 10 minutes each
+        XCTAssertLessThan(trickle.took, 1830)
+        let slow = try slice(piece: 100) { _ in 10 }  // every chunk comes in time, but not all of them
+        XCTAssertNil(slow.slice)
+        XCTAssertTrue(slow.problem?.contains("too long") == true, slow.problem ?? "")
+        XCTAssertEqual(slow.tries, 1)
+        XCTAssertLessThan(slow.took, 1830)
+        let away = try slice(piece: 1000) { $0 == 5 ? 100_000 : 1 }  // a day in the background
+        XCTAssertEqual(away.slice, build.arm64, away.problem ?? "")
+    }
+
+    /// What the server below answers: the body's `length` is what it promises, and `hold` leaves the connection open
+    /// after `body`, silent.
+    struct Answer {
+        var status = 206
+        var length: Int
+        var body: Data
+        var headers = ""
+        var hold = false
+    }
+
+    /// An HTTP server on 127.0.0.1, one request a connection: `answer` is given its path and range.
+    private func serve(_ answer: @escaping @Sendable (String, Range<Int>?) -> Answer) throws -> URL {
+        let listener = try NWListener(using: .tcp, on: .any), ready = DispatchSemaphore(value: 0)
+        let queue = DispatchQueue(label: "sp-cdn-server")
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { c in
+            c.start(queue: queue)
+            c.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { request, _, _, _ in
+                let text = String(decoding: request ?? Data(), as: UTF8.self)
+                let path = text.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+                let range = text.firstMatch(of: /[Rr]ange: bytes=(\d+)-(\d+)/).map { Int($0.1)!..<(Int($0.2)! + 1) }
+                let a = answer(path, range)
+                let head = "HTTP/1.1 \(a.status) X\r\nContent-Length: \(a.length)\r\n\(a.headers)Connection: close\r\n\r\n"
+                if a.hold { c.send(content: Data(head.utf8) + a.body, completion: .idempotent); return }
+                c.send(content: Data(head.utf8) + a.body, isComplete: true, completion: .contentProcessed { _ in c.cancel() })
+            }
+        }
+        listener.start(queue: queue)
+        addTeardownBlock { listener.cancel() }
+        XCTAssertEqual(ready.wait(timeout: .now() + 10), .success)
+        return URL(string: "http://127.0.0.1:\(try XCTUnwrap(listener.port).rawValue)")!
+    }
+
+    /// The whole chain over the device's own requests, with the server's first answer for the slice wrong: the next
+    /// one makes it right, and when every answer is wrong the file that was there stays. What the redirect leads to
+    /// is checked like anything else.
+    func testLauncherSessionSurvivesABadServer() throws {
+        let cdn = FakeCDN()
+        let build = addBuild(cdn, seed: 35, chunk: 1000)
+        publish(cdn, "wow_test", build)
+        let exe = "/tpr/wow/" + BlizzardCDN.path("data", build.exeKey)
+        typealias Fault = @Sendable (Data, Range<Int>) -> Answer  // the file, and the range asked for
+        let faults: [(String, always: Bool, Fault)] = [
+            ("200, the whole file", false, { d, _ in Answer(status: 200, length: d.count, body: d) }),
+            ("416", true, { _, _ in Answer(status: 416, length: 0, body: Data()) }),
+            ("206, another range", true, { d, r in Answer(length: r.count, body: d.prefix(r.count)) }),
+            ("a length too short", false, { d, r in Answer(length: r.count / 2, body: d[r]) }),
+            ("a length too long", false, { d, r in Answer(length: r.count * 2, body: d[r]) }),
+            ("gzip that isn't", false, { d, r in Answer(length: r.count, body: d[r], headers: "Content-Encoding: gzip\r\n") }),
+            ("a compressed body, not said", false, { d, r in
+                let z = try! (Data(d[r]) as NSData).compressed(using: .zlib) as Data
+                return Answer(length: z.count, body: z)
+            }),
+            ("a stall at the start", false, { d, r in Answer(length: r.count, body: Data(), hold: true) }),
+            ("a stall halfway", false, { d, r in Answer(length: r.count, body: d[r].prefix(r.count / 2), hold: true) }),
+            ("a redirect to the file", true, { _, _ in Answer(status: 302, length: 0, body: Data(), headers: "Location: /moved\r\n") }),
+            ("a redirect to a page", false, { _, _ in Answer(status: 302, length: 0, body: Data(), headers: "Location: /page\r\n") }),
+        ]
+        for (name, always, fault) in faults {
+            for every in always ? [false, true] : [false] {
+                let asked = Counter()
+                let base = try serve { path, range in
+                    if path == "/page" { return Answer(status: 200, length: 5, body: Data("hello".utf8)) }
+                    let path = path == "/moved" ? exe : path, moved = path != exe
+                    guard let d = cdn["cdn.test" + path] else { return Answer(status: 404, length: 0, body: Data()) }
+                    guard let range = range?.clamped(to: 0..<d.count) else { return Answer(status: 200, length: d.count, body: d) }
+                    if !moved, range.count > 20_000 || asked.requests > 0, range.upperBound == d.count {
+                        asked.add(range.count)
+                        if every && !name.contains("redirect") || asked.requests == 1 { return fault(d, range) }
+                    }
+                    return Answer(length: range.count, body: d[range])
+                }
+                let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-bad-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: out) }
+                let before = Data("the slice before".utf8)
+                try before.write(to: out)
+                var problem: NSString?
+                let ok = sp_cdn_slice([base.appending(path: "tpr/wow")], build.buildConfig, build.cdnConfig, Self.exePath, "us",
+                                      sp_cdn_session(nil, 1, nil), sp_cdn_stream(1, nil), out.path, nil, &problem)
+                let fails = every && !name.contains("redirect")
+                XCTAssertEqual(ok, !fails, "\(name): \(problem ?? "")")
+                XCTAssertEqual(try Data(contentsOf: out), fails ? before : build.arm64, name)
+                XCTAssertGreaterThan(asked.requests, 0, name)
+            }
+        }
+    }
+
+    /// The device's own stream (URLSession): the body in order, a drop after what arrived, nothing of a body
+    /// that isn't the range asked for, and a progress that never goes back.
+    func testLauncherSessionStreams() throws {
+        let body = filler(300_000, seed: 60)
+        let base = try serve { path, _ in
+            switch path {
+            case "/whole": Answer(length: body.count, body: body)
+            case "/dropped": Answer(length: body.count, body: body.prefix(100_000))
+            case "/unranged": Answer(status: 200, length: body.count, body: body)
+            default: Answer(status: 404, length: 0, body: Data())
+            }
+        }
+        var progress: [UInt64] = [], fetched: [UInt64] = []
+        let stream = sp_cdn_stream(5) { progress.append($0) }, range = NSRange(location: 0, length: body.count)
+        func run(_ path: String, stopAfter: Int = .max) -> (ok: Bool, got: Data, problem: String?) {
+            var got = Data(), problem: NSString?
+            let ok = stream(base.appending(path: path), range, { bytes, n in
+                got.append(bytes, count: n)
+                return got.count < stopAfter
+            }, &problem)
+            return (ok, got, problem as String?)
+        }
+        let whole = run("whole")
+        XCTAssertTrue(whole.ok, whole.problem ?? "")
+        XCTAssertEqual(whole.got, body)
+        let dropped = run("dropped")
+        XCTAssertFalse(dropped.ok)
+        XCTAssertTrue(dropped.problem?.contains(NSURLErrorDomain) == true, dropped.problem ?? "")
+        XCTAssertEqual(dropped.got, body.prefix(dropped.got.count))
+        let unranged = run("unranged")
+        XCTAssertEqual(unranged.problem, "HTTP 200")
+        XCTAssertTrue(unranged.got.isEmpty)
+        XCTAssertEqual(run("missing").problem, SPCDNNotFound)
+        let stopped = run("whole", stopAfter: 1)
+        XCTAssertFalse(stopped.ok)
+        XCTAssertLessThan(stopped.got.count, body.count + 1)
+        var problem: NSString?
+        XCTAssertGreaterThanOrEqual(progress.last ?? 0, UInt64(body.count))
+        XCTAssertEqual(progress, progress.sorted())
+        // The fetch, off the main thread's pump: a drop's bytes stay in its progress too.
+        let fetch = sp_cdn_session(nil, 5) { fetched.append($0) }
+        XCTAssertNil(fetch(base.appending(path: "dropped"), range, &problem))
+        XCTAssertEqual(fetch(base.appending(path: "whole"), range, &problem), body)
+        XCTAssertGreaterThanOrEqual(fetched.last ?? 0, UInt64(body.count))
+        XCTAssertEqual(fetched, fetched.sorted())
     }
 
     func testLauncherPortSaysWhenTheClientIsGone() throws {
@@ -624,8 +1033,8 @@ final class BlizzardCDNTests: XCTestCase {
         let problem: String? = await withCheckedContinuation { done in
             Thread {
                 var problem: NSString?
-                let fetch = sp_cdn_session({ CFRunLoopRunInMode(.defaultMode, $0, true) }, 20, nil)
-                let ok = sp_cdn_slice(servers, buildKey, cdnKey, flavor.clientPath, region, fetch, port.path, nil, &problem)
+                let fetch = sp_cdn_session(nil, 20, nil), stream = sp_cdn_stream(20, nil)
+                let ok = sp_cdn_slice(servers, buildKey, cdnKey, flavor.clientPath, region, fetch, stream, port.path, nil, &problem)
                 done.resume(returning: ok ? nil : (problem as String? ?? "failed"))
             }.start()
         }

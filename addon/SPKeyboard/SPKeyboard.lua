@@ -28,13 +28,23 @@ strip:EnableMouse(false)
 strip:SetPoint("BOTTOMLEFT")
 strip:SetPoint("BOTTOMRIGHT")
 
+-- Most neighbors have the same color (with no box focused nearly every block is black), so a run of them is
+-- one texture, the run's first block's, stretched over it, and the others' are hidden: about 14 for the game
+-- to draw every frame rather than 320. The runs meet edge to edge and never overlap, so the pixels are the
+-- same as with a texture a block, whatever the world draws behind and however far the UI is faded (two
+-- layers, the lit blocks over one black texture, would blend differently in a fade).
 local blocks = {}
-local blockColors = {}
+local blockColors = {}  -- each block's color now
+local runColors = {}    -- the color its texture was last given
+local runLengths = {}   -- how many blocks its texture covers; 0 while it's hidden
 for i = 1, N_BLOCKS do
     local t = strip:CreateTexture(nil, "OVERLAY")
     t:SetColorTexture(0, 0, 0, 1)
+    if i > 1 then t:Hide() end
     blocks[i] = t
     blockColors[i] = 0
+    runColors[i] = 0
+    runLengths[i] = i == 1 and N_BLOCKS or 0
 end
 
 local laidOutWidth, laidOutHeight
@@ -54,7 +64,7 @@ local function layout()
         local t = blocks[i]
         t:ClearAllPoints()
         t:SetPoint("BOTTOMLEFT", strip, "BOTTOMLEFT", width * (i - 1) / N_BLOCKS, 0)
-        t:SetSize(width / N_BLOCKS, height)
+        t:SetSize(width * max(1, runLengths[i]) / N_BLOCKS, height)
     end
 end
 
@@ -128,6 +138,7 @@ end
 
 local function showChunk(bytes)
     local bit = 0  -- index into the frame's bits, most significant first
+    local changed = false
     for i = 1, N_BLOCKS do
         local b1 = bit
         local r = floor(bytes[floor(b1 / 8) + 1] / POW2[(b1 % 8) + 1]) % 2
@@ -139,8 +150,32 @@ local function showChunk(bytes)
         local packed = r * 4 + g * 2 + b
         if blockColors[i] ~= packed then
             blockColors[i] = packed
-            blocks[i]:SetColorTexture(r, g, b, 1)
+            changed = true
         end
+    end
+    if not changed then return end
+    local i = 1
+    while i <= N_BLOCKS do
+        local packed, last = blockColors[i], i
+        while last < N_BLOCKS and blockColors[last + 1] == packed do
+            last = last + 1
+            if runLengths[last] ~= 0 then
+                runLengths[last] = 0
+                blocks[last]:Hide()
+            end
+        end
+        local t, length = blocks[i], last - i + 1
+        if runColors[i] ~= packed then
+            runColors[i] = packed
+            t:SetColorTexture(floor(packed / 4), floor(packed / 2) % 2, packed % 2, 1)
+        end
+        if runLengths[i] ~= length then
+            -- Before the first layout there's no size to give: layout gives every texture its own.
+            if laidOutWidth then t:SetSize(laidOutWidth * length / N_BLOCKS, laidOutHeight) end
+            if runLengths[i] == 0 then t:Show() end
+            runLengths[i] = length
+        end
+        i = last + 1
     end
 end
 

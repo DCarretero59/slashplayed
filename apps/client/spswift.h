@@ -51,10 +51,12 @@ NSDate *_Nullable sp_profile_expiry_details(NSInteger *_Nullable ttlDaysOut, BOO
 NSDate *_Nullable sp_apple_token_expiry(void);
 NSString *sp_apple_token_forget(void);
 // spapple.m. Whether the start screen's note offers the Apple sign-in (the last renewal had no token it could
-// use), whether the last renewal failed (so the signing badge doesn't promise auto-renewal), and the sign-in's
+// use), whether the last renewal failed (so the signing badge doesn't promise auto-renewal), whether the certificate is gone,
+// and the sign-in's
 // screen, to present full screen: `done` gets whether a token was kept, once it's gone.
 BOOL sp_profiles_need_signin(void);
 BOOL sp_profiles_renew_failed(void);
+BOOL sp_profiles_certificate_gone(void);
 UIViewController *sp_apple_signin(void (^done)(BOOL signedIn));
 
 // spaddons.m (spaddons.h says more): Settings' Addons pages. Each game's rows and the catalog's addons for it
@@ -65,7 +67,7 @@ UIViewController *sp_apple_signin(void (^done)(BOOL signedIn));
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor);
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor);
 NSString *sp_addons_folder(NSString *flavor);
-void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem));
+void sp_addons_refresh(NSString *flavor, void (^done)(NSString *_Nullable problem, NSString *_Nullable refused));
 void sp_addons_preview(NSString *flavor, NSString *action, NSString *argument,
                        void (^done)(NSArray<NSDictionary *> *_Nullable entries, NSString *_Nullable problem));
 void sp_addons_install_entries(NSString *flavor, NSArray<NSDictionary *> *entries,

@@ -223,7 +223,7 @@ A free Apple ID (a Personal Team) plays every game, with limits:
 
 - The app's signature lasts **7 days**. The companion warns two days ahead and signs it again at the
   next Play. Or, optionally, sign in to Apple on the device (Slashplayed's **Settings > Signing > Sign In
-  to Apple…**), and Slashplayed renews its own signing when a game starts in the last 3 days. That's a
+  to Apple…**), and Slashplayed renews its own signing when a game starts in the last 5 days. That's a
   second sign-in to your Apple ID, through a third-party server, as sideloading tools do, so use a
   secondary Apple ID on the team if you can. Your password isn't kept.
 - The first launch asks you to trust your Apple ID on the device.
@@ -266,8 +266,10 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
   LocalDevVPN for you when that's installed, and otherwise asks you to turn on your VPN in its own app.
   Apple took LocalDevVPN off the App Store in December 2026; if you had it, redownload it from your App
   Store purchases. Without it, use WireGuard ([Using WireGuard](#using-wireguard)). The VPN works only
-  on Wi-Fi: on cellular data, turn on Airplane Mode for now, and turn it off again when Slashplayed says
-  "Waiting for the Internet" (not with WireGuard, which turns itself off in Airplane Mode).
+  on Wi-Fi: on cellular data, start the game online, and turn on Airplane Mode only when Slashplayed's
+  VPN screen asks for it. Before that screen, Slashplayed may renew its signing over the internet, and in
+  Airplane Mode that renewal fails. Turn Airplane Mode off again when Slashplayed says "Waiting for the
+  Internet" (not with WireGuard, which turns itself off in Airplane Mode).
 - **The game's on-screen keyboard is on an iPad or iPhone only.** On a Vision Pro, chat and
   authenticator codes need a hardware keyboard.
   [Details](troubleshooting.md#the-on-screen-keyboard).

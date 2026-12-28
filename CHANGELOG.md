@@ -80,7 +80,7 @@ All notable changes to Slashplayed are documented here. The format is based on
   everything. Until then, the game can take up to 10% more space on your iPad, iPhone, or Vision Pro.
 - **Settings > Signing** now checks your saved Apple token's expiry, signing-certificate limits, and
   recorded renewal failures, keeping **Sign In to Apple…** available and showing matching guidance when a
-  token has expired, expires before the next 3-day renewal window, or cannot extend an expiring signing
+  token has expired, expires before the next 5-day renewal window, or cannot extend an expiring signing
   certificate.
 - Addon downloads are checked more strictly before installing: a file that doesn't match its published
   fingerprint, a republished GitHub release, a replaced GitHub repository, an unexpected redirect or
@@ -93,6 +93,20 @@ All notable changes to Slashplayed are documented here. The format is based on
 - On-device Apple sign-in and the Windows/Linux companion now require a reachable `https://` anisette
   server (not localhost or loopback) for on-device profile renewals, and skip pushing a device token when
   a local server is used.
+- **Play** in the Mac companion gets to the game sooner when your device is already up to date: it asks the
+  device about half as many questions first.
+- With **Copy Game Files from This Mac** on, **Play** no longer waits up to 2 minutes for Battle.net to finish
+  updating when there's nothing of its game data to copy to your device.
+- When a game waits for you to turn on your loopback VPN, it now goes on as soon as the VPN is on, instead of up
+  to 4 seconds later.
+- When Slashplayed's own VPN is off, as it is after a restart, and your last game went through it, a game now
+  turns it on about 3 seconds sooner.
+- On an iPhone or iPad with an A15 or A16 chip, the processor spends less time preparing
+  each texture the game loads.
+- Setup with the Windows and Linux companion starts sooner: the app it downloads first is about half the
+  size, now that it leaves out the Vision Pro version, which that companion can't install.
+- Scrolling and animations in the start screen and its Settings are smoother: Slashplayed's own screens were
+  skipping frames. Nothing changes in the game itself.
 
 ### Fixed
 
@@ -137,6 +151,107 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Game-file copies now detect when Battle.net modifies, removes, or adds store files while a copy or drop
   retry is underway (including across an interrupted Play), re-planning before marking the copy finished
   instead of leaving a half-updated store on the device.
+- After a game patch, **Play** in the Mac companion sometimes left the game's old version details
+  (`.build.info`) on the device, though it had sent the new game. It now always replaces them.
+- On an iPhone or iPad with an A15 or A16 chip, textures the game is done with can no longer be left in
+  memory. Slashplayed could keep one for good, depending on how the game had made it.
+- When you play right after Slashplayed installs a game or checks a new patch on your device, the game now
+  starts with more memory free. The download used to keep up to about 200 MB of it until you closed the game.
+- When the network drops while your device downloads a game's new version, the download goes on from where it
+  stopped instead of starting over, and it no longer gives up after three drops.
+- On a slow connection (about 0.2 to 0.6 Mbit/s), your device can now finish downloading a game's new version.
+  It used to stop after 10 minutes and start over.
+- Updating addons frees each unpacked file’s memory as soon as it’s written.
+- Starting a game while its addons are updating now stops the downloads, instead of letting them run on into
+  the game. The updates left are picked up the next time you open Slashplayed, where before they could wait up
+  to 3 hours.
+- Checking addons you added from GitHub is faster when you have several, and reuses release details
+  across games. If GitHub does refuse, Settings now says so and when to try again, instead
+  of leaving updates out without a word.
+- On Vision Pro, the highlights on what you look at no longer stop following a very busy screen, one with
+  hundreds of buttons that keep moving or changing.
+- The Windows and Linux companion no longer gives up when a download drops or a server is busy for a moment.
+  It goes on where the download stopped, and tries again for a while before it shows an error.
+- If the Windows and Linux companion can't download the developer disk image, your device still gets what it
+  needs to renew Slashplayed's signing. **Pair Only** then finishes the setup, without another sign-in.
+- The Windows and Linux companion's window uses less of the processor while it installs or waits for your
+  device, which can take minutes.
+
+## [1.15.1] - 2026-12-26
+
+### Fixed
+
+- Signing in to Apple works again, in the Windows and Linux companion and with **Sign In to Apple…** on your
+  device. Since December 25, Apple refused every sign-in from 1.15.0 and earlier with error -20970, "Your
+  account information was entered incorrectly", even when your Apple ID and password were right. You don't
+  need to change your password. If you see that error now, check your Apple ID for a typo.
+  ([#200](https://github.com/paulstraw/slashplayed/issues/200))
+- Signing in to Apple should now rarely be turned away with error -29004, which Apple had started giving most
+  sign-ins from Slashplayed. If it still happens, Slashplayed keeps trying for up to 3 minutes instead of giving
+  up after six tries, and shows which try it's on.
+  ([#200](https://github.com/paulstraw/slashplayed/issues/200))
+
+## [1.15.0] - 2026-12-24
+
+### Added
+
+- When your Apple ID has more than one team, the Windows and Linux companion now shows which ones are free
+  and which are paid. It also has **Copy Details** after a setup that worked, so you can show which team
+  signed the app in a bug report. What it copies no longer includes your team's or your device's name, which
+  can be your own. ([#188](https://github.com/paulstraw/slashplayed/issues/188))
+
+### Fixed
+
+- Signing in to Apple, in the Windows and Linux companion or with **Sign In to Apple…** on your device, no
+  longer fails when Apple turns it away with error -29004. Apple does this to some sign-ins, seemingly at
+  random, before it even checks your password. Slashplayed now tries again by itself, up to six times,
+  without asking for your password again. If every try is turned away, it tells you so in plain words.
+  ([#188](https://github.com/paulstraw/slashplayed/issues/188))
+- Signing in to Apple no longer waits forever when the third-party server Slashplayed uses for the sign-in
+  doesn't answer. It stops with an error after 30 seconds.
+- Signing in to Apple no longer sends some version details that Apple's sign-in server was answering with an
+  error (503). ([#188](https://github.com/paulstraw/slashplayed/issues/188))
+- With a paid Apple Developer Program team and Slashplayed's own VPN, your device can now renew Slashplayed's
+  signing by itself when only the signing profiles are about to run out. Before, that renewal always failed.
+  When the signing certificate runs out first, which is more common, you still need to run the companion.
+
+## [1.14.0] - 2026-12-23
+
+**If you use a free Apple ID, sign in to Apple again on your device after updating**, so Slashplayed can
+keep renewing its signing. Apple has stopped accepting some of the Apple sign-ins Slashplayed saved, and
+when that happens the app stops opening once its signing runs out. Tap the gear on the start screen, then
+**Sign In to Apple…** under Signing. If that button isn't there, tap **Forget Apple Token** first, or run
+Slashplayed Companion again instead.
+
+### Added
+
+- Slashplayed keeps a record of each signing renewal in its folder in the Files app (`sprenew.log`), so you
+  can attach it to a bug report even when the app won't open.
+
+### Changed
+
+- Slashplayed now renews its own signing when a game starts in the last 5 days before it runs out, not the
+  last 3, so a free Apple ID gets more chances to renew before the app stops opening.
+  ([#188](https://github.com/paulstraw/slashplayed/issues/188))
+
+### Fixed
+
+- When Apple no longer accepts the Apple sign-in Slashplayed saved on your device, Slashplayed now says so
+  before the game starts, with the day it stops opening, **Sign In to Apple…**, and **Play Anyway**. Before,
+  the game started and the warning only showed on the start screen afterwards, so the app could stop opening
+  without you seeing it. ([#188](https://github.com/paulstraw/slashplayed/issues/188))
+- **Sign In to Apple…** on the device no longer stays on "Apple's server is busy, retrying…" forever when
+  Apple's sign-in server is busy more than once, or asks for a code after being busy. It goes on to the code
+  or the result. ([#188](https://github.com/paulstraw/slashplayed/issues/188))
+- The start screen's signing warning (such as **Sign In to Apple…** after Apple stopped taking the device's
+  token) no longer disappears on the next game start while the problem is still there. It goes once a
+  renewal works, you sign in to Apple, or you run the companion again.
+- When Apple renews Slashplayed's signing but the app's signing certificate is no longer on your Apple team
+  (another computer or sideloading tool replaced it), the start screen and Settings now say so and tell you
+  to run Slashplayed Companion again. Before, Slashplayed reported the renewal as fine and then stopped
+  opening with "no longer available". A renewal that doesn't push the date back is no longer reported as
+  fine either. ([#188](https://github.com/paulstraw/slashplayed/issues/188))
+- Pull Device Logs and Export Diagnostics now include the last signing renewal's result.
 
 ## [1.13.1] - 2026-12-21
 

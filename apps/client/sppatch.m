@@ -306,25 +306,45 @@ static NSString *new_slice(NSString *flavor, NSString *product, NSString *region
     // The stamp goes first and comes back last, so one is only ever beside a whole slice of its build.
     [NSFileManager.defaultManager removeItemAtPath:stamp error:nil];
     // The download, on the screen as it goes: one took 41.7 s (2–7 s otherwise) behind a bare spinner. The
-    // slice is a part of the client's file, so its size is known only roughly (`megabytes`, the image's).
-    __block double shown = -1;
-    SPFetch session = sp_cdn_session(pump, 20, ^(unsigned long long received) {
-        double mb = floor(received / 1e6);
-        if (mb == shown) return;
+    // slice is a part of the client's file, so its size is known only roughly (`megabytes`, the image's). It
+    // runs off the main thread, which has UIKit to keep going, so each request's answer is taken up at once and
+    // checking the chunks never holds up the screen.
+    __block atomic_ullong fetched = 0, streamed = 0;
+    __block unsigned requests = 0;
+    __block BOOL got = NO;
+    __block NSArray<NSString *> *tags = nil;
+    __block NSString *failed = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        SPFetch session = sp_cdn_session(nil, 20, ^(unsigned long long n) { atomic_store(&fetched, n); });
+        SPStream stream = sp_cdn_stream(20, ^(unsigned long long n) { atomic_store(&streamed, n); });
+        SPFetch counted = ^NSData *(NSURL *url, NSRange range, NSString **p) {
+            requests++;
+            return session(url, range, p);
+        };
+        SPStream countedStream = ^BOOL(NSURL *url, NSRange range, BOOL (^data)(const uint8_t *, size_t), NSString **p) {
+            requests++;
+            return stream(url, range, data, p);
+        };
+        NSArray<NSString *> *names = nil;
+        NSString *p = nil;
+        got = sp_cdn_slice(servers, row[@"BuildConfig"], row[@"CDNConfig"], client, region, counted, countedStream, slice, &names, &p);
+        tags = names;
+        failed = p;
+        dispatch_semaphore_signal(done);
+    });
+    for (double shown = -1; dispatch_semaphore_wait(done, DISPATCH_TIME_NOW);) {
+        pump(0.05);
+        double mb = floor((atomic_load(&fetched) + atomic_load(&streamed)) / 1e6);
+        if (mb <= shown) continue;
         shown = mb;
         [screen setStatus:[NSString stringWithFormat:@"Downloading from Blizzard: %.0f of about %.0f MB",
                                                      MIN(mb, megabytes), megabytes]];
-    });
-    __block unsigned long long bytes = 0;
-    __block unsigned requests = 0;
-    SPFetch counted = ^NSData *(NSURL *url, NSRange range, NSString **p) {
-        NSData *d = session(url, range, p);
-        bytes += d.length;
-        requests++;
-        return d;
-    };
-    if (!sp_cdn_slice(servers, row[@"BuildConfig"], row[@"CDNConfig"], client, region, counted, slice, shipped, &problem)) {
-        *why = [@"the download failed: " stringByAppendingString:problem];
+    }
+    unsigned long long bytes = atomic_load(&fetched) + atomic_load(&streamed);
+    *shipped = tags;
+    if (!got) {
+        *why = [@"the download failed: " stringByAppendingString:failed];
         say([NSString stringWithFormat:@"slice: %@ %@ failed after %.1f MB in %u requests, %.1f s", product,
                                        row[@"VersionsName"], bytes / 1e6, requests, now() - t]);
         return nil;

@@ -120,7 +120,12 @@ enum Signing {
     /// and a scratch domain does the same (CFPreferencesAppSynchronize sees a `defaults write`, not the
     /// file replaced). cfprefsd, which a new process asks, has the file's current contents. About 20 ms.
     /// The values hold the account's Apple ID: they're only parsed, never logged.
-    static func preferences(_ domain: String) -> [String: Any] {
+    static func preferences(_ domain: String) -> [String: Any] { readPreferences(domain) }
+
+    /// How preferences reads a domain (a var for the tests, which mustn't read this Mac's accounts).
+    static var readPreferences: (String) -> [String: Any] = exportedPreferences
+
+    private static func exportedPreferences(_ domain: String) -> [String: Any] {
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
         p.arguments = ["export", domain, "-"]
@@ -433,6 +438,9 @@ enum Signing {
     /// What makes the installed Xcode the one the command-line tools use, for a Terminal.
     static let selectXcodeCommand = "sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"
 
+    /// What checkXcode asks (a var for the tests, which don't depend on this Mac's Xcode).
+    static var xcrun = "/usr/bin/xcrun"
+
     /// Xcode is installed, selected, set up (its first-launch components) and its license accepted:
     /// devicectl and xcodebuild come from it. Returns the selected Xcode (Xcode.app).
     @discardableResult
@@ -446,11 +454,11 @@ enum Signing {
                           message: "\(found). Install Xcode from the App Store, open it once, then run in Terminal:\n\(selectXcodeCommand)")
         }
         // Both answer by exit status, in well under a second, without changing anything.
-        if let r = try? await Shell.run("/usr/bin/xcrun", ["xcodebuild", "-checkFirstLaunchStatus"], check: false), r.status != 0 {
+        if let r = try? await Shell.run(xcrun, ["xcodebuild", "-checkFirstLaunchStatus"], check: false), r.status != 0 {
             throw Problem(title: "Xcode isn't set up yet",
                           message: "Open Xcode once so it installs its components (or run sudo xcodebuild -runFirstLaunch in Terminal), then try again.")
         }
-        if let r = try? await Shell.run("/usr/bin/xcrun", ["xcodebuild", "-license", "check"], check: false), r.status != 0 {
+        if let r = try? await Shell.run(xcrun, ["xcodebuild", "-license", "check"], check: false), r.status != 0 {
             throw Problem(title: "Xcode's license isn't accepted",
                           message: "Open Xcode once and accept its license (or run sudo xcodebuild -license in Terminal), then try again.")
         }

@@ -110,15 +110,15 @@ enum SPSigningRenewalOutcome: Equatable {
     case expired
     // Signing certificate ends on or before profile expiry; profile renewal cannot extend it.
     case certificateLimited
-    // Saved Apple token is valid through the next 3-day renewal window and not refused, but the last renewal failed.
+    // Saved Apple token is valid through the next 5-day renewal window and not refused, but the last renewal failed.
     case retryAfterFailure
-    // Saved Apple token is valid through the next 3-day renewal window, not refused, and no failure is recorded.
+    // Saved Apple token is valid through the next 5-day renewal window, not refused, and no failure is recorded.
     case autoRenews
     // Saved Apple token exists, but Apple refused it (Library/sprenew.txt == "signin").
     case tokenRefused
     // Saved Apple token exists, but its stated expiry has already passed.
     case tokenExpired
-    // Saved Apple token exists and isn't expired yet, but expires before the 3-day renewal window begins.
+    // Saved Apple token exists and isn't expired yet, but expires before the 5-day renewal window begins.
     case tokenExpiresBeforeWindow
     // No saved Apple token on this device.
     case noToken
@@ -163,7 +163,8 @@ enum SPStartScreenStatus {
     static let freeTeamMaxTTLDays = 14
     static let freeTeamSoonThresholdDays = 7
     static let paidTeamSoonThresholdDays = 30
-    // Matches spapple.m's `renew_within` (3 days).
+    // Renewal starts before the badge becomes urgent. Keep this in sync with spapple.m.
+    static let renewalWindowDays = 5
     static let urgentThresholdDays = 3
 
     private static let secondsPerHour: TimeInterval = 3600
@@ -387,8 +388,8 @@ enum SPStartScreenStatus {
     }
 
     // Whether a saved Apple token with stated `appleTokenExpiry` stays valid through the start of the next
-    // 3-day renewal window (now when already within 3 days or when `signingExpiry` is nil, else
-    // `signingExpiry - 3 days`). Requires an explicit expiry date: nil or non-finite returns false.
+    // 5-day renewal window (now when already within 5 days or when `signingExpiry` is nil, else
+    // `signingExpiry - 5 days`). Requires an explicit expiry date: nil or non-finite returns false.
     static func isAppleTokenValidForRenewal(signingExpiry: Date?, now: Date = Date(),
                                             appleTokenExpiry: Date?) -> Bool {
         guard let tokenExpiry = appleTokenExpiry else { return false }
@@ -402,8 +403,7 @@ enum SPStartScreenStatus {
                                             appleTokenRemainingSeconds: TimeInterval?) -> Bool {
         guard let tokenRemaining = appleTokenRemainingSeconds, tokenRemaining.isFinite,
               signingRemainingSeconds.isFinite else { return false }
-        let urgentThresholdSeconds = TimeInterval(urgentThresholdDays) * secondsPerDay
-        let nextRenewalWait = max(0, signingRemainingSeconds - urgentThresholdSeconds)
+        let nextRenewalWait = max(0, signingRemainingSeconds - TimeInterval(renewalWindowDays) * secondsPerDay)
         return tokenRemaining > nextRenewalWait
     }
 
@@ -545,7 +545,8 @@ enum SPStartScreenStatus {
                 tone = .warning
             case .autoRenews:
                 badgeText = "\(shortText) · Auto-renews"
-                detailText = "Auto-renews when under 3 days remain"
+                detailText = safeRemaining <= TimeInterval(renewalWindowDays) * secondsPerDay
+                    ? "Renews on next game launch" : "Auto-renews in the last 5 days"
                 symbolName = "checkmark.seal"
                 tone = .neutral
             case .tokenRefused, .tokenExpired, .tokenExpiresBeforeWindow, .noToken:
@@ -619,7 +620,7 @@ enum SPStartScreenStatus {
         case .retryAfterFailure:
             footerText = "The last automatic renewal failed. Slashplayed tries again online the next time a game starts, or run Slashplayed Companion before then."
         case .autoRenews:
-            footerText = "Slashplayed renews its signing itself in the last 3 days, when a game starts, with an Apple token kept on this device. It isn’t your Apple ID password."
+            footerText = "Slashplayed renews its signing itself in the last 5 days, when a game starts, with an Apple token kept on this device. It isn’t your Apple ID password."
         case .tokenRefused:
             footerText = "Apple no longer takes this device’s Apple token. Sign in to Apple again, or run Slashplayed Companion before then, to keep Slashplayed opening."
         case .tokenExpired:
@@ -726,8 +727,7 @@ enum SPStartScreenStatus {
             // At an exact day multiple (e.g. 86_400 s -> 23 hours left), floor() drops 1 second later.
             delay = remaining.truncatingRemainder(dividingBy: secondsPerDay) + 1
         }
-        let urgentThresholdSeconds = TimeInterval(urgentThresholdDays) * secondsPerDay
-        if remaining <= urgentThresholdSeconds, let tokenExpiry = appleTokenExpiry {
+        if remaining <= TimeInterval(renewalWindowDays) * secondsPerDay, let tokenExpiry = appleTokenExpiry {
             let tokenRemaining = tokenExpiry.timeIntervalSince(now)
             if tokenRemaining.isFinite, tokenRemaining > 0 {
                 delay = min(delay, tokenRemaining + 1)

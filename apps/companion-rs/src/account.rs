@@ -16,12 +16,12 @@ use std::{
 
 use isideload::{
     anisette::{
-        AnisetteClientInfo,
+        AnisetteClientInfo, AnisetteProvider,
         remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
     },
     auth::{
         apple_account::{AppToken, AppleAccount},
-        grandslam::unavailable_status,
+        grandslam::{Busy, ENVIRONMENT_MISMATCH, UNKNOWN_ACCOUNT, grandslam_code, unavailable_status},
     },
     dev::developer_session::DeveloperSession,
     util::storage::SideloadingStorage,
@@ -37,26 +37,33 @@ use crate::flow::{Event, Frontend, Wait};
 /// (research/isideload/README.md, "Anisette"). --anisette names another, such as one you run yourself.
 pub const DEFAULT_ANISETTE: &str = "https://mac-ani.jkcoxson.com";
 
-/// The client identity iloader 2.4.2 sends in place of the server's (its fix for SMS 2FA 403s), which
-/// every request of the login must then claim, the device's renewals too (device_token records it). 2.4.1's,
-/// `<Mac15,7> <macOS;27.0;26A5378j>`, gets a 503 from GrandSlam's login since about 2026-11-20: its edge
-/// refuses a `<macOS;…>` one. iloader warns this older one may bring back SMS 2FA trouble for some.
-fn client_info_override() -> AnisetteClientInfo {
-    AnisetteClientInfo {
-        client_info: "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into(),
-        user_agent: "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0".into(),
-    }
-}
-
 /// Shown (Wait::AppleBusy) from the first time in a sign-in that isideload waits out a busy GrandSlam (issue
 /// #188: it answers 502/503/504 now and then; isideload resends what's safe to and starts the rest over, for up
-/// to a minute) until the run's next line, as nothing else is said while the sign-in runs.
-pub const BUSY: &str = "Apple's server is busy, retrying…";
+/// to a minute), until the run's next line, as nothing else is said while the sign-in runs.
+pub const BUSY: &str = "Apple's server isn't taking the sign-in yet, retrying…";
 
-/// Runs one step of the sign-in, showing BUSY when it first waits for GrandSlam, if it hasn't been shown yet.
+/// Shown (Wait::AppleRefusing) each time isideload makes a new device identity, its `n`th, because Apple refused
+/// the last one (REFUSED). Rare while Apple takes the serial number they're provisioned with, and about a dozen
+/// over seconds or minutes once it doesn't, so it counts them.
+pub fn refusing(n: u32) -> String {
+    format!(
+        "Try {n}: Apple turned the sign-in away before it checked the password. Trying again, which can take a few minutes…"
+    )
+}
+
+/// What a sign-in says first when Apple refused every anisette identity it tried (-29004; isideload's
+/// LOGIN_IDENTITIES), with no final period, as `unavailable`'s.
+pub const REFUSED: &str = "Apple refused this sign-in every time (error -29004). It does this to some sign-ins from tools like this one, before it checks the password: it isn't your password or your account. Try again. If it keeps happening, look for a newer version of Slashplayed Companion";
+
+/// What a sign-in says first on Apple's -20970, whose own words blame the "account information": it comes before
+/// Apple looks at the password (issue #200).
+pub const UNKNOWN: &str = "Apple didn't recognize this Apple ID (error -20970). Check it for a typo. If it's right, your password isn't the problem, so don't change it: look for a newer version of Slashplayed Companion";
+
+/// Runs one step of the sign-in, showing each new try, and BUSY when it first waits for GrandSlam, if it hasn't
+/// been shown yet.
 async fn saying_busy<T>(
     ui: &dyn Frontend,
-    busy: &mut mpsc::UnboundedReceiver<()>,
+    busy: &mut mpsc::UnboundedReceiver<Busy>,
     said: &mut bool,
     step: impl Future<Output = T>,
 ) -> T {
@@ -64,11 +71,11 @@ async fn saying_busy<T>(
     loop {
         tokio::select! {
             out = &mut step => return out,
-            Some(()) = busy.recv() => {
-                if !std::mem::replace(said, true) {
-                    ui.report(Event::Wait(Wait::AppleBusy));
-                }
-            }
+            Some(why) = busy.recv() => match why {
+                Busy::NewIdentity(n) => ui.report(Event::Wait(Wait::AppleRefusing { n })),
+                Busy::Unavailable if !std::mem::replace(said, true) => ui.report(Event::Wait(Wait::AppleBusy)),
+                Busy::Unavailable => {}
+            },
         }
     }
 }
@@ -104,8 +111,13 @@ impl SideloadingStorage for MemoryStorage {
 /// (apps/client/spapple/src/lib.rs): the xcode.auth app token, the adsid it goes with, and the anisette
 /// server, machine identity, and client identity it was made on. Pushed as Library/spappletoken.json, so the device can get its
 /// own renewed profiles from Apple with no computer. A credential: never logged, not even its size.
-pub fn device_token(token: &AppToken, adsid: &str, anisette_url: &str, anisette_state: &str) -> Result<Zeroizing<Vec<u8>>, Report> {
-    let identity = client_info_override();
+pub fn device_token(
+    token: &AppToken,
+    adsid: &str,
+    anisette_url: &str,
+    anisette_state: &str,
+    identity: &AnisetteClientInfo,
+) -> Result<Zeroizing<Vec<u8>>, Report> {
     Ok(Zeroizing::new(serde_json::to_vec(&serde_json::json!({
         "token": token.token, "expiry": token.expiry, "duration": token.duration, "adsid": adsid,
         "anisette_url": anisette_url, "anisette_state": anisette_state,
@@ -148,11 +160,24 @@ pub fn is_device_reachable_anisette(anisette_url: &str) -> bool {
     canonical_device_anisette_url(anisette_url).is_some()
 }
 
+/// A failed login, saying first whose doing it was.
+fn sign_in_error(e: Report) -> Report {
+    let why = match unavailable_status(&e) {
+        Some(status) => unavailable(status),
+        None => match grandslam_code(&e) {
+            Some(ENVIRONMENT_MISMATCH) => REFUSED.to_string(),
+            Some(UNKNOWN_ACCOUNT) => UNKNOWN.to_string(),
+            _ => "Apple didn't accept the sign-in".to_string(),
+        },
+    };
+    e.context(why).into_dynamic()
+}
+
 /// Signs in and returns a developer session, and the device's token (device_token). The password comes from
 /// the Frontend here, once the anisette server has provisioned, and is dropped (zeroed) as soon as the login
-/// call returns; the Frontend answers the 2FA step. With the server's client
-/// identity (--server-client-info) or a host-local/non-HTTPS anisette server there's no device token: the
-/// device always claims the override's identity and cannot reach this computer's loopback address.
+/// call returns; the Frontend answers the 2FA step. It claims the anisette server's own Mac, as GrandSlam takes
+/// it (claim_server_model), or exactly what the server says (--server-client-info), which gives no device token.
+/// Only a validated HTTPS server reachable from the device can be used for on-device renewal.
 pub async fn sign_in(
     apple_id: &str,
     anisette_url: &str,
@@ -160,12 +185,15 @@ pub async fn sign_in(
     ui: &dyn Frontend,
 ) -> Result<(DeveloperSession, Option<Zeroizing<Vec<u8>>>), Report> {
     let storage = MemoryStorage::default();
-    let provider = RemoteV3AnisetteProvider::new(anisette_url, Box::new(storage.clone()), "0".into())?
-        .set_client_info_override((!server_client_info).then(client_info_override));
+    let mut provider = RemoteV3AnisetteProvider::new(anisette_url, Box::new(storage.clone()), "0".into())?;
+    if !server_client_info {
+        provider = provider.claim_server_model().await?;
+    }
+    let identity = provider.get_client_info().await?;
     let mut account = AppleAccount::builder(apple_id).anisette_provider(provider).build().await?;
     let (busy_tx, mut busy) = mpsc::unbounded_channel();
-    account.grandslam_client.set_on_busy(Some(Arc::new(move |_| {
-        let _ = busy_tx.send(());
+    account.grandslam_client.set_on_busy(Some(Arc::new(move |why| {
+        let _ = busy_tx.send(why);
     })));
     let mut said = false;
     let password = ui.password(apple_id).await?;
@@ -174,10 +202,7 @@ pub async fn sign_in(
     }
     let result = saying_busy(ui, &mut busy, &mut said, account.login(&password, |params| ui.two_factor(params))).await;
     drop(password);
-    result.map_err(|e| {
-        let why = unavailable_status(&e).map_or_else(|| "Apple didn't accept the sign-in".to_string(), unavailable);
-        e.context(why)
-    })?;
+    result.map_err(sign_in_error)?;
     let token = saying_busy(ui, &mut busy, &mut said, account.get_app_token("xcode.auth"))
         .await
         .map_err(|e| match unavailable_status(&e) {
@@ -195,12 +220,15 @@ pub async fn sign_in(
         None
     } else if let Some(canonical_url) = canonical_device_anisette_url(anisette_url) {
         let state = Zeroizing::new(storage.retrieve(ANISETTE_STATE_KEY)?.unwrap_or_default());
-        Some(device_token(&token, &adsid, &canonical_url, &state)?)
+        Some(device_token(&token, &adsid, &canonical_url, &state, &identity)?)
     } else {
         None
     };
     Ok((DeveloperSession::new(token, adsid, account.grandslam_client.clone(), account.anisette_generator.clone()), device))
 }
+
+#[cfg(test)]
+mod sign_in_tests;
 
 #[cfg(test)]
 mod tests {
@@ -211,13 +239,15 @@ mod tests {
     #[test]
     fn device_token_is_spapples_token() {
         let t = AppToken { token: "t".into(), duration: 31_536_000, expiry: 1_825_113_229_999 };
-        let v: serde_json::Value = serde_json::from_slice(&device_token(&t, "a", "https://anisette.example", "s").unwrap()).unwrap();
+        let identity = AnisetteClientInfo { client_info: "<Mac1,1> <Mac OS X;1.0;1A1>".into(), user_agent: "akd/1.0".into() };
+        let v: serde_json::Value =
+            serde_json::from_slice(&device_token(&t, "a", "https://anisette.example", "s", &identity).unwrap()).unwrap();
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["adsid", "anisette_state", "anisette_url", "client_identity", "duration", "expiry", "token"]);
         // The identity the sign-in claimed, which the device's renewals must claim too.
-        assert_eq!(v["client_identity"]["client_info"], client_info_override().client_info);
-        assert_eq!(v["client_identity"]["user_agent"], client_info_override().user_agent);
+        assert_eq!(v["client_identity"]["client_info"], identity.client_info);
+        assert_eq!(v["client_identity"]["user_agent"], identity.user_agent);
         assert!(v["expiry"].is_u64() && v["duration"].is_u64());
     }
 

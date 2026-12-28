@@ -151,27 +151,3 @@ enum Pairing {
         throw Failure("Couldn't pair (\(what)): \(message) (\(code)).")
     }
 }
-
-extension Device {
-    /// The space free on the device, by the measure its Settings app shows (FreeSpace.now): an iPad or iPhone
-    /// usbmuxd lists says now, through lockdown (Pairing.freeSpace), so it's known before Slashplayed first
-    /// starts there (the rc6 run's iPad showed none), and the launcher's last figures add the space iOS can
-    /// clear, which lockdown leaves out. Otherwise (the headset, or a device usbmuxd doesn't list) it's the
-    /// launcher's figure from when the client last started. Nil if neither is known.
-    func freeSpaceNow() async -> FreeSpace? { await freeSpaceAndApp().free }
-
-    /// freeSpaceNow, and whether its read of the app's data container found Slashplayed missing there
-    /// (Device.AppMissing; lockdown's figure is still given), for the main window's idle heading.
-    func freeSpaceAndApp() async -> (free: FreeSpace?, appMissing: Bool) {
-        var lockdown: Int64?
-        if kind != .headset {
-            let udid = udid
-            lockdown = await Task.detached(operation: { Pairing.freeSpace(udid: udid) }).value
-        }
-        do {
-            return (FreeSpace.now(lockdown: lockdown, launcher: try await launcherFreeSpace()), false)
-        } catch {
-            return (FreeSpace.now(lockdown: lockdown, launcher: nil), true)
-        }
-    }
-}

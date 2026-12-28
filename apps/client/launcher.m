@@ -66,6 +66,7 @@ NSString *sp_apple_token_describe(void);  // spapple.m
 NSString *sp_signer_record(void);  // spapple.m
 
 void sp_profiles_renew(void (^pump)(double));  // spapple.m
+void sp_profiles_warn(void (^*pump)(double));  // spapple.m
 
 // The profiles drill ($SP_PROFILES_DRILL, run.sh): before the helper attaches, installs every
 // Documents/spprofiles/*.mobileprovision through the helper's misagent (sp_jit_profiles), or with none there
@@ -963,6 +964,8 @@ int main(int argc, char **argv) {
         }
         [order addObject:e[@"id"]];
     }
+    NSString *parts = sp_slice_parts_clear(home_path(@"Library/spslice"));
+    if (parts) say([@"update: " stringByAppendingString:parts]);
     for (NSString *f in order) {
         NSString *retired = sp_slice_retire(home_path(@"Library/spgames"), f, flavor_entry(f)[@"product"] ?: f);
         if (retired) say([@"update: " stringByAppendingString:retired]);
@@ -1129,6 +1132,8 @@ int main(int argc, char **argv) {
     // The app's own profiles, renewed from Apple when they're near their end (spapple.m): after the sign-in and
     // before the attach, since the helper installs them through the same tunnel. It never stops the launch.
     if (!problem) sp_profiles_renew(pump);
+    // A token Apple just refused: said before the game starts, with Sign In to Apple… and Play Anyway.
+    if (!problem) sp_profiles_warn(&pump);
     if (!problem) problem = sp_jit_attach(pump);
     if (problem) fail_launch(problem);
     // The loading screen (the AppKit shim's sploading.m), from here until the client's first frame, instead

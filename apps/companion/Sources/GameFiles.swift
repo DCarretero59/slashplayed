@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Brings the game files in the device app's Documents/ up to date with the Mac install, laid out as
@@ -90,8 +91,10 @@ enum GameFiles {
         return c.destination.hasPrefix(prefix) && !namedByContent(String(c.destination.dropFirst(prefix.count)))
     }
 
-    /// How long the install must go untouched before syncing, so a running Battle.net update finishes first.
-    static let quietPeriod: TimeInterval = 120
+    /// How long the install must go untouched before anything of its Data/ is synced (Plan.usesMacData), so a
+    /// running Battle.net update finishes first. (A var for the tests, as is how often a waiting sync looks again.)
+    static var quietPeriod: TimeInterval = 120
+    static var quietPoll: Duration = .seconds(5)
 
     /// The most recently changed file in Data/ and .build.info, and when, if it changed within the quiet period.
     static func recentWrite() -> (path: String, date: Date)? {
@@ -138,6 +141,16 @@ enum GameFiles {
         var storeSnapshot: Transfer.StoreSnapshot = Transfer.StoreSnapshot()
 
         var deletions: [String] { staleIndexes + unusedArchives }
+
+        /// Whether the sync goes by what's in the Mac's Data/: it copies a file from there, or the row
+        /// that names its build, or deletes or calls finished what it does because of what's there. Only then does Battle.net have to be done with it
+        /// (quietPeriod); the rest of a plan is Blizzard's or generated.
+        var usesMacData = false
+
+        /// Whether the delete list is sent: there's something to delete, or the device still has an earlier
+        /// list, which has to be replaced so a file the Mac has again is never deleted. The launcher takes
+        /// no list and an empty one the same, so neither is worth a copy.
+        var sendsDeletions = false
 
         /// The space the copies take beyond the files they replace.
         var copyGrowth: Int64 { copies.reduce(0) { $0 + max($1.size - $1.replacing, 0) } }
@@ -196,7 +209,8 @@ enum GameFiles {
     /// when there's a game install on the Mac and nothing keeps the store (Plan.unfinished otherwise).
     /// `macInstall` says whether there's one (Pipeline: a time-limited read, GameInstall), asked only then
     /// (readsInstall): without `copy` and an unfinished copy, nothing here touches the Mac's install.
-    static func plan(_ flavors: [Flavor], on device: Device, copy asked: Bool, builds: [Build],
+    /// `library` is the device's Library, listed by the caller since the last write to it (Pipeline.library).
+    static func plan(_ flavors: [Flavor], on device: Device, library knownLibrary: Device.Files? = nil, copy asked: Bool, builds: [Build],
                      clients: [String: String], ahead: [String] = [],
                      forceCopy: Set<String> = [],
                      compactedDataDir: URL? = nil,
@@ -212,8 +226,8 @@ enum GameFiles {
             try await device.files(in: sub, recursive: rec)
         }
         let onDevice = try await list("Documents", true)
-            .reduce(into: [:]) { $0["Documents/" + $1.key] = $1.value }
-        let library = try await list("Library", false)
+            .reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value }
+        let library = if let knownLibrary { knownLibrary } else { try await list("Library", false) }
         let unfinished = copyUnfinished(markerSize: library[(copyMarker as NSString).lastPathComponent]?.size)
         let savedJournal = (journal ?? CopyJournal.Store(udid: device.udid)).load()
         let copy = copies(asked: asked, unfinished: unfinished,
@@ -307,9 +321,13 @@ enum GameFiles {
         // has (the same name and size) is the same file.
         for build in builds where !newer.contains(build.product) {
             for (key, bytes) in build.configs.sorted(by: { $0.key < $1.key }) {
+                // Two games can share a config. Rewriting it after the first copy was planned
+                // changes its timestamp and makes the transfer mistake our own write for a patch.
+                let destination = prefix + configPath(key)
+                guard !considered.contains(destination) else { continue }
                 let url = try staging("config-\(key)")
                 try bytes.write(to: url)
-                consider(url, prefix + configPath(key), sizeOnly: true)
+                consider(url, destination, sizeOnly: true)
             }
         }
         let subset = holdsDataSubset ?? device.holdsDataSubset
@@ -371,30 +389,32 @@ enum GameFiles {
             }
         }
         if let merged, merged.text != deviceText {
-            // Dated a second after the device's (or after the Mac's, when the store is copied), so it never
+            // Dated one to two seconds after the device's (or after the Mac's, when the store is copied), so it never
             // has the device's file's size and date: devicectl skips a copy whose source matches the
             // destination in both (a same-size version swap was left unsent). And no later than that, so
             // the indexes the device's client writes stay newer than it (written, above).
             let url = try staging("build-\(device.udid).info")
             try merged.text.write(to: url, atomically: true, encoding: .utf8)
             let base = deviceDate.map { max($0, copyStore ? mac!.date : $0) } ?? (copyStore ? mac!.date : Date())
-            try FileManager.default.setAttributes([.modificationDate: base.addingTimeInterval(1)], ofItemAtPath: url.path)
+            // Whole seconds: a second after a date with a fraction could read back as 0.9999999 s after it, which
+            // whyCopy takes as the same date, and the device kept its old row.
+            let date = Date(timeIntervalSince1970: base.timeIntervalSince1970.rounded(.up) + 1)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
             consider(url, "Documents/.build.info")
         }
         for flavor in current {
             try planFlavor(flavor, onDevice: onDevice, consider: { consider($0, $1, sizeOnly: $2) })
         }
-        // The Mac's region for each game (macRegion), every Play: the launcher follows it unless a region was picked on
-        // the device. Only from a read of the install (GameInstall's snapshot, evaluated after `macInstall()` may have
-        // refreshed it): without one, what the device has stays. Dated to the install's .build.info so unchanged region
-        // files aren't re-copied when resuming or re-playing.
+        // The Mac's region for each game (macRegion), when the device's isn't it: the launcher follows it unless a
+        // region was picked on the device. "us" and "eu" files are the same size, so the date says which one the
+        // device has (contentDate). Only from a read of the install (GameInstall's snapshot): without one, what the
+        // device has stays.
         if let region = macRegionSnapshot() {
             for flavor in flavors {
                 let url = try staging("spmacregion-\(flavor.rawValue)")
-                try macRegion(flavor.product, row: region.rows[flavor.product]).write(to: url, atomically: true, encoding: .utf8)
-                if let date = region.date {
-                    try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
-                }
+                let text = macRegion(flavor.product, row: region.rows[flavor.product])
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.modificationDate: contentDate(text)], ofItemAtPath: url.path)
                 consider(url, "Library/" + macRegionFile(flavor))
             }
         }
@@ -420,12 +440,16 @@ enum GameFiles {
         } else {
             Transfer.StoreSnapshot(installRoot: installRoot, watched: watchedSources, selectedArchives: archives)
         }
-        return Plan(copies: sorted, staleIndexes: stale, staleIndexBytes: bytes(stale),
+        var plan = Plan(copies: sorted, staleIndexes: stale, staleIndexBytes: bytes(stale),
                     unusedArchives: unused, unusedArchiveBytes: bytes(unused), keptArchives: keptArchives,
                     storeKept: storeKept, unplayed: unplayed, finishing: finishing && copyStore, unfinished: unfinished && !copyStore,
                     // Also when nothing of the store is left to copy: a copy stopped after its last file.
                     markDone: copyStore && (unfinished || sorted.contains(where: isStore)) ? try marker(copyMarkerDone) : nil,
                     storeSnapshot: snapshot)
+        plan.usesMacData = !plan.deletions.isEmpty || plan.markDone != nil
+            || sorted.contains { $0.source.path.hasPrefix(data.path + "/") || copyStore && $0.destination == "Documents/.build.info" }
+        plan.sendsDeletions = !plan.deletions.isEmpty || (library[(deleteList as NSString).lastPathComponent]?.size ?? 0) > 0
+        return plan
     }
 
     /// Whether the device's copy of a file (`have`, nil when it has none) is replaced by `source`: when it's
@@ -652,12 +676,14 @@ enum GameFiles {
         return deletions
     }
 
-    /// Writes the delete list for the launcher (replacing any older one, so a file the Mac has again is
-    /// never deleted) to Library/spdelete.txt.
+    /// The paths the launcher deletes at its next start, and then the list itself.
+    static let deleteList = "Library/spdelete.txt"
+
+    /// Writes the delete list for the launcher, replacing any older one (Plan.sendsDeletions).
     static func sendDeletions(_ paths: [String], to device: Device) async throws {
         let url = try staging("spdelete.txt")
         try paths.map { $0 + "\n" }.joined().write(to: url, atomically: true, encoding: .utf8)
-        try await device.copy(url, to: "Library/spdelete.txt")
+        try await device.copy(url, to: deleteList)
     }
 
     /// The data.NNN archives the flavors' current builds use (GameStore; reads every index, a few seconds).
@@ -673,8 +699,9 @@ enum GameFiles {
 
     /// Makes sure the device has Library/spidentity, the small identity file login needs from the Mac
     /// (MacIdentity); without it login sits at "Connecting". A new device needs it once. True if it was sent.
-    static func sendIdentityIfMissing(to device: Device) async throws -> Bool {
-        if try await device.files(in: "Library", recursive: false)["spidentity"] != nil { return false }
+    /// `library` is the device's Library, as plan's.
+    static func sendIdentityIfMissing(to device: Device, library: Device.Files) async throws -> Bool {
+        if library["spidentity"] != nil { return false }
         let out = try staging("spidentity")
         try MacIdentity.contents().write(to: out)
         try await device.copy(out, to: "Library/spidentity")
@@ -714,6 +741,15 @@ enum GameFiles {
         var text = "Product!STRING:0|Branch!STRING:0|Tags!STRING:0\n"
         if let branch = row?["Branch"]?.lowercased(), !branch.isEmpty { text += "\(product)|\(branch)|\(row?["Tags"] ?? "")\n" }
         return text
+    }
+
+    /// A date made from a file's text, for a generated file whose size doesn't change with it: devicectl gives the
+    /// device's copy the Mac's date, so the same date there is the same text. One of 2^28 dates, 2 s apart (whyCopy
+    /// takes dates under a second apart as one), from 2001 to 2018, so never the date of a file an earlier companion
+    /// sent as it wrote it.
+    static func contentDate(_ text: String) -> Date {
+        let n = SHA256.hash(data: Data(text.utf8)).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        return Date(timeIntervalSince1970: TimeInterval(1_000_000_000 + n % (1 << 28) * 2))
     }
 
     /// A game's first Config.wtf on the device: the Mac install's region (its row's Branch, Flavor.region) as the
