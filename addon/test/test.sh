@@ -18,7 +18,9 @@ cc -O1 -Wall -o "$OUT/decode" decode.c -lm
 "${LUA:-lua}" mockwow.lua ../SPHover/SPHover.lua 30 > "$OUT/frames.txt"
 "$OUT/decode" < "$OUT/frames.txt"
 "${LUA:-lua}" mockwow.lua ../SPHover/SPHover.lua 280 churn > "$OUT/churn.txt"
-"$OUT/decode" W 12 < "$OUT/churn.txt"
+# 11 of the 12 there's time for: SPHover's strip has no width until the frame after its first, so the first
+# message misses a chunk.
+"$OUT/decode" W 11 < "$OUT/churn.txt"
 "${LUA:-lua}" mockwow.lua ../SPKeyboard/SPKeyboard.lua 10 focus > "$OUT/focus.txt"
 "$OUT/decode" K 3 < "$OUT/focus.txt"
 "${LUA:-lua}" spkeyboard.lua ../SPKeyboard/SPKeyboard.lua

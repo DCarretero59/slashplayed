@@ -397,7 +397,11 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   iPad) draws a 3-pixel strip of colored blocks along the bottom of the screen. `SPKeyboard` gives each
   run of same-colored blocks one stretched texture, about 14 with no box focused rather than one for each
   of the 320 blocks; the runs meet edge to edge and never overlap, so the pixels are the same, in a fade
-  too. (`addon/test/spkeyboard.lua` compares them pixel by pixel.) `sphover.m` selects its
+  too. (`addon/test/spkeyboard.lua` compares them pixel by pixel.) Only a strip frame's bottom corners are
+  anchored, and the game gives a frame no rect until it has a height too: its width reads 0, and nothing
+  anchored in it is drawn. So an addon's layout sets the height before it does anything with the width; one
+  that waits for a width first never draws a strip. The mocks in `addon/test` keep to that rule.
+  `sphover.m` selects its
   capture path per drawable texture (`sphover_policy.h`): when the client's drawable is already readable
   (`framebufferOnly == NO`, as WoW Forever sets before its first present), it uses the 3-row blit copy
   (~23 KB) without opening an extra render pass; when a client keeps `framebufferOnly == YES`, it reads
