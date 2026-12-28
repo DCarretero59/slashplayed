@@ -14,6 +14,8 @@ All notable changes to Slashplayed are documented here. The format is based on
   updating when there's nothing of its game data to copy to your device.
 - When a game waits for you to turn on your loopback VPN, it now goes on as soon as the VPN is on, instead of up
   to 4 seconds later.
+- When Slashplayed's own VPN is off, as it is after a restart, and your last game went through it, a game now
+  turns it on about 3 seconds sooner.
 - On an iPhone or iPad with an A15 or A16 chip, the processor spends less time preparing
   each texture the game loads.
 - Setup with the Windows and Linux companion starts sooner: the app it downloads first is about half the

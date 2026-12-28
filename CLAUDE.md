@@ -55,6 +55,8 @@ the owner asks for it.
   `spguestlaunch.m` is the launcher's load step and its preflight), `guesttest/` (spguest's test: a toy
   guest of our own, `build.sh mac` on the Mac, which CI runs, and `build.sh device`/`run.sh` on a device;
   `research/guestloadtest/README.md` has the research and the device runs),
+  `vpntest/` (the whole VPN wait, `spvpn.m` and `spconnect.m`, on the Mac against a made-up device; the companion's
+  `VPNWaitTests` runs it),
   `helper/` (the
   on-device JIT helper, a classic app extension on idevice, `Pair.swift` its pair-setup;
   `build-helper.sh`; jittest builds the same source), Info.plist and

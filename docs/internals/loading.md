@@ -155,6 +155,27 @@ Apple; a free Personal Team is refused it ("Personal development teams … do no
 Extensions capability"), so a free team's app has neither the extension nor the entitlement
 ([The Mac companion](companion.md#entitlements-and-free-teams)) and waits for another loopback VPN as above.
 
+When the VPN is off, the first connect gets no answer, which takes its 3 s to say. So once it has gone 0.25 s
+without one (through a VPN that's on it takes milliseconds), the launcher looks at the VPNs and may start its own
+beside the pending connect (`first_connect`). All of these have to hold (`sp_vpn_may_start`):
+
+- Its configuration is there, disconnected, and the enabled one. Enabling an app's VPN configuration disables the
+  other apps' (`NEVPNManager.h`), so another app's that's still connecting, which shows on no interface yet, means
+  Slashplayed's isn't enabled.
+- The last connect that went through, went through Slashplayed's own VPN (`sp_vpn_used_own` in the app's defaults,
+  set as each wait ends, by the tunnel's address being up). Whoever plays through another VPN never has it started
+  early, whatever iOS says about the configurations.
+- No other VPN is on, and the person has neither chosen their own nor declined.
+
+This start never enables or adds the configuration, so it can't turn another off that way or bring up iOS's prompt.
+A connect that goes through meanwhile wins, and stops Slashplayed's when it wasn't through it. In any other state,
+or when that start fails, the connect still has its 3 s and the rest goes as below, on what's on by then. The log
+has one line of what was found, `no answer after 0.29 s; Slashplayed's VPN is disconnected, enabled, used last; other
+VPNs on: none: starting it now`, and `Slashplayed's VPN is on, after 0.56 s` once it's through (the times are the
+Mac's, with a made-up tunnel that connects in 0.2 s). `VPNWaitTests` runs the whole wait against a made-up device
+(`apps/client/vpntest/wait.m`) in every state it can find the VPNs in, with the early start and without: both have to
+come out the same.
+
 It never replaces another VPN by itself. When the connect fails, `spvpn.m` first reads its own
 configuration's status and which VPNs are connected (`sp_vpn_others`, since an app can't list another app's VPN
 configurations: each `utun`, `ipsec`, `ppp`, `tap`, or `tun` interface that's up with an IPv4 address, its
