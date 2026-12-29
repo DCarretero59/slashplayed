@@ -49,7 +49,9 @@ enum ClientAssembly {
                                       + "<key>LSSupportsGameMode</key><true/>"
                                       + "<key>GCSupportsControllerUserInteraction</key><true/>"
                                       + "<key>GCSupportedGameControllers</key><array><dict>"
-                                      + "<key>ProfileName</key><string>ExtendedGamepad</string></dict></array>")
+                                      + "<key>ProfileName</key><string>ExtendedGamepad</string></dict></array>"
+                                      // For SP_STAY_CONNECTED's silence only, as scripts/platform.sh says.
+                                      + "<key>UIBackgroundModes</key><array><string>audio</string></array>")
 
         static func named(_ name: String) -> Platform? { [xros, ios].first { $0.name == name } }
     }

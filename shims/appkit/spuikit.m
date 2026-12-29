@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "spstack.h"
+#include "spstay.h"
 
 // libspSystem's dladdr, which also names the frames of a client dyld didn't load (sp_set_client); the
 // plain one without it.
@@ -99,6 +100,7 @@ static BOOL sp_gpu_is_paused(void);  // spgpu.m
 static NSUInteger sp_gpu_release_completed(void);  // spgpu.m
 static void sp_aside_leave(void);  // spaside.m
 static void sp_aside_forget(void);  // spaside.m
+static void sp_stay_scene(spstay_event event);  // spstay.m
 
 // Lightweight memory pressure relief safe to call on sceneWillResignActive: and memory warnings
 // without pausing GPU submissions or blocking the main run loop: releases completed command buffers
@@ -148,6 +150,7 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
     sp_memory_pressure_relief("scene will resign active");
+    sp_stay_scene(SPSTAY_LEAVING);
 }
 // The scene delegate gets these: a scene-based app's delegate isn't sent applicationDidEnterBackground:.
 - (void)sceneDidEnterBackground:(UIScene *)scene {
@@ -157,6 +160,7 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
     sp_gpu_enter_background();
     // Then get under the background's lower memory limit, if the game is over it.
     sp_aside_leave();
+    sp_stay_scene(SPSTAY_LEFT);
     UIApplication *app = UIApplication.sharedApplication;
     if (sp_bg_task_running) return;
     sp_bg_task = [app beginBackgroundTaskWithName:@"sp keep connection" expirationHandler:^{
@@ -169,10 +173,12 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     sp_scene_active = YES;
     sp_gpu_enter_foreground();
+    sp_stay_scene(SPSTAY_BACK);
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene {
     sp_gpu_enter_foreground();
     sp_bg_task_end(UIApplication.sharedApplication, "back in the foreground");
+    sp_stay_scene(SPSTAY_COMING);
 }
 @end
 

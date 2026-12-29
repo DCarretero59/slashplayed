@@ -40,6 +40,7 @@ static BOOL sp_gpu_is_paused(void) { return gate_closed; }
 static NSUInteger sp_gpu_release_completed(void) { return 0; }
 static void sp_aside_leave(void) {}
 static void sp_aside_forget(void) {}
+static void sp_stay_scene(spstay_event event) {}
 static void sp_aside_note_limit(void) {}
 static void sp_loading_attach(void) {}
 static void sp_window_scene_connected(void) {}
@@ -377,6 +378,22 @@ static void windows(void) {
     l = wait_lines(from, 1).firstObject;
     CHECK([l containsString:@"stats: 0.0 fps"] && [l containsString:@" s background"], "%s", l.UTF8String);
     CHECK(![[log_text() substringFromIndex:from] containsString:@"] frames: "], "no frames line");
+
+    // Kept running in the background (spstay.m): whole windows of it, one after the other, that claim no play.
+    frames(80);
+    from = log_text().length;
+    sp_stats_second = 0.05e9;  // the 30 s pass in 1.5
+    note(UIApplicationDidEnterBackgroundNotification);
+    NSArray<NSString *> *kept = wait_lines(from, 3);
+    CHECK(kept.count >= 3, "%lu windows", (unsigned long)kept.count);
+    for (NSUInteger k = 1; k < kept.count; k++)
+        CHECK([kept[k] containsString:@"stats: 0.0 fps, worst 0 ms, 0 over 50 ms | gpu busy ?% (? ms/frame, 0 buffers) | "] &&
+                  [kept[k] containsString:@" s background, "], "%s", kept[k].UTF8String);
+    NSString *since = [log_text() substringFromIndex:from];
+    NSRange first = [since rangeOfString:kept.count > 1 ? kept[1] : @"?"];
+    CHECK(first.length && ![[since substringFromIndex:first.location] containsString:@"] frames: "], "no frames line");
+    sp_stats_second = 1e9;
+    note(UIApplicationDidBecomeActiveNotification);
 
     // In and out quickly: no rate from a sliver of time, every frame in one window, and no mode claimed for a mix.
     uint64_t before = sp_stats_read_total_frames();

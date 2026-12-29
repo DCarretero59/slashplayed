@@ -163,8 +163,8 @@ instead. `shims/appkit/test/wait.m` tests it on the Mac (`LauncherWaitTests` in 
 
 When the window closes (or the headset comes off, or another app is in front), the scene delegate
 starts a background task, so the client keeps running and answering the server until the system
-suspends it (~26 s seen). Nothing public gets a game more: after a longer stretch away the server
-connection can drop (README's known issues). `terminate:` follows AppKit's
+suspends it (~26 s seen). After a longer stretch away the server connection can drop (README's known
+issues); [Staying connected](#staying-connected-sp_stay_connected) is an experiment with more. `terminate:` follows AppKit's
 sequence (`applicationShouldTerminate:`, `applicationWillTerminate:`), and the client shuts down on
 its own: it answers Cancel and returns from its `main`, and the app opens again on its start screen
 (the JIT helper's [relaunch](loading.md#the-on-device-jit-helper)).
@@ -227,6 +227,66 @@ device. `BackgroundMemoryTests` in the companion's tests runs the real source on
 The peak while loading (7.3 GB for a few seconds on the same iPhone) isn't the shims': four threads uploading
 1 GB of textures peak within 10 MB of each other with the hooks and without. The gate's ring of the last 64
 command buffers holds about 15 MB of finished ones, however much is loaded, and lets them go on leaving.
+
+### Staying connected (SP_STAY_CONNECTED)
+
+An experiment, off by default, iPhone and iPad only. A suspended game answers nobody, so two minutes in another
+app can end in a logout. iOS doesn't suspend an app that plays audio, so with `SP_STAY_CONNECTED=awake`
+`shims/appkit/spstay.m` has the AudioToolbox shim play silence (`sp_audio_silence`, a RemoteIO unit of its own
+that renders zeros) while the player is away. The decisions are in `spstay.h`, plain C on numbers it's
+handed, tested on a made-up clock (`StayConnectedTests`). To try it, quit the companion, open it with
+`open --env DEVICECTL_CHILD_SP_STAY_CONNECTED=awake -a "Slashplayed Companion"`, and use its Play. A game started any
+other way, also from the home screen, has it off.
+
+- **It starts in front**, when the scene resigns active, because iOS may refuse to start audio in the background. If
+  the player doesn't leave after all (Control Center, a notification), it stops when the scene is active again.
+- **It ends after 5 minutes at most**, and then iOS suspends the game as it always did. It ends sooner on a
+  critical thermal state, a memory warning, less than 128 MB left under the background's memory limit (from 5 s in, once
+  the footprint has settled), Low Power Mode, an audio interruption (a call), another app that starts audio
+  of its own, more than 20 s of CPU time in 60 s (iOS ends an app at 48), or no server connection left.
+  With no server connection on leaving (the start screen, the login screen), it doesn't start.
+- **Nothing is heard, and no other app's audio changes.** The session is the game's own, which mixes. The app's
+  Info.plist has `UIBackgroundModes: audio` for this, so a unit of the client's that started in the background would now
+  play there: the shim notes such a start and does it on the way back. Music that was already playing on leaving doesn't
+  end it. iOS tells only apps in front when another app's audio starts, so `secondaryAudioShouldBeSilencedHint`
+  is asked once a second.
+- **After it ends, the game is as it is in the background without this**: its audio session is active, nothing
+  plays, and iOS suspends it. The background task is ended with it if its 30 s would be over by then.
+
+**Only the process stays awake.** The GPU gate is closed as always, the client's render threads are parked at
+it, and the main thread stays in UIKit. So the client's own loop doesn't run, and whether its network threads
+answer the server without it is what the experiment is to find out. Running the loop slowly too (a `loop` mode) was
+left out, because two things aren't shown:
+
+- *That it draws nothing.* The client listens for AppKit's miniaturize, resign-active, and sleep notifications, but
+  not for `NSApplicationDidHideNotification` or a change of occlusion, so telling it it's minimized is the way to try.
+  That it then submits no GPU work at all, uploads included, has to be measured in front first, with the gate open.
+- *That it can't hang.* If any worker does submit, it's parked at the gate, and the main thread may wait for it.
+  UIKit then can't receive the way back, nothing public tells another thread that the app is in front, and the
+  watchdog ends the game. It needs proof that the loop never waits on such a worker, or a way out for it.
+
+`BGContinuedProcessingTask` isn't an alternative: it's for a finite job that the player starts each time by hand and
+that reports progress, with a Live Activity on the screen.
+
+The log answers for each trip, in lines that start with "away:". They're made not to match what the companion's log
+summary and `pull-logs.sh` count, and hold no address, host, or port:
+
+- *left*: whether it's kept running, or why not, and how many server connections are open.
+- *still running*: every 30 s, so there's something to go by if iOS ends the game. The `stats:` lines go on beside
+  it, as [windows](#a-window-with-an-interruption) of `background` with 0 fps, which the summaries leave out of theirs: they have the
+  footprint, the memory left, and the battery.
+- *server connection #1 closed 62 s after leaving, by the server or the network*: who, from its TCP state just
+  before the client closed its socket.
+- *no longer kept running after 300 s*: with the reason.
+- *back after 126 s, kept running for 126 s*: with CPU time, battery and footprint before and after, and what
+  each connection sent and received meanwhile. "suspended 28 s after leaving DESPITE THE SILENCE" means that
+  iOS didn't go along, and "NOT SUSPENDED in the 90 s since" that it let the game run on after the end, which it
+  mustn't.
+- *15 s after coming back*: the connections again, since one that the server gave up on while the game was suspended
+  shows only then.
+
+[`research/staytest`](../../research/staytest/README.md) runs the shims' own code in a toy game in the Simulator, and
+says what was seen there and what only a phone can show.
 
 ## Window, screen and scene tracking
 
@@ -448,7 +508,7 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 - **Interruptions and backgrounding.** When the app goes to the background, the shim stops started
   RemoteIO units so audio mixing does not burn CPU during background grace tasks; when an interruption
   ends or the app becomes active again, the shim reactivates the session and restarts the units the
-  client had started.
+  client had started. A unit the client starts in the background waits for that too (iPhone and iPad).
 - **Overrunning callbacks.** With diagnostics enabled, the shim wraps the client's render callback. It logs the callbacks' rate, CPU
   time, and slowest one about every 30 s, and a watcher thread logs the audio thread's stack, up to six
   times, when a callback runs past 12 ms, which is how the sample-rate bug showed. The watcher has to poll:
