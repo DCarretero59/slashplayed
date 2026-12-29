@@ -74,6 +74,19 @@ enum GameStoreCompactor {
     /// The Mac's store changed under every attempt to build from it.
     struct StillChanging: Error {}
 
+    /// This Mac doesn't have enough free space to pack the compacted store (`need` includes the safety margin).
+    struct NoMacSpace: LocalizedError, Equatable, Sendable {
+        var need: Int64
+        var have: Int64
+        var errorDescription: String? {
+            let fmt = { (n: Int64) in ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+            return "Not enough free space on this Mac to compact the game files (need \(fmt(need)), have \(fmt(have)))."
+        }
+    }
+
+    /// The disk `prepare` writes to by default. (A var for the tests.)
+    static var defaultDisk = Disk()
+
     /// How many times a build starts over when the Mac's store changed under it.
     private static let maxAttempts = 3
 
@@ -422,7 +435,7 @@ enum GameStoreCompactor {
         minFreeMarginBytes: Int64 = macFreeMarginBytes,
         packAll: Bool = false,
         packedSince: Date? = nil,
-        disk: Disk = Disk(),
+        disk: Disk = defaultDisk,
         onProgress: (@Sendable (Progress) -> Void)? = nil
     ) throws -> Result {
         try whileUnchanged(root: root, products: products) { key in
@@ -640,12 +653,17 @@ enum GameStoreCompactor {
             if hasRoom(for: analysis.compactedBytes) {
                 do {
                     return try write(on: nil)
-                } catch let e where isOutOfSpace(e) && !others().isEmpty {
+                } catch let e where isOutOfSpace(e) {
+                    if others().isEmpty { throw noRoom() }
                     // Something else took the space the last build could give back.
                 }
             }
             try makeRoom()
-            return try write(on: nil)
+            do {
+                return try write(on: nil)
+            } catch let e where isOutOfSpace(e) {
+                throw noRoom()
+            }
         }
 
         /// Deletes the other builds for the space they hold, if that's enough: otherwise they stay.
@@ -656,9 +674,8 @@ enum GameStoreCompactor {
             guard hasRoom(for: analysis.compactedBytes) else { throw noRoom() }
         }
 
-        private func noRoom() -> Failure {
-            let fmt = { (n: Int64) in ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
-            return Failure("Not enough free space on this Mac to compact the game files (need \(fmt(analysis.compactedBytes + minFreeMarginBytes)), have \(fmt(disk.freeBytes(cacheBase) ?? 0))).")
+        private func noRoom() -> NoMacSpace {
+            NoMacSpace(need: analysis.compactedBytes + max(0, minFreeMarginBytes), have: disk.freeBytes(cacheBase) ?? 0)
         }
 
         /// Whether `bytes` more leave the margin free (yes when that isn't known, or isn't asked).

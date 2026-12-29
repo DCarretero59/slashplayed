@@ -2166,6 +2166,7 @@ final class Pipeline {
             // install saves at least 4 GB (for example Forever ~51 GB instead of ~147 GB shared with Retail).
             // Skip compaction if the Mac's build doesn't match or hasn't run since its last patch (plan will keep the store).
             var compactedDataDir: URL?
+            var compactionNoSpace: (error: GameStoreCompactor.NoMacSpace, compactedBytes: Int64, gameNames: String)?
             unusedStoreBytes = 0
             storeIsBuiltOn = false
             // Everything goes again: from a store packed since that was asked for, one a stopped copy is finished from too.
@@ -2231,6 +2232,9 @@ final class Pipeline {
                             } catch let e as GameStoreCompactor.StillChanging {
                                 // The Mac's own archives, still being written, would fare no better.
                                 return .failure(e)
+                            } catch let e as GameStoreCompactor.NoMacSpace {
+                                // Decide after planning what the uncompacted archives would actually copy.
+                                compactionNoSpace = (e, analysis.compactedBytes, gameNames)
                             } catch {
                                 appendLog("[companion] compaction skipped (\(error.localizedDescription)); falling back to uncompacted Mac archives")
                             }
@@ -2247,14 +2251,26 @@ final class Pipeline {
             // Asked only when the device's last copy stopped and copying is off: finishing it needs the install.
             let finishFix = "The last copy of game files to the \(device.noun) stopped before it finished, and finishing it reads the install. Press Play again once the drive answers."
             // Listed by the plan itself, whatever an earlier step saw: what's sent goes by this alone.
-            return .success(try await GameFiles.plan(flavors, on: device, listLibrary: {
+            let plan = try await GameFiles.plan(flavors, on: device, listLibrary: {
                 let library = try await self.listLibrary(recursive: false)
                 self.listed = library
                 return library
             }, copy: asked, builds: builds,
-                                                      clients: clients, ahead: aheadProducts, forceCopy: forceCopy,
-                                                      compactedDataDir: compactedDataDir,
-                                                      macInstall: { try await self.readInstall(for: .files, fix: finishFix).hasBuildInfo }))
+                                                clients: clients, ahead: aheadProducts, forceCopy: forceCopy,
+                                                compactedDataDir: compactedDataDir,
+                                                macInstall: { try await self.readInstall(for: .files, fix: finishFix).hasBuildInfo })
+            if let noSpace = compactionNoSpace {
+                let rawStoreBytes = plan.copies.reduce(Int64(0)) { $0 + (GameFiles.isStore($1) ? $1.size : 0) }
+                if rawStoreBytes > noSpace.compactedBytes + GameStoreCompactor.defaultMinSavingsBytes {
+                    let resuming = plan.markDone != nil && !plan.copies.contains { $0.destination == GameFiles.copyMarker }
+                    appendLog("[companion] stopped before copying: \(noSpace.error.localizedDescription); uncompacted store would copy \(Self.bytes(rawStoreBytes)) instead of \(Self.bytes(noSpace.compactedBytes))")
+                    throw StepFailure(.files, Self.noMacSpace(noSpace.error, games: noSpace.gameNames, rawBytes: rawStoreBytes,
+                                                              packedBytes: noSpace.compactedBytes, device: device.noun, resuming: resuming),
+                                      title: "Not enough free space on this Mac")
+                }
+                appendLog("[companion] compaction skipped (\(noSpace.error.localizedDescription)); falling back to uncompacted Mac archives (\(Self.bytes(rawStoreBytes)) to copy)")
+            }
+            return .success(plan)
         } catch let e as CancellationError {
             throw e
         } catch let e as StepFailure {
@@ -2346,6 +2362,20 @@ final class Pipeline {
             : games.count > 1 ? " To use the \(bytes(plan.unusedArchiveBytes)) of games you unticked: untick the game you just added too and press Play, which frees that as Slashplayed opens on the \(noun), then tick the game again."
             : " What games you unticked still take there is freed only after this copy."
         return needs + "Free space on the \(noun)" + (games.count > 1 ? ", or untick a game in Settings > Games." : ".") + kept
+    }
+
+    /// Packing a subset of the Mac's games couldn't fit on this Mac, and sending the Mac's uncompacted archives
+    /// would copy clearly more than the packed store would have.
+    static func noMacSpace(_ error: GameStoreCompactor.NoMacSpace, games: String, rawBytes: Int64, packedBytes: Int64,
+                           device noun: String, resuming: Bool) -> String {
+        let sizes = "Packing \(games) needs \(bytes(error.need)) free on this Mac, but it has \(bytes(error.have))."
+        if resuming {
+            return "The last copy of game files to the \(noun) stopped before it finished. \(sizes) "
+                + "Without packing, finishing it would copy \(bytes(rawBytes)) instead of \(bytes(packedBytes)). "
+                + "Free space on this Mac and press Play again, or turn off Compact Shared Game Files in Settings > Games to copy it all anyway."
+        }
+        return "\(sizes) Without packing, copying the full game files would send \(bytes(rawBytes)) instead of \(bytes(packedBytes)). "
+            + "Free space on this Mac and press Play again, turn off Copy Game Files from This Mac in Settings > Games so the game downloads its own data, or turn off Compact Shared Game Files to copy it all anyway."
     }
 
     /// With copying off, the files are each game's build files, not game data: the title says

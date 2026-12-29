@@ -150,6 +150,13 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- When your Mac doesn't have enough free space to pack only the games ticked for your iPad, iPhone, or
+  Vision Pro, **Copy Game Files from This Mac** now stops before copying anything and tells you how much
+  space your Mac needs and has, instead of silently copying all of your Mac's unpacked game files (for
+  example, ~147 GB instead of ~51 GB for Forever). Freeing space and pressing **Play** again finishes it;
+  you can also turn off **Copy Game Files from This Mac** so the game downloads its own data, or turn off
+  **Compact Shared Game Files** in **Settings > Games** to copy the full unpacked files anyway. Devices that
+  already have the unpacked files still get their updates as before.
 - On an iPad or iPhone, tapping one of the game's text boxes brings the on-screen keyboard up again, and the
   keyboard button in the top right corner goes away once you enter the world. Slashplayed had stopped
   noticing the game's text boxes, so the button was the only way to type.

@@ -397,6 +397,19 @@ the device isn't filled partway.
   it as "at least …". Before the headset's first start it's unknown, and the first copy goes ahead
   unchecked.
 
+### "Not enough free space on this Mac"
+
+When your device has only some of the games installed on your Mac and **Copy Game Files from This Mac** is
+on, the companion packs just those games' data on your Mac first so it doesn't copy the rest of your Mac's
+games too (for example, about 51 GB for Forever instead of ~147 GB shared with Retail). If your Mac doesn't
+have enough free space to pack them, Play stops before copying anything instead of sending the much larger
+unpacked files.
+
+- Free the space the message asks for on your Mac, then press **Play** again.
+- Turn off **Copy Game Files from This Mac** in **Settings > Games** so the game downloads its own data
+  as you play (unless an earlier copy stopped partway, in which case Play has to finish it first).
+- Or turn off **Compact Shared Game Files** in **Settings > Games** to copy the full unpacked files anyway.
+
 ### "<Game> <build> isn't supported yet"
 
 "<Flavor> <build> isn't supported by this version of Slashplayed yet. Check for updates; if there

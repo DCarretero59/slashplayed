@@ -231,6 +231,14 @@ changed while it was written, it starts again, three times at most; then Play sa
 build is kept, so two devices with different games replace each other's, and a cache that was replaced or
 deleted is packed whole again, which a device that has kept archives then gets in full.
 
+When packing fails because this Mac is short of space (`GameStoreCompactor.NoMacSpace`, either before writing
+or when a write runs out of space midway), `Pipeline.planGameFiles` still builds the uncompacted plan to see
+how many store bytes it would actually copy. If that exceeds the packed store's size by more than
+`defaultMinSavingsBytes` (4 GB), Play stops before copying anything (`Pipeline.noMacSpace`, leaving the device's
+files and copy marker untouched) rather than silently sending the Mac's full uncompacted archives. When the
+device already holds the uncompacted archives—so only a patch's changes or the tail of an interrupted copy
+would go—it falls back to the uncompacted plan as before, as it does on other compaction errors.
+
 A device with every game of the Mac's (`Device.getsWholeStore`) has nothing to be left out, and used to be sent
 each archive a patch wrote in, about 1 GB each: 130 GB for one month's patches on one install, most of the
 store. It's now sent the store as it was sent last, with what changed added (`GameStoreCompactor.prepareWhole`,
