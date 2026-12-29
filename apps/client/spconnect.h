@@ -56,7 +56,4 @@ int sp_connect_tries(double seconds, struct sockaddr_in (^target)(void), SPHeard
 // second after the last one ended.
 double sp_connect_step(double age);
 
-// Optional test hook for starting a non-blocking connect; NULL in production.
-extern int (* _Nullable sp_connect_begin_override)(const struct sockaddr *a, socklen_t size, int *err);
-
 NS_ASSUME_NONNULL_END

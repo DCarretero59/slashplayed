@@ -28,11 +28,8 @@ enum { MAX_TRIES = 13 };  // SPConnectSeconds at the quickest step, and one to s
 // Not CFAbsoluteTimeGetCurrent, which the clock being set moves; and it runs on while the app is suspended.
 static double now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; }
 
-int (*sp_connect_begin_override)(const struct sockaddr *a, socklen_t size, int *err);
-
 // Starts a connect: its socket and EINPROGRESS, or no socket (-1) and 0 (it went through) or the errno.
 static int begin(const struct sockaddr *a, socklen_t size, int *err) {
-    if (sp_connect_begin_override) return sp_connect_begin_override(a, size, err);
     int fd = socket(a->sa_family, SOCK_STREAM, 0);
     if (fd < 0) {
         *err = errno;

@@ -97,17 +97,14 @@ final class VPNWaitTests: XCTestCase {
         super.tearDown()
     }
 
-    /// Runs in parallel, bounded by core count so a low-core VM isn't swamped by 78 processes at once.
+    /// All at once, each on a thread of its own: they mostly sleep.
     private static func run(_ all: [String]) throws -> [Run] {
         let tool = try Self.tool.get().path, group = DispatchGroup(), lock = NSLock()
-        let limit = DispatchSemaphore(value: max(4, ProcessInfo.processInfo.activeProcessorCount * 2))
         var results: [Result<Run, Error>?] = Array(repeating: nil, count: all.count)
         for (i, keys) in all.enumerated() {
             group.enter()
             Thread.detachNewThread {
-                limit.wait()
                 let r = Result { try Run(TestShell.check(tool, keys.split(separator: " ").map(String.init))) }
-                limit.signal()
                 lock.withLock { results[i] = r }
                 group.leave()
             }

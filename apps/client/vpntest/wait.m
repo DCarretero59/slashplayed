@@ -14,8 +14,6 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
 
@@ -42,10 +40,6 @@ static void turn_other_off(void) {
 }
 
 static struct sockaddr_in answers, silent;
-static BOOL use_socketpair_silent, silent_woken;
-static int silent_peers[128], n_silent_peers;
-static pthread_mutex_t silent_lock = PTHREAD_MUTEX_INITIALIZER;
-
 static int fake_connect(int fd, const struct sockaddr *a, socklen_t size) {
     BOOL loop = (own == NEVPNStatusConnected && !ownDead) || (other(0) && [word(@"other", @"") isEqual:@"loop"]);
     if (!loop && num(@"unreachable", 0)) {
@@ -55,40 +49,6 @@ static int fake_connect(int fd, const struct sockaddr *a, socklen_t size) {
     struct sockaddr_in to = loop ? answers : silent;
     if (loop && num(@"refuse", 0)) to.sin_port = htons(1);  // which nothing listens on
     return connect(fd, (struct sockaddr *)&to, sizeof to);
-}
-
-static int wait_begin_override(const struct sockaddr *a, socklen_t size, int *err) {
-    BOOL loop = (own == NEVPNStatusConnected && !ownDead) || (other(0) && [word(@"other", @"") isEqual:@"loop"]);
-    if (loop || num(@"unreachable", 0)) {
-        int fd = socket(a->sa_family, SOCK_STREAM, 0);
-        if (fd < 0) { *err = errno; return -1; }
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-        *err = fake_connect(fd, a, size) == 0 ? 0 : errno;
-        if (*err == EINPROGRESS) return fd;
-        close(fd);
-        return -1;
-    }
-    pthread_mutex_lock(&silent_lock);
-    if (silent_woken) {
-        pthread_mutex_unlock(&silent_lock);
-        *err = 0;
-        return -1;
-    }
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-        int e = errno;
-        pthread_mutex_unlock(&silent_lock);
-        *err = e;
-        return -1;
-    }
-    fcntl(sv[0], F_SETFL, O_NONBLOCK);
-    fcntl(sv[1], F_SETFL, O_NONBLOCK);
-    char buf[4096] = {0};
-    while (write(sv[0], buf, sizeof buf) > 0) {}
-    if (n_silent_peers < (int)(sizeof silent_peers / sizeof *silent_peers)) silent_peers[n_silent_peers++] = sv[1];
-    pthread_mutex_unlock(&silent_lock);
-    *err = EINPROGRESS;
-    return sv[0];
 }
 
 static int fake_getifaddrs(struct ifaddrs **list) {
@@ -309,40 +269,18 @@ int main(int argc, char **argv) {
             _exit(0);
         }
         // Listening with its queue full, a port drops every SYN, as the network does while the VPN is off.
-        // Probe whether loopback actually drops SYNs on this Mac; if not (some virtualized kernels), fall
-        // back to a full-send-buffer socketpair that blocks poll(POLLOUT) until timeout or `wakes`.
         listener(&answers, 64);
         int off = listener(&silent, 1);
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 4; i++) {
             int c = socket(AF_INET, SOCK_STREAM, 0);
             fcntl(c, F_SETFL, O_NONBLOCK);
             connect(c, (struct sockaddr *)&silent, sizeof silent);
         }
         usleep(20000);
-        const char *force_sp = getenv("SP_TEST_FORCE_SOCKETPAIR_SILENT");
-        if (force_sp && !strcmp(force_sp, "1")) {
-            use_socketpair_silent = YES;
-        } else {
-            int probe = socket(AF_INET, SOCK_STREAM, 0);
-            fcntl(probe, F_SETFL, O_NONBLOCK);
-            int rc = connect(probe, (struct sockaddr *)&silent, sizeof silent);
-            struct pollfd pfd = {.fd = probe, .events = POLLOUT};
-            if (!(rc < 0 && errno == EINPROGRESS && poll(&pfd, 1, 60) == 0)) use_socketpair_silent = YES;
-            close(probe);
-        }
-        if (use_socketpair_silent) sp_connect_begin_override = wait_begin_override;
         // The first connect answered late (its SYN is sent again every second), through the other VPN.
         if (num(@"wakes", 0))
             dispatch_async(dispatch_get_global_queue(0, 0), ^{
                 usleep(num(@"wakes", 0) * 1e6);
-                if (use_socketpair_silent) {
-                    pthread_mutex_lock(&silent_lock);
-                    silent_woken = YES;
-                    char buf[65536];
-                    for (int i = 0; i < n_silent_peers; i++) while (read(silent_peers[i], buf, sizeof buf) > 0) {}
-                    pthread_mutex_unlock(&silent_lock);
-                    return;
-                }
                 for (;;) close(accept(off, NULL, NULL));
             });
         NSDictionary *states = @{@"off": @(NEVPNStatusDisconnected), @"on": @(NEVPNStatusConnected), @"dead": @(NEVPNStatusConnected),
