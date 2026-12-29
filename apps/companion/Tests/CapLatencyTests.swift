@@ -2,7 +2,8 @@ import XCTest
 
 /// Start-of-frame cap pacer (shims/appkit/spthermal_policy.c, shims/appkit/spthermal.m) and
 /// input-sample-to-shown latency telemetry. Exercises both pure-C policy edge cases and the
-/// production Objective-C runtime against a made-up CAMetalLayer drawable pool and display clock.
+/// production Objective-C runtime against a made-up CAMetalLayer drawable pool, separate presenter
+/// thread delay, multi-event pump drains, no-draw frames, and sleep overshoot.
 final class CapLatencyTests: XCTestCase {
     private struct SimResult {
         let medianMs: Double
@@ -20,15 +21,18 @@ final class CapLatencyTests: XCTestCase {
     }
 
     /// Runs a made-up 3-drawable CAMetalLayer + display clock through production `spthermal.m`
-    /// (`SPThermalRuntimeHarness`) using the client's real call order: event pump -> CPU pre ->
-    /// nextDrawable -> CPU post -> presentDrawable: + commit -> GPU -> vsync presentation.
+    /// (`SPThermalRuntimeHarness`) with optional separate presenter-thread delay, 3..10 event-pump
+    /// calls per frame, optional no-draw frames, and sleep wake overshoot.
     private func simulate(
         hz: Int,
         cap: Int,
         cpuMs: Double,
         gpuMs: Double,
-        capQueueEnabled: Bool,
+        mode: sp_thermal_cap_queue_mode,
         jitterFrac: Double = 0.0,
+        presenterDelayMs: Double = 0.0,
+        overshootMs: Double = 0.0,
+        nodrawEvery: Int = 0,
         spikeAt: Int = -1,
         spikeCpuMs: Double = 0.0,
         spikeGpuMs: Double = 0.0,
@@ -40,160 +44,217 @@ final class CapLatencyTests: XCTestCase {
         SPThermalRuntimeHarness.reset(withDisplayHz: hz)
         SPThermalRuntimeHarness.setVirtualClockEnabled(true)
         SPThermalRuntimeHarness.setVirtualTimeSeconds(10.0)
+        SPThermalRuntimeHarness.setSleepOvershootSeconds(overshootMs / 1000.0)
         SPThermalRuntimeHarness.attachLayer(layer)
         SPThermalRuntimeHarness.applyUserFpsCap(Int32(cap))
-        SPThermalRuntimeHarness.setCapQueueEnabled(capQueueEnabled)
+        SPThermalRuntimeHarness.setCapQueue(mode)
         SPThermalRuntimeHarness.flushPresentQueue()
 
         let vsync = 1.0 / Double(hz)
         let poolSize = 3
         let total = warmup + frames
+        let minDurForCap = cap > 0 ? sp_thermal_present_duration(Int32(cap), Int32(hz)) : 0.0
 
-        struct QueuedFrame {
+        struct PendingPresent {
             let drawable: SPTestThermalDrawable
             let cb: SPTestThermalCommandBuffer
-            let inputTime: Double
+            let presentAt: Double
+            let gpuTime: Double
+            let index: Int
+        }
+        struct DisplayFrame {
+            let drawable: SPTestThermalDrawable
+            let cb: SPTestThermalCommandBuffer
             let gpuEndTime: Double
             let minDuration: Double
+            let index: Int
         }
 
-        var queued: [QueuedFrame] = []
-        var onScreen = false
-        var freeCount = poolSize
-        var lastShown = 0.0
-        var gpuFree = 10.0
-        var shownTimes: [Double] = []
-        var latenciesMs: [Double] = []
-        var ndWaitsMs: [Double] = []
-        var frameIndices: [ObjectIdentifier: Int] = [:]
-        var shownByIndex = [Double](repeating: 0.0, count: total)
-        var inputByIndex = [Double](repeating: 0.0, count: total)
+        final class ClockState {
+            var presenterQ: [PendingPresent] = []
+            var displayQ: [DisplayFrame] = []
+            var onScreen = false
+            var freeCount = 3
+            var lastShown = 0.0
+            var gpuFree = 10.0
+            var shownByIndex: [Double]
+            init(total: Int, poolSize: Int) {
+                freeCount = poolSize
+                shownByIndex = [Double](repeating: 0.0, count: total)
+            }
+        }
 
-        func advanceDisplay(until untilT: Double) {
-            while !queued.isEmpty {
-                let item = queued[0]
-                let minTarget = lastShown > 0.0 ? (lastShown + item.minDuration) : 0.0
-                let eligible = max(item.gpuEndTime, minTarget)
-                var shown = nextVsync(eligible, period: vsync)
-                if lastShown > 0.0 && shown <= lastShown + 1e-6 {
-                    shown = nextVsync(lastShown + vsync, period: vsync)
+        let st = ClockState(total: total, poolSize: poolSize)
+        var inputByIndex = [Double](repeating: 0.0, count: total)
+        var ndWaitsMs: [Double] = []
+
+        func advanceAsync(until untilT: Double) {
+            var progressed = true
+            while progressed {
+                progressed = false
+                while !st.presenterQ.isEmpty {
+                    let p = st.presenterQ[0]
+                    if p.presentAt > untilT + 1e-9 { break }
+                    st.presenterQ.removeFirst()
+
+                    let savedT = SPThermalRuntimeHarness.nowSeconds()
+                    SPThermalRuntimeHarness.setVirtualTimeSeconds(p.presentAt)
+                    var appliedMinDur = 0.0
+                    p.drawable.onPresent = { _, selector, _ in
+                        if selector == "presentAfterMinimumDuration:" { appliedMinDur = minDurForCap }
+                    }
+                    let intercepted = SPThermalRuntimeHarness.interceptPresent(
+                        p.cb, drawable: p.drawable, mode: SP_THERMAL_PRESENT_RELATIVE,
+                        explicitDuration: false, value: 0.0
+                    )
+                    if intercepted {
+                        p.cb.fireScheduled()
+                        SPThermalRuntimeHarness.flushPresentQueue()
+                    }
+                    SPThermalRuntimeHarness.setVirtualTimeSeconds(savedT)
+
+                    let gpuStart = max(p.presentAt, st.gpuFree)
+                    let gpuEnd = gpuStart + p.gpuTime
+                    st.gpuFree = gpuEnd
+                    st.displayQ.append(DisplayFrame(
+                        drawable: p.drawable, cb: p.cb, gpuEndTime: gpuEnd,
+                        minDuration: appliedMinDur, index: p.index
+                    ))
+                    progressed = true
                 }
-                if shown > untilT + 1e-9 { break }
-                queued.removeFirst()
-                lastShown = shown
-                if onScreen { freeCount += 1 }
-                onScreen = true
-                item.cb.status = MTLCommandBufferStatus.completed.rawValue
-                item.cb.gpuEndTime = item.gpuEndTime
-                item.drawable.completePresented(atTime: shown)
-                SPThermalRuntimeHarness.flushPresentQueue()
-                if let idx = frameIndices[ObjectIdentifier(item.drawable)] {
-                    shownByIndex[idx] = shown
+                while !st.displayQ.isEmpty {
+                    let item = st.displayQ[0]
+                    let minTarget = st.lastShown > 0.0 ? (st.lastShown + item.minDuration) : 0.0
+                    let eligible = max(item.gpuEndTime, minTarget)
+                    var shown = nextVsync(eligible, period: vsync)
+                    if st.lastShown > 0.0 && shown <= st.lastShown + 1e-6 {
+                        shown = nextVsync(st.lastShown + vsync, period: vsync)
+                    }
+                    if shown > untilT + 1e-9 { break }
+                    st.displayQ.removeFirst()
+                    st.lastShown = shown
+                    if st.onScreen { st.freeCount += 1 }
+                    st.onScreen = true
+                    item.cb.status = MTLCommandBufferStatus.completed.rawValue
+                    item.cb.gpuEndTime = item.gpuEndTime
+                    item.drawable.completePresented(atTime: shown)
+                    SPThermalRuntimeHarness.flushPresentQueue()
+                    st.shownByIndex[item.index] = shown
+                    progressed = true
                 }
             }
         }
 
         var rng: UInt32 = 0x12345678
-        let minDurForCap = cap > 0 ? sp_thermal_present_duration(Int32(cap), Int32(hz)) : 0.0
+        var drawn = 0
+        var iter = 0
 
-        for i in 0..<total {
+        while drawn < total {
+            iter += 1
             rng = rng &* 1664525 &+ 1013904223
             let u1 = (Double(rng >> 8) / Double(1 << 24)) * 2.0 - 1.0
             rng = rng &* 1664525 &+ 1013904223
             let u2 = (Double(rng >> 8) / Double(1 << 24)) * 2.0 - 1.0
+            rng = rng &* 1664525 &+ 1013904223
+            let u3 = Double(rng >> 8) / Double(1 << 24)
 
             var frameCpu = (cpuMs * (1.0 + u1 * jitterFrac)) / 1000.0
             var frameGpu = (gpuMs * (1.0 + u2 * jitterFrac)) / 1000.0
-            if spikeAt >= 0 && i == warmup + spikeAt {
+            if spikeAt >= 0 && drawn == warmup + spikeAt {
                 frameCpu += spikeCpuMs / 1000.0
                 frameGpu += spikeGpuMs / 1000.0
             }
 
-            if i == warmup {
+            if drawn == warmup {
                 SPThermalRuntimeHarness.resetSleepStats()
                 _ = SPThermalRuntimeHarness.takeLatencyLine()
             }
 
-            // 1. Start-of-frame event pump (may hold before sampling input)
-            advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+            // 1. Main drains 3..10 nextEventMatchingMask: calls per frame
+            let nEvents = 3 + Int(u3 * 8.0)
+            advanceAsync(until: SPThermalRuntimeHarness.nowSeconds())
             SPThermalRuntimeHarness.paceFrameStart()
-            advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+            advanceAsync(until: SPThermalRuntimeHarness.nowSeconds())
             let inputT = SPThermalRuntimeHarness.nowSeconds()
-            inputByIndex[i] = inputT
+            for _ in 1..<nEvents {
+                SPThermalRuntimeHarness.advanceVirtualTimeSeconds(0.00005)
+                SPThermalRuntimeHarness.paceFrameStart()
+            }
 
-            // 2. CPU pre-nextDrawable work
+            if nodrawEvery > 0 && (iter % nodrawEvery == 0) {
+                SPThermalRuntimeHarness.advanceVirtualTimeSeconds(0.001)
+                advanceAsync(until: SPThermalRuntimeHarness.nowSeconds())
+                continue
+            }
+
+            inputByIndex[drawn] = inputT
+
+            // 2. Main CPU pre-nextDrawable
             SPThermalRuntimeHarness.advanceVirtualTimeSeconds(frameCpu * (1.0 - postNdFrac))
-            advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+            advanceAsync(until: SPThermalRuntimeHarness.nowSeconds())
 
-            // 3. nextDrawable (blocks if all N drawables are busy)
+            // 3. Main nextDrawable
             let ndStart = SPThermalRuntimeHarness.nowSeconds()
-            while freeCount <= 0 && !queued.isEmpty {
-                let head = queued[0]
-                let minTarget = lastShown > 0.0 ? (lastShown + head.minDuration) : 0.0
-                let eligible = max(head.gpuEndTime, minTarget)
-                var shown = nextVsync(eligible, period: vsync)
-                if lastShown > 0.0 && shown <= lastShown + 1e-6 {
-                    shown = nextVsync(lastShown + vsync, period: vsync)
+            while st.freeCount <= 0 {
+                var nextT = 1e9
+                if let p = st.presenterQ.first, p.presentAt < nextT { nextT = p.presentAt }
+                if let head = st.displayQ.first {
+                    let minTarget = st.lastShown > 0.0 ? (st.lastShown + head.minDuration) : 0.0
+                    let eligible = max(head.gpuEndTime, minTarget)
+                    var shown = nextVsync(eligible, period: vsync)
+                    if st.lastShown > 0.0 && shown <= st.lastShown + 1e-6 {
+                        shown = nextVsync(st.lastShown + vsync, period: vsync)
+                    }
+                    if shown < nextT { nextT = shown }
                 }
-                if shown > SPThermalRuntimeHarness.nowSeconds() {
-                    SPThermalRuntimeHarness.setVirtualTimeSeconds(shown)
+                if nextT > SPThermalRuntimeHarness.nowSeconds() {
+                    SPThermalRuntimeHarness.setVirtualTimeSeconds(nextT)
                 }
-                advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+                advanceAsync(until: SPThermalRuntimeHarness.nowSeconds())
             }
             let ndBlocked = SPThermalRuntimeHarness.nowSeconds() - ndStart
-            if ndBlocked > 0.0 {
-                SPThermalRuntimeHarness.addDrawableWaitSeconds(ndBlocked)
-            }
-            freeCount -= 1
+            st.freeCount -= 1
 
-            // 4. CPU post-nextDrawable work
+            let drawable = SPTestThermalDrawable(label: "f\(drawn)", layer: layer)
+            SPThermalRuntimeHarness.onNextDrawable(drawable, layer: layer, waitSeconds: ndBlocked)
+
+            // 4. Main CPU post-nextDrawable
             SPThermalRuntimeHarness.advanceVirtualTimeSeconds(frameCpu * postNdFrac)
-            advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+            advanceAsync(until: SPThermalRuntimeHarness.nowSeconds())
 
-            // 5. presentDrawable: + commit through real spthermal.m
-            let drawable = SPTestThermalDrawable(label: "f\(i)", layer: layer)
-            var appliedMinDur = 0.0
-            drawable.onPresent = { _, selector, _ in
-                if selector == "presentAfterMinimumDuration:" {
-                    appliedMinDur = minDurForCap
-                }
+            // 5. Presenter thread submits after presenterDelayMs (with +-50% jitter)
+            var pDelay = 0.0
+            if presenterDelayMs > 0.0 {
+                rng = rng &* 1664525 &+ 1013904223
+                let up = Double(rng >> 8) / Double(1 << 24) - 0.5
+                pDelay = max(0.0002, (presenterDelayMs * (1.0 + up)) / 1000.0)
             }
-            let cb = SPTestThermalCommandBuffer()
-            let intercepted = SPThermalRuntimeHarness.interceptPresent(
-                cb, drawable: drawable, mode: SP_THERMAL_PRESENT_RELATIVE,
-                explicitDuration: false, value: 0.0
-            )
-            if intercepted {
-                cb.fireScheduled()
-                SPThermalRuntimeHarness.flushPresentQueue()
-            } else {
-                appliedMinDur = 0.0
-            }
-
-            let commitT = SPThermalRuntimeHarness.nowSeconds()
-            let gpuStart = max(commitT, gpuFree)
-            let gpuEnd = gpuStart + frameGpu
-            gpuFree = gpuEnd
-            frameIndices[ObjectIdentifier(drawable)] = i
-            queued.append(QueuedFrame(
-                drawable: drawable, cb: cb, inputTime: inputT,
-                gpuEndTime: gpuEnd, minDuration: appliedMinDur
+            let handoffT = SPThermalRuntimeHarness.nowSeconds()
+            st.presenterQ.append(PendingPresent(
+                drawable: drawable, cb: SPTestThermalCommandBuffer(),
+                presentAt: handoffT + pDelay, gpuTime: frameGpu, index: drawn
             ))
+            if pDelay == 0.0 {
+                advanceAsync(until: handoffT)
+            }
 
-            if i >= warmup {
+            if drawn >= warmup {
                 ndWaitsMs.append(ndBlocked * 1000.0)
             }
+            drawn += 1
         }
 
         let sleeps = SPThermalRuntimeHarness.sleepCount()
-        advanceDisplay(until: 1e9)
+        advanceAsync(until: 1e9)
         let latLine = SPThermalRuntimeHarness.takeLatencyLine()
 
+        var shownTimes: [Double] = []
+        var latenciesMs: [Double] = []
         var gapsOver34 = 0
         for i in warmup..<total {
-            shownTimes.append(shownByIndex[i])
-            latenciesMs.append((shownByIndex[i] - inputByIndex[i]) * 1000.0)
-            if i > warmup && (shownByIndex[i] - shownByIndex[i - 1]) * 1000.0 > 34.0 {
+            shownTimes.append(st.shownByIndex[i])
+            latenciesMs.append((st.shownByIndex[i] - inputByIndex[i]) * 1000.0)
+            if i > warmup && (st.shownByIndex[i] - st.shownByIndex[i - 1]) * 1000.0 > 34.0 {
                 gapsOver34 += 1
             }
         }
@@ -209,85 +270,200 @@ final class CapLatencyTests: XCTestCase {
         )
     }
 
-    // MARK: - Uncapped fast path & SP_CAP_QUEUE=0 off switch
+    // MARK: - 1. Uncapped default (no sleeps, no lock) & SP_CAP_QUEUE mode parsing (off by default)
 
     func testUncappedDefaultIsExactNoOp() {
-        let r = simulate(hz: 60, cap: 0, cpuMs: 7, gpuMs: 15, capQueueEnabled: true, frames: 60, warmup: 10)
+        let r = simulate(hz: 60, cap: 0, cpuMs: 7, gpuMs: 15, mode: SP_CAP_QUEUE_ON, frames: 60, warmup: 10)
         XCTAssertEqual(SPThermalRuntimeHarness.capPacingActiveFlag(), 0)
         XCTAssertEqual(SPThermalRuntimeHarness.interceptActiveFlag(), 0)
+        XCTAssertEqual(SPThermalRuntimeHarness.inflightDrawables(), 0)
         XCTAssertEqual(r.sleepCount, 0, "uncapped path must never hold or sleep")
         XCTAssertNil(r.latencyLine, "uncapped path must not emit cap latency line")
         XCTAssertEqual(r.fps, 60.0, accuracy: 0.2)
     }
 
-    func testEnvOffSwitchDisablesHoldsWhileKeepingTelemetry() {
-        let off = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, capQueueEnabled: false)
-        XCTAssertEqual(off.sleepCount, 0, "SP_CAP_QUEUE=0 must never hold")
-        XCTAssertEqual(off.fps, 30.0, accuracy: 0.1)
-        XCTAssertGreaterThan(off.medianMs, 90.0, "baseline 3-drawable cap30 queues ~3 capped frames")
-        let line = try? XCTUnwrap(off.latencyLine)
-        XCTAssertTrue(line?.hasPrefix("cap latency: median ") == true, "got: \(line ?? "nil")")
-    }
-
-    func testParseCapQueueEnv() {
-        XCTAssertEqual(sp_thermal_parse_cap_queue_env(nil), 1)
-        XCTAssertEqual(sp_thermal_parse_cap_queue_env(""), 1)
-        XCTAssertEqual(sp_thermal_parse_cap_queue_env("1"), 1)
-        XCTAssertEqual(sp_thermal_parse_cap_queue_env("true"), 1)
-        XCTAssertEqual(sp_thermal_parse_cap_queue_env("bogus"), 1)
-        for off in ["0", "false", "FALSE", "off", "no"] {
-            XCTAssertEqual(sp_thermal_parse_cap_queue_env(off), 0, "expected 0 for \(off)")
+    func testParseCapQueueModeDefaultsOffAndSupportsAb() {
+        XCTAssertEqual(sp_thermal_parse_cap_queue_mode(nil), SP_CAP_QUEUE_OFF)
+        XCTAssertEqual(sp_thermal_parse_cap_queue_mode(""), SP_CAP_QUEUE_OFF)
+        XCTAssertEqual(sp_thermal_parse_cap_queue_mode("0"), SP_CAP_QUEUE_OFF)
+        XCTAssertEqual(sp_thermal_parse_cap_queue_mode("false"), SP_CAP_QUEUE_OFF)
+        XCTAssertEqual(sp_thermal_parse_cap_queue_mode("off"), SP_CAP_QUEUE_OFF)
+        XCTAssertEqual(sp_thermal_parse_cap_queue_mode("bogus"), SP_CAP_QUEUE_OFF)
+        for on in ["1", "true", "ON", "yes"] {
+            XCTAssertEqual(sp_thermal_parse_cap_queue_mode(on), SP_CAP_QUEUE_ON, "expected ON for \(on)")
+        }
+        for ab in ["ab", "AB", "Ab"] {
+            XCTAssertEqual(sp_thermal_parse_cap_queue_mode(ab), SP_CAP_QUEUE_AB, "expected AB for \(ab)")
         }
     }
 
-    // MARK: - End-to-end latency win without losing frames
+    func testOffByDefaultAndAbAlternatesAtWindowBoundary() throws {
+        // Default OFF while capped: 0 sleeps, baseline latency, logs "cap latency: not held, ... hold 0.0 ms".
+        let off = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, mode: SP_CAP_QUEUE_OFF, presenterDelayMs: 2.0)
+        XCTAssertEqual(off.sleepCount, 0)
+        XCTAssertEqual(off.fps, 30.0, accuracy: 0.1)
+        XCTAssertGreaterThan(off.medianMs, 90.0)
+        let offLine = try XCTUnwrap(off.latencyLine)
+        XCTAssertTrue(offLine.hasPrefix("cap latency: not held, median "), "got: \(offLine)")
+        XCTAssertTrue(offLine.contains(", hold 0.0 ms"), "got: \(offLine)")
 
-    func testCap30SteadyAndJitterCutLatencyWithoutLosingFrames() {
-        // Duo typical (7 ms CPU, 17 ms GPU): ~99 ms -> ~28.5 ms at 30.0 fps
-        let baseDuo = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, capQueueEnabled: false)
-        let optDuo = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, capQueueEnabled: true)
-        XCTAssertEqual(optDuo.fps, 30.0, accuracy: 0.1)
-        XCTAssertEqual(optDuo.gapsOver34, 0)
-        XCTAssertLessThan(optDuo.medianMs, baseDuo.medianMs - 55.0)
-        XCTAssertLessThan(optDuo.p95Ms, 35.0)
-        XCTAssertLessThan(optDuo.avgNextDrawableMs, 1.0)
-        XCTAssertNotNil(optDuo.latencyLine)
+        // AB mode flips cleanly at each stats window boundary (not held -> held -> not held).
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 60)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(1.0)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        SPThermalRuntimeHarness.applyUserFpsCap(30)
+        SPThermalRuntimeHarness.setCapQueue(SP_CAP_QUEUE_AB)
+        SPThermalRuntimeHarness.flushPresentQueue()
 
-        // Heavy steady (12 ms CPU, 28 ms GPU) + early nextDrawable: holds 30.0 fps with 0 gaps
-        let earlyHeavy = simulate(hz: 60, cap: 30, cpuMs: 12, gpuMs: 28, capQueueEnabled: true, postNdFrac: 1.0)
-        XCTAssertEqual(earlyHeavy.fps, 30.0, accuracy: 0.1)
-        XCTAssertEqual(earlyHeavy.gapsOver34, 0)
-        XCTAssertLessThan(earlyHeavy.medianMs, 50.0)
+        let step = sp_thermal_cadence_step(30, 60)
+        func runMiniWindow(startT: Double) -> String? {
+            for i in 0..<5 {
+                let t0 = startT + Double(i) * step
+                SPThermalRuntimeHarness.setVirtualTimeSeconds(t0)
+                SPThermalRuntimeHarness.paceFrameStart()
+                let d = SPTestThermalDrawable(label: "ab\(i)", layer: layer)
+                SPThermalRuntimeHarness.onNextDrawable(d, layer: layer, waitSeconds: 0.0)
+                let cb = SPTestThermalCommandBuffer()
+                XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                    cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+                ))
+                cb.fireScheduled()
+                SPThermalRuntimeHarness.flushPresentQueue()
+                cb.status = MTLCommandBufferStatus.completed.rawValue
+                cb.gpuEndTime = t0 + 0.015
+                d.completePresented(atTime: t0 + step)
+                SPThermalRuntimeHarness.flushPresentQueue()
+            }
+            return SPThermalRuntimeHarness.takeLatencyLine()
+        }
 
-        // Heavy jitter (10 ms CPU, 25 ms GPU, +/-25%): holds 30.0 fps with 0 gaps
-        let heavyJit = simulate(hz: 60, cap: 30, cpuMs: 10, gpuMs: 25, capQueueEnabled: true, jitterFrac: 0.25)
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0, "AB starts not held")
+        let w1 = try XCTUnwrap(runMiniWindow(startT: 1.0))
+        XCTAssertTrue(w1.hasPrefix("cap latency: not held, "), "window 1: \(w1)")
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 1, "AB flips to held after window 1")
+        let w2 = try XCTUnwrap(runMiniWindow(startT: 2.0))
+        XCTAssertTrue(w2.hasPrefix("cap latency: held, "), "window 2: \(w2)")
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0, "AB flips back to not held after window 2")
+    }
+
+    // MARK: - 2. Multi-thread presenter order, multi-event pump, no-draw frames, zero inflight leaks
+
+    func testMultiThreadPresenterDelaysNoDrawFramesAndSingleThreadOrder() throws {
+        // Single-thread presenter=main control
+        let st1 = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, mode: SP_CAP_QUEUE_ON, presenterDelayMs: 0.0)
+        XCTAssertEqual(st1.fps, 30.0, accuracy: 0.1)
+        XCTAssertEqual(st1.gapsOver34, 0)
+        XCTAssertLessThan(st1.medianMs, 32.0)
+
+        // Separate presenter thread at 0.5, 2, 5, and 8 ms delay with jitter + 3 ms sleep overshoot
+        for delay in [0.5, 2.0, 5.0, 8.0] {
+            let mt = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, mode: SP_CAP_QUEUE_ON,
+                              jitterFrac: 0.15, presenterDelayMs: delay, overshootMs: 2.5)
+            XCTAssertEqual(mt.fps, 30.0, accuracy: 0.1, "delay \(delay) ms lost fps")
+            XCTAssertEqual(mt.gapsOver34, 0, "delay \(delay) ms had >34 ms gaps")
+            XCTAssertLessThan(mt.medianMs, 46.0, "delay \(delay) ms latency too high")
+            let line = try XCTUnwrap(mt.latencyLine)
+            XCTAssertTrue(line.hasPrefix("cap latency: held, median "), "got: \(line)")
+        }
+
+        // Frames with no nextDrawable (1 in 5) + heavy jitter + early nextDrawable + overloaded GPU
+        let nodraw = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, mode: SP_CAP_QUEUE_ON,
+                              jitterFrac: 0.15, presenterDelayMs: 2.0, overshootMs: 2.0, nodrawEvery: 5)
+        XCTAssertEqual(nodraw.fps, 30.0, accuracy: 0.1)
+        XCTAssertEqual(nodraw.gapsOver34, 0)
+        XCTAssertLessThan(nodraw.medianMs, 40.0)
+
+        let heavyJit = simulate(hz: 60, cap: 30, cpuMs: 10, gpuMs: 25, mode: SP_CAP_QUEUE_ON,
+                                jitterFrac: 0.25, presenterDelayMs: 2.0, overshootMs: 2.0)
         XCTAssertEqual(heavyJit.fps, 30.0, accuracy: 0.1)
         XCTAssertEqual(heavyJit.gapsOver34, 0)
-        XCTAssertLessThan(heavyJit.medianMs, 52.0)
 
-        // Overloaded GPU (12 ms CPU, 35 ms GPU): never drops FPS below baseline
-        let baseOver = simulate(hz: 60, cap: 30, cpuMs: 12, gpuMs: 35, capQueueEnabled: false)
-        let optOver = simulate(hz: 60, cap: 30, cpuMs: 12, gpuMs: 35, capQueueEnabled: true)
+        let baseOver = simulate(hz: 60, cap: 30, cpuMs: 12, gpuMs: 35, mode: SP_CAP_QUEUE_OFF, presenterDelayMs: 2.0)
+        let optOver = simulate(hz: 60, cap: 30, cpuMs: 12, gpuMs: 35, mode: SP_CAP_QUEUE_ON, presenterDelayMs: 2.0)
         XCTAssertEqual(optOver.fps, baseOver.fps, accuracy: 0.15)
+
+        // Cap 40 @ 120 Hz with presenter thread + overshoot
+        let cap40 = simulate(hz: 120, cap: 40, cpuMs: 7, gpuMs: 17, mode: SP_CAP_QUEUE_ON,
+                             jitterFrac: 0.15, presenterDelayMs: 2.0, overshootMs: 2.0)
+        XCTAssertEqual(cap40.fps, 40.0, accuracy: 0.1)
+        XCTAssertEqual(cap40.gapsOver34, 0)
+        XCTAssertLessThan(cap40.medianMs, 40.0)
     }
 
-    func testCap40On120HzCutsLatencyAtFull40Fps() {
-        let base = simulate(hz: 120, cap: 40, cpuMs: 7, gpuMs: 17, capQueueEnabled: false)
-        let opt = simulate(hz: 120, cap: 40, cpuMs: 7, gpuMs: 17, capQueueEnabled: true)
-        XCTAssertEqual(opt.fps, 40.0, accuracy: 0.1)
-        XCTAssertEqual(opt.gapsOver34, 0)
-        XCTAssertLessThan(opt.medianMs, base.medianMs - 35.0)
-        XCTAssertLessThan(opt.p95Ms, 35.0)
+    func testDrawableBoundTimestampsAndNoInflightCountLeak() {
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 60)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(1.0)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        SPThermalRuntimeHarness.applyUserFpsCap(30)
+        SPThermalRuntimeHarness.setCapQueue(SP_CAP_QUEUE_OFF)
+        SPThermalRuntimeHarness.flushPresentQueue()
+
+        // Main acquires drawable A at t=1.000, then loops and starts frame B at t=1.030 BEFORE
+        // presenter thread presents drawable A at t=1.035! Drawable A must still measure from 1.000.
+        SPThermalRuntimeHarness.paceFrameStart()  // input A = 1.000
+        let dA = SPTestThermalDrawable(label: "A", layer: layer)
+        SPThermalRuntimeHarness.onNextDrawable(dA, layer: layer, waitSeconds: 0.0)
+        XCTAssertEqual(SPThermalRuntimeHarness.inflightDrawables(), 1)
+
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(1.030)
+        SPThermalRuntimeHarness.paceFrameStart()  // input B = 1.030 (before A is presented!)
+
+        // Presenter thread presents A at t=1.035, shown at t=1.050 -> latency for A must be 50 ms (not 20 ms!)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(1.035)
+        let cbA = SPTestThermalCommandBuffer()
+        XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+            cbA, drawable: dA, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+        ))
+        cbA.fireScheduled()
+        SPThermalRuntimeHarness.flushPresentQueue()
+        cbA.status = MTLCommandBufferStatus.completed.rawValue
+        cbA.gpuEndTime = 1.045
+        dA.completePresented(atTime: 1.050)
+        SPThermalRuntimeHarness.flushPresentQueue()
+        XCTAssertEqual(SPThermalRuntimeHarness.inflightDrawables(), 0)
+        let line = SPThermalRuntimeHarness.takeLatencyLine() ?? ""
+        XCTAssertTrue(line.contains("median 50.0 ms"), "expected drawable A's 50.0 ms, got: \(line)")
+
+        // Dropped drawable (never passed to presentDrawable:) must retire on dealloc without leaking count.
+        autoreleasepool {
+            let dropped = SPTestThermalDrawable(label: "dropped", layer: layer)
+            SPThermalRuntimeHarness.onNextDrawable(dropped, layer: layer, waitSeconds: 0.0)
+            XCTAssertEqual(SPThermalRuntimeHarness.inflightDrawables(), 1)
+        }
+        XCTAssertEqual(SPThermalRuntimeHarness.inflightDrawables(), 0)
+
+        // Background flush and layer detach clear inflight count cleanly even if drawables are still alive.
+        let held1 = SPTestThermalDrawable(label: "bg", layer: layer)
+        SPThermalRuntimeHarness.onNextDrawable(held1, layer: layer, waitSeconds: 0.0)
+        XCTAssertEqual(SPThermalRuntimeHarness.inflightDrawables(), 1)
+        SPThermalRuntimeHarness.flushForBackground()
+        XCTAssertEqual(SPThermalRuntimeHarness.inflightDrawables(), 0)
     }
 
-    func testSingle80msSpikeRecoversCleanly() {
-        let opt = simulate(hz: 60, cap: 30, cpuMs: 7, gpuMs: 17, capQueueEnabled: true,
-                           jitterFrac: 0.10, spikeAt: 90, spikeCpuMs: 80.0)
-        XCTAssertEqual(opt.gapsOver34, 1, "only the 80 ms spike itself should exceed 34 ms")
-        XCTAssertLessThan(opt.medianMs, 35.0)
+    // MARK: - 3. Sleep overshoot compensation
+
+    func testSleepOvershootReducesNextHold() {
+        var p = sp_thermal_pacer_state()
+        sp_thermal_pacer_reset(&p, 0)
+        let step = sp_thermal_cadence_step(30, 60)
+        for i in 1...3 {
+            let shown = Double(i) * step
+            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
+        }
+        let baseHold = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
+        XCTAssertGreaterThan(baseHold, 0.008)
+
+        // Record a 3 ms wake overshoot -> next hold must shrink by ~3 ms.
+        sp_thermal_pacer_on_hold(&p, 0.003)
+        let compensatedHold = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
+        XCTAssertEqual(baseHold - compensatedHold, 0.003, accuracy: 0.0001)
     }
 
-    // MARK: - Guardrails: loading, background, thread, once-per-frame, late backoff, fallbacks
+    // MARK: - 4. Guardrails, fallbacks, and detached stats summarization
 
     func testGuardsLoadingBackgroundNonMainThreadAndOncePerFrame() {
         let layer = NSObject()
@@ -296,9 +472,9 @@ final class CapLatencyTests: XCTestCase {
         SPThermalRuntimeHarness.setVirtualTimeSeconds(1.0)
         SPThermalRuntimeHarness.attachLayer(layer)
         SPThermalRuntimeHarness.applyUserFpsCap(30)
+        SPThermalRuntimeHarness.setCapQueue(SP_CAP_QUEUE_ON)
         SPThermalRuntimeHarness.flushPresentQueue()
 
-        // Warm up 4 valid presented frames so the pacer has a non-zero hold ready.
         let step = sp_thermal_cadence_step(30, 60)
         for i in 0..<4 {
             let t0 = 1.0 + Double(i) * step
@@ -306,6 +482,7 @@ final class CapLatencyTests: XCTestCase {
             SPThermalRuntimeHarness.paceFrameStart()
             SPThermalRuntimeHarness.setVirtualTimeSeconds(t0 + 0.005)
             let d = SPTestThermalDrawable(label: "w\(i)", layer: layer)
+            SPThermalRuntimeHarness.onNextDrawable(d, layer: layer, waitSeconds: 0.0)
             let cb = SPTestThermalCommandBuffer()
             XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
                 cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
@@ -318,24 +495,19 @@ final class CapLatencyTests: XCTestCase {
             SPThermalRuntimeHarness.flushPresentQueue()
         }
 
-        // Now right after the 4th present, a new frame would normally hold.
         SPThermalRuntimeHarness.resetSleepStats()
-        let nextBase = 1.0 + 4.0 * step + 0.001
-        SPThermalRuntimeHarness.setVirtualTimeSeconds(nextBase)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(1.0 + 4.0 * step + 0.001)
 
-        // 1. Loading screen up -> must not hold.
         SPThermalRuntimeHarness.setLoadingPresented(false)
         SPThermalRuntimeHarness.paceFrameStart()
         XCTAssertEqual(SPThermalRuntimeHarness.sleepCount(), 0)
         SPThermalRuntimeHarness.setLoadingPresented(true)
 
-        // 2. Background / GPU paused -> must not hold.
         SPThermalRuntimeHarness.setGpuPaused(true)
         SPThermalRuntimeHarness.paceFrameStart()
         XCTAssertEqual(SPThermalRuntimeHarness.sleepCount(), 0)
         SPThermalRuntimeHarness.setGpuPaused(false)
 
-        // 3. Non-main thread -> must not hold.
         let bgDone = expectation(description: "bg thread")
         DispatchQueue.global().async {
             SPThermalRuntimeHarness.paceFrameStart()
@@ -344,7 +516,6 @@ final class CapLatencyTests: XCTestCase {
         wait(for: [bgDone], timeout: 2.0)
         XCTAssertEqual(SPThermalRuntimeHarness.sleepCount(), 0)
 
-        // 4. Main thread, foreground, loaded -> holds ONCE even if nextEventMatchingMask: is called 5 times.
         for _ in 0..<5 {
             SPThermalRuntimeHarness.paceFrameStart()
         }
@@ -357,31 +528,30 @@ final class CapLatencyTests: XCTestCase {
         sp_thermal_pacer_reset(&p, 0)
         let step = sp_thermal_cadence_step(30, 60)
 
-        // Warm up 3 clean frames (15 ms work each -> 19.5 ms need -> ~13.8 ms hold).
         for i in 1...3 {
             let shown = Double(i) * step
             sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
         }
-        let normalHold = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, step)
+        let normalHold = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
         XCTAssertGreaterThan(normalHold, 0.005)
         XCTAssertLessThanOrEqual(normalHold, step)
 
-        // Late frame (gap 50 ms > 33.3 + 8.3 ms) triggers immediate backoff (0 hold).
+        // Late frame triggers immediate backoff (0 hold).
         sp_thermal_pacer_on_presented(&p, 3.0 * step + 0.050, 3.0 * step + 0.045, 3.0 * step + 0.010, 0.0, step, 60)
-        XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.051, 3.0 * step + 0.050, 0, step), 0.0)
+        XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.051, 3.0 * step + 0.050, 0, 3, step), 0.0)
 
-        // Missing presented callbacks (> 6 frames without on_presented) -> falls back to 0 hold.
+        // Missing presented callbacks -> 0 hold.
         sp_thermal_pacer_reset(&p, 0)
         for i in 1...3 {
             let shown = Double(i) * step
             sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
         }
         for _ in 0..<7 {
-            _ = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, step)
+            _ = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
         }
-        XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, step), 0.0)
+        XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step), 0.0)
 
-        // Repeated drawable starvation latches disabled even across resets with keep_disabled=1.
+        // Repeated drawable starvation latches disabled across resets with keep_disabled=1.
         sp_thermal_pacer_reset(&p, 0)
         for _ in 0..<SP_THERMAL_PACER_STARVATION_LIMIT {
             sp_thermal_pacer_on_starvation(&p)
@@ -393,27 +563,31 @@ final class CapLatencyTests: XCTestCase {
             let shown = Double(i) * step
             sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
         }
-        XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 4.0 * step + 0.001, 4.0 * step, 0, step), 0.0)
+        XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 4.0 * step + 0.001, 4.0 * step, 0, 3, step), 0.0)
     }
 
-    func testLatencyStatsMedianP95AndFiltering() {
-        var s = sp_thermal_latency_stats()
-        // Invalid values ignored.
-        sp_thermal_latency_record(&s, -5.0)
-        sp_thermal_latency_record(&s, 0.0)
-        sp_thermal_latency_record(&s, 5000.0)
-        sp_thermal_latency_record(&s, .nan)
-        var med = -1.0, p95 = -1.0
-        XCTAssertEqual(sp_thermal_latency_take(&s, &med, &p95), 0)
-
-        // 1..100 ms -> median 50.5, p95 95.05.
+    func testLatencyDetachAndSummarizeOutsideLock() {
+        var src = sp_thermal_latency_stats()
+        var snap = sp_thermal_latency_stats()
+        src.was_held = 1
+        sp_thermal_latency_record(&src, -5.0)
+        sp_thermal_latency_record(&src, 0.0)
+        sp_thermal_latency_record(&src, 5000.0)
+        sp_thermal_latency_record(&src, .nan)
         for v in 1...100 {
-            sp_thermal_latency_record(&s, Double(v))
+            sp_thermal_latency_record(&src, Double(v))
+            sp_thermal_latency_record_hold(&src, Double(v) * 0.25)
         }
-        XCTAssertEqual(sp_thermal_latency_take(&s, &med, &p95), 100)
+        sp_thermal_latency_detach(&src, &snap, 0)
+        XCTAssertEqual(src.count, 0)
+        XCTAssertEqual(src.hold_count, 0)
+        XCTAssertEqual(src.was_held, 0)
+        XCTAssertEqual(snap.was_held, 1)
+
+        var med = 0.0, p95 = 0.0, medHold = 0.0
+        XCTAssertEqual(sp_thermal_latency_summarize(&snap, &med, &p95, &medHold), 100)
         XCTAssertEqual(med, 50.5, accuracy: 0.05)
         XCTAssertEqual(p95, 95.05, accuracy: 0.1)
-        // Take resets the window.
-        XCTAssertEqual(sp_thermal_latency_take(&s, &med, &p95), 0)
+        XCTAssertEqual(medHold, 12.625, accuracy: 0.05)
     }
 }

@@ -48,6 +48,8 @@ NS_ASSUME_NONNULL_BEGIN
                    optionCount:(int *)optionCountOut;
 + (int)interceptActiveFlag;
 + (int)capPacingActiveFlag;
++ (int)capQueueHoldingFlag;
++ (int)inflightDrawables;
 + (int)deferredCount;
 + (int)effectiveFps;
 + (double)nowSeconds;
@@ -58,11 +60,12 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setVirtualClockEnabled:(BOOL)enabled;
 + (void)setVirtualTimeSeconds:(double)seconds;
 + (void)advanceVirtualTimeSeconds:(double)delta;
++ (void)setSleepOvershootSeconds:(double)overshoot;
 + (void)setLoadingPresented:(BOOL)presented;
 + (void)setGpuPaused:(BOOL)paused;
 + (void)setInUIKit:(BOOL)inUIKit;
-+ (void)setCapQueueEnabled:(BOOL)enabled;
-+ (void)addDrawableWaitSeconds:(double)seconds;
++ (void)setCapQueueMode:(sp_thermal_cap_queue_mode)mode;
++ (void)onNextDrawable:(id)drawable layer:(id)layer waitSeconds:(double)waitSeconds;
 + (void)paceFrameStart;
 + (void)noteDrawableStarvation;
 + (int)sleepCount;

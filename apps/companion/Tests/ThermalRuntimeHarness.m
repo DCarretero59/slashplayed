@@ -63,6 +63,7 @@ static _Atomic uint64_t sp_test_vclock_ns;
 static _Atomic int sp_test_sleep_count;
 static double sp_test_last_sleep_s;
 static double sp_test_total_sleep_s;
+static double sp_test_sleep_overshoot_s;
 
 static BOOL sp_gpu_is_paused(void) {
     return atomic_load_explicit(&sp_test_gpu_paused, memory_order_acquire) != 0;
@@ -80,7 +81,8 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_test_last_sleep_s = s;
     sp_test_total_sleep_s += s;
     if (atomic_load_explicit(&sp_test_vclock_enabled, memory_order_acquire)) {
-        atomic_fetch_add_explicit(&sp_test_vclock_ns, (uint64_t)(s * 1e9), memory_order_acq_rel);
+        double total = s + (sp_test_sleep_overshoot_s > 0.0 ? sp_test_sleep_overshoot_s : 0.0);
+        atomic_fetch_add_explicit(&sp_test_vclock_ns, (uint64_t)(total * 1e9), memory_order_acq_rel);
         return;
     }
     uint64_t ns = (uint64_t)(s * 1e9);
@@ -193,14 +195,15 @@ static void sp_thermal_sleep_seconds(double s) {
     memset(&sp_thermal_st, 0, sizeof sp_thermal_st);
     sp_thermal_pacer_reset(&sp_thermal_pacer, 0);
     memset(&sp_thermal_latency, 0, sizeof sp_thermal_latency);
+    sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;
     sp_thermal_started = NO;
     sp_thermal_timing_gen = 0;
     sp_thermal_last_poll_ns = 0;
     sp_thermal_deferred_count = 0;
-    sp_thermal_frame_input_ns = 0;
-    sp_thermal_frame_nd_ns = 0;
-    sp_thermal_frame_input_seq = 0;
-    sp_thermal_frame_input_valid = NO;
+    sp_thermal_inflight_drawables = 0;
+    sp_thermal_max_drawables = 3;
+    sp_thermal_main_input_ns = 0;
+    sp_thermal_main_input_valid = NO;
     sp_thermal_last_paced_seq = UINT64_MAX;
     sp_thermal_live_cap_set = NO;
     sp_thermal_live_cap = 0;
@@ -210,8 +213,8 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_thermal_saver_from_env = NO;
     atomic_store_explicit(&sp_thermal_intercept_active, 0, memory_order_release);
     atomic_store_explicit(&sp_thermal_cap_pacing_active, 0, memory_order_release);
-    atomic_store_explicit(&sp_thermal_cap_queue_enabled, 1, memory_order_relaxed);
-    atomic_store_explicit(&sp_thermal_present_seq, 0, memory_order_relaxed);
+    atomic_store_explicit(&sp_thermal_cap_queue_holding, 0, memory_order_release);
+    atomic_store_explicit(&sp_thermal_drawable_seq, 0, memory_order_release);
     atomic_store_explicit(&sp_thermal_cooldown_deadline_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_cached_fps, 0, memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_cached_cap_packed, 0, memory_order_relaxed);
@@ -222,13 +225,13 @@ static void sp_thermal_sleep_seconds(double s) {
 
     sp_in_uikit = NO;
     atomic_store_explicit(&sp_loading_presented, 1, memory_order_relaxed);
-    atomic_store_explicit(&sp_frame_drawable_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&sp_test_gpu_paused, 0, memory_order_release);
     atomic_store_explicit(&sp_test_vclock_enabled, 0, memory_order_release);
     atomic_store_explicit(&sp_test_vclock_ns, 0, memory_order_release);
     atomic_store_explicit(&sp_test_sleep_count, 0, memory_order_relaxed);
     sp_test_last_sleep_s = 0.0;
     sp_test_total_sleep_s = 0.0;
+    sp_test_sleep_overshoot_s = 0.0;
 
     SPTestScreen *screen = [SPTestScreen new];
     screen.maximumFramesPerSecond = hz;
@@ -287,6 +290,17 @@ static void sp_thermal_sleep_seconds(double s) {
     return atomic_load_explicit(&sp_thermal_cap_pacing_active, memory_order_acquire);
 }
 
++ (int)capQueueHoldingFlag {
+    return atomic_load_explicit(&sp_thermal_cap_queue_holding, memory_order_acquire);
+}
+
++ (int)inflightDrawables {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    int n = sp_thermal_inflight_drawables;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return n;
+}
+
 + (int)deferredCount {
     os_unfair_lock_lock(&sp_thermal_lock);
     int n = sp_thermal_deferred_count;
@@ -324,6 +338,10 @@ static void sp_thermal_sleep_seconds(double s) {
         atomic_fetch_add_explicit(&sp_test_vclock_ns, (uint64_t)(delta * 1e9), memory_order_acq_rel);
 }
 
++ (void)setSleepOvershootSeconds:(double)overshoot {
+    sp_test_sleep_overshoot_s = overshoot;
+}
+
 + (void)setLoadingPresented:(BOOL)presented {
     atomic_store_explicit(&sp_loading_presented, presented ? 1 : 0, memory_order_release);
 }
@@ -336,13 +354,18 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_in_uikit = inUIKit;
 }
 
-+ (void)setCapQueueEnabled:(BOOL)enabled {
-    atomic_store_explicit(&sp_thermal_cap_queue_enabled, enabled ? 1 : 0, memory_order_release);
++ (void)setCapQueueMode:(sp_thermal_cap_queue_mode)mode {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    sp_thermal_cap_mode = mode;
+    int held = mode == SP_CAP_QUEUE_ON ? 1 : 0;
+    atomic_store_explicit(&sp_thermal_cap_queue_holding, held, memory_order_release);
+    sp_thermal_latency.was_held = held;
+    os_unfair_lock_unlock(&sp_thermal_lock);
 }
 
-+ (void)addDrawableWaitSeconds:(double)seconds {
-    if (seconds > 0.0)
-        atomic_fetch_add_explicit(&sp_frame_drawable_ns, (uint64_t)(seconds * 1e9), memory_order_relaxed);
++ (void)onNextDrawable:(id)drawable layer:(id)layer waitSeconds:(double)waitSeconds {
+    uint64_t ns = waitSeconds > 0.0 ? (uint64_t)(waitSeconds * 1e9) : 0;
+    sp_thermal_on_next_drawable(layer, drawable, ns);
 }
 
 + (void)paceFrameStart {

@@ -185,10 +185,19 @@ SP_THERMAL_API const char *sp_thermal_level_name(sp_thermal_level level);
 
 // ---- Start-of-frame cap pacer and input-to-shown latency stats ----
 
+typedef enum {
+    SP_CAP_QUEUE_OFF = 0,  // default: presentation-only pacing (exact baseline behavior)
+    SP_CAP_QUEUE_ON = 1,   // SP_CAP_QUEUE=1: adaptive start-of-frame holds enabled
+    SP_CAP_QUEUE_AB = 2,   // SP_CAP_QUEUE=ab: alternate not-held / held per stats window
+} sp_thermal_cap_queue_mode;
+
 typedef struct {
-    double work_ring[SP_THERMAL_PACER_WINDOW];  // recent input-to-GPU-end times minus nextDrawable wait (s)
+    double work_ring[SP_THERMAL_PACER_WINDOW];       // recent input-to-GPU-end times minus nextDrawable wait (s)
     int work_count;
     int work_idx;
+    double overshoot_ring[SP_THERMAL_PACER_WINDOW];  // recent sleep wake overshoots: actual - asked (s)
+    int overshoot_count;
+    int overshoot_idx;
     double prev_presented_s;    // previous actual hardware presentedTime (for late-frame detection)
     int backoff_frames;         // remaining frames to skip holding after a late frame or starvation
     int valid_presents;         // count of valid presented+GPUEndTime samples seen since reset
@@ -200,14 +209,19 @@ typedef struct {
 typedef struct {
     float samples_ms[SP_THERMAL_LATENCY_CAP];
     int count;
-    int total_seen;  // total samples recorded in this window (may exceed cap)
+    int total_seen;  // total latency samples recorded in this window (may exceed cap)
+    float holds_ms[SP_THERMAL_LATENCY_CAP];
+    int hold_count;
+    int hold_total_seen;
+    int was_held;    // 1 if start-of-frame holds were enabled for this window, else 0
 } sp_thermal_latency_stats;
 
-// Parses SP_CAP_QUEUE: returns 0 when explicitly disabled ("0"/"false"/"off"/"no"), else 1 (default on).
-SP_THERMAL_API int sp_thermal_parse_cap_queue_env(const char *env);
+// Parses SP_CAP_QUEUE: off by default (SP_CAP_QUEUE_OFF when unset, "0", or unrecognized);
+// "1"/"true"/"on"/"yes" -> SP_CAP_QUEUE_ON; "ab" (case-insensitive) -> SP_CAP_QUEUE_AB.
+SP_THERMAL_API sp_thermal_cap_queue_mode sp_thermal_parse_cap_queue_mode(const char *env);
 
-// Resets pacer timing state (on uncap, layer attach/detach, or background). Preserves `disabled`
-// only when `keep_disabled` is nonzero.
+// Resets pacer timing state (on uncap, layer attach/detach, background, or AB flip). Preserves
+// `disabled` only when `keep_disabled` is nonzero.
 SP_THERMAL_API void sp_thermal_pacer_reset(sp_thermal_pacer_state *p, int keep_disabled);
 
 // Records one presented frame's hardware timestamps (from MTLDrawable.addPresentedHandler:).
@@ -218,24 +232,40 @@ SP_THERMAL_API void sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
                                                   double input_s, double nd_s,
                                                   double step_s, int display_max_hz);
 
+// Records sleep wake overshoot (max(0, actual_s - asked_s)) from a start-of-frame hold so future
+// holds subtract the worst overshoot of the last SP_THERMAL_PACER_WINDOW holds.
+SP_THERMAL_API void sp_thermal_pacer_on_hold(sp_thermal_pacer_state *p, double overshoot_s);
+
 // Records drawable starvation (nil nextDrawable while capped and active): backs off immediately,
 // and latches `disabled = 1` after SP_THERMAL_PACER_STARVATION_LIMIT occurrences.
 SP_THERMAL_API void sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p);
 
 // Computes how long (seconds) to hold before sampling input for the next frame so it finishes just
-// in time for its target vsync with a short queue. Always returns 0.0 when disabled, uncapped,
-// warming up, in backoff, missing presented callbacks, or when the frame has no slack; never
-// exceeds `step_s`.
+// in time for its target vsync with a short queue. `inflight_drawables` is the count of drawables
+// acquired from the client's layer and not yet shown or dropped (bounded by `max_drawables`).
+// Always returns 0.0 when disabled, uncapped, warming up, in backoff, missing presented callbacks,
+// or when the frame has no slack; never exceeds `step_s`.
 SP_THERMAL_API double sp_thermal_pacer_hold_duration(sp_thermal_pacer_state *p,
                                                      double now_s, double last_presented_s,
-                                                     int pending_count, double step_s);
+                                                     int inflight_drawables, int max_drawables,
+                                                     double step_s);
 
 // Records one input-sample-to-shown latency sample (milliseconds) into the current stats window.
 SP_THERMAL_API void sp_thermal_latency_record(sp_thermal_latency_stats *s, double latency_ms);
 
-// Computes median and p95 (ms) over the recorded samples, resets `s`, and returns the sample count
-// (0 if no valid samples were recorded).
-SP_THERMAL_API int sp_thermal_latency_take(sp_thermal_latency_stats *s,
-                                           double *median_ms_out, double *p95_ms_out);
+// Records one frame's actual hold duration (milliseconds, including 0.0 when no hold occurred).
+SP_THERMAL_API void sp_thermal_latency_record_hold(sp_thermal_latency_stats *s, double hold_ms);
+
+// Copies out `src` into `out` and resets `src` for the next window (with `next_was_held`).
+// Intended to run under sp_thermal_lock with O(count) memcpy and zero sorting.
+SP_THERMAL_API void sp_thermal_latency_detach(sp_thermal_latency_stats *src,
+                                              sp_thermal_latency_stats *out,
+                                              int next_was_held);
+
+// Sorts and summarizes a detached window snapshot outside any lock. Returns the latency sample
+// count (0 if empty).
+SP_THERMAL_API int sp_thermal_latency_summarize(sp_thermal_latency_stats *snap,
+                                                double *median_ms_out, double *p95_ms_out,
+                                                double *median_hold_ms_out);
 
 #endif

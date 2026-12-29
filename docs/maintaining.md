@@ -65,6 +65,7 @@ none of them ever reaches a player. Its header says what each does in full.
 | `SP_SKIP_INTRO=1` | Skips the intro movie and Retail's Screen Narrator question, in the device's `Config.wtf`. |
 | `SP_SCALE=1\|2` | Overrides Settings > Display's scale. |
 | `SP_FPS_CAP=0\|15..240` | Overrides Settings > Display's Frame Rate cap (`0` for Unlimited; inactive with `SP_HOVER_OFF=1`). |
+| `SP_CAP_QUEUE=1\|ab` | An experiment, off by default: holds frame start before input while a frame cap is active to keep the drawable queue short; `ab` alternates not-held and held per stats window ([the shims](internals/shims.md#heat)). |
 | `SP_THERMAL_SAVER=0\|1` | Overrides Settings > Display's Thermal Saver toggle (inactive with `SP_HOVER_OFF=1`). |
 | `SP_PERF_HUD=0\|1` | Overrides Settings > Display's Performance Overlay toggle on iPhone and iPad. |
 | `SP_GPU_DUMP=<seconds>` | Writes down what whole frames ask of the GPU, that often (`1`: every 60 s) for ten dumps, then spread over 45 minutes, and more often after the thermal state changes, into the console log; `60,split` also times each dispatch of short compute encoders; `scripts/gpudump.py` reads it ([the shims](internals/shims.md#what-a-frame-asks-of-the-gpu)). |
