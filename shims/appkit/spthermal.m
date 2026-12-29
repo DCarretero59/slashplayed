@@ -42,8 +42,13 @@ static uint64_t sp_thermal_last_poll_ns;  // monotonic floor preventing stale co
 static int sp_thermal_deferred_count;     // mirrors sp_thermal_deferred_queue.count under sp_thermal_lock
 static int sp_thermal_inflight_drawables; // drawables handed out by nextDrawable and not yet shown/dropped
 static int sp_thermal_max_drawables = 3;  // client layer's maximumDrawableCount (read on attach)
+#define SP_THERMAL_INFLIGHT_SLOTS 8
+static struct { uint64_t id; double created_s; } sp_thermal_inflight_slots[SP_THERMAL_INFLIGHT_SLOTS];
+static uint64_t sp_thermal_next_token_id;
+static int sp_thermal_last_published_fps; // tracks effective-fps transitions to reset pacer windows cleanly
 static uint64_t sp_thermal_main_input_ns; // main-thread input sample timestamp for the upcoming drawable
 static BOOL sp_thermal_main_input_valid;
+static BOOL sp_thermal_main_was_held;     // YES if the pacer actually slept before main_input_ns
 static uint64_t sp_thermal_last_paced_seq = UINT64_MAX;  // main-thread-only: once-per-frame gate
 static char sp_thermal_drawable_key;      // associated-object key tying SPThermalDrawableToken to drawable
 #if !TARGET_OS_VISION
@@ -143,28 +148,45 @@ static dispatch_queue_t sp_thermal_present_queue(void) {
     return q;
 }
 
+static void sp_thermal_clear_inflight_locked(void) {
+    sp_thermal_inflight_drawables = 0;
+    memset(sp_thermal_inflight_slots, 0, sizeof sp_thermal_inflight_slots);
+}
+
+static void sp_thermal_log_pacer_disabled(sp_thermal_pacer_disable_reason reason) {
+    if (reason == SP_PACER_DISABLE_NONE) return;
+    sp_thermal_say([NSString stringWithFormat:@"cap pacer disabled for session (%s)",
+                    sp_thermal_pacer_disable_reason_text(reason)]);
+}
+
 // Associated with each client-layer drawable returned by nextDrawable while capped. Ties main's
-// input sample timestamp and nextDrawable wait directly to the drawable (so a separate presenter
-// thread always sees the exact frame's timestamps) and decrements sp_thermal_inflight_drawables
-// exactly once on presentation, skip, or drawable dealloc (preventing leaks if never presented).
+// input sample timestamp, nextDrawable wait, and whether the frame was held directly to the
+// drawable (so a separate presenter thread always sees the exact frame's metadata) and decrements
+// sp_thermal_inflight_drawables exactly once on presentation, skip, or drawable dealloc.
 __attribute__((visibility("hidden")))
 @interface SPThermalDrawableToken : NSObject {
 @public
     uint64_t _gen;
+    uint64_t _tokenId;
     double _inputS;
     double _ndS;
+    BOOL _wasHeld;
     _Atomic int _active;
 }
-- (instancetype)initWithGen:(uint64_t)gen inputS:(double)inputS ndS:(double)ndS;
+- (instancetype)initWithGen:(uint64_t)gen tokenId:(uint64_t)tokenId
+                     inputS:(double)inputS ndS:(double)ndS wasHeld:(BOOL)wasHeld;
 - (void)retire;
 @end
 
 @implementation SPThermalDrawableToken
-- (instancetype)initWithGen:(uint64_t)gen inputS:(double)inputS ndS:(double)ndS {
+- (instancetype)initWithGen:(uint64_t)gen tokenId:(uint64_t)tokenId
+                     inputS:(double)inputS ndS:(double)ndS wasHeld:(BOOL)wasHeld {
     if ((self = [super init])) {
         _gen = gen;
+        _tokenId = tokenId;
         _inputS = inputS;
         _ndS = ndS;
+        _wasHeld = wasHeld;
         atomic_init(&_active, 1);
     }
     return self;
@@ -172,8 +194,18 @@ __attribute__((visibility("hidden")))
 - (void)retire {
     if (atomic_exchange_explicit(&_active, 0, memory_order_acq_rel) != 0) {
         os_unfair_lock_lock(&sp_thermal_lock);
-        if (sp_thermal_timing_gen == _gen && sp_thermal_inflight_drawables > 0)
-            sp_thermal_inflight_drawables--;
+        if (sp_thermal_timing_gen == _gen) {
+            if (sp_thermal_inflight_drawables > 0) sp_thermal_inflight_drawables--;
+            if (_tokenId) {
+                for (int i = 0; i < SP_THERMAL_INFLIGHT_SLOTS; i++) {
+                    if (sp_thermal_inflight_slots[i].id == _tokenId) {
+                        sp_thermal_inflight_slots[i].id = 0;
+                        sp_thermal_inflight_slots[i].created_s = 0.0;
+                        break;
+                    }
+                }
+            }
+        }
         os_unfair_lock_unlock(&sp_thermal_lock);
     }
 }
@@ -187,15 +219,22 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
     if (token) [token retire];
     double input_s = token ? token->_inputS : 0.0;
     double nd_s = token ? token->_ndS : 0.0;
+    int was_held = (token && token->_wasHeld) ? 1 : 0;
     BOOL should_drain = NO;
+    sp_thermal_pacer_disable_reason disabled_reason = SP_PACER_DISABLE_NONE;
     os_unfair_lock_lock(&sp_thermal_lock);
     if (sp_thermal_timing_gen == gen) {
         sp_thermal_on_presented(&sp_thermal_st, present_id, pt);
         int eff = sp_thermal_started ? sp_thermal_effective_fps(&sp_thermal_st) : 0;
         if (eff > 0 && pt > 0.0) {
-            double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
-            sp_thermal_pacer_on_presented(&sp_thermal_pacer, pt, gpu_end_s, input_s, nd_s,
-                                          step_s, sp_thermal_st.display_max_hz);
+            if (sp_thermal_cap_mode != SP_CAP_QUEUE_OFF && !sp_thermal_pacer.disabled) {
+                double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
+                if (sp_thermal_pacer_on_presented(&sp_thermal_pacer, pt, gpu_end_s, input_s, nd_s,
+                                                  step_s, sp_thermal_st.display_max_hz, was_held)) {
+                    disabled_reason = sp_thermal_pacer.disable_reason;
+                    atomic_store_explicit(&sp_thermal_cap_queue_holding, 0, memory_order_release);
+                }
+            }
             if (input_s > 0.0 && pt >= input_s && (pt - input_s) < 2.0) {
                 sp_thermal_latency_record(&sp_thermal_latency, (pt - input_s) * 1000.0);
             }
@@ -203,6 +242,7 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
     }
     should_drain = sp_thermal_deferred_count > 0;
     os_unfair_lock_unlock(&sp_thermal_lock);
+    if (disabled_reason != SP_PACER_DISABLE_NONE) sp_thermal_log_pacer_disabled(disabled_reason);
     if (should_drain) sp_thermal_drain_deferred_async();
 }
 
@@ -459,10 +499,16 @@ static BOOL sp_thermal_publish_locked(void) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
-        sp_thermal_inflight_drawables = 0;
+        sp_thermal_clear_inflight_locked();
         sp_thermal_main_input_valid = NO;
+        sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
+    } else if (fps != sp_thermal_last_published_fps) {
+        // A thermal step, cap change, or display Hz transition resets pacer evaluation windows
+        // without clearing a sticky session disable.
+        sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
     }
+    sp_thermal_last_published_fps = fps;
     atomic_store_explicit(&sp_thermal_cap_pacing_active, (sp_thermal_started && fps > 0) ? 1 : 0, memory_order_release);
     atomic_store_explicit(&sp_thermal_cached_fps, fps, memory_order_relaxed);
     uint32_t packed_fps = fps > 0 ? (uint32_t)(fps > 0xFFFF ? 0xFFFF : fps) : 0u;
@@ -568,8 +614,9 @@ static void sp_thermal_detach_layer(CALayer *old) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
-        sp_thermal_inflight_drawables = 0;
+        sp_thermal_clear_inflight_locked();
         sp_thermal_main_input_valid = NO;
+        sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
     }
     os_unfair_lock_unlock(&sp_thermal_lock);
@@ -631,9 +678,10 @@ static void sp_thermal_attach_layer(CALayer *layer) {
     sp_thermal_timing_gen++;
     sp_thermal_reset_timing(&sp_thermal_st);
     sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
-    sp_thermal_inflight_drawables = 0;
+    sp_thermal_clear_inflight_locked();
     sp_thermal_max_drawables = max_drawables;
     sp_thermal_main_input_valid = NO;
+    sp_thermal_main_was_held = NO;
     should_drain = sp_thermal_deferred_count > 0;
     if (!sp_thermal_started) {
         sp_thermal_cap_mode = sp_thermal_parse_cap_queue_mode(getenv("SP_CAP_QUEUE"));
@@ -906,8 +954,9 @@ static void sp_thermal_flush_for_background(void) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
-        sp_thermal_inflight_drawables = 0;
+        sp_thermal_clear_inflight_locked();
         sp_thermal_main_input_valid = NO;
+        sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
         sp_thermal_sync_intercept_locked();
     }
@@ -939,18 +988,34 @@ static void sp_thermal_pace_frame_start(void) {
 
     BOOL holding = atomic_load_explicit(&sp_thermal_cap_queue_holding, memory_order_acquire) != 0;
     double hold_s = 0.0;
+    sp_thermal_pacer_disable_reason disabled_reason = SP_PACER_DISABLE_NONE;
     if (holding) {
         double now_s = (double)sp_thermal_now_ns() / 1e9;
         os_unfair_lock_lock(&sp_thermal_lock);
         int eff = sp_thermal_started ? sp_thermal_effective_fps(&sp_thermal_st) : 0;
-        if (eff > 0) {
+        if (eff > 0 && !sp_thermal_pacer.disabled) {
             double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
-            hold_s = sp_thermal_pacer_hold_duration(&sp_thermal_pacer, now_s,
-                                                    sp_thermal_st.last_presented_s,
-                                                    sp_thermal_inflight_drawables,
-                                                    sp_thermal_max_drawables, step_s);
+            double oldest_age = 0.0;
+            for (int i = 0; i < SP_THERMAL_INFLIGHT_SLOTS; i++) {
+                if (sp_thermal_inflight_slots[i].id != 0 && now_s > sp_thermal_inflight_slots[i].created_s) {
+                    double age = now_s - sp_thermal_inflight_slots[i].created_s;
+                    if (age > oldest_age) oldest_age = age;
+                }
+            }
+            if (sp_thermal_pacer_check_inflight(&sp_thermal_pacer, sp_thermal_inflight_drawables,
+                                                sp_thermal_max_drawables, oldest_age,
+                                                now_s, sp_thermal_st.last_presented_s, step_s)) {
+                disabled_reason = sp_thermal_pacer.disable_reason;
+                atomic_store_explicit(&sp_thermal_cap_queue_holding, 0, memory_order_release);
+            } else {
+                hold_s = sp_thermal_pacer_hold_duration(&sp_thermal_pacer, now_s,
+                                                        sp_thermal_st.last_presented_s,
+                                                        sp_thermal_inflight_drawables,
+                                                        sp_thermal_max_drawables, step_s);
+            }
         }
         os_unfair_lock_unlock(&sp_thermal_lock);
+        if (disabled_reason != SP_PACER_DISABLE_NONE) sp_thermal_log_pacer_disabled(disabled_reason);
     }
 
     double actual_hold_s = 0.0;
@@ -969,6 +1034,7 @@ static void sp_thermal_pace_frame_start(void) {
     sp_thermal_latency_record_hold(&sp_thermal_latency, actual_hold_s * 1000.0);
     sp_thermal_main_input_ns = input_ns;
     sp_thermal_main_input_valid = YES;
+    sp_thermal_main_was_held = actual_hold_s > 0.0 ? YES : NO;
     os_unfair_lock_unlock(&sp_thermal_lock);
 }
 
@@ -983,19 +1049,37 @@ static void sp_thermal_on_next_drawable(id layer, id drawable, uint64_t nd_ns) {
     if ((__bridge void *)layer != atomic_load_explicit(&sp_thermal_client_layer, memory_order_relaxed))
         return;
 
-    uint64_t gen = 0;
+    uint64_t gen = 0, tok_id = 0;
     double input_s = 0.0;
     double nd_s = (double)nd_ns / 1e9;
+    BOOL was_held = NO;
+    double now_s = atomic_load_explicit(&sp_thermal_cap_queue_holding, memory_order_relaxed)
+                   ? (double)sp_thermal_now_ns() / 1e9 : 0.0;
     os_unfair_lock_lock(&sp_thermal_lock);
     gen = sp_thermal_timing_gen;
     if (sp_thermal_main_input_valid) {
         input_s = (double)sp_thermal_main_input_ns / 1e9;
+        was_held = sp_thermal_main_was_held;
         sp_thermal_main_input_valid = NO;
+        sp_thermal_main_was_held = NO;
     }
     sp_thermal_inflight_drawables++;
+    if (now_s > 0.0) {
+        tok_id = ++sp_thermal_next_token_id;
+        if (tok_id == 0) tok_id = ++sp_thermal_next_token_id;
+        for (int i = 0; i < SP_THERMAL_INFLIGHT_SLOTS; i++) {
+            if (sp_thermal_inflight_slots[i].id == 0) {
+                sp_thermal_inflight_slots[i].id = tok_id;
+                sp_thermal_inflight_slots[i].created_s = now_s;
+                break;
+            }
+        }
+    }
     os_unfair_lock_unlock(&sp_thermal_lock);
 
-    SPThermalDrawableToken *tok = [[SPThermalDrawableToken alloc] initWithGen:gen inputS:input_s ndS:nd_s];
+    SPThermalDrawableToken *tok = [[SPThermalDrawableToken alloc] initWithGen:gen tokenId:tok_id
+                                                                       inputS:input_s ndS:nd_s
+                                                                      wasHeld:was_held];
     objc_setAssociatedObject(drawable, &sp_thermal_drawable_key, tok, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (pthread_main_np()) {
         atomic_fetch_add_explicit(&sp_thermal_drawable_seq, 1, memory_order_release);
@@ -1006,21 +1090,29 @@ static void sp_thermal_on_next_drawable(id layer, id drawable, uint64_t nd_ns) {
 static void sp_thermal_note_drawable_starvation(void) {
     if (__builtin_expect(!atomic_load_explicit(&sp_thermal_cap_pacing_active, memory_order_relaxed), 1))
         return;
+    sp_thermal_pacer_disable_reason disabled_reason = SP_PACER_DISABLE_NONE;
     os_unfair_lock_lock(&sp_thermal_lock);
-    sp_thermal_pacer_on_starvation(&sp_thermal_pacer);
+    if (sp_thermal_cap_mode != SP_CAP_QUEUE_OFF && sp_thermal_pacer_on_starvation(&sp_thermal_pacer)) {
+        disabled_reason = sp_thermal_pacer.disable_reason;
+        atomic_store_explicit(&sp_thermal_cap_queue_holding, 0, memory_order_release);
+    }
     os_unfair_lock_unlock(&sp_thermal_lock);
+    if (disabled_reason != SP_PACER_DISABLE_NONE) sp_thermal_log_pacer_disabled(disabled_reason);
 }
 
 // Called once per stats window from spstats.m (background thread). Detaches samples under
-// sp_thermal_lock (flips SP_CAP_QUEUE=ab cleanly at the window boundary), then sorts and formats
-// outside the lock so main and present threads are never blocked by qsort.
+// sp_thermal_lock (flips SP_CAP_QUEUE=ab cleanly at the window boundary unless disabled), then
+// sorts and formats outside the lock so main and present threads are never blocked by qsort.
 static BOOL sp_thermal_take_latency_line(char *out, size_t size) {
     if (!out || size == 0) return NO;
     sp_thermal_latency_stats snap;
     os_unfair_lock_lock(&sp_thermal_lock);
     int cur_held = atomic_load_explicit(&sp_thermal_cap_queue_holding, memory_order_relaxed);
     int next_held = cur_held;
-    if (sp_thermal_cap_mode == SP_CAP_QUEUE_AB && sp_thermal_latency.count > 0) {
+    if (sp_thermal_pacer.disabled) {
+        next_held = 0;
+        atomic_store_explicit(&sp_thermal_cap_queue_holding, 0, memory_order_release);
+    } else if (sp_thermal_cap_mode == SP_CAP_QUEUE_AB && sp_thermal_latency.count > 0) {
         next_held = cur_held ? 0 : 1;
         atomic_store_explicit(&sp_thermal_cap_queue_holding, next_held, memory_order_release);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);

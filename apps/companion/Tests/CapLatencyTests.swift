@@ -452,7 +452,7 @@ final class CapLatencyTests: XCTestCase {
         let step = sp_thermal_cadence_step(30, 60)
         for i in 1...3 {
             let shown = Double(i) * step
-            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
+            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60, 0)
         }
         let baseHold = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
         XCTAssertGreaterThan(baseHold, 0.008)
@@ -461,6 +461,292 @@ final class CapLatencyTests: XCTestCase {
         sp_thermal_pacer_on_hold(&p, 0.003)
         let compensatedHold = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
         XCTAssertEqual(baseHold - compensatedHold, 0.003, accuracy: 0.0001)
+    }
+
+    // MARK: - 4. Session-disable safeguards (sustained lateness, bursts, leaked token, AB honesty)
+
+    private struct GuardSimResult {
+        let fps: Double
+        let postDisableFps: Double
+        let postDisableMedianMs: Double
+        let postDisableSleeps: Int
+        let disabled: Bool
+        let reason: sp_thermal_pacer_disable_reason
+        let disabledAtFrame: Int
+    }
+
+    /// Separate-presenter-thread simulation supporting hidden post-GPUEndTime delay (harmful pacer),
+    /// a leaked unpresented drawable token, or a temporary slow burst.
+    private func simulateGuard(
+        mode: sp_thermal_cap_queue_mode,
+        hiddenGpuMs: Double = 0.0,
+        leakAt: Int = -1,
+        burstStart: Int = -1,
+        burstLen: Int = 0,
+        jitterFrac: Double = 0.0,
+        frames: Int = 360,
+        warmup: Int = 20
+    ) -> GuardSimResult {
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 60)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(10.0)
+        SPThermalRuntimeHarness.setSleepOvershootSeconds(0.0015)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        SPThermalRuntimeHarness.applyUserFpsCap(30)
+        SPThermalRuntimeHarness.setCapQueue(mode)
+        SPThermalRuntimeHarness.flushPresentQueue()
+
+        let vsync = 1.0 / 60.0
+        let total = warmup + frames
+        let minDur = sp_thermal_present_duration(30, 60)
+
+        struct PendingP {
+            let d: SPTestThermalDrawable
+            let cb: SPTestThermalCommandBuffer
+            let presentAt: Double
+            let gpuTime: Double
+            let idx: Int
+        }
+        struct DispF {
+            let d: SPTestThermalDrawable
+            let cb: SPTestThermalCommandBuffer
+            let gpuEnd: Double
+            let minDur: Double
+            let idx: Int
+        }
+
+        final class St {
+            var pq: [PendingP] = []
+            var dq: [DispF] = []
+            var onScreen = false
+            var freeCount = 3
+            var lastShown = 0.0
+            var gpuFree = 10.0
+            var shown: [Double]
+            init(_ n: Int) { shown = [Double](repeating: 0.0, count: n) }
+        }
+        let st = St(total)
+        var inputs = [Double](repeating: 0.0, count: total)
+        var leakedKeepAlive: [SPTestThermalDrawable] = []
+
+        func adv(until t: Double) {
+            var prog = true
+            while prog {
+                prog = false
+                while let p = st.pq.first, p.presentAt <= t + 1e-9 {
+                    st.pq.removeFirst()
+                    let saved = SPThermalRuntimeHarness.nowSeconds()
+                    SPThermalRuntimeHarness.setVirtualTimeSeconds(p.presentAt)
+                    var applied = 0.0
+                    p.d.onPresent = { _, sel, _ in if sel == "presentAfterMinimumDuration:" { applied = minDur } }
+                    if SPThermalRuntimeHarness.interceptPresent(p.cb, drawable: p.d, mode: SP_THERMAL_PRESENT_RELATIVE,
+                                                                explicitDuration: false, value: 0.0) {
+                        p.cb.fireScheduled()
+                        SPThermalRuntimeHarness.flushPresentQueue()
+                    }
+                    SPThermalRuntimeHarness.setVirtualTimeSeconds(saved)
+                    let gs = max(p.presentAt, st.gpuFree)
+                    let ge = gs + p.gpuTime
+                    st.gpuFree = ge
+                    st.dq.append(DispF(d: p.d, cb: p.cb, gpuEnd: ge, minDur: applied, idx: p.idx))
+                    prog = true
+                }
+                while let item = st.dq.first {
+                    let elig = max(item.gpuEnd + hiddenGpuMs / 1000.0, st.lastShown > 0.0 ? st.lastShown + item.minDur : 0.0)
+                    var sh = nextVsync(elig, period: vsync)
+                    if st.lastShown > 0.0 && sh <= st.lastShown + 1e-6 { sh = nextVsync(st.lastShown + vsync, period: vsync) }
+                    if sh > t + 1e-9 { break }
+                    st.dq.removeFirst()
+                    st.lastShown = sh
+                    if st.onScreen { st.freeCount += 1 }
+                    st.onScreen = true
+                    item.cb.status = MTLCommandBufferStatus.completed.rawValue
+                    item.cb.gpuEndTime = item.gpuEnd
+                    item.d.completePresented(atTime: sh)
+                    SPThermalRuntimeHarness.flushPresentQueue()
+                    st.shown[item.idx] = sh
+                    prog = true
+                }
+            }
+        }
+
+        var rng: UInt32 = 0x12345678
+        var disabledAt = -1
+        var sleepsAtDisable = 0
+
+        for i in 0..<total {
+            rng = rng &* 1664525 &+ 1013904223
+            let u1 = (Double(rng >> 8) / Double(1 << 24)) * 2.0 - 1.0
+            rng = rng &* 1664525 &+ 1013904223
+            let u2 = (Double(rng >> 8) / Double(1 << 24)) * 2.0 - 1.0
+
+            if leakAt >= 0 && i == warmup + leakAt {
+                let leaked = SPTestThermalDrawable(label: "leaked", layer: layer)
+                SPThermalRuntimeHarness.onNextDrawable(leaked, layer: layer, waitSeconds: 0.0)
+                leakedKeepAlive.append(leaked)
+            }
+
+            adv(until: SPThermalRuntimeHarness.nowSeconds())
+            SPThermalRuntimeHarness.paceFrameStart()
+            if disabledAt < 0 && SPThermalRuntimeHarness.pacerDisabledFlag() != 0 {
+                disabledAt = i - warmup
+                sleepsAtDisable = Int(SPThermalRuntimeHarness.sleepCount())
+            }
+            adv(until: SPThermalRuntimeHarness.nowSeconds())
+            inputs[i] = SPThermalRuntimeHarness.nowSeconds()
+
+            let inBurst = burstStart >= 0 && i >= warmup + burstStart && i < warmup + burstStart + burstLen
+            let fCpu = (inBurst ? 0.015 : 0.007) * (1.0 + u1 * jitterFrac)
+            let fGpu = (inBurst ? 0.030 : 0.017) * (1.0 + u2 * jitterFrac)
+
+            SPThermalRuntimeHarness.advanceVirtualTimeSeconds(fCpu * 0.85)
+            adv(until: SPThermalRuntimeHarness.nowSeconds())
+
+            let nd0 = SPThermalRuntimeHarness.nowSeconds()
+            while st.freeCount <= 0 {
+                var nt = 1e9
+                if let p = st.pq.first, p.presentAt < nt { nt = p.presentAt }
+                if let h = st.dq.first {
+                    let elig = max(h.gpuEnd + hiddenGpuMs / 1000.0, st.lastShown > 0.0 ? st.lastShown + h.minDur : 0.0)
+                    var sh = nextVsync(elig, period: vsync)
+                    if st.lastShown > 0.0 && sh <= st.lastShown + 1e-6 { sh = nextVsync(st.lastShown + vsync, period: vsync) }
+                    if sh < nt { nt = sh }
+                }
+                if nt > SPThermalRuntimeHarness.nowSeconds() { SPThermalRuntimeHarness.setVirtualTimeSeconds(nt) }
+                adv(until: SPThermalRuntimeHarness.nowSeconds())
+            }
+            let ndb = SPThermalRuntimeHarness.nowSeconds() - nd0
+            st.freeCount -= 1
+            let d = SPTestThermalDrawable(label: "g\(i)", layer: layer)
+            SPThermalRuntimeHarness.onNextDrawable(d, layer: layer, waitSeconds: ndb)
+            SPThermalRuntimeHarness.advanceVirtualTimeSeconds(fCpu * 0.15)
+            let handoff = SPThermalRuntimeHarness.nowSeconds()
+            st.pq.append(PendingP(d: d, cb: SPTestThermalCommandBuffer(), presentAt: handoff + 0.002, gpuTime: fGpu, idx: i))
+        }
+
+        let totalSleeps = Int(SPThermalRuntimeHarness.sleepCount())
+        adv(until: 1e9)
+        _ = leakedKeepAlive.count
+
+        let fps = Double(frames - 1) / (st.shown[total - 1] - st.shown[warmup])
+        let tailStart = max(warmup + 1, total - 80)
+        let postFps = Double(total - 1 - tailStart) / (st.shown[total - 1] - st.shown[tailStart])
+        var tailLat = (tailStart..<total).map { (st.shown[$0] - inputs[$0]) * 1000.0 }
+        tailLat.sort()
+        let postMed = tailLat[tailLat.count / 2]
+
+        return GuardSimResult(
+            fps: fps,
+            postDisableFps: postFps,
+            postDisableMedianMs: postMed,
+            postDisableSleeps: disabledAt >= 0 ? (totalSleeps - sleepsAtDisable) : 0,
+            disabled: SPThermalRuntimeHarness.pacerDisabledFlag() != 0,
+            reason: SPThermalRuntimeHarness.pacerDisableReason(),
+            disabledAtFrame: disabledAt
+        )
+    }
+
+    func testSustainedLatenessWhileHeldDisablesForSessionAndMatchesUnset() {
+        let unset = simulateGuard(mode: SP_CAP_QUEUE_OFF, hiddenGpuMs: 10.0)
+        let guarded = simulateGuard(mode: SP_CAP_QUEUE_ON, hiddenGpuMs: 10.0)
+        XCTAssertTrue(guarded.disabled, "sustained late held frames must disable pacer for session")
+        XCTAssertEqual(guarded.reason, SP_PACER_DISABLE_SUSTAINED_LATE)
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0)
+        XCTAssertEqual(guarded.postDisableSleeps, 0, "must perform zero sleeps after session disable")
+        XCTAssertEqual(guarded.postDisableFps, unset.postDisableFps, accuracy: 0.1)
+        XCTAssertEqual(guarded.postDisableMedianMs, unset.postDisableMedianMs, accuracy: 1.0)
+    }
+
+    func testShortSlowBurstAndTransitionsDoNotDisablePacer() {
+        let burst = simulateGuard(mode: SP_CAP_QUEUE_ON, burstStart: 80, burstLen: 45, jitterFrac: 0.15)
+        XCTAssertFalse(burst.disabled, "a 1.5 s slow burst must not disable the pacer for good")
+        XCTAssertEqual(burst.reason, SP_PACER_DISABLE_NONE)
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 1)
+        XCTAssertEqual(burst.fps, 30.0, accuracy: 0.1)
+
+        // Background flush and cap changes reset evaluation windows without disabling.
+        SPThermalRuntimeHarness.flushForBackground()
+        SPThermalRuntimeHarness.applyUserFpsCap(40)
+        SPThermalRuntimeHarness.applyUserFpsCap(30)
+        XCTAssertEqual(SPThermalRuntimeHarness.pacerDisabledFlag(), 0)
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 1)
+    }
+
+    func testLeakedTokenAndStuckInflightCountDisableForSession() {
+        let leaked = simulateGuard(mode: SP_CAP_QUEUE_ON, leakAt: 20, frames: 200)
+        XCTAssertTrue(leaked.disabled, "leaked unpresented drawable token must disable pacer for session")
+        XCTAssertEqual(leaked.reason, SP_PACER_DISABLE_INFLIGHT_STUCK)
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0)
+        XCTAssertEqual(leaked.postDisableSleeps, 0)
+        XCTAssertEqual(leaked.postDisableFps, 30.0, accuracy: 0.1)
+
+        // Also verify inflight >= max_drawables stuck for SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT frames.
+        var p = sp_thermal_pacer_state()
+        sp_thermal_pacer_reset(&p, 0)
+        let step = sp_thermal_cadence_step(30, 60)
+        for i in 1..<SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT {
+            XCTAssertEqual(sp_thermal_pacer_check_inflight(&p, 3, 3, 0.01, 10.0 + Double(i) * step, 10.0 + Double(i) * step - 0.01, step), 0)
+        }
+        XCTAssertEqual(sp_thermal_pacer_check_inflight(&p, 3, 3, 0.01, 10.5, 10.49, step), 1)
+        XCTAssertEqual(p.disabled, 1)
+        XCTAssertEqual(p.disable_reason, SP_PACER_DISABLE_INFLIGHT_STUCK)
+    }
+
+    func testAbModeLogsNotHeldAfterSessionDisable() throws {
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 60)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(10.0)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        SPThermalRuntimeHarness.applyUserFpsCap(30)
+        SPThermalRuntimeHarness.setCapQueue(SP_CAP_QUEUE_AB)
+        SPThermalRuntimeHarness.flushPresentQueue()
+
+        let step = sp_thermal_cadence_step(30, 60)
+        func runFrames(count: Int, startT: Double) -> String? {
+            for i in 0..<count {
+                let t0 = startT + Double(i) * step
+                SPThermalRuntimeHarness.setVirtualTimeSeconds(t0)
+                SPThermalRuntimeHarness.paceFrameStart()
+                let d = SPTestThermalDrawable(label: "ab\(i)", layer: layer)
+                SPThermalRuntimeHarness.onNextDrawable(d, layer: layer, waitSeconds: 0.0)
+                let cb = SPTestThermalCommandBuffer()
+                XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                    cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+                ))
+                cb.fireScheduled()
+                SPThermalRuntimeHarness.flushPresentQueue()
+                cb.status = MTLCommandBufferStatus.completed.rawValue
+                cb.gpuEndTime = t0 + 0.015
+                d.completePresented(atTime: t0 + step)
+                SPThermalRuntimeHarness.flushPresentQueue()
+            }
+            return SPThermalRuntimeHarness.takeLatencyLine()
+        }
+
+        // Window 1: not held -> flips AB to held.
+        let w1 = try XCTUnwrap(runFrames(count: 5, startT: 10.0))
+        XCTAssertTrue(w1.hasPrefix("cap latency: not held, "), "w1: \(w1)")
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 1)
+
+        // Leak a drawable during Window 2 (held) so the guard disables the pacer for the session.
+        let leaked = SPTestThermalDrawable(label: "ab-leak", layer: layer)
+        SPThermalRuntimeHarness.onNextDrawable(leaked, layer: layer, waitSeconds: 0.0)
+        _ = try XCTUnwrap(runFrames(count: 45, startT: 11.0))
+        XCTAssertEqual(SPThermalRuntimeHarness.pacerDisabledFlag(), 1)
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0)
+
+        // Subsequent AB windows MUST stay not held (never flip back to held) with 0 sleeps.
+        SPThermalRuntimeHarness.resetSleepStats()
+        let w3 = try XCTUnwrap(runFrames(count: 5, startT: 14.0))
+        XCTAssertTrue(w3.hasPrefix("cap latency: not held, "), "w3: \(w3)")
+        XCTAssertTrue(w3.contains(", hold 0.0 ms"), "w3: \(w3)")
+        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0)
+        let w4 = try XCTUnwrap(runFrames(count: 5, startT: 15.0))
+        XCTAssertTrue(w4.hasPrefix("cap latency: not held, "), "w4: \(w4)")
+        XCTAssertEqual(SPThermalRuntimeHarness.sleepCount(), 0)
+        _ = leaked
     }
 
     // MARK: - 4. Guardrails, fallbacks, and detached stats summarization
@@ -530,21 +816,21 @@ final class CapLatencyTests: XCTestCase {
 
         for i in 1...3 {
             let shown = Double(i) * step
-            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
+            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60, 0)
         }
         let normalHold = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
         XCTAssertGreaterThan(normalHold, 0.005)
         XCTAssertLessThanOrEqual(normalHold, step)
 
         // Late frame triggers immediate backoff (0 hold).
-        sp_thermal_pacer_on_presented(&p, 3.0 * step + 0.050, 3.0 * step + 0.045, 3.0 * step + 0.010, 0.0, step, 60)
+        sp_thermal_pacer_on_presented(&p, 3.0 * step + 0.050, 3.0 * step + 0.045, 3.0 * step + 0.010, 0.0, step, 60, 1)
         XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.051, 3.0 * step + 0.050, 0, 3, step), 0.0)
 
         // Missing presented callbacks -> 0 hold.
         sp_thermal_pacer_reset(&p, 0)
         for i in 1...3 {
             let shown = Double(i) * step
-            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
+            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60, 0)
         }
         for _ in 0..<7 {
             _ = sp_thermal_pacer_hold_duration(&p, 3.0 * step + 0.001, 3.0 * step, 0, 3, step)
@@ -561,7 +847,7 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(p.disabled, 1)
         for i in 1...4 {
             let shown = Double(i) * step
-            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60)
+            sp_thermal_pacer_on_presented(&p, shown, shown - 0.010, shown - 0.025, 0.0, step, 60, 0)
         }
         XCTAssertEqual(sp_thermal_pacer_hold_duration(&p, 4.0 * step + 0.001, 4.0 * step, 0, 3, step), 0.0)
     }
