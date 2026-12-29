@@ -6,46 +6,47 @@ import XCTest
 /// the first must come out as the second: the same end and screens, no other VPN turned off that wasn't, no more
 /// starts, and no later.
 final class VPNWaitTests: XCTestCase {
-    /// The states, and whether the start is tried early in each.
-    static let states: [(name: String, keys: String, early: Bool)] = [
-        ("off", "own=off", true),
-        ("off, slow to connect", "own=off start=2", true),
-        ("off, the first start never connects", "own=off failing=1", true),
-        ("off, no start connects", "own=off failing=9", true),
-        ("off, on but answers nothing", "own=off stays_dead=1 max=12", true),
-        ("off, on but refused (cellular data)", "own=off refuse=1 max=12", true),
-        ("off, and leaving the app while it starts", "own=off start=1 suspend=0.6 suspended=5", true),
-        ("off, and leaving the app before it's looked at", "own=off load=0.5 suspend=0.4 suspended=4", false),
-        ("off, another turned on after leaving the app", "own=off load=0.5 suspend=0.4 suspended=4 other=vpn other_at=3 max=16", false),
-        ("off, a slow phone", "own=off load=1 start=1.5 uikit=0.3", true),
-        ("off, a very slow phone", "own=off load=4", false),
-        ("off, UIKit slow to come up", "own=off uikit=1", true),
-        ("off, another comes up while UIKit does", "own=off uikit=1 other=vpn other_at=0.6 max=16", false),
-        ("off, disabled while UIKit comes up", "own=off uikit=1 disabled_at=0.6 other=vpn other_at=2 max=16", false),
-        ("off, disabled just before the start", "own=off refused_until=2", true),
-        ("off, disabled before the start for one still connecting", "own=off refused=1 other=vpn other_at=1.5 max=16", true),
-        ("off, disabled while it's looked at", "own=off load=0.3 disabled_at=0.1 other=vpn other_at=1 max=16", false),
-        ("off, no network", "own=off unreachable=1", false),
-        ("set up, not enabled", "own=off enabled=0", false),
-        ("not enabled, another on", "own=off enabled=0 other=vpn max=16", false),
-        ("not enabled, another connecting by itself", "own=off enabled=0 other=vpn other_at=1 max=16", false),
-        ("not enabled, another that shows nowhere", "own=off enabled=0 other=vpn hidden=1", false),
-        ("not enabled, another loopback on", "own=off enabled=0 other=loop", false),
-        ("not enabled, another loopback comes up", "own=off enabled=0 other=loop other_at=1", false),
-        ("enabled, another on", "own=off other=vpn max=16", false),
-        ("enabled, another loopback that shows nowhere", "own=off other=loop hidden=1", false),
-        ("the person chose their own", "own=off sp_vpn_mine=1 max=8", false),
-        ("the person chose their own, another loopback comes up", "own=off sp_vpn_mine=1 enabled=0 other=loop other_at=5", false),
-        ("the person didn't allow it", "own=off sp_vpn_declined=1 max=8", false),
-        ("deleted in Settings", "own=none", false),
-        ("deleted in Settings, not allowed again", "own=none dont_allow=1 max=8", false),
-        ("on", "own=on", false),
-        ("on, refused", "own=on refuse=1 max=8", false),
-        ("on, but answers nothing", "own=dead", false),
-        ("connecting by itself", "own=connecting", false),
-        ("disconnecting", "own=disconnecting", false),
-        ("a free team's app", "free=1 max=8", false),
-        ("a free team's app with LocalDevVPN", "free=1 localdevvpn=1 other=loop other_at=5", false),
+    /// The states, and whether the start or choice screen is tried early in each.
+    static let states: [(name: String, keys: String, early: Bool, ask: Bool)] = [
+        ("off", "own=off", true, false),
+        ("off, slow to connect", "own=off start=2", true, false),
+        ("off, the first start never connects", "own=off failing=1", true, false),
+        ("off, no start connects", "own=off failing=9", true, false),
+        ("off, on but answers nothing", "own=off stays_dead=1 max=12", true, false),
+        ("off, on but refused (cellular data)", "own=off refuse=1 max=12", true, false),
+        ("off, and leaving the app while it starts", "own=off start=1 suspend=0.6 suspended=5", true, false),
+        ("off, and leaving the app before it's looked at", "own=off load=0.5 suspend=0.4 suspended=4", false, false),
+        ("off, another turned on after leaving the app", "own=off load=0.5 suspend=0.4 suspended=4 other=vpn other_at=3 max=16", false, false),
+        ("off, a slow phone", "own=off load=1 start=1.5 uikit=0.3", true, false),
+        ("off, a very slow phone", "own=off load=4", false, false),
+        ("off, UIKit slow to come up", "own=off uikit=1", true, false),
+        ("off, another comes up while UIKit does", "own=off uikit=1 other=vpn other_at=0.6 max=16", false, true),
+        ("off, disabled while UIKit comes up", "own=off uikit=1 disabled_at=0.6 other=vpn other_at=2 max=16", false, false),
+        ("off, disabled just before the start", "own=off refused_until=2", true, false),
+        ("off, disabled before the start for one still connecting", "own=off refused=1 other=vpn other_at=1.5 max=16", true, false),
+        ("off, disabled while it's looked at", "own=off load=0.3 disabled_at=0.1 other=vpn other_at=1 max=16", false, false),
+        ("off, no network", "own=off unreachable=1", false, false),
+        ("set up, not enabled", "own=off enabled=0", false, false),
+        ("not enabled, another on", "own=off enabled=0 other=vpn max=16", false, true),
+        ("not enabled, more than one other VPN on", "own=off enabled=0 other=vpn others=2 max=16", false, true),
+        ("not enabled, another connecting by itself", "own=off enabled=0 other=vpn other_at=1 max=16", false, false),
+        ("not enabled, another that shows nowhere", "own=off enabled=0 other=vpn hidden=1", false, false),
+        ("not enabled, another loopback on", "own=off enabled=0 other=loop", false, false),
+        ("not enabled, another loopback comes up", "own=off enabled=0 other=loop other_at=1", false, false),
+        ("enabled, another on", "own=off other=vpn max=16", false, true),
+        ("enabled, another loopback that shows nowhere", "own=off other=loop hidden=1", false, false),
+        ("the person chose their own", "own=off sp_vpn_mine=1 max=8", false, false),
+        ("the person chose their own, another loopback comes up", "own=off sp_vpn_mine=1 enabled=0 other=loop other_at=5", false, false),
+        ("the person didn't allow it", "own=off sp_vpn_declined=1 max=8", false, false),
+        ("deleted in Settings", "own=none", false, false),
+        ("deleted in Settings, not allowed again", "own=none dont_allow=1 max=8", false, false),
+        ("on", "own=on", false, false),
+        ("on, refused", "own=on refuse=1 max=8", false, false),
+        ("on, but answers nothing", "own=dead", false, false),
+        ("connecting by itself", "own=connecting", false, false),
+        ("disconnecting", "own=disconnecting", false, false),
+        ("a free team's app", "free=1 max=8", false, false),
+        ("a free team's app with LocalDevVPN", "free=1 localdevvpn=1 other=loop other_at=5", false, false),
     ]
 
     struct Run {
@@ -124,10 +125,88 @@ final class VPNWaitTests: XCTestCase {
             XCTAssertLessThan(r.wait, waited.wait + 1.5, logs)
             XCTAssertFalse(waited.log.contains("starting it now"), logs)
             XCTAssertEqual(r.log.contains("starting it now"), state.early, logs)
+            XCTAssertFalse(waited.log.contains("asking now"), logs)
+            XCTAssertEqual(r.log.contains("asking now"), state.ask, logs)
+            if state.ask {
+                XCTAssertLessThan(r.wait, 2.5, logs)
+                XCTAssertGreaterThan(waited.wait, 10.5, logs)
+            }
         }
         // And it's the point: sooner when it's Slashplayed's own that's off.
         XCTAssertLessThan(runs[1].wait, 2, runs[1].log)
         XCTAssertGreaterThan(runs[0].wait, 2.9, runs[0].log)
+    }
+
+    /// Another VPN is on while Slashplayed's own was used last: asks right away (~0.3 s instead of ~11 s),
+    /// turns nothing off before the tap, and connects through Slashplayed's own once the person taps.
+    func testEarlyAskAsksRightAwayAndConnectsOnTap() throws {
+        let r = try Self.run([
+            "own=off enabled=0 other=vpn tap=own tap_at=0.5 max=16",
+            "own=off enabled=0 other=vpn tap=own tap_at=0.5 max=16 sp_vpn_used_own=1",
+        ])
+        let waited = r[0], early = r[1]
+        XCTAssertEqual(waited.end, "own", waited.log)
+        XCTAssertEqual(early.end, "own", early.log)
+        XCTAssertEqual(early.turnedOff, 1, early.log)
+        XCTAssertEqual(early.starts, 1, early.log)
+        XCTAssertTrue(early.used, early.log)
+        XCTAssertGreaterThan(try XCTUnwrap(waited.screen), 10.5, waited.log)
+        XCTAssertLessThan(try XCTUnwrap(early.screen), 1.0, early.log)
+        XCTAssertLessThan(early.seconds, 2.0, early.log)
+    }
+
+    /// The other VPN IS a loopback (still starting at 0.25 s) although Slashplayed's own was used last:
+    /// connect retries keep going behind the choice screen, the connect wins, the screen goes away by itself,
+    /// nothing is turned off, and `sp_vpn_used_own` is cleared for the next launch.
+    func testEarlyAskOtherLoopbackStillWins() throws {
+        let r = try Self.run([
+            "own=off enabled=0 other=vpn wakes=1.5 max=16 sp_vpn_used_own=1",
+            "own=off enabled=0 other=vpn wakes=0.15 max=16 sp_vpn_used_own=1",
+        ])
+        let slow = r[0], fast = r[1]
+        XCTAssertEqual(slow.end, "other", slow.log)
+        XCTAssertEqual(slow.starts, 0, slow.log)
+        XCTAssertEqual(slow.turnedOff, 0, slow.log)
+        XCTAssertFalse(slow.used, slow.log)
+        XCTAssertLessThan(try XCTUnwrap(slow.screen), 1.0, slow.log)
+        XCTAssertLessThan(slow.seconds, 2.5, slow.log)
+        XCTAssertEqual(fast.end, "other", fast.log)
+        XCTAssertNil(fast.screen, fast.log)
+        XCTAssertFalse(fast.used, fast.log)
+    }
+
+    /// Bad cases while asked early: Keep Mine, leaving the app and coming back, other VPN going off while asked,
+    /// tapping Use Slashplayed's VPN right as another loopback answers, and slow headset UIKit.
+    func testEarlyAskBadCases() throws {
+        let r = try Self.run([
+            "own=off enabled=0 other=vpn tap=mine tap_at=0.4 max=4 sp_vpn_used_own=1",
+            "own=off enabled=0 other=vpn suspend=0.6 suspended=2 wakes=3.2 max=10 sp_vpn_used_own=1",
+            "own=off enabled=0 other=vpn other_off_at=0.8 max=4 sp_vpn_used_own=1",
+            "own=off enabled=0 other=vpn wakes=0.7 tap=own tap_at=0.4 max=8 sp_vpn_used_own=1",
+            "own=off enabled=0 other=vpn uikit=0.8 max=8 sp_vpn_used_own=1",
+        ])
+        let keepMine = r[0], leftApp = r[1], otherOff = r[2], raceTap = r[3], headset = r[4]
+        XCTAssertEqual(keepMine.end, "waiting", keepMine.log)
+        XCTAssertEqual(keepMine.starts, 0, keepMine.log)
+        XCTAssertEqual(keepMine.turnedOff, 0, keepMine.log)
+        XCTAssertTrue(keepMine.shown.contains("SHOW mode 0"), keepMine.log)
+
+        XCTAssertEqual(leftApp.end, "other", leftApp.log)
+        XCTAssertEqual(leftApp.starts, 0, leftApp.log)
+        XCTAssertEqual(leftApp.turnedOff, 0, leftApp.log)
+        XCTAssertFalse(leftApp.used, leftApp.log)
+
+        XCTAssertEqual(otherOff.end, "waiting", otherOff.log)
+        XCTAssertEqual(otherOff.starts, 0, otherOff.log)
+        XCTAssertEqual(otherOff.turnedOff, 0, otherOff.log)
+
+        XCTAssertTrue(raceTap.end == "other" || raceTap.end == "own", raceTap.log)
+        if raceTap.end == "other" { XCTAssertFalse(raceTap.used, raceTap.log) }
+
+        XCTAssertEqual(headset.end, "waiting", headset.log)
+        XCTAssertEqual(headset.starts, 0, headset.log)
+        XCTAssertEqual(headset.turnedOff, 0, headset.log)
+        XCTAssertLessThan(try XCTUnwrap(headset.screen), 2.0, headset.log)
     }
 
     /// Another loopback answers the pending connect while Slashplayed's is starting: that one is kept.
