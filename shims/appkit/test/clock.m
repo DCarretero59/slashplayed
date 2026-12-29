@@ -51,6 +51,9 @@ static void sp_thermal_on_state_change(void) {}
 static BOOL sp_thermal_take_latency_line(char *out, size_t size) { (void)out; (void)size; return NO; }
 static void sp_thermal_shown_peek(int *late, int *shown);
 static BOOL sp_thermal_take_shown_line(char *out, size_t size) { (void)out; (void)size; return NO; }
+static int sp_thermal_auto_wanted(void) { return 0; }
+static void sp_thermal_note_present_gap(uint64_t gap_ns) { (void)gap_ns; }
+static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) { (void)total_frames; (void)is_active_mode; }
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }

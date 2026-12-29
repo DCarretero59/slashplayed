@@ -51,6 +51,9 @@ static void sp_thermal_on_state_change(void) {}
 static BOOL sp_thermal_take_latency_line(char *out, size_t size) { (void)out; (void)size; return NO; }
 static BOOL sp_thermal_take_shown_line(char *out, size_t size) { (void)out; (void)size; return NO; }
 static void sp_thermal_shown_peek(int *late, int *shown) { *late = *shown = 0; }  // the trial's (spclock.m), off here
+static int sp_thermal_auto_wanted(void) { return 0; }
+static void sp_thermal_note_present_gap(uint64_t gap_ns) { (void)gap_ns; }
+static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) { (void)total_frames; (void)is_active_mode; }
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
@@ -161,7 +164,8 @@ static void *flow_main(void *unused) {
     for (;; usleep(25000)) flow_one();
     return NULL;
 }
-static int times(NSString *s) { return (int)[log_text() componentsSeparatedByString:s].count - 1; }
+// Lines that begin so. Under Xcode the os_log copy of each is in stderr too, behind a date.
+static int times(NSString *s) { return (int)[log_text() componentsSeparatedByString:[@"\n[sp:AppKit] " stringByAppendingString:s]].count - 1; }
 static void wait_is_over(void) {
     os_unfair_lock_lock(&sppl_lock);
     sppl_now.not_before = 0;

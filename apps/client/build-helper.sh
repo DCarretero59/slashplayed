@@ -16,10 +16,12 @@ cd "$(dirname "$0")"
 IDEVICE=../../work/idevice
 [ -f "$IDEVICE/$SP_PLATFORM/libidevice_ffi.a" ] && [ -f "$IDEVICE/$SP_PLATFORM/native-libs.txt" ] ||
   { echo "build-helper: no idevice for $SP_PLATFORM in work/idevice/: run scripts/build-idevice.sh $SP_PLATFORM" >&2; exit 1; }
+grep -q "^$SP_PLATFORM (.*diagnostics_relay" "$IDEVICE/BUILD.txt" ||
+  { echo "build-helper: work/idevice/ was built before the helper needed diagnostics_relay: run scripts/build-idevice.sh $SP_PLATFORM" >&2; exit 1; }
 # NSExtensionMain (Foundation's) is the entry point, as for any app extension; -application-extension
 # keeps the code to extension-safe API.
 # shellcheck disable=SC2046 # native-libs.txt is a list of linker flags
 xcrun --sdk $SP_SDK swiftc -target $SP_TARGET -O -parse-as-library -application-extension \
   -Xlinker -e -Xlinker _NSExtensionMain -D SP_IDEVICE -I "$IDEVICE/include" -I helper/iokit \
-  helper/Helper.swift helper/Device.swift helper/Pair.swift spwg.swift "$IDEVICE/$SP_PLATFORM/libidevice_ffi.a" \
+  helper/Helper.swift helper/Device.swift helper/Pair.swift helper/Power.swift spwg.swift "$IDEVICE/$SP_PLATFORM/libidevice_ffi.a" \
   $(cat "$IDEVICE/$SP_PLATFORM/native-libs.txt") -o "$OUT"

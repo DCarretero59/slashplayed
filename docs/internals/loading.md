@@ -96,6 +96,15 @@ for its App ID, not only the one it embeds, so a renewed profile keeps the app o
 and no reinstall. The launcher's `sp_jit_profiles` hands over only the app's own profiles: the app's, its
 helper's, and its tunnel's when it has one.
 
+**power**, only with [`SP_POWER_METER`](shims.md#the-whole-devices-power-sp_power_meter) set, reads the battery's gauge while
+the game runs, through the diagnostics relay (`com.apple.mobile.diagnostics_relay.shim.remote`, idevice's
+`diagnostics_relay` feature; `helper/Power.swift`). It's the one request that lasts as long as the game: `sppower.m`
+starts it at the first stats window. A request has a single reply, so the readings go to the app over a loopback connection
+that starts with a token, as the headset's pairing code comes. The relay answers with the whole registry entry; only the
+electrical numbers the source names are taken from it. The app closing the connection ends the helper, within 2 s
+even when a question to the relay is hanging. A quitting game does that before it asks for the relaunch, whose
+helper needs the WireGuard reflector's port.
+
 A launch with the image mounted takes about 1.5 s from start to attached. On iOS the launcher shows the
 scene first (see [iPad](shims.md#ipad)), and if the helper can't do its part, the launcher puts the
 reason on the scene and doesn't load the client: no pairing record, no image to mount. The VPN off

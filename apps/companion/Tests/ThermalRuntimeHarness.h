@@ -83,6 +83,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)takeShownLine;
 /// What the pool's rules (sppool.m) were told since the reset: "120 frames, 60 late, 40 fps".
 + (NSString *)poolFrames;
+
+// Automatic 60 <-> 40 fps test hooks
++ (void)setInstructionsReadable:(BOOL)readable;
++ (void)setInstructions:(uint64_t)instructions;
++ (void)addMillionsOfInstructions:(double)millions;
++ (void)notePresentGapNs:(uint64_t)gapNs;
++ (void)autoTickWithTotalFrames:(uint64_t)totalFrames activeMode:(BOOL)activeMode;
++ (int)autoWantedFlag;
++ (int)autoCurrentRate;
++ (double)autoReturnWaitSeconds;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -42,6 +42,7 @@ static void sp_stats_frame(id<MTLCommandBuffer> cb) {
     sp_frame_present(cb, now, last);
     if (!last) return;
     uint64_t gap = now - last;
+    sp_thermal_note_present_gap(gap);
     if (gap > 50000000) sp_stats_slow++;
     uint64_t worst = sp_stats_worst_ns;
     while (gap > worst && !atomic_compare_exchange_weak(&sp_stats_worst_ns, &worst, gap)) {}
@@ -269,6 +270,15 @@ static void sp_stats_memory(double secs, uint32_t from, uint32_t to) {
                play ? sp_stats_same_mode : NULL, sp_stats_say);
 }
 
+// The whole phone's power, when SP_POWER_METER asks for it: the launcher's (apps/client/sppower.m), since it's what
+// talks to the helper that can read the battery's gauge. A short window's readings go into the next one's line.
+static void sp_stats_meter(double secs) {
+    static void (*window)(double, void (*)(const char *));
+    static BOOL looked;
+    if (!looked) looked = YES, window = getenv("SP_POWER_METER") ? dlsym(RTLD_DEFAULT, "sp_power_window") : NULL;
+    if (window && secs >= SP_WINDOW_LEAST) window(secs, sp_stats_say);
+}
+
 // The gaps over 150 ms since the last call: eight at most, and how many more there were.
 static void sp_stats_gaps(void) {
     spf_gap g;
@@ -328,11 +338,25 @@ static void *sp_stats_watch(void *unused) {
             sp_look_arm();
             cut = spck_on ? spck_rest(mode, 1) : sp_stats_rest(mode, 1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
             if (sp_look_take(&w.gpu)) w.looks++;
-            if (!cut) cut = spck_on ? spck_rest(mode, 4) : sp_stats_rest(mode, 4);
+            if (sp_thermal_auto_wanted()) {
+                sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                     (mode & 3) == SP_MODE_ACTIVE);
+                for (int j = 0; j < 4 && !cut; j++) {
+                    cut = spck_on ? spck_rest(mode, 1) : sp_stats_rest(mode, 1);
+                    if (sp_thermal_auto_wanted())
+                        sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                             (mode & 3) == SP_MODE_ACTIVE);
+                }
+            } else {
+                if (!cut) cut = spck_on ? spck_rest(mode, 4) : sp_stats_rest(mode, 4);
+            }
             sp_stats_gaps();
         }
         // Before the figures: a change after this ends the next window at once.
         uint32_t next = atomic_load_explicit(&sp_stats_mode, memory_order_acquire);
+        if (cut && sp_thermal_auto_wanted())
+            sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                 (next & 3) == SP_MODE_ACTIVE);
         uint64_t now = sp_frame_now();
         double secs = (now - last) / 1e9;
         @autoreleasepool {
@@ -342,6 +366,7 @@ static void *sp_stats_watch(void *unused) {
             if (spck_on) trial = spck_window_end(secs, playing && mode == next);
             sp_stats_line(secs, &w, mode, next);
             sp_stats_memory(secs, mode, next);
+            sp_stats_meter(secs);
             if (spck_on) spck_turn(&trial, w.frames, playing);
         }
         last = now, mode = next;

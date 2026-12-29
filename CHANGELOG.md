@@ -9,6 +9,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 ### Added
 
 - On 120 Hz ProMotion iPhones, **Settings > Display > Frame Rate** and the in-game two-finger touch
+  menu's **Display** submenu now offer an **Automatic** option (off by default) beside **Unlimited**,
+  **40 fps**, and **30 fps**. It runs at 60 fps in light scenes and drops to 40 fps in heavier areas
+  or crowds to save battery and heat, returning to 60 fps once things quiet down. Low Power Mode,
+  Thermal Saver, and automatic 40 fps fallback continue to apply on top.
+
+- On 120 Hz ProMotion iPhones, **Settings > Display > Frame Rate** and the in-game two-finger touch
   menu's **Display** submenu now offer a **40 fps** cap between **Unlimited** (which stays at up to
   60 fps on iPhone) and **30 fps**, giving you a middle-ground choice between smoothness and battery
   life. While Low Power Mode is on (or if the display cannot hold 40 fps evenly), Slashplayed
