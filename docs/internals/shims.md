@@ -1061,7 +1061,10 @@ They're lowered after two seconds of frames in a row on time, by `cap shown:`'s 
 
 Each change is read back from the kernel and logged (`pool: …`). The client set these threads' priority with
 `pthread_setschedparam`, which leaves them without a class, so setting it again takes nothing from them; if one ever has a
-class, none is touched, and the log says so. A priority the client sets meanwhile stays.
+class, or there are more than eight, none is touched for the rest of the run, and the log says so. When they can't be lowered
+for now (the client hasn't made them yet, one is ending, or one has a waiting thread's priority for a moment), those that were
+get theirs back, and it's tried again after the same waits as for late frames; the log says the first three. A priority the
+client sets meanwhile stays.
 
 ### The main thread's class (SP_MAIN_QOS)
 

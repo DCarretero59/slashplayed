@@ -39,4 +39,7 @@ final class PoolCoresTests: XCTestCase {
     func testAPriorityTheClientSetMeanwhileStays() throws { try check("client") }
     func testAPoolThreadThatEnds() throws { try check("gone") }
     func testPoolThreadsWithAClassAreLeftAlone() throws { try check("classes") }
+    func testAPoolThatIsMadeLaterIsLoweredThen() throws { try check("nopool") }
+    func testAPriorityThatIsNotTakenIsTriedAgain() throws { try check("nottaken") }
+    func testAThreadLeftBehindGetsItsOwnPriorityEvenWhenOff() throws { try check("stays") }
 }

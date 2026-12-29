@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     sppl_thread was[SPPL_MOST];  // the threads that are lowered
     int count, priority;         // how many, and to what
+    BOOL never;                  // they couldn't be, and that won't change
 } sppl_pool;
 
 // ---- the threads' priorities; one caller at a time for each sppl_pool
@@ -66,17 +67,18 @@ static BOOL sppl_has(thread_act_t port, int policy, int priority) {
 // Why the pool couldn't be lowered, or nil. What was done before that is in *p, for sppl_restore.
 static NSString *sppl_lower(sppl_pool *p, int priority) {
     __block NSString *problem = nil;
-    p->count = 0, p->priority = priority;
+    p->count = 0, p->priority = priority, p->never = NO;
     sppl_each(^(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x) {
         if (problem) return;
-        if (!tid || p->count == SPPL_MOST) { problem = @"more pool threads than expected"; return; }
+        if (p->count == SPPL_MOST) { problem = @"more pool threads than expected", p->never = YES; return; }
         pthread_t t = pthread_from_mach_thread_np(port);
         struct sched_param param;
         int policy;
         qos_class_t qos = QOS_CLASS_UNSPECIFIED;
-        if (!t || pthread_getschedparam(t, &policy, &param)) { problem = @"a pool thread is ending"; return; }
+        if (!tid || !t || pthread_getschedparam(t, &policy, &param)) { problem = @"a pool thread is ending"; return; }
         if (pthread_get_qos_class_np(t, &qos, NULL) || qos != QOS_CLASS_UNSPECIFIED) {
             problem = [NSString stringWithFormat:@"a pool thread has a class (0x%x), which couldn't be given back", (unsigned)qos];
+            p->never = YES;
             return;
         }
         p->was[p->count++] = (sppl_thread){tid, policy, param.sched_priority, x->pth_policy};
@@ -118,8 +120,10 @@ static os_unfair_lock sppl_lock = OS_UNFAIR_LOCK_INIT;
 static sppl_state sppl_now;            // under the lock
 static dispatch_queue_t sppl_queue;    // the threads are only touched here, in the order of the steps
 static dispatch_source_t sppl_timer;   // on while the pool is low
-static sppl_pool sppl_lowered;         // sppl_queue's, like the next
+static sppl_pool sppl_lowered;         // sppl_queue's, like the next two
 static double sppl_low_since;
+static int sppl_refusals;
+enum { SPPL_REFUSALS_SAID = 3 };
 
 static double sppl_seconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 
@@ -128,15 +132,28 @@ static BOOL sppl_allowed(void) {
            !NSProcessInfo.processInfo.lowPowerModeEnabled;
 }
 
+// Most of what can be in the way passes by itself: the client has no pool yet, one of its threads is ending, or has a
+// waiting one's priority for a moment. That's tried again after the wait that late frames have.
+static void sppl_not_lowered(NSString *problem) {
+    if (sppl_lowered.never) sppl_on = NO;
+    sppl_restore(&sppl_lowered);  // sppl_tick goes on with what's left
+    os_unfair_lock_lock(&sppl_lock);
+    sppl_refused(&sppl_now, sppl_seconds());
+    int wait = sppl_now.wait;
+    os_unfair_lock_unlock(&sppl_lock);
+    if (!sppl_on) sp_stats_say([NSString stringWithFormat:@"pool: left as it is: %@", problem].UTF8String);
+    else if (++sppl_refusals <= SPPL_REFUSALS_SAID)
+        sp_stats_say([NSString stringWithFormat:@"pool: not lowered, again in %d s: %@", wait, problem].UTF8String);
+}
+
 static void sppl_apply(sppl_step step, const char *why) {
     if (step == SPPL_KEEP) return;
     dispatch_async(sppl_queue, ^{
-        if (step == SPPL_LOWER && sppl_on && !sppl_lowered.count) {
-            NSString *problem = sppl_allowed() ? sppl_lower(&sppl_lowered, SPPL_PRIORITY) : nil;
+        if (step == SPPL_LOWER && sppl_on) {
+            NSString *problem = sppl_lowered.count && !sppl_restore(&sppl_lowered) ? @"not all of it has its own priority back yet" : nil;
+            if (!problem && sppl_allowed()) problem = sppl_lower(&sppl_lowered, SPPL_PRIORITY);
             if (problem) {
-                sppl_on = NO;
-                sppl_restore(&sppl_lowered);
-                sp_stats_say([NSString stringWithFormat:@"pool: left as it is: %@", problem].UTF8String);
+                sppl_not_lowered(problem);
             } else if (sppl_lowered.count) {
                 sppl_low_since = sppl_seconds();
                 sp_stats_say([NSString stringWithFormat:@"pool: %d threads to the slow cores", sppl_lowered.count].UTF8String);
@@ -174,7 +191,7 @@ static void sp_pool_shown(BOOL late, int fps) {
     if (step == SPPL_LOWER)
         dispatch_async(sppl_queue, ^{
             uint64_t every = SPPL_STALL_MS * NSEC_PER_MSEC;
-            if (sppl_on) dispatch_source_set_timer(sppl_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)every), every, every / 5);
+            if (sppl_on || sppl_lowered.count) dispatch_source_set_timer(sppl_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)every), every, every / 5);
         });
 }
 
