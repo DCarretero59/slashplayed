@@ -19,6 +19,15 @@ final class ClientStopTests: XCTestCase {
         XCTAssertTrue(message.contains("ERROR #137"), message)
     }
 
+    func testReadsThatTheDataIsDamaged() {
+        XCTAssertTrue(ClientStop.saysDamaged(PlayHarness.damaged))
+        XCTAssertTrue(ClientStop.saysDamaged(line.replacingOccurrences(of: "ERROR #137 (0x85100089) File I/O error.", with: "Your World of Warcraft installation is damaged.")))
+        XCTAssertFalse(ClientStop.saysDamaged(line))
+        XCTAssertFalse(ClientStop.saysDamaged("Your World of Warcraft installation is damaged"), "not the client's dialog")
+        // In another language: the exit code says what may help.
+        XCTAssertTrue(ClientStop.message(code: 255, alert: "Deine Installation ist beschädigt.").contains("Copy Everything Again…"))
+    }
+
     func testAnotherAlertIsQuoted() {
         XCTAssertEqual(ClientStop.message(code: 1, alert: "Something else."),
                        "The game said “Something else.” and quit (exit code 1). The log has its last messages (~/Library/Logs/Slashplayed/console.txt).")

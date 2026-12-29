@@ -664,6 +664,44 @@ final class CopyAgainTests: PlayHarness {
         XCTAssertEqual(try data().filter { $0.key.hasPrefix("Documents/Data/data/") }, good)
     }
 
+    /// A game that can't read a compacted store built on the last one: the next Play sends one packed whole, and so
+    /// does each after a patch, once.
+    func testAGameThatCantReadAKeptArchive() async throws {
+        // Small archives, so the build has full ones, which the next one keeps.
+        let cap = GameStoreCompactor.defaultMaxArchiveBytes
+        GameStoreCompactor.defaultMaxArchiveBytes = 100_000
+        addTeardownBlock { GameStoreCompactor.defaultMaxArchiveBytes = cap }
+        try installOnMac([.classicEra, .anniversary], build: 1)
+        let made = try SyntheticGameStore(root: root.appending(path: "made"), foreverBytes: 300_000, archiveCap: 100_000)
+        try useStore(made)
+        try await openCompanion()
+        let first = try await play(), store = BuiltOnStore(udid: Self.phone)
+        XCTAssertNil(first.failure)
+        XCTAssertFalse(store.isThere)
+        func patch() throws {
+            try made.patch(bytes: 5_000)
+            try useStore(made)
+        }
+        try patch()
+        try says(Self.damaged)
+        let failed = try await play()
+        XCTAssertTrue(pipeline.log.contains { $0.contains("kept from the last one") }, "\(pipeline.log.suffix(30))")
+        XCTAssertTrue(store.isThere)
+        XCTAssertEqual(failed.failure?.contains("Press Play with Copy Game Files on"), true, failed.failure ?? "it worked")
+        try says(nil)
+        for n in 0..<2 {
+            if n > 0 { try patch() }
+            let played = try await play()
+            XCTAssertNil(played.failure)
+            XCTAssertTrue(played.launched)
+            XCTAssertFalse(store.isThere)
+            XCTAssertFalse(pipeline.log.contains { $0.contains("kept from the last one") }, "\(n)")
+            XCTAssertEqual(try FakeDevice.unreadable(in: device("Documents/Data/data"), made), 0)
+            let nothing = try await play()
+            XCTAssertEqual(try sent(nothing), [])
+        }
+    }
+
     /// A build made on another is never taken for one packed since, nor one from before.
     func testOnlyAWholePackSinceThenIsReused() throws {
         let dir = try scratchFolder("again"), mac = try SyntheticGameStore(root: dir.appending(path: "mac"), foreverBytes: 300_000, archiveCap: 100_000)

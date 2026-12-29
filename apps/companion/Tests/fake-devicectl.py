@@ -326,7 +326,11 @@ elif verb == "device process launch":
                 finish(1)
         os.remove(marker)
     print("[sp:launch] jit: helper attached\n[sp:launch] guest: detached", flush=True)
-    print("The app terminated with the exit code 0.", flush=True)
+    # What the client's console says before it quits by itself (PlayHarness.says).
+    said = read("says")
+    if said:
+        print(said, flush=True)
+    print("The app terminated with the exit code %d." % (255 if said else 0), flush=True)
 else:
     finish(64, "ERROR: fake-devicectl has no " + verb)
 finish(0)

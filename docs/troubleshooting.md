@@ -354,7 +354,9 @@ The game quits a few seconds in with this when the game data in `Documents/Data/
 of game files stopped partway (Slashplayed catches that one and says so, above), or files were deleted
 from `Data/` (or `.build.info`) in the Files app or Finder. To fix deleted files:
 
-- **Copying game files on**: press Play in the companion. It copies what's missing again.
+- **Copying game files on**: press Play in the companion. It copies what's missing again. If the game quit
+  with this while the companion was connected, the companion says what to do: usually Play again, which sends the
+  game files whole if a patch added to them is what the game can't read, or **Copy Everything Again…**.
 - **Copying off**: delete the whole `Data` folder (in Files: On My iPhone, On My iPad, or On My Apple
   Vision Pro > Slashplayed), then press Play in the companion. It sends the game's configs again, and
   the game fetches its data from Blizzard as on its first start.

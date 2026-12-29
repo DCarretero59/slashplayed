@@ -402,6 +402,13 @@ class PlayHarness: XCTestCase {
         func count(_ call: String) -> Int { calls.filter { $0 == call }.count }
     }
 
+    /// What the client's console says before it quits by itself, with exit code 255; nil: it quits as told to.
+    func says(_ line: String?) throws {
+        let file = home.appending(path: "says")
+        if let line { try line.write(to: file, atomically: true, encoding: .utf8) } else { try? FileManager.default.removeItem(at: file) }
+    }
+    static let damaged = #"  3.10 [sp:AppKit] stub hit: NSAlert: "World of Warcraft" / "Your World of Warcraft installation is damaged." buttons (OK) -> first"#
+
     /// Slashplayed opened on the phone itself, from the home screen: what the launcher does with the companion's files.
     func openOnPhone() throws {
         _ = try TestShell.check(Device.xcrun, ["devicectl", "device", "process", "launch", "--device", Self.phone], mergingStderr: true)

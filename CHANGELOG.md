@@ -22,6 +22,8 @@ All notable changes to Slashplayed are documented here. The format is based on
   or stopped starting after a copy. It replaces every game file on your iPad, iPhone, or Vision Pro, even ones
   that look right, and tells you the size and an estimate of the time before it starts. If it stops partway, the next
   **Play** finishes it.
+- When a game started from the companion says its data is damaged after a patch was copied, the companion now
+  says what to do, and the next **Play** sends the game files whole instead of only what changed.
 - Private GitHub addon repositories now work with **Add from GitHub…** via an optional read-only **GitHub
   Access Token…** saved only in the device's keychain (sent strictly to `api.github.com` and stripped before
   asset redirects). Multi-zip GitHub releases without `release.json` also skip auxiliary `-upgrade.zip`

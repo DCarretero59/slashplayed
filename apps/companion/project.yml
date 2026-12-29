@@ -134,6 +134,7 @@ targets:
       - Sources/AddonSync.swift
       - Sources/BindCheck.swift
       - Sources/BlizzardCDN.swift
+      - Sources/BuiltOnStore.swift
       - Sources/ClientAssembly.swift
       - Sources/ClientStop.swift
       - Sources/ClientBuild.swift

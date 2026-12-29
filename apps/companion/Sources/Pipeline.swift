@@ -214,6 +214,8 @@ final class Pipeline {
     /// Blocks the plan's compacted store, or the kept whole one, no longer uses, kept so the archives they're in aren't sent again
     /// (planGameFiles).
     private var unusedStoreBytes: Int64 = 0
+    /// That store was built on the last one (BuiltOnStore).
+    private var storeIsBuiltOn = false
     /// Why the last plan left the device's store as it is; nil if it didn't.
     private var storeKeptBecause: String?
 
@@ -1477,6 +1479,13 @@ final class Pipeline {
         if stopping {
             set(.running, .done, title: "Client stopped")
         } else if let code = launcher.exitCode, code != 0 {
+            // With copying off and no copied store known there, the data is the game's own: its words are quoted.
+            let store = BuiltOnStore(udid: device.udid)
+            if launcher.saidDamaged, device.copiesGameFiles || store.isThere {
+                let next = store.gameSaysDamaged()
+                appendLog("[companion] the game can't read its data on the \(device.noun): \(next == .sendsWhole ? "its store was built on the last one, so it's sent one packed whole from now on" : "its store wasn't built on another")")
+                throw StepFailure(.running, ClientStop.damagedMessage(next, noun: device.noun))
+            }
             throw StepFailure(.running, ClientStop.message(code: code, alert: launcher.lastAlert))
         } else {
             set(.running, .done, title: "Client exited", detail: status == 0 ? nil : "devicectl exited with status \(status).")
@@ -1953,6 +1962,11 @@ final class Pipeline {
                 throw fail(.files, error, detail: message, progress: finalized.isEmpty ? nil : 1.0)
             }
         }
+        /// The device has all of the store now, copied or there already: what its game says about it is about this one.
+        func noteStore() {
+            guard copy || plan.finishing, !plan.unfinished, plan.storeKept == nil else { return }
+            BuiltOnStore(udid: device.udid).sent(builtOn: storeIsBuiltOn)
+        }
         guard !copies.isEmpty else {
             if let stale = try await markDone(extraCopied: []) {
                 return try await replanForBattleNet(stale, duration: priorDuration)
@@ -1962,6 +1976,7 @@ final class Pipeline {
             if copy && !plan.unfinished && plan.storeKept == nil {
                 journalStore.clear()
             }
+            noteStore()
             if !finalized.isEmpty {
                 let rate = priorDuration > 0 ? Double(finalized.bytes) / priorDuration : 0
                 set(.files, .done, title: copy ? "Copied \(Self.bytes(finalized.bytes)) of game files" : "Sent the game's build files (\(Self.bytes(finalized.bytes)))",
@@ -2054,6 +2069,7 @@ final class Pipeline {
         if copy && !plan.unfinished && plan.storeKept == nil {
             journalStore.clear()
         }
+        noteStore()
         let rate = totalDuration > 0 ? Double(finalized.bytes) / totalDuration : 0
         set(.files, .done, title: copy ? "Copied \(Self.bytes(finalized.bytes)) of game files" : "Sent the game's build files (\(Self.bytes(finalized.bytes)))",
             detail: "\(SetupStatus.count(finalized.count, "file")) in \(Self.duration(totalDuration)) (\(Self.bytes(Int64(rate)))/s)" +
@@ -2105,8 +2121,10 @@ final class Pipeline {
             // Skip compaction if the Mac's build doesn't match or hasn't run since its last patch (plan will keep the store).
             var compactedDataDir: URL?
             unusedStoreBytes = 0
+            storeIsBuiltOn = false
             // Everything goes again: from a store packed since that was asked for, one a stopped copy is finished from too.
-            let packedSince = GameFiles.CopyJournal.Store(udid: device.udid).load().again
+            // The same for a device whose game couldn't read one built on another.
+            let packedSince = [GameFiles.CopyJournal.Store(udid: device.udid).load().again, BuiltOnStore(udid: device.udid).wholeSince].compactMap { $0 }.max()
             var copies = asked
             if !asked, packedSince != nil {
                 let marker = try await listLibrary(recursive: false)[(GameFiles.copyMarker as NSString).lastPathComponent]
@@ -2157,6 +2175,7 @@ final class Pipeline {
                                 }.value
                                 compactedDataDir = compacted.dataDir
                                 unusedStoreBytes = compacted.unusedBytes
+                                storeIsBuiltOn = compacted.builtOn
                                 appendLog("[companion] \(compacted.fromCache ? "reused cached" : "built") compacted store for \(gameNames): \(SetupStatus.count(compacted.archiveCount, "archive"))\(compacted.keptArchives > 0 ? " (\(compacted.keptArchives) kept from the last one)" : ""), \(Self.bytes(compacted.totalBytes)) (saved \(Self.bytes(analysis.savingsBytes)))")
                                 if compacted.damagedBlocks > 0 {
                                     appendLog("[companion] \(SetupStatus.count(compacted.damagedBlocks, "block")) of it didn't match \(compacted.damagedBlocks == 1 ? "its" : "their") checksum on this Mac, and went as \(compacted.damagedBlocks == 1 ? "it is" : "they are"): Battle.net's Scan and Repair fixes that")
@@ -2174,6 +2193,7 @@ final class Pipeline {
                 } else if let cached = await Task.detached(operation: { GameStoreCompactor.cached(root: root, products: products) }).value {
                     // Resuming an unfinished copy on a device whose toggle was turned off: reuse the existing compacted cache.
                     compactedDataDir = cached.dataDir
+                    storeIsBuiltOn = cached.builtOn
                 }
             }
             set(.files, .active, title: "Checking game files…",
@@ -2219,6 +2239,7 @@ final class Pipeline {
         do {
             let set = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             unusedStoreBytes = set.unusedBytes
+            storeIsBuiltOn = set.builtOn
             if !set.fromCache {
                 appendLog("[companion] kept this Mac's game files as they're sent: \(SetupStatus.count(set.archiveCount, "archive")), \(set.addedArchives) with what changed since they first were, \(Self.bytes(set.unusedBytes)) more than this Mac's")
             }
