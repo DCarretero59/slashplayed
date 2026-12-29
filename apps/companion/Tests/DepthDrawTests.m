@@ -980,6 +980,31 @@ static void strip_present(id self, SEL _cmd, id<CAMetalDrawable> d) {
     XCTAssertTrue([[said_by lastObject] hasPrefix:@"off: "]);
 }
 static BOOL no_family(id self, SEL _cmd, NSInteger f) { return NO; }
+// A made-up error, as a real one could take this Mac's screen with it. Only one where a copy was drawn counts.
+static NSInteger error_code;
+static NSError *an_error(id self, SEL _cmd) { return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:error_code userInfo:nil]; }
+- (void)testStopsAfterAGPUError {
+    [self start:"1"];
+    [self warm];
+    Method m = class_getInstanceMethod(object_getClass([queue commandBuffer]), @selector(error));
+    IMP was = method_getImplementation(m);
+    int (^failing)(Case, NSInteger) = ^(Case c, NSInteger code) {
+        error_code = code;
+        method_setImplementation(m, (IMP)an_error);
+        int way = [self compare:c seed:2];
+        usleep(50000);  // for the handlers
+        method_setImplementation(m, was);
+        return way;
+    };
+    XCTAssertNotEqual(failing(ReadInBlit, MTLCommandBufferErrorPageFault), SPDD_TAKEN);
+    XCTAssertEqual(failing(Plain, MTLCommandBufferErrorNotPermitted), SPDD_TAKEN);
+    XCTAssertEqual([self compare:Plain seed:2], SPDD_TAKEN);
+    XCTAssertEqual(failing(Plain, MTLCommandBufferErrorPageFault), SPDD_TAKEN);
+    XCTAssertTrue(soon(^{ return (BOOL)(atomic_load(&spdd_ready) == -1); }));
+    XCTAssertEqual([self compare:Plain seed:2], SPDD_NOT_READY);
+    XCTAssertTrue([[said_by lastObject] hasPrefix:@"off: "], @"%@", said_by.lastObject);
+}
+
 - (void)testOlderGPU {
     Method m = class_getInstanceMethod(object_getClass(dev), @selector(supportsFamily:));
     IMP was = method_setImplementation(m, (IMP)no_family);

@@ -422,6 +422,14 @@ static void spdd_keep(id<MTLCommandBuffer> cb, id view) {
     [kept addObject:view];
 }
 
+// A GPU error in a command buffer with a drawn copy may be the draw's, and would come back every frame: real copies from
+// then on. Not when iOS refused the work because the game is in the background: that says nothing about the draw.
+static void spdd_give_up(NSString *why);
+static void spdd_done(id<MTLCommandBuffer> cb) {
+    NSError *e = cb.error;
+    if (e && e.code != MTLCommandBufferErrorNotPermitted) spdd_give_up([NSString stringWithFormat:@"GPU error %ld where a copy was drawn", (long)e.code]);
+}
+
 static id spdd_h_render(id self, SEL _cmd, MTLRenderPassDescriptor *d) {
     SPDDHeld *h = spdd_let_go(self);
     id<MTLRenderPipelineState> pipe;
@@ -435,6 +443,7 @@ static id spdd_h_render(id self, SEL _cmd, MTLRenderPassDescriptor *d) {
         id<MTLRenderCommandEncoder> e = stencil ? spdd_render_o(self, _cmd, mine) : nil;
         if (e) {
             spdd_keep(self, stencil);
+            [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> done) { spdd_done(done); }];
             spdd_draw(e, pipe, from, stencil);
             spdd_did(SPDD_TAKEN, NULL);
             return e;
