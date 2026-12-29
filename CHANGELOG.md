@@ -84,6 +84,7 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- The Mac companion checks game files faster when you press **Play** with lots of addons on your device.
 - Lowered main-thread CPU overhead in crowded scenes on iPhone, iPad, and Vision Pro by avoiding
   unnecessary per-call kernel transitions in the game's internal error-handling checkpoints.
 - The first **Copy Game Files from This Mac** to an iPad, iPhone, or Vision Pro spends much less time on the

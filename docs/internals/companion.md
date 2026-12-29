@@ -66,6 +66,11 @@ listed again.
 The files step always lists for itself, so what changed since the clients were looked at (another Mac's
 companion, the game, a person) is seen.
 
+When planning a copy or checking **Copy Everything Again**, the companion reads sizes and dates from
+that listing only for `Data/`, `.build.info`, and the games' `.flavor.info` files (`GameFiles.gameDocuments`).
+Parsing the dates of 28,000 addon files it wouldn't use took another 1.3 s on an M4. The device still
+sends the same listing, and addon sync and the delete list's arrival check still read all of it.
+
 What an answer can't be trusted for costs another question:
 
 - **The device was there when Play began**, so the wait for it isn't a question of its own: the app's

@@ -1888,7 +1888,7 @@ final class Pipeline {
             var journal = journalStore.load(), wrong: [String] = []
             // A listing can leave files out: asked twice before one counts as missing.
             for _ in 0..<2 {
-                let there = try await device.files(in: "Documents", recursive: true)
+                let there = try await GameFiles.gameDocuments(on: device)
                 wrong = GameFiles.notReplaced(plan.wanted, journal, onDevice: there.reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value })
                 if wrong.isEmpty { return }
             }
