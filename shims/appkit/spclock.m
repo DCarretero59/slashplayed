@@ -20,7 +20,7 @@ static void sp_thermal_shown_peek(int *late, int *shown);  // spthermal.m
 static BOOL sp_stats_rest(uint32_t mode, double seconds);
 
 enum { SPCK_UNDO_TRIES = 5, SPCK_UNLIMITED_FPS = 60 };
-#define SPCK_MAIN_WAIT_S 2.0  // the main thread changes its class between two pumps; a loading screen can be this long
+static _Atomic double spck_main_wait = 2e9;  // ns; the main thread changes its class between two pumps, a loading screen can be this long
 
 typedef struct { sptr_ptcd main[2], pool[2]; BOOL main_ok, pool_ok; uint64_t all_nj; } spck_counts;
 
@@ -156,14 +156,17 @@ static BOOL spck_main_set(BOOL lower) {
         dispatch_semaphore_signal(done);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
-    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SPCK_MAIN_WAIT_S * sp_stats_second)));
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)spck_main_wait));
     return lower ? spck_main_has(QOS_CLASS_UTILITY, 0) : spck_main_has(spck_main_class, spck_main_relative);
 }
+
+static BOOL spck_never;  // what's in the way of a policy won't change in this run
 
 static NSString *spck_main_low(int fps) {
     spck_main_class = QOS_CLASS_UNSPECIFIED, spck_main_relative = 0;
     pthread_get_qos_class_np(sp_frame_main, &spck_main_class, &spck_main_relative);
-    if (spck_main_class == QOS_CLASS_UNSPECIFIED) return @"the main thread has no class to give back (SP_MAIN_QOS=1 keeps it)";
+    spck_never = spck_main_class == QOS_CLASS_UNSPECIFIED;
+    if (spck_never) return @"the main thread has no class to give back (SP_MAIN_QOS=1 keeps it)";
     thread_extended_info_data_t x;
     if (!sppl_info(pthread_mach_thread_np(sp_frame_main), &x)) return @"the main thread's priority can't be read";
     spck_main_priority = x.pth_priority;
@@ -191,6 +194,7 @@ static BOOL spck_main_back(void) {
 // Why the policy isn't on, or nil. What it did before it failed is still to be undone.
 static NSString *spck_apply(const spck_policy *p, int fps) {
     NSString *problem = p->pool ? sppl_lower(&spck_pool, p->pool) : nil;
+    spck_never = p->pool && spck_pool.never;
     return problem ?: p->main_low ? spck_main_low(fps) : nil;
 }
 
@@ -246,13 +250,14 @@ static spck_window spck_window_end(double secs, BOOL play) {
     return w;
 }
 
-// Turns the next policy on, or the one after it when that one can't be used here; returns the one that's on.
+// Turns the next policy on, or the one after it when that one can't be used; returns the one that's on. One that only can't be
+// for now (no pool yet, or a thread with a waiting one's priority) has its next turn like any other.
 static int spck_begin(int next, const spck_window *w, NSMutableString *line) {
-    while (next) {
+    for (int tried = 0; next && tried < SPCK_COUNT; tried++) {
         NSString *problem = spck_apply(&spck_policies[next], w->fps);
         if (!problem) return next;
-        [line appendFormat:@" | %d \"%s\" can't be used: %@", next, spck_policies[next].name, problem];
-        spck_drop(&spck_state, next);
+        [line appendFormat:@" | %d \"%s\" can't be used%s: %@", next, spck_policies[next].name, spck_never ? "" : " this time", problem];
+        if (spck_never) spck_drop(&spck_state, next);
         spck_state.now = 0;
         if (!spck_undo()) {
             spck_undo_left = next, spck_undo_tries = 0;
@@ -260,7 +265,7 @@ static int spck_begin(int next, const spck_window *w, NSMutableString *line) {
         }
         next = spck_next(&spck_state, w);
     }
-    return 0;
+    return spck_state.now = 0;
 }
 
 // After the window's lines: its own, and the next window's policy.

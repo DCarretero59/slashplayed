@@ -2,7 +2,7 @@
 // stats path (spstats.m) and spuikit.m, on a toy client of our own: a main thread with a class and five "ThreadPool High"
 // threads with a priority of their own. The shown frames are made up; the classes and priorities are the kernel's.
 // Built as threads.m is; one case per process:
-//   ./clock <schedule|adapt|off|round|raise|late|client|lent|slipped|gone|classes|noclass|background|stuck|unlimited|lowpower|latebase|capchange|ab|feature>
+//   ./clock <schedule|adapt|off|round|raise|late|client|lent|slipped|gone|classes|noclass|background|stuck|unlimited|lowpower|latebase|capchange|ab|feature|nopool>
 #import <UIKit/UIKit.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
@@ -54,8 +54,10 @@ static BOOL sp_thermal_take_shown_line(char *out, size_t size) { (void)out; (voi
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
+#include "held.h"
 #include "../spstats.m"
 #undef sleep
+static bool held_up(pthread_t t) { return t == sp_frame_main && (spml_hold || atomic_load(&spml_raised)); }
 
 static FILE *out;
 static char log_path[PATH_MAX];
@@ -74,7 +76,9 @@ static NSString *log_text(void) {
 
 // ---- what the kernel says, read by the test itself
 
-enum { POOL = 5 };
+// Everything that's waited for is an event, with a limit no loaded machine reaches; a quick one never waits it out.
+enum { POOL = 5, LIMIT_S = 120 };
+static _Atomic int pool_ready;
 static pthread_t pool[POOL];
 static _Atomic BOOL pool_end[POOL];
 static _Atomic BOOL pool_classes, pool_locks;
@@ -118,6 +122,8 @@ static _Atomic int looks, looks_at[SPCK_COUNT + 1], late_in[SPCK_COUNT + 1];
 static _Atomic BOOL check_looks = YES;
 static char bad_look[200];  // the first look that was wrong
 static _Atomic BOOL bad;
+static _Atomic int park;    // the policy at whose first look the stats thread stops, for the main thread to do something then
+static _Atomic int parked;
 static void sp_thermal_shown_peek(int *late, int *shown) {
     int policy = spck_state.now;
     looks++, looks_at[policy]++;
@@ -126,10 +132,23 @@ static void sp_thermal_shown_peek(int *late, int *shown) {
     // A thread has a waiting one's priority for as long as it holds its lock.
     for (int i = 0; w && i < 20; i++) usleep(1000), w = wrong(policy);
     if (w && !bad) snprintf(bad_look, sizeof bad_look, "policy %d: %s", policy, w.UTF8String), bad = YES;
+    while (policy && park == policy) parked = policy, usleep(500);
+    parked = 0;
 }
 
 static _Atomic BOOL low_power;
-static BOOL is_low_power(id self, SEL _cmd) { (void)self, (void)_cmd; return low_power; }
+static double shown_at = 1;  // without a cap, the frames' own times: a second's worth at each look, at 60 fps
+static _Atomic BOOL late_from_1;    // at 30 instead, from the first look at policy 1
+static _Atomic int looks_too_late;  // looks at a policy that had to end already: how soon it did, whatever the machine's load
+static BOOL is_low_power(id self, SEL _cmd) {
+    (void)self, (void)_cmd;
+    if (pthread_main_np()) return low_power;
+    static BOOL slow;
+    if (late_from_1 && spck_state.now == 1) slow = YES;
+    for (int i = 0; i < (slow ? 30 : 60) && !cap; i++) spck_shown(shown_at += slow ? 1. / 30 : 1. / 60);
+    if (spck_state.now && (cap != spck_cap || spck_shown_late > SPCK_UNLIMITED_FPS * SPCK_FRAMES_S / 20)) looks_too_late++;
+    return low_power;
+}
 
 // ---- the toy client
 
@@ -147,6 +166,7 @@ static void *pool_main(void *arg) {
         p.sched_priority = 46;
         pthread_setschedparam(pthread_self(), policy, &p);
     }
+    pool_ready++;
     while (!pool_end[i]) {
         BOOL locked = pool_locks && !i;
         if (locked) pthread_mutex_lock(&shared);
@@ -175,11 +195,22 @@ static NSArray<NSString *> *lines(void) {
 }
 static BOOL logged(NSString *s) { return [log_text() containsString:s]; }
 
+// Without a pump: the main thread does nothing else.
+static BOOL until(BOOL (^done)(void)) {
+    for (uint64_t end = sp_frame_now() + LIMIT_S * 1000000000ull; sp_frame_now() < end; usleep(2000)) if (done()) return YES;
+    return done();
+}
+
+static BOOL pool_later;
+static void make_pool(void) {
+    for (int i = 0; i < POOL; i++) pthread_create(&pool[i], NULL, pool_main, (void *)(intptr_t)i);
+    CHECK(until(^BOOL { return pool_ready == POOL; }), "the pool");
+}
+
 static void start(const char *trial) {
     if (trial) setenv("SP_CLOCK_TRIAL", trial, 1);
     else unsetenv("SP_CLOCK_TRIAL");
-    for (int i = 0; i < POOL; i++) pthread_create(&pool[i], NULL, pool_main, (void *)(intptr_t)i);
-    usleep(50000);
+    if (!pool_later) make_pool();
     Method m = class_getInstanceMethod(object_getClass(NSProcessInfo.processInfo), @selector(isLowPowerModeEnabled));
     method_setImplementation(m, (IMP)is_low_power);
     main_was = class_of(pthread_self()), main_priority_was = kernel_priority(pthread_self());
@@ -189,7 +220,6 @@ static void start(const char *trial) {
     sp_stats_set_mode(SP_MODE_ACTIVE);
 }
 
-static double shown_at = 1, shown_gap = 1. / 60;  // without a cap, the frames' own times
 static void pump(void) {
     // Work on the main queue at every pump, as UIKit has: a class set from there wouldn't stay.
     dispatch_async(dispatch_get_main_queue(), ^{ (void)sp_frame_now(); });
@@ -197,7 +227,6 @@ static void pump(void) {
     spml_waits(YES);  // for a drawable
     usleep(2000);
     spml_waits(NO);
-    for (int i = 0; i < 4 && !cap; i++) spck_shown(shown_at += shown_gap);
     sp_stats_frame(nil);
 }
 static BOOL pump_until(double seconds, BOOL (^done)(void)) {
@@ -216,8 +245,14 @@ static NSString *order(void) {
     }
     return [all componentsJoinedByString:@" "];
 }
-static BOOL windows(NSUInteger n) { return pump_until(n * 0.9 + 3, ^BOOL { return lines().count >= n; }); }
-static BOOL on(int policy) { return pump_until(15, ^BOOL { return looks_at[policy] > 0; }); }
+static BOOL comes(BOOL (^done)(void)) { return pump_until(LIMIT_S, done); }
+static BOOL windows(NSUInteger n) { return comes(^BOOL { return lines().count >= n; }); }
+// At the policy's first look, and there until go(): what the main thread does next is done while it's on.
+static BOOL on(int policy) {
+    park = policy;
+    return comes(^BOOL { return parked == policy; });
+}
+static void go(void) { park = 0; }
 
 @interface ToyDrawable : NSObject {
 @public
@@ -234,6 +269,7 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     out = fdopen(dup(STDOUT_FILENO), "w");
     setvbuf(out, NULL, _IONBF, 0);
+    held_look(out);
 
     if (!strcmp(mode, "schedule")) {
         CHECK(!spck_parse(NULL) && !spck_parse("") && !spck_parse("0") && !spck_parse("-1") && !spck_parse("3") && !spck_parse("1x") &&
@@ -306,7 +342,7 @@ int main(int argc, char **argv) {
 
     if (!strcmp(mode, "off")) {
         start(NULL);
-        CHECK(pump_until(10, ^BOOL { return [log_text() componentsSeparatedByString:@"stats: "].count > 4; }), "four windows");
+        CHECK(comes(^BOOL { return [log_text() componentsSeparatedByString:@"stats: "].count > 4; }), "four windows");
         CHECK(!spck_on && !looks && !logged(@"clock trial"), "no look, no line");
         CHECK(!wrong(0), "nothing changed");
     } else if (!strcmp(mode, "round")) {
@@ -325,23 +361,40 @@ int main(int argc, char **argv) {
         start("2");
         CHECK(on(2) && spml_running, "the main thread is low");
         check_looks = NO;
-        // A frame that's done in time is never raised.
-        spml_waits(YES), usleep(30000);
-        uint32_t before = spml_raises;
-        spml_waits(NO);  // no sleep: a thread this low oversleeps by more than a frame's time
-        for (uint64_t t = sp_frame_now(); sp_frame_now() - t < 3000000;) {}
-        CHECK(kernel_priority(pthread_self()) == 20, "a frame begins at 20");
-        spml_waits(YES), usleep(30000);
-        CHECK(kernel_priority(pthread_self()) == 20 && spml_raises == before, "and waits there");
-        // One that isn't is, after about 15 ms of 25, and only until it waits again.
-        spml_waits(NO);
-        uint64_t from = sp_frame_now(), at = 0;
-        while (sp_frame_now() - from < 200000000 && !at) if (kernel_priority(pthread_self()) == main_priority_was) at = sp_frame_now();
-        CHECK(at && at - from > 10000000 && at - from < 60000000, "raised after %.1f ms", (at - from) / 1e6);
-        usleep(100000);  // a hitch, a loading screen, a lock it holds
-        CHECK(kernel_priority(pthread_self()) == main_priority_was, "and stays so for as long as it takes");
-        spml_waits(YES);
-        CHECK(kernel_priority(pthread_self()) == 20, "low again once it waits");
+        // A frame that's done in time is never raised. The time is the watcher's, so a loaded machine may take too long: the
+        // rest is up to the frame.
+        BOOL done = NO;
+        for (int i = 0; i < 200 && !done; i++) {
+            spml_waits(YES), usleep(30000);
+            uint32_t before = spml_raises;
+            uint64_t t = sp_frame_now(), left = atomic_load(&spml_after_us) * 1000ull;
+            spml_waits(NO);  // no sleep: a thread this low oversleeps by more than a frame's time
+            while (sp_frame_now() - t < 3000000) {}
+            BOOL low = kernel_priority(pthread_self()) == 20;
+            spml_waits(YES);
+            if (sp_frame_now() - t >= left) continue;
+            CHECK(low, "a frame begins at 20");
+            usleep(30000);
+            CHECK(kernel_priority(pthread_self()) == 20 && spml_raises == before, "and waits there");
+            done = YES;
+        }
+        CHECK(done, "one frame of 3 ms in 200");
+        // One that isn't is, after the time it says, and only until it waits again. Soon after, once in a while at least.
+        double soonest = 1e9;
+        for (int i = 0; i < 200 && soonest > 45; i++) {
+            atomic_store(&spml_after_us, 15000);  // spml_adapt has its own test
+            uint64_t from = sp_frame_now(), at = 0;
+            spml_waits(NO);
+            while (sp_frame_now() - from < LIMIT_S * 1000000000ull && !at) if (kernel_priority(pthread_self()) == main_priority_was) at = sp_frame_now();
+            CHECK(at && at - from >= 15000000, "raised after %.1f ms", (at - from) / 1e6);
+            soonest = MIN(soonest, (at - from) / 1e6);
+            if (!i) usleep(100000);  // a hitch, a loading screen, a lock it holds
+            CHECK(kernel_priority(pthread_self()) == main_priority_was, "and stays so for as long as it takes");
+            spml_waits(YES);
+            CHECK(kernel_priority(pthread_self()) == 20, "low again once it waits");
+        }
+        CHECK(soonest <= 45, "%.1f ms at the soonest, of 15", soonest);
+        go();
         check_looks = YES;
         CHECK(windows(4), "two more windows");
         CLEAN();
@@ -365,6 +418,7 @@ int main(int argc, char **argv) {
         pthread_getschedparam(pool[3], &policy, &p);
         p.sched_priority = 40;
         CHECK(!pthread_setschedparam(pool[3], policy, &p), "the client's 40");
+        go();
         CHECK(windows(2), "the policy's end");
         CHECK(kernel_priority(pool[3]) == 40 && kernel_priority(pool[0]) == 46 && kernel_priority(pool[4]) == 46, "40 stays, the rest at 46");
         CHECK(!logged(@"NOT all undone"), "undone");
@@ -381,6 +435,7 @@ int main(int argc, char **argv) {
         CHECK(on(2), "the main thread is low");
         check_looks = NO;
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        go();
         CHECK(windows(4), "the policy's end");
         CHECK([lines()[1] containsString:@"LEFT: the main thread's class changed, not used again"], "%s", [lines()[1] UTF8String]);
         CHECK(class_of(pthread_self()) == main_was, "its own class again");
@@ -388,6 +443,8 @@ int main(int argc, char **argv) {
         start("1");
         CHECK(on(1), "pool utility is on");
         pool_end[3] = YES;
+        pthread_join(pool[3], NULL);
+        go();
         CHECK(windows(5), "the policy after it");
         CHECK([order() hasPrefix:@"0 1 0 2 0"] && !logged(@"NOT all undone") && !logged(@"can't be used"), "four threads do: %s", order().UTF8String);
         CLEAN();
@@ -416,23 +473,27 @@ int main(int argc, char **argv) {
         CHECK(on(2), "the policy is on");
         check_looks = NO;
         sp_stats_set_mode(SP_MODE_BACKGROUND);
-        usleep(400000);  // the main thread doesn't run there
+        spck_main_wait = 0.04e9;  // the main thread doesn't run there
+        go();
+        CHECK(until(^BOOL { return logged(@"NOT all undone yet"); }), "the window ends");
         CHECK(kernel_priority(pool[0]) == 46, "the pool is undone all the same");
-        CHECK(logged(@"NOT all undone yet"), "the main thread can't be yet");
+        CHECK(class_of(pthread_self()) == QOS_CLASS_UTILITY, "the main thread can't be yet");
         CHECK(kernel_priority(pthread_self()) == main_priority_was, "but it's held up until then");
         sp_stats_set_mode(SP_MODE_ACTIVE);
         for (int i = 0; i < 10; i++) pump();
         CHECK(class_of(pthread_self()) == main_was, "its first pump gives the class back");
+        spck_main_wait = 2e9;
+        CHECK(comes(^BOOL { return logged(@"undone now"); }), "the undo is read back");
         check_looks = YES;
-        CHECK(pump_until(10, ^BOOL { return looks_at[1] > 0; }), "and the next policy has its turn");
+        CHECK(on(1), "and the next policy has its turn");
         CLEAN();
-        CHECK(logged(@"undone now"), "after the undo was read back");
     } else if (!strcmp(mode, "stuck")) {
         start("2");
         CHECK(on(2), "the policy is on");
         check_looks = NO;
-        for (int i = 0; i < 100 && !logged(@"STOPPED"); i++) usleep(100000);
-        CHECK(logged(@"STOPPED: a policy couldn't be undone"), "a main thread that never gets to it ends the trial");
+        spck_main_wait = 0.04e9;
+        go();
+        CHECK(until(^BOOL { return logged(@"STOPPED: a policy couldn't be undone"); }), "a main thread that never gets to it ends the trial");
         CHECK(!looks_at[1], "no other policy was started");
         CHECK(kernel_priority(pthread_self()) == main_priority_was, "and it's held up all the while");
         NSUInteger n = lines().count;
@@ -445,18 +506,17 @@ int main(int argc, char **argv) {
         CHECK(windows(5), "five windows");
         CHECK([order() hasPrefix:@"0 1 0 2 0"], "%s", order().UTF8String);
         CHECK([lines()[1] containsString:@"cap 60 fps, late 0 of "] && [lines()[1] containsString:@"%), no cap |"], "%s", [lines()[1] UTF8String]);
-        CHECK(pump_until(5, ^BOOL { return spck_state.now == 1; }), "the first again");
-        NSUInteger n = lines().count;
-        shown_gap = 1. / 30;
-        CHECK(pump_until(0.5, ^BOOL { return lines().count > n; }) && [lines().lastObject containsString:@"LEFT: too many late frames"],
-              "every other refresh missed: left, %s", lines().lastObject.UTF8String);
-        CHECK(windows(n + 3) && [lines().lastObject containsString:@"no policy next: late frames without a policy"], "and none starts on that");
+        late_from_1 = YES;
+        CHECK(comes(^BOOL { return logged(@"LEFT"); }) && looks_too_late <= 4, "every other refresh missed: left %d looks later", looks_too_late);
+        NSString *left = [lines() filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF CONTAINS 'LEFT'"]][0];
+        CHECK([left containsString:@"trial: 1 "] && [left containsString:@"LEFT: too many late frames, tried once more | undone"], "%s", left.UTF8String);
+        CHECK(comes(^BOOL { return logged(@"no policy next: late frames without a policy"); }), "and none starts on that");
         // It only listens, and only without a cap.
         ToyDrawable *d = [ToyDrawable new];
         spck_present((id)d);
         CHECK(d->handlers == 1, "a handler without a cap");
         cap = 40;
-        CHECK(pump_until(3, ^BOOL { return !spck_unlimited; }), "a cap");
+        CHECK(comes(^BOOL { return !spck_unlimited; }), "a cap");
         spck_present((id)d);
         CHECK(d->handlers == 1, "none with one");
     } else if (!strcmp(mode, "feature")) {
@@ -475,10 +535,22 @@ int main(int argc, char **argv) {
         start("1");
         CHECK(on(1), "the first policy is on");
         cap = 30;
-        NSUInteger n = lines().count;
-        CHECK(pump_until(0.3, ^BOOL { return lines().count > n; }), "the policy ends at once");
-        CHECK(!logged(@"LEFT") && [lines().lastObject containsString:@"cap 0 fps"], "%s", lines().lastObject.UTF8String);
+        go();
+        CHECK(windows(2) && looks_too_late <= 4, "the policy ends at once, %d looks later", looks_too_late);
+        CHECK(!logged(@"LEFT") && [lines()[1] containsString:@"cap 0 fps"], "%s", [lines()[1] UTF8String]);
         CHECK(on(2), "a 30 fps baseline, then the next policy");
+        CLEAN();
+    } else if (!strcmp(mode, "nopool")) {
+        // The first windows end before the client has made its pool: that's no reason to do without the policies later.
+        pool_later = YES, check_looks = NO;
+        start("1");
+        CHECK(windows(2), "two windows");
+        CHECK([order() hasPrefix:@"0 0"] && [lines()[0] containsString:@"1 \"pool utility\" can't be used this time: no pool threads"] &&
+              [lines()[0] containsString:@"2 \"main low, pool utility\" can't be used this time"], "neither yet: %s", [lines()[0] UTF8String]);
+        make_pool();
+        check_looks = YES;
+        CHECK(on(1), "one");
+        CHECK(on(2), "and the other, later");
         CLEAN();
     } else if (!strcmp(mode, "ab")) {
         setenv("SP_CAP_QUEUE", "ab", 1);

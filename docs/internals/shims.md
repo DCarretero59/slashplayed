@@ -1346,7 +1346,8 @@ until the class is back.
 
 **It needs** `SP_MAIN_QOS=1` for the second policy: without it the main thread has no class, and an override changes nothing. A
 policy only follows a whole baseline window of play, with the same cap or none all through, out of Low Power Mode, with at
-most 5% of its frames late. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes the same windows, and `SP_POOL_CORES`
+most 5% of its frames late. One that can't be used for now (no pool yet, or a thread with a waiting one's priority for a
+moment) has its next turn as usual. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes the same windows, and `SP_POOL_CORES`
 stands aside for it.
 
 **Without a cap** a frame is late when it's shown more than one and a half refreshes at 60 Hz after the one before, by the
