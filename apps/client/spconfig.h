@@ -170,7 +170,7 @@ BOOL sp_config_apply_preset_preserving_upscaling_in_root(NSString *documentsDir,
 // - Turning ON: if the current effective RenderScale is already strictly below 0.85 (Cool 60, Battery,
 //   or an in-game scale such as 0.50/0.70), leaves Config.wtf untouched without raising the scale
 //   (*backupOut = nil, returns YES). Otherwise snapshots the prior RenderScale, ResampleQuality, and
-//   ResampleSharpness into *backupOut (empty string marks an absent CVar) and writes 0.85 / 3 / 0.8.
+//   ResampleSharpness into *backupOut (empty string marks an absent CVar) and writes 0.85 / 3 / 0.5.
 // - Turning OFF: if Config.wtf is currently at Upscaling On, restores `priorBackup` (removing CVars
 //   that were previously absent, or restoring the active preset's / WoW's defaults when `priorBackup`
 //   is nil). If the user already changed RenderScale in the game away from 0.85, leaves Config.wtf
