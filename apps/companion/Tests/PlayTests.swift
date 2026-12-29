@@ -3,6 +3,27 @@ import XCTest
 /// What Play asks a device and leaves on it (PlayHarness: the app's own Pipeline against a made-up device).
 @MainActor
 final class PlayTests: PlayHarness {
+    func testPlayReadsOnlyTheGameFilesFromDocuments() async throws {
+        try await settle()
+        let phone = Device(name: "", udid: Self.phone, kind: .iPhone)
+        let store = ["Data/data/data.004", "Data/wow/0000000001.idx", "Data/indices/a.index", "Data/config/aa/bb/aabb"]
+        let other = ["_classic_era_/Interface/AddOns/A/Part.lua", "_classic_era_/Logs/one.txt", "DataOld/a"]
+        for path in store + other + ["_forever_/.flavor.info"] {
+            try write(device("Documents/\(path)"), data: Data("made up".utf8))
+        }
+        let all = try await phone.files(in: "Documents", recursive: true)
+        let game = try await GameFiles.gameDocuments(on: phone)
+        for path in other {
+            XCTAssertNotNil(all[path], path)
+            XCTAssertNil(game[path], path)
+        }
+        for path in store + [".build.info", "_classic_era_/.flavor.info", "_forever_/.flavor.info"] {
+            XCTAssertNotNil(all[path], path)
+            XCTAssertEqual(game[path]?.size, all[path]?.size, path)
+            XCTAssertEqual(game[path]?.date, all[path]?.date, path)
+        }
+    }
+
     /// A Play with nothing to do asks the device each question once and sends an empty delete list. A call more here is
     /// 0.2 s more on every Play.
     func testAPlayWithNothingToDoAsksEachQuestionOnce() async throws {

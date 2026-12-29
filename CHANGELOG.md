@@ -84,6 +84,7 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- The Mac companion checks game files faster when you press **Play** with lots of addons on your device.
 - When another VPN is on and you last played using Slashplayed's own VPN, Slashplayed now asks whether
   to switch to its VPN right away instead of waiting about 11 seconds first. If your other VPN is a
   loopback that connects meanwhile, the prompt goes away by itself and the game starts.

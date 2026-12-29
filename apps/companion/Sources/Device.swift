@@ -764,8 +764,10 @@ struct Device: Identifiable, Hashable, Sendable {
     typealias Files = [String: (size: Int64, date: Date)]
 
     /// The files under `subdirectory` of the app's data container (Documents, Library), or of `domain`
-    /// (nil: all of it), by path relative to it.
+    /// (nil: all of it), by path relative to it. Check the path before parsing the date, by far the
+    /// most expensive part of reading a large answer.
     func files(in subdirectory: String?, recursive: Bool, domain: Domain = .app,
+               including: (String) -> Bool = { _ in true },
                onDrop: @Sendable (DropEvent) -> Void = { Device.notifyDrop($0) },
                retryAction: String = "press Play again") async throws -> Files {
         let result = try await retryingDrops(during: "a file listing", onDrop: onDrop, retryAction: retryAction) {
@@ -780,8 +782,8 @@ struct Device: Identifiable, Hashable, Sendable {
         isoFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         var files: Files = [:]
         for f in result["files"] as? [[String: Any]] ?? [] {
-            guard (f["resources"] as? [String: Any])?["isDirectory"] as? Bool == false,
-                  let path = f["relativePath"] as? String,
+            guard let path = f["relativePath"] as? String, including(path),
+                  (f["resources"] as? [String: Any])?["isDirectory"] as? Bool == false,
                   let meta = f["metadata"] as? [String: Any],
                   let size = (meta["size"] as? NSNumber)?.int64Value,
                   let dateString = meta["lastModDate"] as? String,

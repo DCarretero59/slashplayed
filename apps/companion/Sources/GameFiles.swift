@@ -341,6 +341,14 @@ enum GameFiles {
                      configs: configs)
     }
 
+    /// The plan and the check after Copy Everything Again need only the store (including the files
+    /// to delete), the build table, and each game's marker. Addons alone can be tens of thousands of files.
+    static func gameDocuments(on device: Device) async throws -> Device.Files {
+        try await device.files(in: "Documents", recursive: true, including: {
+            $0 == ".build.info" || $0.hasPrefix("Data/") || $0.hasSuffix("/.flavor.info")
+        })
+    }
+
     /// What brings the device up to date for `flavors`, and the old index files to delete. `builds` are the
     /// builds of the device's clients (Build): their .build.info rows and configs are sent whether or
     /// not the store is copied, so the device's game data always names the build of its clients; an empty
@@ -372,7 +380,8 @@ enum GameFiles {
                      listFiles: ((_ subdirectory: String?, _ recursive: Bool) async throws -> [String: (size: Int64, date: Date)])? = nil,
                      fetchBuildInfo: ((_ destination: URL) async throws -> Void)? = nil) async throws -> Plan {
         let list: (_ subdirectory: String?, _ recursive: Bool) async throws -> [String: (size: Int64, date: Date)] = listFiles ?? { sub, rec in
-            try await device.files(in: sub, recursive: rec)
+            if sub == "Documents" { return try await gameDocuments(on: device) }
+            return try await device.files(in: sub, recursive: rec)
         }
         removeLeftoverIndexFolders()
         let listed = try await list("Documents", true)
