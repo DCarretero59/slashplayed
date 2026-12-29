@@ -88,6 +88,13 @@ NSArray<NSDictionary *> *sp_addons_offered(NSDictionary *_Nullable catalog, NSSt
 // so each folder moves in one rename). SPMovie, SPHover, and SPKeyboard, Slashplayed’s own, are never listed or touched,
 // and neither is a folder no record owns, unless the person installs a catalog addon of that folder's name.
 
+// The installed list needs every folder. Updates can stop once the last eligible row is known.
+typedef NS_ENUM(NSInteger, SPAddonListScope) {
+    SPAddonListScopeInstalled,
+    SPAddonListScopeManualUpdates,     // includes hand-added folders matched to the catalog
+    SPAddonListScopeAutomaticUpdates,  // only what Slashplayed installed
+};
+
 // What's in the game's Interface/AddOns, for Settings' Installed list: one row per recorded addon, then per
 // catalog addon whose folders were added by hand, then per other folder (with folders named after another's
 // prefix, Details_Compare under Details). Each row: "id", "name", "version" (maybe empty), "source"
@@ -97,7 +104,8 @@ NSArray<NSDictionary *> *sp_addons_offered(NSDictionary *_Nullable catalog, NSSt
 // or "downloaded"), "latest_file", "latest_sha256", "digest_mismatch" (@YES when a GitHub tag's remote digest
 // changed after install), "updated" (when an update last changed it), "previous" (the version before), and
 // "needs" (required folders that aren't there).
-NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDictionary *_Nullable catalog, NSString *flavor);
+NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDictionary *_Nullable catalog, NSString *flavor,
+                                      SPAddonListScope scope);
 
 // A GitHub repository link ("https://github.com/owner/repo", "owner/repo") resolved to something to install
 // for `flavor`: the catalog's entry when the catalog has the repo, else its latest release's file, chosen by

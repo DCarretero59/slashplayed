@@ -108,8 +108,8 @@ final class AddonsTests: XCTestCase {
         return (line, problem as String?)
     }
 
-    func list(_ catalog: NSDictionary?) -> [[String: Any]] {
-        sp_addons_list(game.path, record.path, catalog as? [AnyHashable: Any], "retail") as! [[String: Any]]
+    func list(_ catalog: NSDictionary?, _ scope: SPAddonListScope = .installed) -> [[String: Any]] {
+        sp_addons_list(game.path, record.path, catalog as? [AnyHashable: Any], "retail", scope) as! [[String: Any]]
     }
 
     func text(_ path: String) -> String? { try? String(contentsOf: addons.appending(path: path), encoding: .utf8) }
@@ -303,6 +303,35 @@ final class AddonsTests: XCTestCase {
         var problem: NSString?
         XCTAssertFalse(sp_zip_unpack(damaged, [["name": "Big", "path": "Big/"]], root.appending(path: "bad").path, &problem))
         XCTAssertEqual(problem, "the zip is damaged at Big/b.lua")
+    }
+
+    /// The update scans can stop early, but keep the same eligible rows, order, and dependencies.
+    func testUpdateListsStopBeforeUnrelatedFolders() throws {
+        let server = Server()
+        let v1 = Self.zip(["Managed/Managed.toc": Self.toc("Managed", version: "1")])
+        let old = entry("managed", "1", v1, folders: ["Managed"], requires: ["Local"])
+        server.files["https://example.com/managed-1.zip"] = v1
+        let installed = catalog([old])
+        XCTAssertNotNil(install(sp_addons_offered(installed as? [AnyHashable: Any], "retail")[0], installed, server).0)
+        try put("Manual/Manual.toc", Self.toc("Manual", version: "1"))
+        try put("Local/Local.toc", Self.toc("Local", version: "1"))
+        try put("Local_Extra/Local_Extra.toc", Self.toc("Extra", version: "1"))
+        let cat = catalog([entry("managed", "2", Self.zip(["Managed/x.lua": "2"]), folders: ["Managed"]),
+                           entry("manual", "2", Self.zip(["Manual/x.lua": "2"]), folders: ["Manual"])])
+        let all = list(cat)
+        XCTAssertEqual(Set(all.compactMap { $0["id"] as? String }), ["managed", "hand:manual", "folder:Local"])
+        XCTAssertEqual(all.first { $0["id"] as? String == "managed" }?["needs"] as? [String], [])
+        let manual = all.filter { $0["id"] as? String != "folder:Local" }
+        XCTAssertEqual(manual.count, 2)
+        XCTAssertEqual(list(cat, .manualUpdates) as NSArray, manual as NSArray)
+        XCTAssertEqual(list(cat, .automaticUpdates) as NSArray, manual.filter { $0["id"] as? String == "managed" } as NSArray)
+        var problem: NSString?
+        let preview = sp_addons_resolve_preview("update-all", "", "retail", cat as? [AnyHashable: Any],
+                                                game.path, record.path, staging.path, server.fetch, &problem)
+        XCTAssertNil(problem)
+        XCTAssertEqual(preview?.compactMap { $0["id"] as? String }, ["managed", "manual"])
+        try FileManager.default.removeItem(at: addons.appending(path: "Managed"))
+        XCTAssertTrue(list(cat, .automaticUpdates).isEmpty)
     }
 
     /// Folders added by hand that a catalog addon installs are listed as it, with an update when their TOC's
