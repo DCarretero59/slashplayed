@@ -267,6 +267,15 @@ static void sp_stats_memory(double secs, uint32_t from, uint32_t to) {
                play ? sp_stats_same_mode : NULL, sp_stats_say);
 }
 
+// The whole phone's power, when SP_POWER_METER asks for it: the launcher's (apps/client/sppower.m), since it's what
+// talks to the helper that can read the battery's gauge. A short window's readings go into the next one's line.
+static void sp_stats_meter(double secs) {
+    static void (*window)(double, void (*)(const char *));
+    static BOOL looked;
+    if (!looked) looked = YES, window = getenv("SP_POWER_METER") ? dlsym(RTLD_DEFAULT, "sp_power_window") : NULL;
+    if (window && secs >= SP_WINDOW_LEAST) window(secs, sp_stats_say);
+}
+
 // The gaps over 150 ms since the last call: eight at most, and how many more there were.
 static void sp_stats_gaps(void) {
     spf_gap g;
@@ -325,6 +334,7 @@ static void *sp_stats_watch(void *unused) {
             sp_thermal_poll();
             sp_stats_line(secs, &w, mode, next);
             sp_stats_memory(secs, mode, next);
+            sp_stats_meter(secs);
         }
         last = now, mode = next;
     }

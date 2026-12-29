@@ -66,6 +66,8 @@
 # across each report interval and summarizes where it ran, waited, and spent its clock/instructions/energy.
 # SP_MEMORY_TAGS=<seconds> has the AppKit shim (shims/system/spmemtags.h) log once, that long after the game's first
 # frame (1: 240 s), how much memory it has of each kind; <seconds>,malloc: and how much of malloc's is in use.
+# SP_POWER_METER=<seconds> has the launcher (apps/client/sppower.m) log the whole device's power once a stats window
+# ("power:" lines), from the battery's gauge, read that often through the helper (1: 10 s, 5..60 s).
 # SP_STAY_CONNECTED=awake has the AppKit shim (shims/appkit/spstay.m, an experiment, iPad and iPhone) keep the game
 # running for up to 5 minutes while another app is in front, by playing silence; "away:" lines say how it went.
 # SP_MAIN_QOS=1 has the launcher (spmainqos.h, an experiment) keep the main thread in the user-interactive class, which
@@ -103,6 +105,7 @@ fi
 [ -n "$SP_THREAD_REPORT" ] && export DEVICECTL_CHILD_SP_THREAD_REPORT=$SP_THREAD_REPORT
 [ -n "$SP_MAIN_SAMPLES" ] && export DEVICECTL_CHILD_SP_MAIN_SAMPLES=$SP_MAIN_SAMPLES
 [ -n "$SP_MEMORY_TAGS" ] && export DEVICECTL_CHILD_SP_MEMORY_TAGS=$SP_MEMORY_TAGS
+[ -n "$SP_POWER_METER" ] && export DEVICECTL_CHILD_SP_POWER_METER=$SP_POWER_METER
 [ -n "$SP_STAY_CONNECTED" ] && export DEVICECTL_CHILD_SP_STAY_CONNECTED=$SP_STAY_CONNECTED
 [ -n "$SP_AUDIO_DIAG" ] && export DEVICECTL_CHILD_SP_AUDIO_DIAG=$SP_AUDIO_DIAG
 [ -n "$SP_AUDIO_RATE" ] && export DEVICECTL_CHILD_SP_AUDIO_RATE=$SP_AUDIO_RATE

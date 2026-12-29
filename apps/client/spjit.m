@@ -439,6 +439,21 @@ NSString *sp_jit_attach(void (^pump)(double)) {
             early ? summary(early) : @"it didn't attach within 30 s"];
 }
 
+// The helper's "power" request, for the game's length (sppower.m, SP_POWER_METER): `meter` says where its readings
+// go, and `done` gets its reply once it ends. NO without a pairing record. The record is read and handed over
+// here, as for the relaunch. Any thread.
+BOOL sp_jit_power(NSDictionary *meter, void (^done)(NSDictionary *reply)) {
+    int recErr = 0;
+    NSMutableData *pairing = sp_read_regular_file([NSHomeDirectory() stringByAppendingPathComponent:@"Library/sppairing.plist"],
+                                                  1 << 20, &recErr);
+    if (!pairing.length) return NO;
+    NSMutableDictionary *req = [meter mutableCopy];
+    [req addEntriesFromDictionary:@{@"op": @"power", @"pairing": pairing, @"endpoints": ENDPOINTS}];
+    begin(req, done);
+    return YES;
+}
+
+void sp_power_stop(void);  // sppower.m
 void sp_login_clear(NSArray<NSString *> *flavors);  // splogin.m
 
 // Back to the start screen when a game quits (launcher.m's exit handler, after the client's own): the game
@@ -451,6 +466,7 @@ void sp_login_clear(NSArray<NSString *> *flavors);  // splogin.m
 // wait doesn't run the main thread; the helper's reply comes on the extension's own queue.
 void sp_relaunch(void) {
     double t = now();
+    sp_power_stop();
     NSString *flavor = NSProcessInfo.processInfo.environment[@"SP_SYSTEM_FLAVOR"];
     if (flavor.length > 2) sp_login_clear(@[[flavor substringWithRange:NSMakeRange(1, flavor.length - 2)]]);
     NSString *record = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/sppairing.plist"];
