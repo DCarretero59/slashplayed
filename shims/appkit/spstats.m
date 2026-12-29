@@ -328,6 +328,10 @@ static void *sp_stats_watch(void *unused) {
     return NULL;
 }
 
+// Wait-free coordination so sphitch.m and spthreads.m never suspend the main thread at the same time.
+// Main never touches this flag, so it cannot deadlock even if main is stopped inside a lock.
+static _Atomic BOOL sp_main_sampling;
+
 #include "sphitch.m"
 #include "spthreads.m"
 

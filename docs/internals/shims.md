@@ -1225,8 +1225,47 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
   the app leaves active play mid-report, sampling aborts immediately and the partial report is discarded.
 - **Private log only.** Because stacks can contain image+offset frames from the client, reports go straight to `stderr`
   (`Documents/spconsole.log`), never `os_log`, and must never be posted publicly. `apps/client/run.sh` forwards
-  `SP_THREAD_REPORT`. The companion's `ThreadReportTests` cover parsing, off-mode zero allocation, reporting,
-  malloc-lock safety, threads exiting mid-read, 100+ threads, and backgrounding mid-report.
+  `SP_THREAD_REPORT` and `SP_MAIN_SAMPLES`. The companion's `ThreadReportTests` cover parsing, off-mode zero allocation,
+  reporting, malloc-lock safety, threads exiting mid-read, 100+ threads, backgrounding mid-report, and main-thread
+  sampling.
+
+### What the main thread was doing in ordinary frames (SP_MAIN_SAMPLES)
+
+`SP_HITCH_STACKS` samples the main thread only during slow frames, and `SP_THREAD_REPORT` alone samples only non-main
+threads. Setting `SP_MAIN_SAMPLES=<n>` (off by default; `1` is 60, clamped to 1–240) alongside `SP_THREAD_REPORT` has
+`shims/appkit/spthreads.m` take `n` stratified, jittered samples of the main thread spread across each report interval
+so they do not lock onto the frame cadence. If `SP_MAIN_SAMPLES` is set without `SP_THREAD_REPORT`, `sptr_start` logs
+that it is ignored and allocates nothing.
+
+Once per report, after the non-main samples, it appends a compact summary to the private log (`stderr` only, made-up
+figures and names):
+
+```
+  main: fast 2.45 GHz, 1.8 per cycle (82%), slow 1.72 GHz, 1.1 per cycle (18%), 42.3 M instructions/frame, 8.4 mJ/frame
+  main samples: 60 (44 running, 16 waiting) | stopped 16 us median, 48 us max, 972 us total (cap 500 us/sample, 5000 us/report)
+  main running by image (44): client 28 (64%), libsystem_malloc.dylib 5 (11%), libobjc.A.dylib 4 (9%), libspMetal.dylib 3 (7%), AGXMetalG17P 2 (5%), UIKitCore 2 (5%)
+  main waiting (16): semaphore_wait_trap (libsystem_kernel.dylib) 12, mach_msg2_trap (libsystem_kernel.dylib) 3, __psynch_cvwait (libsystem_kernel.dylib) 1
+  main non-client leaves (running, top 12):
+      5x libsystem_malloc.dylib (nanov2_malloc) via libspMetal.dylib (sp_metal_commit)
+      4x libobjc.A.dylib (objc_msgSend)
+      3x libspAppKit.dylib (sp_uikit_pump)
+  main client: 28 running (top 8 leaves):
+      6x toy+0x1a20
+      4x toy+0x4c10
+```
+
+- **Main's own clock, instructions, and energy.** Diffs `PROC_PIDTHREADCOUNTS` on the main thread over the report
+  interval for fast and slow core time, cycles, instructions, and (when the kernel counters report it) energy per frame.
+- **Image, wait, and shim attribution.** Running samples are grouped by leaf image (`client` for the client image,
+  each `libsp*.dylib` shim by dylib, and system images by basename), waiting samples by kernel/wait leaf, the top 12
+  non-client running leaves with the first `libsp*.dylib` frame above each (`via <dylib> (<symbol>)`) when present, and
+  the client's own running count plus its top 8 `image+offset` leaves.
+- **Same safety rules and hard caps.** Off, no buffer is allocated and the sleep loop is unchanged. On, the main sample
+  buffer is pre-allocated and pre-touched at thread start, nothing but Mach calls runs while `main` is stopped, self QoS
+  is raised to user-interactive for each sample and restored to utility right after, sampling aborts immediately when
+  the app leaves active play, and a wait-free flag plus `sp_hitch_want` prevents sampling while `SP_HITCH_STACKS` is
+  active. Hard caps stop further main sampling for the rest of a report if any sample exceeds 500 us or cumulative
+  stopped time reaches 5,000 us (5 ms).
 
 ## Logs and diagnostics
 
