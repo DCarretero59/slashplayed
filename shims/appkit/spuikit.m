@@ -643,7 +643,8 @@ static void sp_terminate_now(NSApplication *app, id delegate) {
 }
 @end
 
-// ---- NSAlert: no UI yet. runModal logs the alert and answers with the first button.
+// ---- NSAlert: no UI yet. runModal logs the alert and answers with the first button (but for spgpualert.h's one).
+#include "spgpualert.h"
 
 static char sp_alert_message_key, sp_alert_info_key, sp_alert_buttons_key;
 
@@ -664,10 +665,11 @@ static char sp_alert_message_key, sp_alert_info_key, sp_alert_buttons_key;
     return nil;
 }
 - (NSInteger)runModal {
-    sp_stub_log([NSString stringWithFormat:@"NSAlert: \"%@\" / \"%@\" buttons %@ -> first",
-                 objc_getAssociatedObject(self, &sp_alert_message_key),
-                 objc_getAssociatedObject(self, &sp_alert_info_key),
-                 objc_getAssociatedObject(self, &sp_alert_buttons_key)].UTF8String);
-    return 1000;  // NSAlertFirstButtonReturn
+    NSString *message = objc_getAssociatedObject(self, &sp_alert_message_key), *info = objc_getAssociatedObject(self, &sp_alert_info_key);
+    NSArray *buttons = objc_getAssociatedObject(self, &sp_alert_buttons_key);
+    NSInteger button = sp_alert_button(message, info, buttons.count);
+    sp_stub_log([NSString stringWithFormat:@"NSAlert: \"%@\" / \"%@\" buttons %@ -> %@", message, info, buttons,
+                 button ? @"second (SP_GPU_IDENT: the person's settings stay)" : @"first"].UTF8String);
+    return 1000 + button;  // NSAlertFirstButtonReturn, and on
 }
 @end

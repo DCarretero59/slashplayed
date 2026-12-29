@@ -6,7 +6,9 @@
 // locally administered): a new machine, not a copy of another one's, and it logs in. #included at
 // the end of the generated libspIOKit.m on visionOS (gen_stubs.py EXTRA_INCLUDES); built alone for the
 // Mac probe by build-mac.sh. __asm__("_symbol") wins over the shim's re-export of IOKit.
+// Another, off by default: a made-up accelerator, SP_GPU_IDENT (spgpuident.h).
 #include "spident.h"
+#include "spgpuident.h"
 #include <TargetConditionals.h>
 
 typedef unsigned int sp_io_object_t;
@@ -34,15 +36,17 @@ static void sp_io_class(sp_io_object_t o, char *out, size_t len) {
     char name[128] = "?";
     if (o == 0x7ffffff2) snprintf(name, sizeof name, "made-up en0");
     else if (o == 0x7ffffff3) snprintf(name, sizeof name, "made-up en0 controller");
+    else if (o == SP_GPU_ENTRY) snprintf(name, sizeof name, "made-up accelerator");
     else if (!o || !get || get(o, name)) snprintf(name, sizeof name, o ? "?" : "none");
     snprintf(out, len, "%s", name);
 }
 
 // Made-up en0 (visionOS): an iterator, the interface and its controller, as port names no real
 // object has (Mach port names are small indexes plus a generation). Only these four calls and the
-// property/parent wrappers below know them.
+// property/parent wrappers below know them. SP_FAKE is the accelerator's names too.
 enum { SP_FAKE_ITER = 0x7ffffff1, SP_FAKE_IF = 0x7ffffff2, SP_FAKE_CTRL = 0x7ffffff3 };
-#define SP_FAKE(o) ((o) >= SP_FAKE_ITER && (o) <= SP_FAKE_CTRL)
+#define SP_FAKE_GPU(o) (sp_gpu_on() && ((o) == SP_GPU_ENTRY || SP_GPU_ITER(o)))
+#define SP_FAKE(o) (((o) >= SP_FAKE_ITER && (o) <= SP_FAKE_CTRL) || SP_FAKE_GPU(o))
 static CFMutableDictionaryRef sp_ether_match;  // the client's IOServiceMatching("IOEthernetInterface")
 static _Atomic int sp_fake_next;               // SP_FAKE_ITER: how many it has handed out
 
@@ -72,6 +76,7 @@ static CFDataRef sp_fake_mac(void) {
 #endif
 
 static CFTypeRef sp_fake_property(sp_io_object_t e, CFStringRef key) {
+    if (e == SP_GPU_ENTRY) return sp_gpu_property(key);
 #if !TARGET_OS_OSX
     if (e == SP_FAKE_IF && CFEqual(key, CFSTR("IOInterfaceNamePrefix"))) return CFRetain(CFSTR("en"));
     if (e == SP_FAKE_IF && CFEqual(key, CFSTR("IOInterfaceUnit"))) {
@@ -87,13 +92,14 @@ sp_io_object_t sp_IOIteratorNext(sp_io_object_t it) __asm__("_IOIteratorNext");
 sp_io_object_t sp_IOIteratorNext(sp_io_object_t it) {
     SP_IO_REAL(sp_io_object_t (*)(sp_io_object_t), "IOIteratorNext");
     if (it == SP_FAKE_ITER) return atomic_fetch_add(&sp_fake_next, 1) == 0 ? SP_FAKE_IF : 0;
+    if (SP_FAKE_GPU(it)) return SP_GPU_ITER(it) ? sp_gpu_next(it) : 0;
     return fn(it);
 }
 
 int sp_IOIteratorIsValid(sp_io_object_t it) __asm__("_IOIteratorIsValid");
 int sp_IOIteratorIsValid(sp_io_object_t it) {
     SP_IO_REAL(int (*)(sp_io_object_t), "IOIteratorIsValid");
-    return it == SP_FAKE_ITER ? 1 : fn(it);
+    return it == SP_FAKE_ITER || (SP_FAKE_GPU(it) && SP_GPU_ITER(it)) ? 1 : fn(it);
 }
 
 sp_kern_return_t sp_IOObjectRelease(sp_io_object_t o) __asm__("_IOObjectRelease");
@@ -126,7 +132,9 @@ CFMutableDictionaryRef sp_IOServiceMatching(const char *name) {
 sp_io_object_t sp_IOServiceGetMatchingService(unsigned port, CFDictionaryRef m) __asm__("_IOServiceGetMatchingService");
 sp_io_object_t sp_IOServiceGetMatchingService(unsigned port, CFDictionaryRef m) {
     SP_IO_REAL(sp_io_object_t (*)(unsigned, CFDictionaryRef), "IOServiceGetMatchingService");
-    sp_io_object_t r = fn(port, m);  // consumes m
+    bool gpu = sp_gpu_wanted(m);
+    if (gpu) CFRelease(m);  // consumed, as the real call would
+    sp_io_object_t r = gpu ? SP_GPU_ENTRY : fn(port, m);  // consumes m
     SP_ID_LOG_BODY(100, {
         char c[128], buf_[400];
         sp_io_class(r, c, sizeof c);
@@ -150,6 +158,12 @@ sp_kern_return_t sp_IOServiceGetMatchingServices(unsigned port, CFDictionaryRef 
         return 0;
     }
 #endif
+    if (it && sp_gpu_wanted(m)) {
+        CFRelease(m);  // consumed, as the real call would
+        *it = sp_gpu_iter(1);
+        SP_ID_LOG(100, "gpu ident: IOServiceGetMatchingServices(IOAccelerator) = the made-up one from +0x%lx", SP_CALLER);
+        return 0;
+    }
     sp_kern_return_t r = fn(port, m, it);
     SP_ID_LOG(100, "ident: IOServiceGetMatchingServices() = 0x%x from +0x%lx", r, SP_CALLER);
     return r;
@@ -177,7 +191,8 @@ sp_kern_return_t sp_IORegistryEntryCreateCFProperties(sp_io_object_t e, CFMutabl
                                                       unsigned opts) {
     SP_IO_REAL(sp_kern_return_t (*)(sp_io_object_t, CFMutableDictionaryRef *, CFAllocatorRef, unsigned),
                "IORegistryEntryCreateCFProperties");
-    sp_kern_return_t r = SP_FAKE(e) ? (*d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+    sp_kern_return_t r = e == SP_GPU_ENTRY && SP_FAKE(e) ? (*d = sp_gpu_properties(), 0)
+                         : SP_FAKE(e) ? (*d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
                                                                      &kCFTypeDictionaryValueCallBacks), 0)
                                    : fn(e, d, a, opts);
     SP_ID_LOG_BODY(40, {
@@ -214,7 +229,8 @@ sp_kern_return_t sp_IORegistryEntryGetRegistryEntryID(sp_io_object_t e, unsigned
     __asm__("_IORegistryEntryGetRegistryEntryID");
 sp_kern_return_t sp_IORegistryEntryGetRegistryEntryID(sp_io_object_t e, unsigned long long *id) {
     SP_IO_REAL(sp_kern_return_t (*)(sp_io_object_t, unsigned long long *), "IORegistryEntryGetRegistryEntryID");
-    sp_kern_return_t r = SP_FAKE(e) ? (*id = e, 0) : fn(e, id);
+    // Metal's id for the accelerator: MTLDevice.registryID is the same number, on a Mac too.
+    sp_kern_return_t r = SP_FAKE(e) ? (*id = e == SP_GPU_ENTRY ? sp_gpu_registry_id() : e, 0) : fn(e, id);
     SP_ID_LOG_BODY(100, {
         char c[128], buf_[400];
         sp_io_class(e, c, sizeof c);
@@ -241,6 +257,22 @@ sp_kern_return_t sp_IORegistryEntryGetParentEntry(sp_io_object_t e, const char *
         sp_stub_log(buf_);
     });
     return r;
+}
+
+// Here for the made-up accelerator, whose name means nothing to IOKit: it has no parents or children to show.
+sp_kern_return_t sp_IORegistryEntryGetParentIterator(sp_io_object_t e, const char *plane, sp_io_object_t *it)
+    __asm__("_IORegistryEntryGetParentIterator");
+sp_kern_return_t sp_IORegistryEntryGetParentIterator(sp_io_object_t e, const char *plane, sp_io_object_t *it) {
+    SP_IO_REAL(sp_kern_return_t (*)(sp_io_object_t, const char *, sp_io_object_t *), "IORegistryEntryGetParentIterator");
+    if (e == SP_GPU_ENTRY && SP_FAKE(e)) return *it = sp_gpu_iter(0), 0;
+    return fn(e, plane, it);
+}
+sp_kern_return_t sp_IORegistryEntryGetChildIterator(sp_io_object_t e, const char *plane, sp_io_object_t *it)
+    __asm__("_IORegistryEntryGetChildIterator");
+sp_kern_return_t sp_IORegistryEntryGetChildIterator(sp_io_object_t e, const char *plane, sp_io_object_t *it) {
+    SP_IO_REAL(sp_kern_return_t (*)(sp_io_object_t, const char *, sp_io_object_t *), "IORegistryEntryGetChildIterator");
+    if (e == SP_GPU_ENTRY && SP_FAKE(e)) return *it = sp_gpu_iter(0), 0;
+    return fn(e, plane, it);
 }
 
 CFTypeRef sp_IOPSCopyPowerSourcesInfo(void) __asm__("_IOPSCopyPowerSourcesInfo");

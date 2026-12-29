@@ -51,6 +51,7 @@
 #import "spcdn.h"  // sp_table_row, sp_build_info_for_image, sp_flavor_info, sp_slice_retire, sp_delete_listed
 #import "spindexes.h"  // the CDN indexes the client would fetch first
 #import "spconfig.h"  // per-game Gamepad Mode and Graphics Preset (Settings)
+#import "spgpuident.h"  // SP_GPU_IDENT, an experiment
 
 static void say(NSString *s) {
     fprintf(stderr, "[sp:launch] %s\n", s.UTF8String);
@@ -953,6 +954,29 @@ static void relaunch_at_exit(void) {
     if (relaunch_wanted) sp_relaunch();
 }
 
+// SP_GPU_IDENT, an experiment, off by default (spgpuident.m): whether this start tells the client its GPU is Apple's. Just
+// before the client's own code runs, so only starts that get that far count. The IOKit shim reads the answer.
+static void gpu_ident_at_exit(void) { sp_gpu_ident_ended(relaunch_wanted); }
+static void gpu_ident(NSString *flavor, NSString *clientBuild) {
+    unsetenv("SP_GPU_IDENT_START");
+    NSString *build = [NSString stringWithFormat:@"%@ %@", [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"], clientBuild];
+    if (!sp_gpu_ident_begin(NSHomeDirectory(), flavor, getenv("SP_GPU_IDENT"), build, ^(NSString *line) { say(line); })) return;
+    setenv("SP_GPU_IDENT_START", "apple", 1);
+    atexit(gpu_ident_at_exit);  // before sp_relaunch's, which was registered first
+    // Leaving the front comes before anything that ends the app from outside (the app switcher, iOS in the background).
+    for (NSNotificationName n in @[UIApplicationWillResignActiveNotification, UIApplicationDidBecomeActiveNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:nil usingBlock:^(NSNotification *note) {
+            sp_gpu_ident_front([note.name isEqual:UIApplicationDidBecomeActiveNotification]);
+        }];
+    static dispatch_source_t timer;
+    uint64_t (*frames)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "sp_frames_presented");  // the AppKit shim, loaded by now
+    if (!frames) return say(@"gpu ident: the AppKit shim doesn't count frames, so this start will read as failed");
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(timer, ^{ if (sp_gpu_ident_watch(frames(), 5)) dispatch_source_cancel(timer); });
+    dispatch_resume(timer);
+}
+
 // Why the client can't be loaded, on the scene (the AppKit shim's sp_uikit_fail, which starts UIKit for it
 // on visionOS and doesn't return), and the launch ends there.
 __attribute__((noreturn)) static void fail_launch(NSString *problem) {
@@ -1235,6 +1259,7 @@ int main(int argc, char **argv) {
         // and one that brings none ends in 3 s. Before login.txt, so a start given up on here leaves none.
         [indexes finishWithin:10 stall:3 pump:pump];
         apply_fast_loading_mode(flavor);
+        gpu_ident(flavor, stamp[@"Version"]);
         if (login) wroteLogin = sp_login_write(flavor, login);
     }, &problem);
     // A load that failed before the wait never wrote the sign-in: its bytes are zeroed here instead. If

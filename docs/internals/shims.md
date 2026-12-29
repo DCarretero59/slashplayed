@@ -25,7 +25,7 @@ The hand-written families:
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
 | `shims/security/` | Security | The client's legacy CSSM crypto calls over CommonCrypto; Secure Transport logging; the bundled root certificates for the client's certificate query. |
-| `shims/ident/` | CoreFoundation, Foundation, IOKit | Tracing of what the client reads about the machine (types, sizes and hashes only), a made-up network interface, and the small identity file login needs from the Mac. |
+| `shims/ident/` | CoreFoundation, Foundation, IOKit | Tracing of what the client reads about the machine (types, sizes and hashes only), a made-up network interface, the small identity file login needs from the Mac, and [a made-up GPU](#which-gpu-the-client-sees-sp_gpu_ident), off by default. |
 
 Also generated with real bodies: Carbon's text input source and hotkey queries (a US keyboard;
 `UCKeyTranslate` in CoreServices), and AppKit's `NSBundle` nib-loading category, which the
@@ -1048,6 +1048,60 @@ beside it, because its priority falls as it runs and theirs doesn't. When those 
 200 ms. An M4 Mac has four fast cores, a fan, and a far larger body, and never kept this thread on slow ones by choice, so it can't say what an iPhone
 does. Compare whole sessions (`main`, `on cores`, `waiting for a core`), in the same place and at the same heat: the class can't be put back once it's
 gone, so there's no `ab`.
+
+### Which GPU the client sees (SP_GPU_IDENT)
+
+An experiment, off by default, that no gain has been shown for. A Mac client asks the IORegistry about its GPU: it looks for an
+`IOAccelerator` and reads `vendor-id` and a few more properties. Apps on iOS and visionOS see none there, so the
+client's graphics log on an iPhone says vendor AMD and family Unknown, a feature as disabled, and lower default settings
+than the same game on an M4, which says Apple and its family. So it may take paths meant for a GPU that doesn't render in tiles.
+Nobody has seen yet that it does, nor that any costs GPU time.
+
+With `SP_GPU_IDENT=apple`, `shims/ident/spgpuident.h` gives the client one made-up accelerator. Only the client's own calls reach
+the shim: Metal and the other frameworks call IOKit itself. It answers what an M4's does:
+
+| Asked | Answer |
+| --- | --- |
+| `vendor-id` | Apple's, four bytes |
+| `model` | `MTLDevice.name` |
+| `gpu-core-count` | Only for a GPU whose count Apple states (the A20 Pro's 7), else none |
+| `PerformanceStatistics` | An empty dictionary: iOS gives no numbers to put there |
+| The registry entry ID | `MTLDevice.registryID`, the same number as on a Mac |
+| `device-id`, `subsystem-id`, `revision-id`, `VRAM,…` | None, as on an M4 |
+| Parents and children | None |
+
+What the GPU can do the client still asks Metal, which answers for the real one. Each property's name is logged once, with whether it was
+answered (`gpu ident: asked …`).
+
+**Which starts use it.** The client asks once, so a session can't switch. `SP_GPU_IDENT=ab` uses it at every other start of each game,
+and `gpu ident: this start:` says `APPLE` or `OFF`. To try it, quit the companion, open it with
+`open --env DEVICECTL_CHILD_SP_GPU_IDENT=ab -a "Slashplayed Companion"`, and use its Play. A game started any other way, also from the
+home screen, has it off and doesn't count.
+
+**After a start that went wrong** the next one has it off and says why. The launcher (`apps/client/spgpuident.m`) keeps how each
+start went in `Library/spgpuident-<flavor>.plist`, written as it happens, because a crash runs nothing. A start is bad when it had less than two minutes in front
+after its first frame or under 1,800 frames, when the game exited with an error, or when it ended in front without the game
+quitting. So a short session counts as bad too, and a start ended by iOS in the background after normal play doesn't. After two bad
+ones it stays off until the app or the client has another build.
+
+**The person's settings.** The client can ask whether to reload its default settings when the hardware changed. `NSAlert` has no screen here and answers
+with the first button, which would be yes, so in a start that uses this, a two-button alert that speaks of hardware gets the second
+(`shims/appkit/spgpualert.h`). Whether the client asks at all here isn't known, nor whether it changes settings without asking. So the
+launcher keeps a copy of the graphics lines that `spconfig.m` manages, from before the first such start, and logs each that changed since the last
+one, by the game or by hand. `SP_GPU_IDENT=restore` puts that copy back and forgets it. Retail's separate raid
+settings aren't among those lines. No other line of `Config.wtf` is kept or logged.
+
+**Comparing two starts.** Milliseconds alone don't measure work, because the GPU's clock moves. Use the same build, place, camera, scale, cap,
+brightness, and heat, with the `gpu ident:` lines saying that the settings are the same, and `SP_GPU_DUMP` in both:
+
+1. The client's own graphics log (`gx.log`): vendor, family, disabled features, and the defaults. If these don't differ, stop here.
+2. The dumps: passes, command buffers, the MB loaded and stored, full-size copies, and memoryless or tile use.
+3. `gpu busy` against passes that do the same work in both, then the battery over a long session.
+4. The memory footprint: a feature that's on again may use more, and iOS ends an app that uses too much.
+5. Screenshots. A different picture or different settings is no saving.
+
+`shims/ident/test/gpu.m` checks the made-up accelerator against the Mac's real one, and `GpuIdentTests` runs it, the starts, and the
+settings' copy.
 
 ### A window with an interruption
 

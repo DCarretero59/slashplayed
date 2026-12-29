@@ -166,6 +166,7 @@ targets:
       - ../client/spindexes.m
       - ../client/spconnect.m
       - ../client/spconfig.m
+      - ../client/spgpuident.m
       # The on-screen keyboard's paste sanitization and key queue (Foundation only), tested in KeyboardPasteTests.
       - ../../shims/appkit/spkeyboardpaste.m
       # spguest's own check of a client file, which spcdn.m's sp_slice_problem runs (the loader itself, and

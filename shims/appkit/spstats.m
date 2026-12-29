@@ -34,6 +34,10 @@ static uint64_t sp_stats_read_total_frames(void) {
     return atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
 }
 #endif
+// For the launcher, which asks whether a start of an experiment was played (apps/client/spgpuident.m).
+__attribute__((visibility("default"))) uint64_t sp_frames_presented(void) {
+    return atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
+}
 
 static void sp_stats_frame(id<MTLCommandBuffer> cb) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

@@ -6,6 +6,7 @@
 #import "../../client/spcdn.h"
 #import "../../client/spconfig.h"
 #import "../../client/spconnect.h"
+#import "../../client/spgpuident.h"
 #import "../../client/spindexes.h"
 // The start screen's logo paths (spstartscreen.swift draws them), which StartScreenLogoTests checks against the app icon.
 #import "../../client/splogo.h"
@@ -23,3 +24,5 @@
 #import "ThermalRuntimeHarness.h"
 // Direct macOS test harness compiling production shims/appkit/spgpu.m for background GPU pause/drain tests.
 #import "GpuBackgroundHarness.h"
+// Which button the client's question about new hardware gets in a start that uses SP_GPU_IDENT (GpuIdentTests).
+#import "../../../shims/appkit/spgpualert.h"

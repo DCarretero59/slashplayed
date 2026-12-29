@@ -68,6 +68,8 @@
 # running for up to 5 minutes while another app is in front, by playing silence; "away:" lines say how it went.
 # SP_MAIN_QOS=1 has the launcher (spmainqos.h, an experiment) keep the main thread in the user-interactive class, which
 # the client's own priority call takes it out of; "guest: qos:" lines say so.
+# SP_GPU_IDENT=apple has the IOKit shim (shims/ident/spgpuident.h, an experiment) tell the client its GPU is Apple's; ab:
+# at every other start of the game; restore: puts the graphics settings from before back. "gpu ident:" lines say which.
 set -e
 cd "$(dirname "$0")"
 . ../../scripts/platform.sh
@@ -105,6 +107,7 @@ fi
 [ -n "$SP_AUDIO_RATE" ] && export DEVICECTL_CHILD_SP_AUDIO_RATE=$SP_AUDIO_RATE
 [ -n "$SP_AUDIO_BUFFER_FRAMES" ] && export DEVICECTL_CHILD_SP_AUDIO_BUFFER_FRAMES=$SP_AUDIO_BUFFER_FRAMES
 [ -n "$SP_MAIN_QOS" ] && export DEVICECTL_CHILD_SP_MAIN_QOS=$SP_MAIN_QOS
+[ -n "$SP_GPU_IDENT" ] && export DEVICECTL_CHILD_SP_GPU_IDENT=$SP_GPU_IDENT
 [ -n "$SP_QOS_SHAPE" ] && export DEVICECTL_CHILD_SP_QOS_SHAPE=$SP_QOS_SHAPE
 [ -n "$SP_QOS_OBSERVE" ] && export DEVICECTL_CHILD_SP_QOS_OBSERVE=$SP_QOS_OBSERVE
 [ -n "$SP_INPUT_LOG_MAX" ] && export DEVICECTL_CHILD_SP_INPUT_LOG_MAX=$SP_INPUT_LOG_MAX
