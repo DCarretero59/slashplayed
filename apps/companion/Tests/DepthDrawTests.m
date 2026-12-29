@@ -159,6 +159,7 @@ static id<MTLCommandBuffer> buffer(id<MTLCommandQueue> q, int kind) {
 }
 
 - (void)tearDown {
+    samples = nil;  // XCTest keeps every test until the end, and the GPU has few of these
     unsetenv("SP_DEPTH_DRAW");
     unsetenv("SP_GPU_DUMP");
     while (nundo) { nundo--; method_setImplementation(undo[nundo].m, *undo[nundo].orig); *undo[nundo].orig = NULL; }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Reads the on and off blocks of SP_DEPTH_DRAW=ab (shims/metal/spdepthdraw.m) out of a console log:
+"""Reads the on and off blocks of SP_DEPTH_DRAW=ab or SP_COLOR_DRAW=ab (shims/metal/spdepthdraw.m, spcolordraw.m) out of
+a console log:
 
     scripts/depthdraw.py <spconsole.log>
 
@@ -9,7 +10,7 @@ them and by the phone's thermal state: GPU ms a frame, then ms from frame to fra
 """
 import argparse, collections, random, re, statistics
 
-LINE = re.compile(r"depthdraw: ab (\d+): gpu on (\S+) (\S+) off (\S+) (\S+) frame on (\S+) (\S+) off (\S+) (\S+) ms, frames (\d+) (\d+) (\d+) (\d+), heat (\d+), copies (.*)")
+LINE = re.compile(r"(?:depth|color)draw: ab (\d+): gpu on (\S+) (\S+) off (\S+) (\S+) frame on (\S+) (\S+) off (\S+) (\S+) ms, frames (\d+) (\d+) (\d+) (\d+), heat (\d+), copies (.*)")
 HEAT = ["nominal", "fair", "serious", "critical"]
 ENOUGH = 30  # of a block's 45 counted frames
 
