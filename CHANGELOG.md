@@ -8,6 +8,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- When another VPN is on, Slashplayed's **Use Slashplayed's VPN?** screen now has an unticked **Don't ask
+  again** option (off by default) so you can agree once to switch to Slashplayed's VPN automatically at every
+  game start (turning your other VPN off and leaving it off afterwards) with no prompt and no extra wait. If
+  Slashplayed's VPN fails to start or iOS refuses it, the question comes back; you can also turn it off any
+  time in **Settings > VPN > Ask Before Switching VPN** or by choosing **Keep Mine**.
+
 - Each installed game in Slashplayed's Settings on the device now has an optional **Upscaling** toggle
   (off by default) next to **Graphics Preset**. Turning it on draws the 3D world at 85% render scale with
   FSR 1.0 upscaling and tuned sharpening to save graphics work while keeping text, menus, and buttons

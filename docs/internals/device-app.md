@@ -127,6 +127,9 @@ Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one 
 - **WoW Account**, per game, is the WoW account a Battle.net login with several signs in to, or none (the
   game asks); [the shims page](shims.md#sandbox-redirects) says how it reaches the client. Forget My Sign-In
   forgets every game's.
+- **VPN** (shown only when **Don't ask again** was turned on from the VPN choice screen) offers **Ask Before
+  Switching VPN**, which clears `sp_vpn_always` so Slashplayed asks again when another VPN is on
+  ([Slashplayed's own loopback VPN](loading.md#slashplayeds-own-loopback-vpn)).
 - **Scale** is the backing scale for every launch on this device ([Render
   scale](shims.md#window-screen-and-scene-tracking)). On iPhone and iPad, Display also offers **Frame
   Rate** (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz displays and iPhone; Unlimited, 60, 40, or 30 fps

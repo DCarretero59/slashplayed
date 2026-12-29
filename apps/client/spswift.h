@@ -84,8 +84,11 @@ BOOL sp_addons_has_github_token(void);
 NSString *_Nullable sp_addons_set_github_token(NSString *token);
 BOOL sp_addons_clear_github_token(void);
 
-// spvpn.m: the tunnel interfaces of the VPNs connected now (the Settings drill `vpn-choice` logs them).
+// spvpn.m: the tunnel interfaces of the VPNs connected now (the Settings drill `vpn-choice` logs them), and
+// whether the person chose to always switch to Slashplayed's VPN over another VPN (Settings clears it).
 NSArray<NSString *> *sp_vpn_others(void);
+BOOL sp_vpn_always(void);
+void sp_vpn_clear_always(void);
 
 // spjit.m: "iPad", "iPhone", or "Vision Pro"; and the relaunch to the start screen (Settings' `relaunch` drill
 // runs it as a game's Exit Game does), which hands it to the JIT helper and returns: the caller then exits.
@@ -134,7 +137,8 @@ void sp_apple_screen_show(UIViewController *screen, NSDictionary *step);
 // their status line.
 UIViewController *sp_pair_screen(NSString *_Nullable (^send)(NSString *code), void (^renew)(void));
 void sp_pair_ask(UIViewController *screen, BOOL ask);
-UIViewController *sp_vpn_screen(NSString *noun, void (^turnOn)(void));
+UIViewController *sp_vpn_screen(NSString *noun, BOOL localDevVPN, BOOL hasTunnel, void (^turnOn)(void),
+                                void (^useOwn)(BOOL always), void (^keepMine)(void));
 void sp_vpn_refused(UIViewController *screen, BOOL refused);
 void sp_screen_status(UIViewController *screen, NSString *text);
 // sppatchscreen.swift: the newer-build screen (sppatch.m's). `choose` gets the index of the button tapped;

@@ -96,10 +96,14 @@ int sp_connect_meanwhile(struct sockaddr_in a, double alone, void (^pump)(double
 // connect has failed.
 BOOL sp_vpn_may_start(SPVPNs v) { return v.off && v.chosen && v.used && !v.others && !v.mine && !v.declined; }
 
+// Another VPN is on, and the person explicitly chose to always switch to Slashplayed's VPN at every start:
+// enable and start Slashplayed's right away without waiting out the first connect or showing the choice screen.
+BOOL sp_vpn_may_replace(SPVPNs v) { return v.off && v.others && v.always && !v.mine && !v.declined; }
+
 // Another VPN is on while Slashplayed's own was used last: unlikely to be a loopback still starting, so the wait
 // can ask right away instead of spending 3 + 8 s before showing the choice screen. Connect tries keep going
 // behind the screen, so another loopback that answers meanwhile still wins and dismisses it.
-BOOL sp_vpn_may_ask(SPVPNs v) { return v.off && v.used && v.others && !v.mine && !v.declined; }
+BOOL sp_vpn_may_ask(SPVPNs v) { return v.off && v.used && v.others && !v.mine && !v.declined && !v.always; }
 
 int sp_connect_tries(double seconds, struct sockaddr_in (^target)(void), SPHeard (^heard)(int err)) {
     // The tries under way, oldest first, and when each began.
