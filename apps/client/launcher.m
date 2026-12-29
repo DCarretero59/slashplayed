@@ -704,6 +704,7 @@ NSString *sp_game_reset(NSString *flavor) {
         else [failed addObject:[NSString stringWithFormat:@"%@ (%@)", mark.lastPathComponent, error.localizedDescription]];
     }
     [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"sp_fast_loading_mode_" stringByAppendingString:flavor]];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"sp_upscaling_backup_" stringByAppendingString:flavor]];
     if (failed.count) return [NSString stringWithFormat:@"reset %@: couldn't delete %@", flavor, [failed componentsJoinedByString:@", "]];
     return [NSString stringWithFormat:@"reset %@ (Settings): deleted %@; WTF/Account kept", flavor,
                                       deleted.count ? [deleted componentsJoinedByString:@" and "] : @"nothing (already the defaults)"];
@@ -721,12 +722,27 @@ static NSString *config_user_error(NSString *problem, BOOL writing) {
                    : @"Couldn’t read Config.wtf. Check the game’s WTF folder in Files.";
 }
 
+static NSString *upscaling_backup_key(NSString *flavor) {
+    return [@"sp_upscaling_backup_" stringByAppendingString:flavor];
+}
+
 NSString *sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraphicsPreset *preset) {
     *gamepad = NO;
     *preset = SPGraphicsPresetCustom;
     if (!flavor_entry(flavor)) return @"Unknown game.";
     NSString *problem = nil;
     if (!sp_config_read_state_in_root(home_path(@"Documents"), flavor, gamepad, preset, &problem)) {
+        return config_user_error(problem ?: @"", NO);
+    }
+    return nil;
+}
+
+NSString *sp_game_upscaling_read(NSString *flavor, SPUpscalingStatus *status, double *effectiveScale) {
+    *status = SPUpscalingStatusOff;
+    *effectiveScale = 1.0;
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSString *problem = nil;
+    if (!sp_config_read_upscaling_in_root(home_path(@"Documents"), flavor, status, effectiveScale, &problem)) {
         return config_user_error(problem ?: @"", NO);
     }
     return nil;
@@ -747,17 +763,44 @@ NSString *sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset)
     if (!flavor_entry(flavor)) return @"Unknown game.";
     if (preset == SPGraphicsPresetCustom) return nil;
     NSString *problem = nil;
-    if (sp_config_apply_preset_in_root(home_path(@"Documents"), flavor, preset, &problem)) {
+    NSDictionary<NSString *, NSString *> *nextBackup = nil;
+    if (sp_config_apply_preset_preserving_upscaling_in_root(home_path(@"Documents"), flavor, preset, &nextBackup, &problem)) {
+        if (nextBackup) {
+            [NSUserDefaults.standardUserDefaults setObject:nextBackup forKey:upscaling_backup_key(flavor)];
+        } else {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:upscaling_backup_key(flavor)];
+        }
         // Record the render-scale marker so first-run iPhone seeding never overrides a chosen preset
         // (even after WoW omits a default 1.0 RenderScale on exit). Reset Game Settings clears it.
         if (![@"" writeToFile:home_path([@"Library/sprenderscale-" stringByAppendingString:flavor])
                    atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
             say([NSString stringWithFormat:@"graphics %@ (Settings): couldn't write Library/sprenderscale-%@", flavor, flavor]);
         }
-        say([NSString stringWithFormat:@"graphics %@ (Settings): %@", flavor, sp_graphics_preset_slug(preset)]);
+        say([NSString stringWithFormat:@"graphics %@ (Settings): %@%@",
+                                       flavor, sp_graphics_preset_slug(preset),
+                                       nextBackup ? @" (upscaling on)" : @""]);
         return nil;
     }
     say([NSString stringWithFormat:@"graphics %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
+    return config_user_error(problem ?: @"", YES);
+}
+
+NSString *sp_game_set_upscaling(NSString *flavor, BOOL enabled) {
+    if (!flavor_entry(flavor)) return @"Unknown game.";
+    NSDictionary *raw = [NSUserDefaults.standardUserDefaults dictionaryForKey:upscaling_backup_key(flavor)];
+    NSDictionary<NSString *, NSString *> *priorBackup = [raw isKindOfClass:NSDictionary.class] ? raw : nil;
+    NSDictionary<NSString *, NSString *> *nextBackup = nil;
+    NSString *problem = nil;
+    if (sp_config_set_upscaling_in_root(home_path(@"Documents"), flavor, enabled, priorBackup, &nextBackup, &problem)) {
+        if (nextBackup) {
+            [NSUserDefaults.standardUserDefaults setObject:nextBackup forKey:upscaling_backup_key(flavor)];
+        } else {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:upscaling_backup_key(flavor)];
+        }
+        say([NSString stringWithFormat:@"upscaling %@ (Settings): %@", flavor, enabled ? @"on" : @"off"]);
+        return nil;
+    }
+    say([NSString stringWithFormat:@"upscaling %@ (Settings): failed (%@)", flavor, problem ?: @"unknown"]);
     return config_user_error(problem ?: @"", YES);
 }
 

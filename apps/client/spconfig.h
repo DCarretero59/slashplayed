@@ -11,10 +11,27 @@ extern const NSUInteger SPConfigMaxFileBytes;
 // Built-in mobile graphics presets written to WTF/Config.wtf.
 typedef NS_ENUM(NSInteger, SPGraphicsPreset) {
     SPGraphicsPresetCustom = 0,     // Current CVars do not match a built-in preset (or no Config.wtf yet)
-    SPGraphicsPresetBattery = 1,    // Battery / Handheld: minimum GPU wattage, 50% scale + FSR, 60 fps cap
-    SPGraphicsPresetBalanced = 2,   // Balanced: medium detail, 75% scale + FSR, 60 fps cap, no MSAA
-    SPGraphicsPresetHigh = 3,       // High: high detail, 100% render scale, 2x MSAA, uncapped FPS
-    SPGraphicsPresetEndurance = 4,  // Cool 60 (Endurance): tuned for sustained locked 60 fps and low heat
+    SPGraphicsPresetBattery = 1,    // Battery / Handheld: low detail, 65% scale + FSR, no in-engine FPS cap
+    SPGraphicsPresetBalanced = 2,   // Balanced: medium-high detail, 100% scale + FSR, no MSAA, no in-engine FPS cap
+    SPGraphicsPresetHigh = 3,       // High: high detail, 100% scale + FSR, 2x MSAA, no in-engine FPS cap
+    SPGraphicsPresetEndurance = 4,  // Cool 60 (Endurance): medium detail, 80% scale + FSR, tuned for low heat
+};
+
+// Optional per-game FSR 1.0 upscaling overlay layered on top of presets or Custom Config.wtf files.
+// 85% render scale (0.85) with FSR 1.0 (ResampleQuality 3) and tuned RCAS sharpening
+// (ResampleSharpness 0.5; in FSR 1.0 / WoW, 0.0 is sharpest and 2.0 is softest).
+extern NSString *const SPConfigUpscalingRenderScale;
+extern NSString *const SPConfigUpscalingResampleQuality;
+extern NSString *const SPConfigUpscalingResampleSharpness;
+extern const double SPConfigUpscalingScaleValue;
+
+// Honest read-only view of a game's current render-scale / Upscaling state from Config.wtf.
+typedef NS_ENUM(NSInteger, SPUpscalingStatus) {
+    SPUpscalingStatusOff = 0,           // Native (1.0 / omitted) or unparseable scale; Upscaling off
+    SPUpscalingStatusOn = 1,            // RenderScale ~0.85 with FSR 1.0 (ResampleQuality 3 / omitted)
+    SPUpscalingStatusLowerPreset = 2,   // Active preset already renders below 0.85 (Cool 60: 80%, Battery: 65%)
+    SPUpscalingStatusLowerInGame = 3,   // Custom/in-game RenderScale is already below 0.85 (never raised)
+    SPUpscalingStatusCustomInGame = 4,  // Custom/in-game RenderScale (> 0.85 and != 1.0, or ~0.85 non-FSR)
 };
 
 // Display name for Settings UI ("Custom", "Battery / Handheld", "Cool 60 (Endurance)", "Balanced", "High").
@@ -58,24 +75,41 @@ BOOL sp_config_ipv6_enabled_in_text(NSString *_Nullable text);
 
 // Detects whether `text`'s allowlisted graphics CVars match a built-in preset, or returns
 // SPGraphicsPresetCustom when missing or customized. Compares numeric graphics CVars with strict
-// C-locale decimal parsing (matching e.g. "1.000000" to "1" and MSAAQuality "<n>,0"), and tolerates
+// C-locale decimal parsing (matching e.g. "1.000000" to "1" and MSAAQuality "<n>,0"), tolerates
 // WoW omitting CVars that equal the flavor's compiled-in defaults when all non-default preset CVars
-// match. The flavor-aware variant uses Forever's own compiled-in defaults (e.g. graphicsQuality 5,
-// graphicsParticleDensity 3, graphicsGroundClutter 5) and tolerates absent graphicsViewDistance on
-// Classic-engine flavors (classic_era, anniversary, classic), which strip that unregistered CVar.
+// match, and preserves Balanced/High detection when the optional Upscaling overlay (RenderScale 0.85
+// + FSR 1.0) is active on top. The flavor-aware variant uses Forever's own compiled-in defaults and
+// tolerates absent graphicsViewDistance on Classic-engine flavors (classic_era, anniversary, classic).
 SPGraphicsPreset sp_config_detect_preset_in_text(NSString *_Nullable text);
 SPGraphicsPreset sp_config_detect_preset_in_text_for_flavor(NSString *_Nullable text, NSString *_Nullable flavor);
 
-// Pure text transform: updates or appends `updates` (every key must be in sp_config_allowlisted_cvars(),
-// every value must be safe single-line ASCII without quotes or control characters) in `text`, preserving
-// all comments, unknown/unrelated lines, ordering, UTF-8 BOM, and line endings untouched. When updating
-// an existing CVar that appears on multiple lines, updates the first occurrence in place and removes
-// later duplicates of that CVar. Appended CVars follow `order` (if provided) then sorted remaining keys.
+// Inspects `text` for the current Upscaling status and effective RenderScale (1.0 when omitted;
+// -1.0 when present but malformed/unparseable). Never writes or mutates anything.
+SPUpscalingStatus sp_config_detect_upscaling_in_text_for_flavor(NSString *_Nullable text,
+                                                                NSString *_Nullable flavor,
+                                                                double *_Nullable effectiveScaleOut);
+
+// Human-readable Settings subtitle for the current Upscaling status (nil when Off at native 100%).
+NSString *_Nullable sp_config_upscaling_note(SPUpscalingStatus status,
+                                             SPGraphicsPreset preset,
+                                             double effectiveScale);
+
+// Pure text transform: updates or appends `updates` and removes any allowlisted CVars in `removals`
+// (every key must be in sp_config_allowlisted_cvars(), every value must be safe single-line ASCII
+// without quotes or control characters) in `text`, preserving all comments, unknown/unrelated lines,
+// ordering, UTF-8 BOM, and line endings untouched. When updating an existing CVar that appears on
+// multiple lines, updates the first occurrence in place and removes later duplicates of that CVar.
+// Appended CVars follow `order` (if provided) then sorted remaining keys.
 // Returns nil and sets *problem if any key or value is rejected.
 NSString *_Nullable sp_config_apply_updates(NSString *_Nullable text,
                                             NSDictionary<NSString *, NSString *> *updates,
                                             NSArray<NSString *> *_Nullable order,
                                             NSString *_Nullable *_Nullable problem);
+NSString *_Nullable sp_config_apply_updates_and_removals(NSString *_Nullable text,
+                                                         NSDictionary<NSString *, NSString *> *_Nullable updates,
+                                                         NSArray<NSString *> *_Nullable removals,
+                                                         NSArray<NSString *> *_Nullable order,
+                                                         NSString *_Nullable *_Nullable problem);
 
 // Path-based file helpers (used by standalone tests; production launcher calls use the root-anchored
 // `*_in_root` APIs below). Refuses `.` / `..` path components, symlinks on the immediate parent
@@ -110,6 +144,11 @@ BOOL sp_config_read_state_in_root(NSString *documentsDir,
                                   BOOL *gamepadOut,
                                   SPGraphicsPreset *presetOut,
                                   NSString *_Nullable *_Nullable problem);
+BOOL sp_config_read_upscaling_in_root(NSString *documentsDir,
+                                      NSString *flavor,
+                                      SPUpscalingStatus *statusOut,
+                                      double *_Nullable effectiveScaleOut,
+                                      NSString *_Nullable *_Nullable problem);
 BOOL sp_config_set_gamepad_in_root(NSString *documentsDir,
                                    NSString *flavor,
                                    BOOL enabled,
@@ -118,6 +157,30 @@ BOOL sp_config_apply_preset_in_root(NSString *documentsDir,
                                     NSString *flavor,
                                     SPGraphicsPreset preset,
                                     NSString *_Nullable *_Nullable problem);
+// Applies `preset` while honoring an already-active Upscaling overlay on presets whose native scale
+// exceeds 0.85 (Balanced, High). Presets already below 0.85 (Cool 60, Battery) always keep their own
+// lower scale and never raise RenderScale to 0.85. When `backupOut` is non-NULL, sets it to the new
+// preset's canonical restore dictionary if Upscaling remains active, or nil otherwise (only on success).
+BOOL sp_config_apply_preset_preserving_upscaling_in_root(NSString *documentsDir,
+                                                         NSString *flavor,
+                                                         SPGraphicsPreset preset,
+                                                         NSDictionary<NSString *, NSString *> *_Nullable *_Nullable backupOut,
+                                                         NSString *_Nullable *_Nullable problem);
+// Turns the optional 85% FSR 1.0 Upscaling overlay on or off atomically in Config.wtf.
+// - Turning ON: if the current effective RenderScale is already strictly below 0.85 (Cool 60, Battery,
+//   or an in-game scale such as 0.50/0.70), leaves Config.wtf untouched without raising the scale
+//   (*backupOut = nil, returns YES). Otherwise snapshots the prior RenderScale, ResampleQuality, and
+//   ResampleSharpness into *backupOut (empty string marks an absent CVar) and writes 0.85 / 3 / 0.8.
+// - Turning OFF: if Config.wtf is currently at Upscaling On, restores `priorBackup` (removing CVars
+//   that were previously absent, or restoring the active preset's / WoW's defaults when `priorBackup`
+//   is nil). If the user already changed RenderScale in the game away from 0.85, leaves Config.wtf
+//   untouched so the user's in-game choice wins. On write failure, returns NO without changing Config.wtf.
+BOOL sp_config_set_upscaling_in_root(NSString *documentsDir,
+                                     NSString *flavor,
+                                     BOOL enabled,
+                                     NSDictionary<NSString *, NSString *> *_Nullable priorBackup,
+                                     NSDictionary<NSString *, NSString *> *_Nullable *_Nullable backupOut,
+                                     NSString *_Nullable *_Nullable problem);
 BOOL sp_config_read_network_state_in_root(NSString *documentsDir,
                                           NSString *flavor,
                                           BOOL *fastLoadingOut,

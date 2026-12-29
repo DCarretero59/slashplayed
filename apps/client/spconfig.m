@@ -18,6 +18,20 @@
 
 const NSUInteger SPConfigMaxFileBytes = 1024u * 1024u;
 
+NSString *const SPConfigUpscalingRenderScale = @"0.85";
+NSString *const SPConfigUpscalingResampleQuality = @"3";
+NSString *const SPConfigUpscalingResampleSharpness = @"0.5";
+const double SPConfigUpscalingScaleValue = 0.85;
+
+static NSArray<NSString *> *upscaling_cvar_keys(void) {
+    static NSArray<NSString *> *keys;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"RenderScale", @"ResampleQuality", @"ResampleSharpness"];
+    });
+    return keys;
+}
+
 static const NSUInteger max_dir_depth = 64;
 static const NSUInteger max_value_length = 32;
 static const int max_conflict_attempts = 3;
@@ -606,6 +620,20 @@ static BOOL msaa_value_matches(NSString *have, NSString *want) {
     return decimal_strings_equal(primary, want);
 }
 
+static BOOL upscaling_active_in_managed(NSDictionary<NSString *, NSString *> *managed) {
+    NSString *rs = managed[@"RenderScale"];
+    if (!rs || !decimal_strings_equal(rs, SPConfigUpscalingRenderScale)) return NO;
+    NSString *rq = managed[@"ResampleQuality"];
+    if (rq && !decimal_strings_equal(rq, SPConfigUpscalingResampleQuality)) return NO;
+    return YES;
+}
+
+static BOOL preset_allows_upscaling_overlay(SPGraphicsPreset preset) {
+    NSString *rs = sp_config_preset_cvars(preset)[@"RenderScale"];
+    double v = 0;
+    return rs && parse_strict_decimal(rs, &v) && v > SPConfigUpscalingScaleValue + 1e-4;
+}
+
 static BOOL managed_matches_preset(NSDictionary<NSString *, NSString *> *managed,
                                    SPGraphicsPreset preset,
                                    NSString *_Nullable flavor) {
@@ -614,11 +642,42 @@ static BOOL managed_matches_preset(NSDictionary<NSString *, NSString *> *managed
     NSDictionary<NSString *, NSString *> *defaults = wow_cvar_defaults_for_flavor(flavor);
     BOOL classic = is_classic_flavor(flavor);
     BOOL forever = is_forever_flavor(flavor);
+    BOOL withUpscaling = preset_allows_upscaling_overlay(preset) && upscaling_active_in_managed(managed);
     NSUInteger explicitMatches = 0;
+    NSUInteger nonUpscalingMatches = 0;
 
     for (NSString *key in sp_config_graphics_cvars()) {
         NSString *want = expected[key];
         NSString *have = managed[key];
+        BOOL isUpscalingKey = [key isEqualToString:@"RenderScale"] ||
+                              [key isEqualToString:@"ResampleQuality"] ||
+                              [key isEqualToString:@"ResampleSharpness"];
+
+        if (withUpscaling && isUpscalingKey) {
+            if ([key isEqualToString:@"RenderScale"]) {
+                // Already verified by upscaling_active_in_managed().
+                explicitMatches++;
+                continue;
+            }
+            if ([key isEqualToString:@"ResampleQuality"]) {
+                if (have) explicitMatches++;
+                continue;
+            }
+            // ResampleSharpness: accept either our tuned Upscaling value (0.5) or the preset's
+            // own value / compiled-in default (0.2, in case 85% was set in the game directly).
+            if (!have) {
+                NSString *defVal = defaults[key];
+                if (defVal && decimal_strings_equal(want, defVal)) continue;
+                return NO;
+            }
+            if (!decimal_strings_equal(have, SPConfigUpscalingResampleSharpness) &&
+                !decimal_strings_equal(have, want)) {
+                return NO;
+            }
+            explicitMatches++;
+            continue;
+        }
+
         if (!have) {
             // Classic-engine flavors strip graphicsViewDistance, shadowRt, and Forever-only CVars;
             // Retail/generic builds strip Forever-only CVars (giQuality, graphicsLightMode,
@@ -636,8 +695,9 @@ static BOOL managed_matches_preset(NSDictionary<NSString *, NSString *> *managed
             if (!decimal_strings_equal(have, want)) return NO;
         }
         explicitMatches++;
+        if (!isUpscalingKey) nonUpscalingMatches++;
     }
-    return explicitMatches > 0;
+    return withUpscaling ? (nonUpscalingMatches > 0) : (explicitMatches > 0);
 }
 
 static SPGraphicsPreset detect_preset_from_managed(NSDictionary<NSString *, NSString *> *managed,
@@ -654,12 +714,84 @@ static SPGraphicsPreset detect_preset_from_managed(NSDictionary<NSString *, NSSt
     return SPGraphicsPresetCustom;
 }
 
+static SPUpscalingStatus detect_upscaling_from_managed(NSDictionary<NSString *, NSString *> *managed,
+                                                       NSString *_Nullable flavor,
+                                                       double *_Nullable effectiveScaleOut) {
+    NSString *rs = managed[@"RenderScale"];
+    double scale = 1.0;
+    if (rs) {
+        double parsed = 0.0;
+        if (parse_strict_decimal(rs, &parsed) && parsed > 0.0) {
+            scale = parsed;
+        } else {
+            scale = -1.0;
+        }
+    }
+    if (effectiveScaleOut) *effectiveScaleOut = scale;
+
+    SPGraphicsPreset preset = detect_preset_from_managed(managed, flavor);
+    if (preset == SPGraphicsPresetEndurance || preset == SPGraphicsPresetBattery) {
+        return SPUpscalingStatusLowerPreset;
+    }
+    if (scale < 0.0) {
+        return SPUpscalingStatusOff;
+    }
+    if (fabs(scale - SPConfigUpscalingScaleValue) < 1e-4) {
+        NSString *rq = managed[@"ResampleQuality"];
+        if (!rq || decimal_strings_equal(rq, SPConfigUpscalingResampleQuality)) {
+            return SPUpscalingStatusOn;
+        }
+        return SPUpscalingStatusCustomInGame;
+    }
+    if (scale < SPConfigUpscalingScaleValue - 1e-4) {
+        return SPUpscalingStatusLowerInGame;
+    }
+    if (fabs(scale - 1.0) >= 1e-4) {
+        return SPUpscalingStatusCustomInGame;
+    }
+    return SPUpscalingStatusOff;
+}
+
 SPGraphicsPreset sp_config_detect_preset_in_text(NSString *text) {
     return detect_preset_from_managed(sp_config_parse_managed(text), nil);
 }
 
 SPGraphicsPreset sp_config_detect_preset_in_text_for_flavor(NSString *text, NSString *flavor) {
     return detect_preset_from_managed(sp_config_parse_managed(text), flavor);
+}
+
+SPUpscalingStatus sp_config_detect_upscaling_in_text_for_flavor(NSString *text,
+                                                                NSString *flavor,
+                                                                double *effectiveScaleOut) {
+    return detect_upscaling_from_managed(sp_config_parse_managed(text), flavor, effectiveScaleOut);
+}
+
+NSString *sp_config_upscaling_note(SPUpscalingStatus status,
+                                   SPGraphicsPreset preset,
+                                   double effectiveScale) {
+    switch (status) {
+        case SPUpscalingStatusOn:
+            return @"85% render scale (FSR 1.0)";
+        case SPUpscalingStatusLowerPreset: {
+            NSInteger pct = (NSInteger)llround(effectiveScale * 100.0);
+            return [NSString stringWithFormat:@"%@ already uses %ld%% scale",
+                                              sp_graphics_preset_name(preset), (long)pct];
+        }
+        case SPUpscalingStatusLowerInGame: {
+            NSInteger pct = (NSInteger)llround(effectiveScale * 100.0);
+            return [NSString stringWithFormat:@"Set to %ld%% in the game (below 85%%)", (long)pct];
+        }
+        case SPUpscalingStatusCustomInGame: {
+            if (fabs(effectiveScale - SPConfigUpscalingScaleValue) < 1e-4) {
+                return @"Set to 85% without FSR in the game";
+            }
+            NSInteger pct = (NSInteger)llround(effectiveScale * 100.0);
+            return [NSString stringWithFormat:@"Set to %ld%% in the game", (long)pct];
+        }
+        case SPUpscalingStatusOff:
+        default:
+            return nil;
+    }
 }
 
 static NSDictionary<NSString *, NSString *> *_Nullable validate_updates(NSDictionary<NSString *, NSString *> *updates,
@@ -690,15 +822,41 @@ static NSDictionary<NSString *, NSString *> *_Nullable validate_updates(NSDictio
     return [normalized copy];
 }
 
-NSString *sp_config_apply_updates(NSString *text,
-                                  NSDictionary<NSString *, NSString *> *updates,
-                                  NSArray<NSString *> *order,
-                                  NSString **problem) {
-    if (problem) *problem = nil;
-    NSDictionary<NSString *, NSString *> *normalized = validate_updates(updates, problem);
-    if (!normalized) return nil;
+static NSSet<NSString *> *_Nullable validate_removals(NSArray<NSString *> *_Nullable removals,
+                                                      NSDictionary<NSString *, NSString *> *normalizedUpdates,
+                                                      NSString **problem) {
+    NSMutableSet<NSString *> *normalized = [NSMutableSet setWithCapacity:removals.count];
+    for (id rawKey in removals ?: @[]) {
+        if (![rawKey isKindOfClass:NSString.class]) {
+            if (problem) *problem = @"config removal rejected: invalid CVar key";
+            return nil;
+        }
+        NSString *canonical = canonical_cvar_name((NSString *)rawKey);
+        if (!canonical) {
+            if (problem) *problem = @"config removal rejected: non-allowlisted CVar";
+            return nil;
+        }
+        if (normalizedUpdates[canonical]) {
+            if (problem) *problem = @"config update rejected: CVar listed in both updates and removals";
+            return nil;
+        }
+        [normalized addObject:canonical];
+    }
+    return [normalized copy];
+}
 
-    if (!normalized.count) return text ?: @"";
+NSString *sp_config_apply_updates_and_removals(NSString *text,
+                                               NSDictionary<NSString *, NSString *> *updates,
+                                               NSArray<NSString *> *removals,
+                                               NSArray<NSString *> *order,
+                                               NSString **problem) {
+    if (problem) *problem = nil;
+    NSDictionary<NSString *, NSString *> *normalized = validate_updates(updates ?: @{}, problem);
+    if (!normalized) return nil;
+    NSSet<NSString *> *removeSet = validate_removals(removals, normalized, problem);
+    if (!removeSet) return nil;
+
+    if (!normalized.count && !removeSet.count) return text ?: @"";
 
     NSUInteger bomCount = 0;
     NSString *prefEOL = nil;
@@ -708,18 +866,23 @@ NSString *sp_config_apply_updates(NSString *text,
 
     for (SPConfigLine *line in lines) {
         NSString *indent = nil, *canonKey = nil;
-        if (parse_allowlisted_line(line.content, &indent, &canonKey, NULL) && normalized[canonKey]) {
-            if (![replaced containsObject:canonKey]) {
-                SPConfigLine *updated = [SPConfigLine new];
-                updated.content = [NSString stringWithFormat:@"%@SET %@ \"%@\"", indent ?: @"", canonKey, normalized[canonKey]];
-                updated.eol = line.eol;
-                [outLines addObject:updated];
-                [replaced addObject:canonKey];
+        if (parse_allowlisted_line(line.content, &indent, &canonKey, NULL)) {
+            if ([removeSet containsObject:canonKey]) {
+                continue;
             }
-            // Later duplicate lines for an actively updated CVar are dropped so they can't override it.
-        } else {
-            [outLines addObject:line];
+            if (normalized[canonKey]) {
+                if (![replaced containsObject:canonKey]) {
+                    SPConfigLine *updated = [SPConfigLine new];
+                    updated.content = [NSString stringWithFormat:@"%@SET %@ \"%@\"", indent ?: @"", canonKey, normalized[canonKey]];
+                    updated.eol = line.eol;
+                    [outLines addObject:updated];
+                    [replaced addObject:canonKey];
+                }
+                // Later duplicate lines for an actively updated CVar are dropped so they can't override it.
+                continue;
+            }
         }
+        [outLines addObject:line];
     }
 
     // Collect keys that were not present in the file, honoring `order` then sorted remaining keys.
@@ -759,6 +922,13 @@ NSString *sp_config_apply_updates(NSString *text,
         [result appendString:line.eol];
     }
     return [result copy];
+}
+
+NSString *sp_config_apply_updates(NSString *text,
+                                  NSDictionary<NSString *, NSString *> *updates,
+                                  NSArray<NSString *> *order,
+                                  NSString **problem) {
+    return sp_config_apply_updates_and_removals(text, updates, nil, order, problem);
 }
 
 // ---- symlink-refusing directory & atomic file I/O
@@ -1382,6 +1552,19 @@ BOOL sp_config_read_state_in_root(NSString *documentsDir,
     return YES;
 }
 
+BOOL sp_config_read_upscaling_in_root(NSString *documentsDir,
+                                      NSString *flavor,
+                                      SPUpscalingStatus *statusOut,
+                                      double *effectiveScaleOut,
+                                      NSString **problem) {
+    *statusOut = SPUpscalingStatusOff;
+    if (effectiveScaleOut) *effectiveScaleOut = 1.0;
+    NSDictionary<NSString *, NSString *> *managed = sp_config_read_managed_in_root(documentsDir, flavor, problem);
+    if (!managed) return NO;
+    *statusOut = detect_upscaling_from_managed(managed, flavor, effectiveScaleOut);
+    return YES;
+}
+
 BOOL sp_config_transform_in_root(NSString *documentsDir,
                                  NSString *flavor,
                                  NSString *_Nullable (^transform)(NSString *text, BOOL existed, BOOL *writeOut),
@@ -1427,6 +1610,155 @@ BOOL sp_config_apply_preset_in_root(NSString *documentsDir, NSString *flavor, SP
         return NO;
     }
     return update_in_root(documentsDir, flavor, cvars, sp_config_graphics_cvars(), problem);
+}
+
+static NSDictionary<NSString *, NSString *> *snapshot_upscaling_backup(NSDictionary<NSString *, NSString *> *managed) {
+    NSMutableDictionary<NSString *, NSString *> *backup = [NSMutableDictionary dictionaryWithCapacity:3];
+    for (NSString *key in upscaling_cvar_keys()) {
+        NSString *val = managed[key];
+        backup[key] = (val && is_safe_value(val)) ? val : @"";
+    }
+    return [backup copy];
+}
+
+BOOL sp_config_apply_preset_preserving_upscaling_in_root(NSString *documentsDir,
+                                                         NSString *flavor,
+                                                         SPGraphicsPreset preset,
+                                                         NSDictionary<NSString *, NSString *> **backupOut,
+                                                         NSString **problem) {
+    if (problem) *problem = nil;
+    if (preset == SPGraphicsPresetCustom) {
+        if (backupOut) *backupOut = nil;
+        return YES;
+    }
+    NSDictionary<NSString *, NSString *> *baseCvars = sp_config_preset_cvars(preset);
+    if (!baseCvars.count) {
+        if (problem) *problem = @"unknown graphics preset";
+        return NO;
+    }
+    BOOL allowsOverlay = preset_allows_upscaling_overlay(preset);
+    __block NSDictionary<NSString *, NSString *> *nextBackup = nil;
+    __block NSString *transformProblem = nil;
+    BOOL ok = sp_config_transform_in_root(documentsDir, flavor, ^NSString *(NSString *text, BOOL existed, BOOL *writeOut) {
+        NSDictionary<NSString *, NSString *> *managed = existed ? sp_config_parse_managed(text) : @{};
+        BOOL keepUpscaling = allowsOverlay && (detect_upscaling_from_managed(managed, flavor, NULL) == SPUpscalingStatusOn);
+        NSMutableDictionary<NSString *, NSString *> *updates = [baseCvars mutableCopy];
+        if (keepUpscaling) {
+            updates[@"RenderScale"] = SPConfigUpscalingRenderScale;
+            updates[@"ResampleQuality"] = SPConfigUpscalingResampleQuality;
+            updates[@"ResampleSharpness"] = SPConfigUpscalingResampleSharpness;
+            nextBackup = @{
+                @"RenderScale": baseCvars[@"RenderScale"] ?: @"1.0",
+                @"ResampleQuality": baseCvars[@"ResampleQuality"] ?: @"3",
+                @"ResampleSharpness": baseCvars[@"ResampleSharpness"] ?: @"0.2",
+            };
+        } else {
+            nextBackup = nil;
+        }
+        *writeOut = YES;
+        NSString *err = nil;
+        NSString *res = sp_config_apply_updates(text, updates, sp_config_graphics_cvars(), &err);
+        if (!res) transformProblem = err;
+        return res;
+    }, problem);
+    if (!ok && problem && !*problem && transformProblem) *problem = transformProblem;
+    if (ok && backupOut) *backupOut = nextBackup;
+    return ok;
+}
+
+BOOL sp_config_set_upscaling_in_root(NSString *documentsDir,
+                                     NSString *flavor,
+                                     BOOL enabled,
+                                     NSDictionary<NSString *, NSString *> *priorBackup,
+                                     NSDictionary<NSString *, NSString *> **backupOut,
+                                     NSString **problem) {
+    if (problem) *problem = nil;
+    __block NSDictionary<NSString *, NSString *> *nextBackup = nil;
+    __block NSString *transformProblem = nil;
+
+    BOOL ok = sp_config_transform_in_root(documentsDir, flavor, ^NSString *(NSString *text, BOOL existed, BOOL *writeOut) {
+        NSDictionary<NSString *, NSString *> *managed = existed ? sp_config_parse_managed(text) : @{};
+        SPUpscalingStatus status = detect_upscaling_from_managed(managed, flavor, NULL);
+
+        if (enabled) {
+            // Never raise the render scale of a preset (Cool 60 / Battery) or in-game choice that
+            // already renders below 0.85.
+            if (status == SPUpscalingStatusLowerPreset || status == SPUpscalingStatusLowerInGame) {
+                nextBackup = nil;
+                *writeOut = NO;
+                return text;
+            }
+            if (status == SPUpscalingStatusOn) {
+                NSString *curSharp = managed[@"ResampleSharpness"];
+                if (curSharp && decimal_strings_equal(curSharp, SPConfigUpscalingResampleSharpness) &&
+                    managed[@"ResampleQuality"] && decimal_strings_equal(managed[@"ResampleQuality"], SPConfigUpscalingResampleQuality)) {
+                    nextBackup = priorBackup;
+                    *writeOut = NO;
+                    return text;
+                }
+                nextBackup = priorBackup ?: snapshot_upscaling_backup(managed);
+            } else {
+                nextBackup = snapshot_upscaling_backup(managed);
+            }
+            NSDictionary<NSString *, NSString *> *updates = @{
+                @"RenderScale": SPConfigUpscalingRenderScale,
+                @"ResampleQuality": SPConfigUpscalingResampleQuality,
+                @"ResampleSharpness": SPConfigUpscalingResampleSharpness,
+            };
+            *writeOut = YES;
+            NSString *err = nil;
+            NSString *res = sp_config_apply_updates(text, updates, upscaling_cvar_keys(), &err);
+            if (!res) transformProblem = err;
+            return res;
+        }
+
+        // Turning OFF: if Config.wtf is not currently at Upscaling On (e.g., already Off, on a
+        // lower-scale preset, or the player changed RenderScale in the game), leave Config.wtf
+        // untouched so the player's choice wins.
+        if (status != SPUpscalingStatusOn) {
+            nextBackup = nil;
+            *writeOut = NO;
+            return text;
+        }
+
+        NSMutableDictionary<NSString *, NSString *> *updates = [NSMutableDictionary dictionary];
+        NSMutableArray<NSString *> *removals = [NSMutableArray array];
+        BOOL hasBackup = NO;
+        if ([priorBackup isKindOfClass:NSDictionary.class]) {
+            for (NSString *key in upscaling_cvar_keys()) {
+                if (priorBackup[key] != nil) { hasBackup = YES; break; }
+            }
+        }
+        if (hasBackup) {
+            for (NSString *key in upscaling_cvar_keys()) {
+                id raw = priorBackup[key];
+                if ([raw isKindOfClass:NSString.class] && ((NSString *)raw).length > 0 && is_safe_value((NSString *)raw)) {
+                    updates[key] = (NSString *)raw;
+                } else {
+                    [removals addObject:key];
+                }
+            }
+        } else {
+            SPGraphicsPreset preset = detect_preset_from_managed(managed, flavor);
+            NSDictionary<NSString *, NSString *> *fallback = (preset == SPGraphicsPresetBalanced || preset == SPGraphicsPresetHigh)
+                ? sp_config_preset_cvars(preset)
+                : wow_cvar_defaults_for_flavor(flavor);
+            for (NSString *key in upscaling_cvar_keys()) {
+                updates[key] = fallback[key] ?: @"1.0";
+            }
+        }
+
+        nextBackup = nil;
+        *writeOut = YES;
+        NSString *err = nil;
+        NSString *res = sp_config_apply_updates_and_removals(text, updates, removals, upscaling_cvar_keys(), &err);
+        if (!res) transformProblem = err;
+        return res;
+    }, problem);
+
+    if (!ok && problem && !*problem && transformProblem) *problem = transformProblem;
+    if (ok && backupOut) *backupOut = nextBackup;
+    return ok;
 }
 
 BOOL sp_config_read_network_state_in_root(NSString *documentsDir,

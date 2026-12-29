@@ -8,6 +8,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- Each installed game in Slashplayed's Settings on the device now has an optional **Upscaling** toggle
+  (off by default) next to **Graphics Preset**. Turning it on draws the 3D world at 85% render scale with
+  FSR 1.0 upscaling and tuned sharpening to save graphics work while keeping text, menus, and buttons
+  sharp; the 3D picture is slightly softer. It works on top of **Balanced** and **High** without turning
+  them into **Custom**, never raises presets or in-game scales already below 85%, and restores your
+  previous scale when turned back off.
 - Companion's **Copy Game Files from This Mac** now automatically compacts shared CASC game stores when
   copying a subset of your Mac's installed games (enabled by default under **Settings > Games**, e.g.,
   repacking Forever alone to ~51 GB instead of ~147 GB shared with Retail) and caches the compacted store
