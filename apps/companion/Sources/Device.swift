@@ -710,25 +710,29 @@ struct Device: Identifiable, Hashable, Sendable {
         set { UserDefaults.standard.set(newValue.map { [$0.name, $0.udid, $0.kind.rawValue] }, forKey: "devices") }
     }
 
-    /// Where on the device a file is: the app's data container, or the system's crash, jetsam, and
-    /// resource reports (all apps', read-only).
-    enum Domain: Sendable {
+    /// Where on the device a file is: the app's data container, the system's crash, jetsam, and
+    /// resource reports (all apps', read-only), or a device-managed temporary scratch directory
+    /// (`--domain-type temporary --domain-identifier <id>`, completely separate from `app`).
+    enum Domain: Equatable, Sendable {
         case app, crashLogs
+        case temporary(String)
 
         var args: [String] {
             switch self {
             case .app: ["--domain-type", "appDataContainer", "--domain-identifier", Device.bundleID]
             case .crashLogs: ["--domain-type", "systemCrashLogs"]
+            case .temporary(let id): ["--domain-type", "temporary", "--domain-identifier", id]
             }
         }
     }
 
-    /// Copies a Mac file into the app's data container, at `destination` (e.g. Library/x.plist).
+    /// Copies a Mac file or directory into `domain` (default: the app's data container), at `destination`
+    /// (e.g. Library/x.plist).
     /// `beforeAttempt` (if provided) runs before every devicectl invocation (including drop retries) so
     /// callers such as `markDone` can abort cleanly if a snapshot changed during retry backoff.
     /// `onCommandStart` runs right before each individual devicectl invocation (including inner retries
     /// inside `Device.retrying`), so callers can measure only the winning command's duration.
-    func copy(_ source: URL, to destination: String,
+    func copy(_ source: URL, to destination: String, domain: Domain = .app,
               onDrop: (@Sendable (DropEvent) -> Void)? = nil,
               onCommandStart: (@Sendable () -> Void)? = nil,
               beforeAttempt: (@Sendable () async throws -> Void)? = nil,
@@ -740,8 +744,8 @@ struct Device: Identifiable, Hashable, Sendable {
             try await Self.retrying {
                 try await beforeAttempt?()
                 onCommandStart?()
-                try await inContainer(.app) {
-                    try await Shell.run(Self.xcrun, ["devicectl", "device", "copy", "to", "--device", udid] + Domain.app.args +
+                try await inContainer(domain) {
+                    try await Shell.run(Self.xcrun, ["devicectl", "device", "copy", "to", "--device", udid] + domain.args +
                                         ["--source", source.path, "--destination", destination])
                 }
             }
@@ -793,13 +797,15 @@ struct Device: Identifiable, Hashable, Sendable {
         return files
     }
 
-    /// Fast parser for standard `devicectl` UTC timestamps (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`), avoiding
-    /// `ISO8601DateFormatter` overhead on 28,000-file addon listings; returns `nil` for any other format
-    /// so callers fall back to `ISO8601DateFormatter`.
-    private static func parseISO8601UTC(_ s: String) -> Date? {
+    /// Fast parser for standard `devicectl` UTC timestamps with no fraction (`YYYY-MM-DDTHH:MM:SSZ`) or
+    /// exact 3-digit milliseconds (`YYYY-MM-DDTHH:MM:SS.mmmZ`), matching `ISO8601DateFormatter` bit-for-bit
+    /// while avoiding formatter overhead on 28,000-file addon listings. Returns `nil` for any other format
+    /// (including other fractional-second precision or impossible calendar dates) so callers fall back to
+    /// `ISO8601DateFormatter`.
+    static func parseISO8601UTC(_ s: String) -> Date? {
         let b = Array(s.utf8)
         let n = b.count
-        guard n >= 20, b[n - 1] == 0x5A, // 'Z'
+        guard (n == 20 || (n == 24 && b[19] == 0x2E)), b[n - 1] == 0x5A, // 'Z'
               b[4] == 0x2D, b[7] == 0x2D, b[10] == 0x54, b[13] == 0x3A, b[16] == 0x3A else { return nil }
         func digits(_ start: Int, _ count: Int) -> Int? {
             var v = 0
@@ -812,18 +818,20 @@ struct Device: Identifiable, Hashable, Sendable {
         }
         guard let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2),
               let hour = digits(11, 2), let minute = digits(14, 2), let second = digits(17, 2),
-              (1...12).contains(month), (1...31).contains(day),
-              (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else { return nil }
-        var frac = 0.0
-        if n > 20 {
-            guard b[19] == 0x2E, n > 21 else { return nil }
-            var scale = 0.1
-            for i in 20..<(n - 1) {
-                let c = b[i]
-                guard c >= 0x30 && c <= 0x39 else { return nil }
-                frac += Double(c - 0x30) * scale
-                scale *= 0.1
-            }
+              (1...12).contains(month), (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else { return nil }
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let maxDay: Int = switch month {
+        case 2: isLeap ? 29 : 28
+        case 4, 6, 9, 11: 30
+        default: 31
+        }
+        guard day >= 1 && day <= maxDay else { return nil }
+        let millis: Int
+        if n == 24 {
+            guard let ms = digits(20, 3) else { return nil }
+            millis = ms
+        } else {
+            millis = 0
         }
         // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm, exact for Gregorian calendar).
         let y = month <= 2 ? year - 1 : year
@@ -833,7 +841,8 @@ struct Device: Identifiable, Hashable, Sendable {
         let doy = (153 * m + 2) / 5 + day - 1
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
         let days = era * 146_097 + doe - 719_468
-        let secs = Double(days) * 86_400.0 + Double(hour * 3600 + minute * 60 + second) + frac
+        let wholeSecs = Int64(days) * 86_400 + Int64(hour * 3600 + minute * 60 + second)
+        let secs = millis == 0 ? Double(wholeSecs) : Double(wholeSecs) + Double(millis) / 1000.0
         return Date(timeIntervalSince1970: secs)
     }
 

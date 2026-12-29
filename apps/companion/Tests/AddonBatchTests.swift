@@ -13,11 +13,12 @@ final class AddonBatchTests: PlayHarness {
     private static let folderCall = "copy to " + addonsDir
     private static let listCall = "info files " + addonsDir + " -r"
 
-    private var savedLimits: (Int, Int64, Int)!
+    private var savedLimits: (Int, Int64, Int, Duration)!
 
     override func setUp() async throws {
         try await super.setUp()
-        savedLimits = (AddonSync.addonBatchFiles, AddonSync.addonBatchBytes, AddonSync.addonBatchLeast)
+        savedLimits = (AddonSync.addonBatchFiles, AddonSync.addonBatchBytes, AddonSync.addonBatchLeast, AddonSync.missingFileRecheckWait)
+        AddonSync.missingFileRecheckWait = .milliseconds(1)
         AddonSync.AddonJournal.Store.forget()
         AddonSync.resetStagingBaseDirectory()
         // Fake device needs app installed so devicectl container lookup succeeds.
@@ -27,7 +28,7 @@ final class AddonBatchTests: PlayHarness {
     }
 
     override func tearDown() async throws {
-        (AddonSync.addonBatchFiles, AddonSync.addonBatchBytes, AddonSync.addonBatchLeast) = savedLimits
+        (AddonSync.addonBatchFiles, AddonSync.addonBatchBytes, AddonSync.addonBatchLeast, AddonSync.missingFileRecheckWait) = savedLimits
         AddonSync.resetStagingBaseDirectory()
         AddonSync.AddonJournal.Store.forget()
         try await super.tearDown()
@@ -71,13 +72,28 @@ final class AddonBatchTests: PlayHarness {
         includeAddons: Bool = true,
         includeSavedVariables: Bool = false,
         keepScale: Bool = false,
+        useTemporaryTrial: Bool = true,
         onProgress: (@Sendable (AddonSync.Progress) -> Void)? = nil,
-        onCopyFolder: (@Sendable (URL, String) -> Void)? = nil
+        onCopyFolder: (@Sendable (URL, String) -> Void)? = nil,
+        onListFolder: (@Sendable (String, TimeInterval) -> Void)? = nil
     ) async throws -> (outcome: AddonSync.PushWorkflowOutcome, calls: [String], seconds: TimeInterval) {
         try clearCallsLog()
         let dev = fakeDevice
         let journal = AddonSync.AddonJournal.Store(udid: dev.udid)
         let t0 = ProcessInfo.processInfo.systemUptime
+        let copyTmp: (@Sendable (URL, String, String, @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void)?
+        let listTmp: (@Sendable (String, String, @escaping @Sendable (Device.DropEvent) -> Void) async throws -> [String: (size: Int64, date: Date)])?
+        if useTemporaryTrial {
+            copyTmp = { @Sendable localDir, dest, domainID, onDrop in
+                try await dev.copy(localDir, to: dest, domain: .temporary(domainID), onDrop: onDrop)
+            }
+            listTmp = { @Sendable subdir, domainID, onDrop in
+                try await dev.files(in: subdir, recursive: true, domain: .temporary(domainID), onDrop: onDrop)
+            }
+        } else {
+            copyTmp = nil
+            listTmp = nil
+        }
         let outcome = try await AddonSync.runPushWorkflow(
             targetDeviceName: dev.name,
             pollInterval: .zero,
@@ -102,8 +118,13 @@ final class AddonBatchTests: PlayHarness {
                 try await dev.copy(localDir, to: dest, onDrop: onDrop)
             },
             listFolder: { subdir, onDrop in
-                try await dev.files(in: subdir, recursive: true, onDrop: onDrop)
+                let lt0 = ProcessInfo.processInfo.systemUptime
+                let res = try await dev.files(in: subdir, recursive: true, onDrop: onDrop)
+                onListFolder?(subdir, ProcessInfo.processInfo.systemUptime - lt0)
+                return res
             },
+            copyToTemporary: copyTmp,
+            listTemporary: listTmp,
             fetchFile: { path, localDest, onDrop in
                 try await dev.fetch(path, to: localDest, onDrop: onDrop)
             },
@@ -246,8 +267,10 @@ final class AddonBatchTests: PlayHarness {
         }
         XCTAssertEqual(totalCreated, 27_857)
 
-        // Measure peak temporary staging size across batches.
+        // Measure peak temporary staging size and whole-folder listing count/time across batches.
         let peakStagingBytes = Locked<Int64>(0)
+        let listingStats = Locked<(wholeCount: Int, wholeSec: TimeInterval, addonCount: Int, addonSec: TimeInterval)>((0, 0, 0, 0))
+        let addonsDir = Self.addonsDir
         (AddonSync.addonBatchFiles, AddonSync.addonBatchBytes, AddonSync.addonBatchLeast) = (1024, 32_000_000, 8)
         let batched = try await runPush(source: src, includeAddons: true, includeSavedVariables: false, onCopyFolder: { dir, _ in
             var size: Int64 = 0
@@ -262,12 +285,22 @@ final class AddonBatchTests: PlayHarness {
                 }
             }
             peakStagingBytes.withLock { if size > $0 { $0 = size } }
+        }, onListFolder: { subdir, elapsed in
+            listingStats.withLock {
+                if subdir == addonsDir {
+                    $0.wholeCount += 1
+                    $0.wholeSec += elapsed
+                } else {
+                    $0.addonCount += 1
+                    $0.addonSec += elapsed
+                }
+            }
         })
 
         guard case .synced(_, let res) = batched.outcome else { return XCTFail("expected synced") }
         XCTAssertEqual(res.copiedFiles, 27_857)
         XCTAssertEqual(res.copiedBytes, Int64(27_857 * 256))
-        // Before: 27,857 single copy calls (+ 2 overhead = 27,859). After: ~65 calls at 1024 files/batch!
+        // Before: 27,857 single copy calls (+ 2 overhead = 27,859). After: ~64 calls (including 3 trial calls)!
         XCTAssertLessThan(batched.calls.count, 90, "expected <90 devicectl calls, got \(batched.calls.count)")
         XCTAssertLessThanOrEqual(peakStagingBytes.value, AddonSync.addonBatchBytes)
         XCTAssertGreaterThan(peakStagingBytes.value, 0)
@@ -276,7 +309,8 @@ final class AddonBatchTests: PlayHarness {
         guard case .upToDate = second.outcome else { return XCTFail("expected upToDate on repeat sync") }
         XCTAssertEqual(second.calls.filter { $0.hasPrefix("copy to ") }.count, 0)
 
-        let benchLine = "BENCH_454_ADDONS: limit=\(AddonSync.addonBatchFiles) files=\(totalCreated) calls=\(batched.calls.count) mac_sec=\(String(format: "%.2f", batched.seconds)) peak_stage_bytes=\(peakStagingBytes.value) repeat_calls=\(second.calls.count)\n"
+        let ls = listingStats.value
+        let benchLine = "BENCH_454_ADDONS: limit=\(AddonSync.addonBatchFiles) files=\(totalCreated) calls=\(batched.calls.count) mac_sec=\(String(format: "%.2f", batched.seconds)) peak_stage_bytes=\(peakStagingBytes.value) whole_lists=\(ls.wholeCount) whole_list_sec=\(String(format: "%.2f", ls.wholeSec)) addon_lists=\(ls.addonCount) addon_list_sec=\(String(format: "%.2f", ls.addonSec)) repeat_calls=\(second.calls.count)\n"
         if let outPath = ProcessInfo.processInfo.environment["SP_BENCH_OUT"] {
             let url = URL(fileURLWithPath: outPath)
             if let fh = try? FileHandle(forWritingTo: url) {
@@ -468,7 +502,9 @@ final class AddonBatchTests: PlayHarness {
             try putPhoneBack()
             AddonSync.AddonJournal.Store.forget()
             try setControl("folder", mode)
-            let run = try await runPush(source: src)
+            // Disable the temporary-domain pre-check here so we directly exercise post-batch verification
+            // and fallback on Interface/AddOns/ itself.
+            let run = try await runPush(source: src, useTemporaryTrial: false)
             guard case .synced(_, let res) = run.outcome else { return XCTFail("expected synced for \(mode)") }
             XCTAssertEqual(res.copiedFiles, 18, mode)
             for i in 0..<18 {
@@ -521,14 +557,16 @@ final class AddonBatchTests: PlayHarness {
             AddonSync.AddonJournal.Store.forget()
             try setControl("folder", mode)
             do {
-                _ = try await runPush(source: src)
+                // Disable the temporary-domain pre-check here so we directly exercise Interface/AddOns/
+                // post-batch loss detection (the temporary-domain trial is tested separately below).
+                _ = try await runPush(source: src, useTemporaryTrial: false)
                 XCTFail("expected existingFilesMissingAfterBatch for \(mode)")
             } catch let failure as AddonSync.PartialFailure {
                 guard case AddonSync.SyncError.existingFilesMissingAfterBatch(let count) = failure.underlying else {
                     return XCTFail("expected existingFilesMissingAfterBatch, got \(failure.underlying)")
                 }
                 XCTAssertGreaterThanOrEqual(count, 2)
-                XCTAssertTrue(failure.failureMessage.contains("went missing after a folder copy"), failure.failureMessage)
+                XCTAssertTrue(failure.failureMessage.contains("aren't listed after a folder copy"), failure.failureMessage)
                 XCTAssertTrue(pipeline.log.contains { $0.contains("aren't listed after a folder copy") })
             }
         }
@@ -582,7 +620,7 @@ final class AddonBatchTests: PlayHarness {
 
         // 9a. Transient drop mid-batch recovers automatically.
         try setControl("folder", "stop 2 Connection interrupted")
-        let recovered = try await runPush(source: src)
+        let recovered = try await runPush(source: src, useTemporaryTrial: false)
         guard case .synced(_, let recRes) = recovered.outcome else { return XCTFail("expected synced") }
         XCTAssertEqual(recRes.copiedFiles, 16)
         XCTAssertEqual(text("Documents/_forever_/Interface/AddOns/DropPack/f03.lua"), "real-bytes-03")
@@ -595,7 +633,7 @@ final class AddonBatchTests: PlayHarness {
         try setControl("fault", "\(firstFolderCall + 1) \(firstFolderCall + 20) Connection interrupted")
 
         do {
-            _ = try await runPush(source: src)
+            _ = try await runPush(source: src, useTemporaryTrial: false)
             XCTFail("expected drop PartialFailure")
         } catch let failure as AddonSync.PartialFailure {
             XCTAssertEqual(failure.completedFiles, 1) // only file 0 was confirmed before batch 1 dropped
@@ -614,7 +652,7 @@ final class AddonBatchTests: PlayHarness {
         // single files (never stuck!) and overwrites corrupt f03 with real bytes!
         try setControl("folder", nil)
         try setControl("fault", "9 16 Connection interrupted") // drops on folder copy attempts
-        let next = try await runPush(source: src)
+        let next = try await runPush(source: src, useTemporaryTrial: false)
         guard case .synced(_, let nextRes) = next.outcome else { return XCTFail("expected synced after fallback") }
         XCTAssertGreaterThanOrEqual(nextRes.copiedFiles, 13)
         // Corrupt file was overwritten with real bytes!
@@ -765,7 +803,7 @@ final class AddonBatchTests: PlayHarness {
         // 12a. Game opened mid-sync (writes pid & updates built-in SPKeyboard) during batch 1.
         let spkbPath = device("Documents/_forever_/Interface/AddOns/SPKeyboard/SPKeyboard.lua").path
         let pidPath = home.appending(path: "\(Self.phone)/pid").path
-        try before(call: 4, "printf '1234' > '\(pidPath)'; printf 'v2-from-launcher' > '\(spkbPath)'")
+        try before(call: 7, "printf '1234' > '\(pidPath)'; printf 'v2-from-launcher' > '\(spkbPath)'")
         let midOpen = try await runPush(source: src)
         guard case .synced(_, let moRes) = midOpen.outcome else { return XCTFail("expected synced") }
         XCTAssertEqual(moRes.copiedFiles, 18)
@@ -775,7 +813,7 @@ final class AddonBatchTests: PlayHarness {
         try putPhoneBack()
         AddonSync.AddonJournal.Store.forget()
         let started = home.appending(path: "cancel-started")
-        try before(call: 4, "touch '\(started.path)'; sleep 1")
+        try before(call: 7, "touch '\(started.path)'; sleep 1")
         let task = Task {
             try await self.runPush(source: src)
         }
@@ -809,5 +847,224 @@ final class AddonBatchTests: PlayHarness {
         }
         AddonSync.removeLeftoverPushStagingDirectories()
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stageTest.path).sorted(), kept.sorted())
+    }
+
+    // MARK: 13. Temporary-Domain Merge Trial (Passes, Fails Safely on clear/nested/lose/error, Skipped When Small)
+
+    func testTemporaryDomainTrialPassesFailsSafelyAndSkipsWhenSmall() async throws {
+        let src = root.appending(path: "src-trial")
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        for i in 0..<12 {
+            try writeSource(src, "_forever_/Interface/AddOns/TrialPack/f\(String(format: "%02d", i)).lua", "trial \(i)", date: t)
+        }
+        try write(device("Documents/_forever_/Interface/AddOns/SPKeyboard/SPKeyboard.lua"), data: Data("built-in".utf8))
+        try write(device("Documents/_forever_/Interface/AddOns/OldAddon/keep.lua"), data: Data("keep".utf8))
+        try keepPhone()
+        (AddonSync.addonBatchFiles, AddonSync.addonBatchLeast) = (10, 4)
+
+        // 13a. Trial passes: 2 temp copies + 1 temp list, then folder batches run on Interface/AddOns.
+        let passRun = try await runPush(source: src)
+        guard case .synced(_, let passRes) = passRun.outcome else { return XCTFail("expected synced") }
+        XCTAssertEqual(passRes.copiedFiles, 12)
+        XCTAssertEqual(passRun.calls.filter { $0 == "copy to temp:trial" }.count, 2)
+        XCTAssertEqual(passRun.calls.filter { $0 == "info files temp:trial -r" }.count, 1)
+        XCTAssertGreaterThanOrEqual(passRun.calls.filter { $0 == "copy to \(Self.addonsDir)/TrialPack" }.count, 2)
+
+        // 13b. clear, nested, lose, and temporary-domain error: Interface/AddOns is NEVER touched by a
+        // folder copy, existing addons stay intact, and all 12 files sync singly without failing!
+        for (control, value) in [("folder", "clear"), ("folder", "nested"), ("folder", "lose "), ("temp_error", "temporary domain unsupported")] {
+            try putPhoneBack()
+            AddonSync.AddonJournal.Store.forget()
+            try setControl("folder", nil)
+            try setControl("temp_error", nil)
+            try setControl(control, value)
+            let run = try await runPush(source: src)
+            guard case .synced(_, let res) = run.outcome else { return XCTFail("expected single-file fallback success for \(control)=\(value)") }
+            XCTAssertEqual(res.copiedFiles, 12, "\(control)=\(value)")
+            // Zero folder copies to Interface/AddOns or TrialPack!
+            XCTAssertFalse(run.calls.contains(Self.folderCall), "\(control)=\(value)")
+            XCTAssertFalse(run.calls.contains("copy to \(Self.addonsDir)/TrialPack"), "\(control)=\(value)")
+            // Existing device-only addons completely untouched!
+            XCTAssertEqual(text("Documents/_forever_/Interface/AddOns/SPKeyboard/SPKeyboard.lua"), "built-in", "\(control)=\(value)")
+            XCTAssertEqual(text("Documents/_forever_/Interface/AddOns/OldAddon/keep.lua"), "keep", "\(control)=\(value)")
+            for i in 0..<12 {
+                XCTAssertEqual(text("Documents/_forever_/Interface/AddOns/TrialPack/f\(String(format: "%02d", i)).lua"), "trial \(i)")
+            }
+        }
+        try setControl("folder", nil)
+        try setControl("temp_error", nil)
+
+        // 13c. Fewer files than a batch (4 files = 1 single + 3 remaining < addonBatchLeast=4): NO trial!
+        try putPhoneBack()
+        AddonSync.AddonJournal.Store.forget()
+        let smallSrc = root.appending(path: "src-small-trial")
+        for i in 0..<4 {
+            try writeSource(smallSrc, "_forever_/Interface/AddOns/SmallPack/f\(i).lua", "s\(i)", date: t)
+        }
+        let smallRun = try await runPush(source: smallSrc)
+        guard case .synced(_, let smallRes) = smallRun.outcome else { return XCTFail("expected synced") }
+        XCTAssertEqual(smallRes.copiedFiles, 4)
+        XCTAssertEqual(smallRun.calls.filter { $0.contains("temp:") }.count, 0, "must not run temporary trial when fewer files than a batch")
+    }
+
+    // MARK: 14. Two Short Listings of Existing File Then Full 3rd Listing Continues Without False Alarm
+
+    func testTwoShortListingsThenFullOneContinues() async throws {
+        let src = root.appending(path: "src-recheck")
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        for i in 0..<2 {
+            try writeSource(src, "_forever_/Interface/AddOns/RecheckA/f\(i).lua", "a\(i)", date: t)
+        }
+        for i in 0..<8 {
+            try writeSource(src, "_forever_/Interface/AddOns/RecheckB/f\(i).lua", "b\(i)", date: t)
+        }
+        try write(device("Documents/_forever_/Interface/AddOns/OldAddon/keep.lua"), data: Data("keep".utf8))
+        try keepPhone()
+        (AddonSync.addonBatchFiles, AddonSync.addonBatchLeast) = (10, 4)
+
+        let probe = try await runPush(source: src, useTemporaryTrial: false)
+        let firstListCall = try XCTUnwrap(probe.calls.firstIndex { $0 == Self.listCall }) + 1
+
+        // Two consecutive short listings omitting OldAddon, then 3rd listing returns full list -> succeeds!
+        try putPhoneBack()
+        AddonSync.AddonJournal.Store.forget()
+        try setControl("short", "\(firstListCall) \(firstListCall + 1) OldAddon")
+        let run = try await runPush(source: src, useTemporaryTrial: false)
+        guard case .synced(_, let res) = run.outcome else { return XCTFail("expected synced after 3rd listing") }
+        XCTAssertEqual(res.copiedFiles, 10)
+        XCTAssertEqual(text("Documents/_forever_/Interface/AddOns/OldAddon/keep.lua"), "keep")
+        // Verify 3 listings ran for batch 1 (first short, second short, and 3rd full after wait);
+        // batch 2 only touches RecheckB (now present on device) so it lists RecheckB directly.
+        XCTAssertEqual(run.calls.filter { $0 == Self.listCall }.count, 3)
+    }
+
+    // MARK: 15. Journal Cleanup: batchDroppedBefore Cleared After Good Batch & Deleted-Addon Dirty Pruned
+
+    func testJournalClearsBatchDroppedAfterGoodBatchAndPrunesDeletedAddonDirty() async throws {
+        let src = root.appending(path: "src-journal")
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        for i in 0..<12 {
+            try writeSource(src, "_forever_/Interface/AddOns/KeepPack/f\(String(format: "%02d", i)).lua", "k\(i)", date: t)
+        }
+        (AddonSync.addonBatchFiles, AddonSync.addonBatchLeast) = (10, 4)
+
+        let store = AddonSync.AddonJournal.Store(udid: Self.phone)
+        let deletedForever = "\(Self.addonsDir)/DeletedAddon/gone.lua"
+        let otherFlavor = "Documents/_retail_/Interface/AddOns/RetailAddon/stay.lua"
+        store.save(AddonSync.AddonJournal(dirty: [deletedForever, otherFlavor], batchDroppedBefore: true))
+
+        // Track whether batchDroppedBefore clears right after the first whole batch arrives.
+        let clearedAfterFirstBatch = Locked(false)
+        let batchCount = Locked(0)
+        let run = try await runPush(source: src, onListFolder: { _, _ in
+            let n = batchCount.withLock { $0 += 1; return $0 }
+            if n == 2 {
+                // By the time batch 2's listing runs, batch 1 arrived whole and cleared batchDroppedBefore.
+                if !store.load().batchDroppedBefore {
+                    clearedAfterFirstBatch.value = true
+                }
+            }
+        })
+        guard case .synced(_, let res) = run.outcome else { return XCTFail("expected synced") }
+        XCTAssertEqual(res.copiedFiles, 12)
+        XCTAssertTrue(clearedAfterFirstBatch.value, "batchDroppedBefore should clear after a batch arrives whole")
+
+        let after = store.load()
+        XCTAssertFalse(after.batchDroppedBefore)
+        XCTAssertFalse(after.dirty.contains(deletedForever), "deleted addon dirty entry for synced flavor should be pruned")
+        XCTAssertTrue(after.dirty.contains(otherFlavor), "other flavor's dirty entry must be preserved")
+
+        // Also verify an up-to-date sync prunes a stale deleted-addon dirty entry for that flavor.
+        store.save(AddonSync.AddonJournal(dirty: [deletedForever, otherFlavor], batchDroppedBefore: true))
+        let upToDateRun = try await runPush(source: src)
+        guard case .upToDate = upToDateRun.outcome else { return XCTFail("expected upToDate") }
+        let afterUpToDate = store.load()
+        XCTAssertFalse(afterUpToDate.batchDroppedBefore)
+        XCTAssertFalse(afterUpToDate.dirty.contains(deletedForever))
+        XCTAssertTrue(afterUpToDate.dirty.contains(otherFlavor))
+    }
+
+    // MARK: 16. Device.parseISO8601UTC Exact Parity With ISO8601DateFormatter
+
+    func testParseISO8601UTCMatchesFormatterExactly() {
+        let iso = ISO8601DateFormatter()
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        func formatterDate(_ s: String) -> Date? {
+            isoFrac.date(from: s) ?? iso.date(from: s)
+        }
+
+        // 1. All 1,000 millisecond values (.000 ... .999).
+        for ms in 0..<1000 {
+            let s = String(format: "2026-12-28T23:59:59.%03dZ", ms)
+            XCTAssertEqual(Device.parseISO8601UTC(s), formatterDate(s), s)
+        }
+
+        // 2. Leap days, year ends, epoch, and boundary dates.
+        let edgeCases = [
+            "1970-01-01T00:00:00Z",
+            "1970-01-01T00:00:00.000Z",
+            "1999-12-31T23:59:59Z",
+            "1999-12-31T23:59:59.999Z",
+            "2000-02-29T12:34:56Z",
+            "2000-02-29T12:34:56.789Z",
+            "2024-02-29T00:00:00.001Z",
+            "2025-12-31T23:59:59Z",
+            "2026-01-01T00:00:00.000Z",
+            "2400-02-29T23:59:59.500Z",
+        ]
+        for s in edgeCases {
+            XCTAssertEqual(Device.parseISO8601UTC(s), formatterDate(s), s)
+        }
+
+        // 3. 3,000 deterministic pseudo-random dates (whole-second and 3-digit millisecond forms).
+        var rng: UInt64 = 0x51A5_410D_C0DE_1234
+        func nextRand() -> UInt64 {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return rng >> 16
+        }
+        let calendar = Calendar(identifier: .gregorian)
+        var utc = calendar
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        for i in 0..<3000 {
+            let secs = Int64(nextRand() % 3_500_000_000) // 1970..2080
+            let baseDate = Date(timeIntervalSince1970: Double(secs))
+            let comps = utc.dateComponents([.year, .month, .day, .hour, .minute, .second], from: baseDate)
+            let s: String
+            if i % 2 == 0 {
+                let ms = Int(nextRand() % 1000)
+                s = String(format: "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                           comps.year!, comps.month!, comps.day!, comps.hour!, comps.minute!, comps.second!, ms)
+            } else {
+                s = String(format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                           comps.year!, comps.month!, comps.day!, comps.hour!, comps.minute!, comps.second!)
+            }
+            XCTAssertEqual(Device.parseISO8601UTC(s), formatterDate(s), s)
+        }
+
+        // 4. Impossible dates fall back to ISO8601DateFormatter (which rolls over e.g. Feb 30 -> Mar 2),
+        //    so `parseISO8601UTC(s) ?? formatterDate(s)` matches `formatterDate(s)` exactly.
+        let impossible = [
+            "2025-02-29T00:00:00Z",
+            "2025-02-30T12:00:00.000Z",
+            "1900-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2025-04-31T00:00:00Z",
+            "2025-06-31T00:00:00.123Z",
+            "2025-13-01T00:00:00Z",
+            "2025-00-10T00:00:00Z",
+            "2025-01-00T00:00:00Z",
+            "2025-01-01T24:00:00Z",
+        ]
+        for s in impossible {
+            XCTAssertNil(Device.parseISO8601UTC(s), s)
+            XCTAssertEqual(Device.parseISO8601UTC(s) ?? formatterDate(s), formatterDate(s), s)
+        }
+
+        // 5. Non-3-digit fractional seconds must fall back to formatter (parseISO8601UTC returns nil).
+        for s in ["2025-01-01T00:00:00.5Z", "2025-01-01T00:00:00.50Z", "2025-01-01T00:00:00.123456Z", "2025-01-01T00:00:00+02:00"] {
+            XCTAssertNil(Device.parseISO8601UTC(s), "must fall back to ISO8601DateFormatter for \(s)")
+        }
     }
 }

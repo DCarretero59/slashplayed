@@ -823,6 +823,15 @@ final class Pipeline {
                         onDrop(event)
                     }, retryAction: retryAction)
                 },
+                copyToTemporary: { localDirectory, dest, domainID, onDrop in
+                    try await targetDevice.copy(localDirectory, to: dest, domain: .temporary(domainID), onDrop: onDrop, retryAction: retryAction)
+                },
+                listTemporary: { subdir, domainID, onDrop in
+                    try await targetDevice.files(in: subdir, recursive: true, domain: .temporary(domainID), onDrop: { event in
+                        Device.notifyDrop(event)
+                        onDrop(event)
+                    }, retryAction: retryAction)
+                },
                 fetchFile: { devicePath, localDest, onDrop in
                     try await Device.retrying {
                         try await targetDevice.fetch(devicePath, to: localDest, onDrop: { event in

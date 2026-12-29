@@ -72,8 +72,10 @@ def finish(status, error=""):
 
 
 verb = " ".join(words[:3])
-what = {"device info files": options.get("--subdirectory", "") + (" -r" if "--recurse" in options else ""),
-        "device copy to": options.get("--destination"), "device copy from": options.get("--source")}.get(verb, "")
+domain_prefix = "temp:" if options.get("--domain-type") == "temporary" else ""
+what = {"device info files": domain_prefix + options.get("--subdirectory", "") + (" -r" if "--recurse" in options else ""),
+        "device copy to": domain_prefix + (options.get("--destination") or ""),
+        "device copy from": domain_prefix + (options.get("--source") or "")}.get(verb, "")
 line = (verb.replace("device ", "", 1) + " " + (what or "")).strip()
 with open(os.path.join(home, "calls.log"), "a+") as f:
     f.write(line + "\n")
@@ -211,6 +213,21 @@ def copy(source, to):
         os.utime(to)
 
 
+def domain_root():
+    if options.get("--domain-type") == "temporary":
+        temp_err = read("temp_error").strip()
+        if temp_err:
+            finish(1, "ERROR: " + temp_err)
+        ident = options.get("--domain-identifier", "")
+        if not ident or "/" in ident or ".." in ident:
+            finish(1, "ERROR: Invalid temporary domain identifier")
+        root = os.path.join(device, "temp", ident)
+        os.makedirs(root, exist_ok=True)
+        return root
+    container()
+    return data
+
+
 def container():
     if not os.path.exists(app):
         finish(1, "ERROR: The specified file could not be transferred. (ContainerLookupErrorDomain error -1.)")
@@ -234,9 +251,10 @@ elif verb == "device info processes":
 elif verb == "device info lockState":
     result({"passcodeRequired": False})
 elif verb == "device info files":
-    container()
-    root, files = os.path.join(data, options["--subdirectory"]), []
-    if "/" in options["--subdirectory"] and not os.path.isdir(root):
+    base = domain_root()
+    sub = options.get("--subdirectory", "")
+    root, files = (os.path.join(base, sub) if sub else base), []
+    if ("/" in sub or options.get("--domain-type") == "temporary" and sub) and not os.path.isdir(root):
         # The text a dropped connection gives a listing too.
         finish(1, "ERROR: The system failed to get a list of files on the remote device")
     unicode_form = read("unicode_form").strip()
@@ -262,8 +280,8 @@ elif verb == "device info files":
             finish(0)
     result({"files": files})
 elif verb == "device copy to":
-    container()
-    source, path = options["--source"], os.path.join(data, options["--destination"])
+    base = domain_root()
+    source, path = options["--source"], os.path.join(base, options["--destination"])
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
     except OSError as e:
