@@ -47,10 +47,10 @@ enum GameFiles {
         }
     }
 
-    /// Thrown when the device still has what an empty file was to replace (`shown`, its size there), or doesn't show it.
+    /// Thrown when the device still has what an empty file was to replace (`shown`, its size there).
     struct NotEmptied: LocalizedError, NonRetryableError {
         var destination: String
-        var shown: Int64?
+        var shown: Int64
         var errorDescription: String? { "\((destination as NSString).lastPathComponent) on the device couldn't be replaced" }
     }
 
@@ -58,7 +58,9 @@ enum GameFiles {
     /// between the two leaves what any stop in a copy does: the copy marker says `copying`, so the launcher won't
     /// load a game over it, and the next Play sends the file, its size being wrong. `sizeThere`, when everything is
     /// copied again, looks whether the empty one is there: the size and date of the file after it can't tell. When
-    /// it is, `onEmptied` is called: a file that's its whole size after that was replaced, whatever its date.
+    /// it is, `onEmptied` is called: a file that's its whole size after that was replaced, whatever its date. A device
+    /// that lists the file no more was sent the empty one too, and may never list those: stopping there would
+    /// stop every Play at the same file. One the plan's listing lacked already says nothing by that, so its date counts.
     static func send(_ file: Copy, sizeThere: (() async throws -> Int64?)? = nil, onEmptied: () -> Void = {},
                      _ copy: (URL) async throws -> Void) async throws {
         if file.looksSent {
@@ -69,10 +71,8 @@ enum GameFiles {
             if let sizeThere {
                 var size = try await sizeThere()
                 if size == nil { size = try await sizeThere() }
-                // What isn't shown may well be empty now, so the file goes before this fails: a stop leaves it whole.
-                if size == nil { try await copy(file.source) }
-                guard size == 0 else { throw NotEmptied(destination: file.destination, shown: size) }
-                onEmptied()
+                if let size, size != 0 { throw NotEmptied(destination: file.destination, shown: size) }
+                if size == 0 || file.reason != .missing { onEmptied() }
             }
         }
         if let date = file.newDate {
@@ -1114,16 +1114,17 @@ enum GameFiles {
         /// does when the app is next opened, and until then every sync's delete list, which replaces the last one, names
         /// them. Kept once the copy is done: a file there with another size or date is a new one.
         var leftovers: [String: Transfer.Stamp] = [:]
-        /// While everything goes again (`again`): the files seen empty on the device just before they went, whose size
-        /// alone then says they were replaced (notReplaced).
+        /// While everything goes again (`again`): the files seen empty on the device just before they went, or listed no
+        /// more once an empty one was sent (GameFiles.send), whose size alone then says they were replaced (notReplaced).
         var emptied: Set<String> = []
         /// Those the device didn't show as they were sent, once all had gone. Each goes after an empty one the next
         /// time, so its size settles it: a devicectl that lists other dates than it was given can't keep the copy
         /// from finishing, and every game from starting.
         var notShown: Set<String> = []
         /// The device's store was whole until this copy wrote `copying`, and no file of the store has been replaced
-        /// since: the copy can still be called off (Pipeline.syncGameFiles).
-        var untouched = false
+        /// since: the copy can still be called off (Pipeline.syncGameFiles). Nil until the request's first copy, and
+        /// false for good from the first file on: what else is known of that one can be forgotten (`invalidate`).
+        var untouched: Bool?
 
         private struct Stored: Codable {
             struct Entry: Codable {
@@ -1153,7 +1154,7 @@ enum GameFiles {
                                    Transfer.Stamp(size: $0.size, date: Date(timeIntervalSinceReferenceDate: $0.referenceTime))
                                },
                                emptied: Set(decoded.emptied ?? []), notShown: Set(decoded.notShown ?? []),
-                               untouched: decoded.untouched ?? false)
+                               untouched: decoded.untouched)
         }
 
         func save(for udid: String, defaults: UserDefaults = .standard) {
@@ -1166,16 +1167,16 @@ enum GameFiles {
                 dirty: dirty.sorted(), again: again?.timeIntervalSinceReferenceDate,
                 leftovers: leftovers.isEmpty ? nil : leftovers.mapValues { .init(size: $0.size, referenceTime: $0.date.timeIntervalSinceReferenceDate) },
                 emptied: emptied.isEmpty ? nil : emptied.sorted(), notShown: notShown.isEmpty ? nil : notShown.sorted(),
-                untouched: untouched ? true : nil)
+                untouched: untouched)
             if let data = try? JSONEncoder().encode(stored) {
                 defaults.set(data, forKey: Self.key(for: udid))
             }
         }
 
         /// Whether Copy Everything Again can be called off at `error`, the device having kept the file an empty one was
-        /// to replace: it was the store's first, so the store is as it was. (One that isn't shown may be empty.)
+        /// to replace: it was the store's first, so the store is as it was.
         func canCallOff(_ error: Error) -> Bool {
-            guard again != nil, untouched, let kept = error as? NotEmptied, (kept.shown ?? 0) > 0 else { return false }
+            guard again != nil, untouched == true, let kept = error as? NotEmptied else { return false }
             return !copiedStamps.keys.contains { GameFiles.isStore($0) } && !dirty.contains { GameFiles.isStore($0) && $0 != kept.destination }
         }
 
@@ -1184,7 +1185,13 @@ enum GameFiles {
             if again == nil { self = CopyJournal(again: date, leftovers: leftovers) }
         }
 
+        /// These were replaced on the device, or may have been.
+        mutating func touched(_ destinations: some Sequence<String>) {
+            if untouched == true, destinations.contains(where: GameFiles.isStore) { untouched = false }
+        }
+
         mutating func recordCopied(_ stamps: [String: Transfer.Stamp]) {
+            touched(stamps.keys)
             for (dest, stamp) in stamps where dest != GameFiles.copyMarker && !GameFiles.isVolatileSource(dest) {
                 copiedStamps[dest] = stamp
                 dirty.remove(dest)
@@ -1199,6 +1206,7 @@ enum GameFiles {
         }
 
         mutating func invalidate(_ destinations: [String]) {
+            touched(destinations)
             for dest in destinations {
                 copiedStamps.removeValue(forKey: dest)
             }
@@ -1776,6 +1784,12 @@ enum GameFiles {
                     }
                 }
 
+                // On this Mac before it goes, so a kill can't leave a store with a file replaced that counts as the old
+                // one: its own bytes go at once, or only an empty one, which the device may still keep.
+                if activeJournal.untouched == true, GameFiles.isStore(copy) {
+                    if copy.looksSent { activeJournal.markDirty([copy.destination]) } else { activeJournal.touched([copy.destination]) }
+                    persistJournal()
+                }
                 do {
                     try await copyFile(copy, { event in
                         let (st, sequence) = attemptState.withLock { st -> (AttemptState, Int) in
@@ -1804,6 +1818,7 @@ enum GameFiles {
                 } catch let e as CancellationError {
                     ticker?.cancel()
                     await ticker?.value
+                    activeJournal.touched([copy.destination])
                     // Persist any dirty/changed files seen so far plus the interrupted in-flight file
                     // (and revalidate watched sources) before propagating CancellationError.
                     let cancelDiff = validateSnapshot(storeSnapshot, extraCopied: copiedWatched, sourceStamp: sourceStamp)
@@ -1820,6 +1835,8 @@ enum GameFiles {
                 } catch {
                     ticker?.cancel()
                     await ticker?.value
+                    // A call that failed may have done its work all the same.
+                    if !(error is NotEmptied) { activeJournal.touched([copy.destination]) }
                     // Preserve typed and fatal device failures even if the Mac source disappeared at the same time.
                     if !marker, !(error is Device.AppMissing), !(error is Signing.Problem),
                        !Device.isFatalDevicectlError(error), sourceStamp(copy.source) == nil {
@@ -1850,6 +1867,8 @@ enum GameFiles {
 
                 ticker?.cancel()
                 await ticker?.value
+                // Whatever became of the Mac's file meanwhile.
+                activeJournal.touched([copy.destination])
 
                 if marker {
                     try Task.checkCancellation()

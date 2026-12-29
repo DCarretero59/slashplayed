@@ -1990,8 +1990,8 @@ final class Pipeline {
         let destinations = Set(copies.map(\.destination)), emptied = Locked<Set<String>>([])
         if plan.again {
             var journal = journalStore.load()
-            // With the marker among the copies, the device's said nothing was under way.
-            if destinations.contains(GameFiles.copyMarker) { journal.untouched = true }
+            // With the marker among the copies, the device's said nothing was under way. Only asked at the request's first.
+            if journal.untouched == nil { journal.untouched = destinations.contains(GameFiles.copyMarker) }
             journal.emptied.subtract(destinations)
             journalStore.save(journal)
         }

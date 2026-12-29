@@ -298,14 +298,86 @@ final class CopyAgainTests: PlayHarness {
         XCTAssertTrue(can(.init(copiedStamps: [index: sent], dirty: [archive, index], again: Date(), untouched: true), kept))
         XCTAssertFalse(can(.init(copiedStamps: [other: sent], again: Date(), untouched: true), kept))
         XCTAssertFalse(can(.init(dirty: [other], again: Date(), untouched: true), kept))
-        XCTAssertFalse(can(.init(again: Date()), kept), "a store another copy left unfinished")
+        XCTAssertFalse(can(.init(again: Date(), untouched: false), kept), "a store another copy left unfinished")
+        XCTAssertFalse(can(.init(again: Date()), kept))
         XCTAssertFalse(can(.init(untouched: true), kept))
-        for shown in [nil, 0] as [Int64?] { XCTAssertFalse(can(.init(again: Date(), untouched: true), GameFiles.NotEmptied(destination: archive, shown: shown))) }
         XCTAssertFalse(can(.init(again: Date(), untouched: true), Failure("Something else")))
+        /// After `path` went, and what's known of it was forgotten.
+        func after(_ path: String, _ forget: (inout GameFiles.CopyJournal) -> Void) -> Bool {
+            var journal = GameFiles.CopyJournal(again: Date(), untouched: true)
+            journal.recordCopied([path: sent])
+            forget(&journal)
+            return can(journal, kept)
+        }
+        XCTAssertFalse(after(other) { $0.invalidate([other]) }, "it wasn't on the device as it was sent")
+        XCTAssertFalse(after(archive) { $0.markDirty([archive]) }, "Battle.net changed the only one that went")
+        XCTAssertTrue(after(index) { $0.invalidate([index]) }, "not the store's")
+        var gone = GameFiles.CopyJournal(again: Date(), untouched: true)
+        gone.invalidate([other])
+        XCTAssertFalse(can(gone, kept))
     }
 
-    /// The store's folder listed without its archives: they're looked for as the plan found them. When that lacks them too, a
-    /// file is never left empty for it, and the next Play goes on.
+    /// Once a file of the store was replaced, it's never called off, though each turned out wrong and is forgotten: the
+    /// store there isn't the old one. Not when the device's marker is gone since, either.
+    func testNotCalledOffOnceAFileWasReplaced() async throws {
+        try damageAll()
+        try keepPhone()
+        for markerGone in [false, true] {
+            try damagedAgain()
+            try strange("stops halfway")
+            let first = try await again()
+            XCTAssertNotNil(first.failure)
+            XCTAssertFalse(journal.copiedStamps.keys.contains { GameFiles.isStore($0) })
+            XCTAssertEqual(journal.untouched, false)
+            if markerGone { try FileManager.default.removeItem(at: device(GameFiles.copyMarker)) }
+            try strange("keeps a file an empty one is sent to")
+            try await openCompanion()
+            let second = try await play()
+            XCTAssertFalse(second.launched)
+            XCTAssertEqual(second.failure?.contains("couldn't be replaced"), true, second.failure ?? "it worked")
+            XCTAssertEqual(second.failure?.contains("delete Slashplayed from the iPhone"), true)
+            XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying)
+            XCTAssertNotNil(journal.again)
+            try strange(nil)
+            let next = try await play()
+            XCTAssertNil(next.failure)
+            XCTAssertTrue(next.launched)
+            try assertGood("\(markerGone)")
+        }
+    }
+
+    /// A devicectl that never lists an empty file, for good: each goes whole all the same, in one Play, those the plan's
+    /// listing had left out too. With other dates as well, one more at most.
+    func testADevicectlThatDoesntListEmptyFiles() async throws {
+        try await damagedIndexes()
+        let calls = try await again().calls
+        let planned = try XCTUnwrap(calls.firstIndex(of: "copy to " + GameFiles.copyMarker))
+        for (what, plays) in [("doesn't list empty files", 1), ("doesn't list empty files, gives an old date", 2)] {
+            for listed in [true, false] {
+                let message = "\(what), \(listed)"
+                try damagedAgain()
+                try strange(what)
+                if !listed { try short(1...planned, "Data/data/data.0") }
+                let first = try await again()
+                XCTAssertEqual(pipeline.log.contains { $0.contains("store: not on the device: data/data.0") }, !listed, message)
+                XCTAssertEqual(first.failure == nil, plays == 1, "\(message): \(first.failure ?? "it worked")")
+                XCTAssertFalse(try data().contains { GameFiles.isStore($0.key) && $0.value == "" }, message)
+                if plays == 2 {
+                    // Only a file the plan's listing lacked needs its date.
+                    XCTAssertEqual(journal.notShown.contains(archive), !listed, message)
+                    try await openCompanion()
+                    let second = try await play()
+                    XCTAssertNil(second.failure, message)
+                    XCTAssertTrue(second.launched, message)
+                }
+                try assertGood(message)
+                try strange(nil)
+            }
+        }
+    }
+
+    /// The store's folder listed without its archives: they're looked for as the plan found them. When that lacks them too,
+    /// the copy goes on: the plan had them, so the empty ones went.
     func testAnEmptyFileThatIsntListed() async throws {
         try damageAll()
         try keepPhone()
@@ -321,14 +393,22 @@ final class CopyAgainTests: PlayHarness {
         try damagedAgain()
         try before(call: first, "mv '\(device("Documents/Data/data").path)' away; mkdir '\(device("Documents/Data/data").path)'")
         try before(call: first + 4, "rmdir '\(device("Documents/Data/data").path)'; mv away '\(device("Documents/Data/data").path)'")
-        let stopped = try await again()
-        XCTAssertNotNil(stopped.failure)
-        XCTAssertFalse(try data().contains { GameFiles.isStore($0.key) && $0.value == "" }, "\(stopped.calls)")
-        XCTAssertNotNil(journal.again)
+        let gone = try await again()
+        XCTAssertNil(gone.failure)
+        try assertGood("not listed at all")
         let next = try await play()
         XCTAssertNil(next.failure)
         XCTAssertTrue(next.launched)
-        try assertGood("not listed at all")
+
+        // A listing that fails still stops it, and the next Play goes on.
+        try damagedAgain()
+        try fail(first...(first + 500), "Something else went wrong")
+        let stopped = try await again()
+        XCTAssertNotNil(stopped.failure)
+        XCTAssertNotNil(journal.again)
+        let last = try await play()
+        XCTAssertNil(last.failure)
+        try assertGood("a listing that failed")
     }
 
     // MARK: The CDN indexes, in folders
