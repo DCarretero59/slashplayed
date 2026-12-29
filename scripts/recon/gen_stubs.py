@@ -259,6 +259,8 @@ static void spd_install(id<MTLDevice> dev);
 static void spdd_install(id<MTLDevice> dev);
 // SP_COLOR_DRAW: a pass drawn straight into the copy the next one reads (shims/metal/spcolordraw.m, #included below).
 static void spcd_install(id<MTLDevice> dev);
+// SP_CLOCK_TRIAL: the class of Metal's own commit work (shims/metal/spcommit.m, #included below).
+static void spcq_install(id<MTLDevice> dev);
 
 static void sp_add_device_props(id dev) {
     static dispatch_once_t once;
@@ -288,6 +290,7 @@ static void sp_add_device_props(id dev) {
         spd_install(dev);
         spdd_install(dev);  // after the dump: it sees what's encoded, not what was asked for
         spcd_install(dev);
+        spcq_install(dev);
     });
 }
 
@@ -387,7 +390,8 @@ EXTRA_INCLUDES = {
     "CoreFoundation": ["shims/ident/spcf.c", "shims/appkit/spnotice.m"],
     "Foundation": ["shims/ident/spfoundation.m"],
     # BC textures stored uncompressed and decoded on the CPU, on GPUs without BC (the A15 and A16).
-    "Metal": ["shims/metal/spbc.m", "shims/metal/spgpudump.m", "shims/metal/spdepthdraw.m", "shims/metal/spcolordraw.m"],
+    "Metal": ["shims/metal/spbc.m", "shims/metal/spgpudump.m", "shims/metal/spdepthdraw.m", "shims/metal/spcolordraw.m",
+              "shims/metal/spcommit.m"],
 }
 
 # Libraries that get a shim even though visionOS has every symbol the client imports from them, so

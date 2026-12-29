@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     sppl_thread was[SPPL_MOST];  // the threads that are lowered
     int count, priority;         // how many, and to what
+    const char *name;            // of which pool
     BOOL never;                  // they couldn't be, and that won't change
 } sppl_pool;
 
@@ -40,13 +41,13 @@ static uint64_t sppl_tid(thread_act_t port) {
     return thread_info(port, THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &n) == KERN_SUCCESS ? id.thread_id : 0;
 }
 
-static void sppl_each(void (^use)(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x)) {
+static void sppl_each(const char *name, void (^use)(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x)) {
     thread_act_array_t list = NULL;
     mach_msg_type_number_t n = 0;
     if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return;
     for (mach_msg_type_number_t i = 0; i < n; i++) {
         thread_extended_info_data_t x;
-        if (sppl_info(list[i], &x) && !strncmp(x.pth_name, SPPL_NAME, strlen(SPPL_NAME))) use(list[i], sppl_tid(list[i]), &x);
+        if (sppl_info(list[i], &x) && !strncmp(x.pth_name, name, strlen(name))) use(list[i], sppl_tid(list[i]), &x);
         mach_port_deallocate(mach_task_self(), list[i]);
     }
     vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
@@ -64,11 +65,13 @@ static BOOL sppl_has(thread_act_t port, int policy, int priority) {
     return NO;
 }
 
-// Why the pool couldn't be lowered, or nil. What was done before that is in *p, for sppl_restore.
-static NSString *sppl_lower(sppl_pool *p, int priority) {
+static NSString *const SPPL_NONE = @"no pool threads";
+
+// Why the pool with that name couldn't be lowered, or nil. What was done before that is in *p, for sppl_restore.
+static NSString *sppl_lower(sppl_pool *p, const char *name, int priority) {
     __block NSString *problem = nil;
-    p->count = 0, p->priority = priority, p->never = NO;
-    sppl_each(^(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x) {
+    p->count = 0, p->priority = priority, p->name = name, p->never = NO;
+    sppl_each(name, ^(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x) {
         if (problem) return;
         if (p->count == SPPL_MOST) { problem = @"more pool threads than expected", p->never = YES; return; }
         pthread_t t = pthread_from_mach_thread_np(port);
@@ -81,12 +84,13 @@ static NSString *sppl_lower(sppl_pool *p, int priority) {
             p->never = YES;
             return;
         }
+        if (param.sched_priority <= priority) return;  // low already
         p->was[p->count++] = (sppl_thread){tid, policy, param.sched_priority, x->pth_policy};
         param.sched_priority = priority;
         if (pthread_setschedparam(t, policy, &param) || !sppl_has(port, x->pth_policy, priority))
             problem = @"a pool thread's priority wasn't taken";
     });
-    return problem ?: p->count ? nil : @"no pool threads";
+    return problem ?: p->count ? nil : SPPL_NONE;
 }
 
 // YES once every lowered thread that still lives has what it had. One the client has set since is the client's, and
@@ -94,7 +98,8 @@ static NSString *sppl_lower(sppl_pool *p, int priority) {
 static BOOL sppl_restore(sppl_pool *p) {
     sppl_pool was = *p;
     __block int left = 0;
-    sppl_each(^(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x) {
+    if (!was.count) return YES;
+    sppl_each(was.name, ^(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x) {
         (void)x;
         for (int i = 0; i < was.count; i++) {
             const sppl_thread *s = &was.was[i];
@@ -151,7 +156,7 @@ static void sppl_apply(sppl_step step, const char *why) {
     dispatch_async(sppl_queue, ^{
         if (step == SPPL_LOWER && sppl_on) {
             NSString *problem = sppl_lowered.count && !sppl_restore(&sppl_lowered) ? @"not all of it has its own priority back yet" : nil;
-            if (!problem && sppl_allowed()) problem = sppl_lower(&sppl_lowered, SPPL_PRIORITY);
+            if (!problem && sppl_allowed()) problem = sppl_lower(&sppl_lowered, SPPL_NAME, SPPL_PRIORITY);
             if (problem) {
                 sppl_not_lowered(problem);
             } else if (sppl_lowered.count) {

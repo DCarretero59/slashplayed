@@ -46,6 +46,7 @@ final class ClockTrialTests: XCTestCase {
     func testWhenItsRaisedFollowsTheFrames() throws { try check("adapt") }
     func testThePoolFeatureStandsAside() throws { try check("feature") }
     func testAPoolThatIsMadeLaterIsUsedThen() throws { try check("nopool") }
+    func testWithoutMetalsQueueTheThirdIsLeftOut() throws { try check("nometal") }
     func testNoPolicyInLowPowerMode() throws { try check("lowpower") }
     func testNoPolicyWhenTheBaselineIsLate() throws { try check("latebase") }
     func testACapChangeEndsAPolicy() throws { try check("capchange") }

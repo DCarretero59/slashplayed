@@ -71,8 +71,9 @@
 # ("power:" lines), from the battery's gauge, read that often through the helper (1: 10 s, 5..60 s).
 # SP_STAY_CONNECTED=awake has the AppKit shim (shims/appkit/spstay.m, an experiment, iPad and iPhone) keep the game
 # running for up to 5 minutes while another app is in front, by playing silence; "away:" lines say how it went.
-# SP_CLOCK_TRIAL=1 or 2 has the AppKit shim (spclock.m, a measuring tool) put the client's worker pool, or that and the
-# main thread, on the slow cores in every other stats window, beginning with that one; use it with SP_MAIN_QOS=1.
+# SP_CLOCK_TRIAL=1, 2, or 3 has the AppKit shim (spclock.m, a measuring tool) put the client's worker pool, that and the
+# main thread, or all but the audio threads, on the slow cores in every other stats window, beginning with that one; use
+# it with SP_MAIN_QOS=1.
 # SP_POOL_CORES=1 has the AppKit shim (sppool.m, an experiment) keep the client's worker pool on the slow cores while a
 # frame rate cap holds.
 # SP_MAIN_QOS=1 has the launcher (spmainqos.h, an experiment) keep the main thread in the user-interactive class, which
