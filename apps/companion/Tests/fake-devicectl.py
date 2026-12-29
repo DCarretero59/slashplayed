@@ -72,8 +72,10 @@ def finish(status, error=""):
 
 
 verb = " ".join(words[:3])
-what = {"device info files": options.get("--subdirectory", "") + (" -r" if "--recurse" in options else ""),
-        "device copy to": options.get("--destination"), "device copy from": options.get("--source")}.get(verb, "")
+domain_prefix = "temp:" if options.get("--domain-type") == "temporary" else ""
+what = {"device info files": domain_prefix + options.get("--subdirectory", "") + (" -r" if "--recurse" in options else ""),
+        "device copy to": domain_prefix + (options.get("--destination") or ""),
+        "device copy from": domain_prefix + (options.get("--source") or "")}.get(verb, "")
 line = (verb.replace("device ", "", 1) + " " + (what or "")).strip()
 with open(os.path.join(home, "calls.log"), "a+") as f:
     f.write(line + "\n")
@@ -129,29 +131,57 @@ def same(source, to):
     return (t.st_size, int(t.st_mtime)) == (s.st_size, int(s.st_mtime))
 
 
+def remove_tree_contents(root):
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        for name in filenames:
+            os.remove(os.path.join(dirpath, name))
+        for name in dirnames:
+            os.rmdir(os.path.join(dirpath, name))
+
+
 def copy_folder(source, to):
-    """A folder's files (no folders in it: none is sent with any)."""
+    """Copies a folder tree's files into `to`, keeping existing files beside them."""
     kind, _, what = read("folder").partition(" ")
     if kind == "nested":
         to = os.path.join(to, os.path.basename(source))
-    os.makedirs(to, exist_ok=True)
+    try:
+        os.makedirs(to, exist_ok=True)
+    except OSError as e:
+        finish(1, f"ERROR: {e}")
     if kind == "clear":
-        for name in os.listdir(to):
-            os.remove(os.path.join(to, name))
+        remove_tree_contents(to)
         if what:
             finish(1, "ERROR: " + what)
-    left, _, error = what.partition(" ") if kind == "stop" else ("", "", "")
-    for i, name in enumerate(sorted(os.listdir(source))):
-        a, b = os.path.join(source, name), os.path.join(to, name)
+    left, _, error = what.partition(" ") if kind in ("stop", "stop-corrupt") else ("", "", "")
+    rel_files = []
+    for dirpath, dirnames, filenames in os.walk(source):
+        dirnames.sort()
+        for fn in sorted(filenames):
+            rel_files.append(os.path.relpath(os.path.join(dirpath, fn), source))
+    for i, rel in enumerate(rel_files):
+        a, b = os.path.join(source, rel), os.path.join(to, rel)
+        parent = os.path.dirname(b)
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as e:
+            finish(1, f"ERROR: {e}")
+        if os.path.isdir(b):
+            finish(1, "ERROR: Is a directory")
         if i == 4 and killing("during"):
+            s = os.stat(a)
             with open(b, "wb") as g:
-                g.write(bytes(os.stat(a).st_size))
+                g.write(bytes(s.st_size))
             kill()
-        stopped = kind == "stop" and i == int(left)
-        if stopped or kind == "cut" and name.startswith(what):
+        stopped = kind in ("stop", "stop-corrupt") and i == int(left)
+        if stopped and kind == "stop-corrupt" or kind == "corrupt" and rel.startswith(what):
+            s = os.stat(a)
+            with open(b, "wb") as g:
+                g.write(bytes(s.st_size))
+            os.utime(b, ns=(s.st_atime_ns, s.st_mtime_ns))
+        elif stopped or kind == "cut" and rel.startswith(what):
             with open(a, "rb") as f, open(b, "wb") as g:
                 g.write(f.read()[:-1])
-        elif not (kind == "lose" and name.startswith(what)) and not same(a, b):
+        elif not (kind == "lose" and rel.startswith(what)) and not same(a, b):
             copy(a, b)
         if stopped:
             os.remove(os.path.join(home, "folder"))
@@ -183,6 +213,21 @@ def copy(source, to):
         os.utime(to)
 
 
+def domain_root():
+    if options.get("--domain-type") == "temporary":
+        temp_err = read("temp_error").strip()
+        if temp_err:
+            finish(1, "ERROR: " + temp_err)
+        ident = options.get("--domain-identifier", "")
+        if not ident or "/" in ident or ".." in ident:
+            finish(1, "ERROR: Invalid temporary domain identifier")
+        root = os.path.join(device, "temp", ident)
+        os.makedirs(root, exist_ok=True)
+        return root
+    container()
+    return data
+
+
 def container():
     if not os.path.exists(app):
         finish(1, "ERROR: The specified file could not be transferred. (ContainerLookupErrorDomain error -1.)")
@@ -206,17 +251,24 @@ elif verb == "device info processes":
 elif verb == "device info lockState":
     result({"passcodeRequired": False})
 elif verb == "device info files":
-    container()
-    root, files = os.path.join(data, options["--subdirectory"]), []
-    if "/" in options["--subdirectory"] and not os.path.isdir(root):
+    base = domain_root()
+    sub = options.get("--subdirectory", "")
+    root, files = (os.path.join(base, sub) if sub else base), []
+    if ("/" in sub or options.get("--domain-type") == "temporary" and sub) and not os.path.isdir(root):
         # The text a dropped connection gives a listing too.
         finish(1, "ERROR: The system failed to get a list of files on the remote device")
+    unicode_form = read("unicode_form").strip()
+    if unicode_form:
+        import unicodedata
     for folder, _, names in os.walk(root):
         for name in names:
             path = os.path.join(folder, name)
             s = os.stat(path)
             date = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(s.st_mtime)) + ".%03dZ" % (s.st_mtime % 1 * 1000)
-            files.append({"relativePath": os.path.relpath(path, root), "resources": {"isDirectory": False},
+            rel = os.path.relpath(path, root)
+            if unicode_form:
+                rel = unicodedata.normalize(unicode_form, rel)
+            files.append({"relativePath": rel, "resources": {"isDirectory": False},
                           "metadata": {"size": s.st_size, "lastModDate": date}})
         if "--recurse" not in options:
             break
@@ -228,11 +280,16 @@ elif verb == "device info files":
             finish(0)
     result({"files": files})
 elif verb == "device copy to":
-    container()
-    source, path = options["--source"], os.path.join(data, options["--destination"])
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    base = domain_root()
+    source, path = options["--source"], os.path.join(base, options["--destination"])
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError as e:
+        finish(1, f"ERROR: {e}")
     if os.path.isdir(source):
         copy_folder(source, path)
+    elif os.path.isdir(path):
+        finish(1, "ERROR: Is a directory")
     elif not same(source, path):
         copy(source, path)
 elif verb == "device copy from":

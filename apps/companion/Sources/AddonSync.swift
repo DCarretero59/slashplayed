@@ -187,6 +187,7 @@ enum AddonSync {
         case clientProcessCheckFailed(deviceName: String, reason: String)
         case sameSourceAndDestination
         case nothingSelected
+        case existingFilesMissingAfterBatch(count: Int)
 
         var errorDescription: String? {
             switch self {
@@ -212,6 +213,9 @@ enum AddonSync {
                 return "Choose two different paired devices to mirror SavedVariables between."
             case .nothingSelected:
                 return "Choose AddOns, SavedVariables / Profiles, or both to sync."
+            case .existingFilesMissingAfterBatch(let count):
+                let verb = count == 1 ? "isn't" : "aren't"
+                return "\(SetupStatus.count(count, "existing addon file")) on the device \(verb) listed after a folder copy; stopped folder batching so nothing else is affected. Sync again to check or restore any missing addons."
             }
         }
     }
@@ -444,6 +448,10 @@ enum AddonSync {
         /// When true, `executePush` fetches the target's existing `EllesmereUI.lua` and preserves
         /// `EllesmereUIDB.ppUIScale` / `ppUIScaleAuto` before pushing (skipping upload if merged bytes match).
         var preserveEllesmereScale: Bool = false
+        /// When true, a prior interrupted run left this destination dirty AND the device currently shows
+        /// the same size and mtime, so `devicectl` would skip copying over a potentially half-sent file.
+        /// `executePush` sends an empty file first (singly) before sending the real file.
+        var looksSent: Bool = false
     }
 
     struct Plan: Equatable, Sendable {
@@ -467,6 +475,9 @@ enum AddonSync {
         var targetDeviceAccountCount: Int
         var destinationHasEllesmereUI: Bool
         var destinationEllesmereDate: Date?
+        /// True when this plan scanned `Interface/AddOns/` (so a finished sync can prune stale addon
+        /// `dirty` entries for `flavor` without touching another flavor's or a SavedVariables-only run's).
+        var includedAddons: Bool = false
 
         var redactedAccounts: [String] {
             [resolvedSourceAccount, resolvedTargetAccount].compactMap { $0 }.filter { !$0.isEmpty }
@@ -1163,6 +1174,8 @@ enum AddonSync {
     // MARK: - Delta Planning (Mac -> Device & Device -> Device)
 
     /// Plans a delta sync of AddOns and/or SavedVariables from `sourceRoot` to `deviceFiles` for `flavor`.
+    /// Any addon destination in `dirtyDestinations` (left unconfirmed by an interrupted sync) is never
+    /// skipped even if its size and date match on the device.
     static func planMacToDevice(
         flavor: Flavor,
         sourceRoot: URL,
@@ -1170,7 +1183,8 @@ enum AddonSync {
         includeSavedVariables: Bool,
         keepDestinationUIScale: Bool,
         preferredSourceAccount: String? = nil,
-        deviceFiles: [String: (size: Int64, date: Date)]
+        deviceFiles: [String: (size: Int64, date: Date)],
+        dirtyDestinations: Set<String> = []
     ) throws -> Plan {
         guard includeAddons || includeSavedVariables else {
             throw SyncError.nothingSelected
@@ -1208,7 +1222,10 @@ enum AddonSync {
                     let dest = baseDest + file.relativePath
                     try validateSafeRelativePath(dest)
                     let have = onDevice[dest]
-                    if let reason = GameFiles.whyCopy(have: have, source: (file.size, file.date), sizeOnly: false) {
+                    let isDirty = dirtyDestinations.contains(dest)
+                    let why = GameFiles.whyCopy(have: have, source: (file.size, file.date), sizeOnly: false)
+                    if let reason = why ?? (isDirty ? .date(device: have?.date ?? file.date) : nil) {
+                        let looksSent = isDirty && why == nil && file.size > 0
                         changedAddonSet.insert(addonName)
                         copies.append(PlannedCopy(
                             source: file.url,
@@ -1220,7 +1237,8 @@ enum AddonSync {
                             size: file.size,
                             replacing: have?.size ?? 0,
                             reason: reason,
-                            sourceDate: file.date))
+                            sourceDate: file.date,
+                            looksSent: looksSent))
                     } else {
                         skippedUnchangedAddons += 1
                     }
@@ -1367,7 +1385,8 @@ enum AddonSync {
             resolvedTargetAccount: resolvedTargetAccount,
             targetDeviceAccountCount: targetAccounts.count,
             destinationHasEllesmereUI: destinationHasEllesmereUI,
-            destinationEllesmereDate: destinationEllesmereDate)
+            destinationEllesmereDate: destinationEllesmereDate,
+            includedAddons: includeAddons)
     }
 
     /// Plans a cross-device SavedVariables mirror before checking free space or asking the user to quit a
@@ -2362,15 +2381,234 @@ enum AddonSync {
         }
     }
 
-    // MARK: - Private Staging Directory Helper
+    // MARK: - Folder Batching Configuration, Journal, & Private Staging
 
-    /// Creates a private (`0700`) staging directory under `$TMPDIR` with no account names in its path.
+    /// Limits for folder-batched addon uploads in `executePush` (modeled on `GameFiles.sendIndexes`).
+    /// Setting `addonBatchFiles` to `0` disables folder batching and sends every addon file one by one.
+    static var addonBatchFiles = 1024
+    static var addonBatchBytes: Int64 = 32_000_000
+    static var addonBatchLeast = 8
+    /// How long to wait before a 3rd recursive listing when two consecutive post-batch listings still
+    /// lack a pre-existing device file (a var so tests can shorten it).
+    static var missingFileRecheckWait: Duration = .seconds(2)
+
+    /// Base directory for private staging folders (`0700`). A var so tests can redirect staging onto a
+    /// small disk image to verify Mac disk-full fallback.
+    static var stagingBaseDirectory: URL {
+        get { stagingBaseOverride.value ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath() }
+        set { stagingBaseOverride.value = newValue }
+    }
+    private static let stagingBaseOverride = Locked<URL?>(nil)
+
+    static func resetStagingBaseDirectory() {
+        stagingBaseOverride.value = nil
+    }
+
+    /// Per-device journal of addon destinations that were in flight during a push and have not yet been
+    /// confirmed on the device, plus whether a previous run's folder batch exhausted drop retries.
+    /// Uses a write-through in-memory cache (`Store`) so stale `UserDefaults` reads (e.g. `MCXCompositor`)
+    /// never lose recorded dirty entries.
+    struct AddonJournal: Codable, Equatable, Sendable {
+        var dirty: Set<String> = []
+        var batchDroppedBefore: Bool = false
+
+        var isEmpty: Bool { dirty.isEmpty && !batchDroppedBefore }
+
+        static func key(for udid: String) -> String { "addonSyncJournal.\(udid)" }
+
+        static func load(for udid: String, defaults: UserDefaults = .standard) -> AddonJournal {
+            guard !udid.isEmpty, let data = defaults.data(forKey: key(for: udid)),
+                  let decoded = try? JSONDecoder().decode(AddonJournal.self, from: data) else {
+                return AddonJournal()
+            }
+            return decoded
+        }
+
+        func save(for udid: String, defaults: UserDefaults = .standard) {
+            guard !udid.isEmpty else { return }
+            if isEmpty {
+                defaults.removeObject(forKey: Self.key(for: udid))
+            } else if let data = try? JSONEncoder().encode(self) {
+                defaults.set(data, forKey: Self.key(for: udid))
+            }
+        }
+
+        struct Store: Sendable {
+            let udid: String
+            private static let cache = Locked<[String: AddonJournal]>([:])
+
+            init(udid: String) { self.udid = udid }
+
+            func load() -> AddonJournal {
+                if let cached = Self.cache.withLock({ $0[udid] }) { return cached }
+                let loaded = AddonJournal.load(for: udid)
+                Self.cache.withLock { $0[udid] = loaded }
+                return loaded
+            }
+
+            func save(_ journal: AddonJournal) {
+                Self.cache.withLock { $0[udid] = journal }
+                journal.save(for: udid)
+            }
+
+            func clear() {
+                save(AddonJournal())
+            }
+
+            static func forget() {
+                cache.withLock { $0.removeAll() }
+            }
+        }
+    }
+
+    /// Hooks for folder-batched addon uploads in `executePush`. When `nil`, every addon file is sent one
+    /// by one via `copyFile`.
+    struct AddonFolderBatcher: Sendable {
+        /// Pre-existing files on the device before the push starts (normalized `Documents/...` or
+        /// `Documents`-relative keys), used to verify no existing device file goes missing after a batch.
+        var presentDeviceFiles: [String: (size: Int64, date: Date)]
+        /// Optional persisted journal tracking dirty in-flight destinations and prior batch drops.
+        var journalStore: AddonJournal.Store? = nil
+        /// Copies a staged local folder tree to `deviceDestination` (never with `--remove-existing-content`).
+        var copyFolder: @Sendable (_ localDirectory: URL, _ deviceDestination: String,
+                                   _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void
+        /// Lists `deviceSubdirectory` recursively, returning paths relative to `deviceSubdirectory`.
+        var listFolder: @Sendable (_ deviceSubdirectory: String,
+                                   _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> [String: (size: Int64, date: Date)]
+        /// Optional temporary-domain copy hook (`--domain-type temporary --domain-identifier <id>`), used
+        /// once per sync right before the first folder batch to prove `devicectl` merges nested folder
+        /// trees without replacing or nesting existing files before touching `Interface/AddOns/`.
+        var copyToTemporary: (@Sendable (_ localDirectory: URL, _ destination: String, _ domainID: String,
+                                         _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void)? = nil
+        /// Optional temporary-domain recursive listing hook paired with `copyToTemporary`.
+        var listTemporary: (@Sendable (_ subdirectory: String, _ domainID: String,
+                                       _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> [String: (size: Int64, date: Date)])? = nil
+    }
+
+    /// Proves that `devicectl device copy to` merges nested folder trees beside existing files in a
+    /// throwaway `temporary` domain (`--domain-type temporary --domain-identifier <unique>`) before any
+    /// folder batch touches `Interface/AddOns/`.
+    ///
+    /// Copies two tiny trees (`A/one`, `A/sub/two`, then `A/sub/three`, `B/four`) to the same destination
+    /// and lists it back; returns `true` only if all four files appear at their exact expected paths and
+    /// sizes. Any error (unsupported domain, dropped connection after retries, or missing/misplaced files)
+    /// logs one privacy-safe line and returns `false` so the caller falls back to single-file copies
+    /// without failing the sync. `CancellationError` always propagates.
+    private static func proveTemporaryFolderMerge(
+        staging: URL,
+        copyToTemporary: @Sendable (_ localDirectory: URL, _ destination: String, _ domainID: String,
+                                    _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void,
+        listTemporary: @Sendable (_ subdirectory: String, _ domainID: String,
+                                  _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> [String: (size: Int64, date: Date)],
+        onDrop: @escaping @Sendable (Device.DropEvent) -> Void
+    ) async throws -> Bool {
+        let domainID = "sp-trial-\(UUID().uuidString)"
+        let trialDest = "trial"
+        let trialDir = staging.appending(path: "trial-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: trialDir) }
+
+        let tree1 = trialDir.appending(path: "t1/root", directoryHint: .isDirectory)
+        let tree2 = trialDir.appending(path: "t2/root", directoryHint: .isDirectory)
+        let expected: [String: Int64] = [
+            "A/one": 3,
+            "A/sub/two": 4,
+            "A/sub/three": 5,
+            "B/four": 6,
+        ]
+        do {
+            let fm = FileManager.default
+            try fm.createDirectory(at: tree1.appending(path: "A/sub"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: tree2.appending(path: "A/sub"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: tree2.appending(path: "B"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try Data("111".utf8).write(to: tree1.appending(path: "A/one"))
+            try Data("2222".utf8).write(to: tree1.appending(path: "A/sub/two"))
+            try Data("33333".utf8).write(to: tree2.appending(path: "A/sub/three"))
+            try Data("444444".utf8).write(to: tree2.appending(path: "B/four"))
+
+            try Task.checkCancellation()
+            try await copyToTemporary(tree1, trialDest, domainID, onDrop)
+            try Task.checkCancellation()
+            try await copyToTemporary(tree2, trialDest, domainID, onDrop)
+            try Task.checkCancellation()
+
+            var listed = try await listTemporary(trialDest, domainID, onDrop)
+            let matches: ([String: (size: Int64, date: Date)]) -> Bool = { files in
+                expected.allSatisfy { path, size in files[path]?.size == size }
+            }
+            if !matches(listed) {
+                try Task.checkCancellation()
+                let second = try await listTemporary(trialDest, domainID, onDrop)
+                listed.merge(second) { $1 }
+            }
+            if matches(listed) {
+                return true
+            }
+            Device.log("[companion] folder-merge trial in temporary domain didn't list all 4 probe files at their expected paths; sending addon files one by one")
+            return false
+        } catch let e as CancellationError {
+            throw e
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            Device.log("[companion] folder-merge trial in temporary domain failed (\(sanitizeDeviceError(error, redactCommandStderr: true))); sending addon files one by one")
+            return false
+        }
+    }
+
+    /// Creates a private (`0700`) staging directory under `stagingBaseDirectory` with no account names in
+    /// its path.
     static func makePrivateStagingDirectory(prefix: String = "sp-addonsync") throws -> URL {
-        let tempBase = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let tempBase = stagingBaseDirectory
         let dir = tempBase.appending(path: "\(prefix)-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         return dir
+    }
+
+    /// Removes dead-PID leftover `sp-addonsync-push-<pid>-<uuid>` staging folders left behind if a
+    /// previous companion process was killed (`SIGKILL`) mid-batch.
+    static func removeLeftoverPushStagingDirectories() {
+        let fm = FileManager.default
+        let base = stagingBaseDirectory
+        for name in (try? fm.contentsOfDirectory(atPath: base.path)) ?? [] {
+            guard let made = name.wholeMatch(of: /sp-addonsync-push-([0-9]+)-[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}/),
+                  let pid = pid_t(made.1), pid > 0, kill(pid, 0) != 0, errno == ESRCH else { continue }
+            try? fm.removeItem(at: base.appending(path: name))
+        }
+    }
+
+    /// Creates nested subdirectories under `rootDirFd` via `mkdirat` + `openat(..., O_NOFOLLOW)` and
+    /// copies `srcFd` into a private `0600` file at `relativeComponents` with `modificationDate`.
+    private static func stageFileIntoTree(
+        srcFd: Int32,
+        rootDirFd: Int32,
+        relativeComponents: [String],
+        modificationDate: Date,
+        displayPath: String
+    ) throws -> Int64 {
+        guard let leaf = relativeComponents.last, isSafeSingleSegment(leaf) else {
+            throw SyncError.unsafeDevicePath(path: sanitizePathForLog(displayPath))
+        }
+        var curFd = dup(rootDirFd)
+        guard curFd >= 0 else { throw posixError(errno) }
+        defer { close(curFd) }
+
+        for comp in relativeComponents.dropLast() {
+            guard isSafeSingleSegment(comp) else {
+                throw SyncError.unsafeDevicePath(path: sanitizePathForLog(displayPath))
+            }
+            var nextFd = openat(curFd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            if nextFd < 0 && errno == ENOENT {
+                if mkdirat(curFd, comp, 0o700) != 0 && errno != EEXIST {
+                    throw posixError(errno)
+                }
+                nextFd = openat(curFd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            }
+            guard nextFd >= 0 else { throw posixError(errno) }
+            close(curFd)
+            curFd = nextFd
+        }
+        return try copyDescriptorToNewFile(srcFd: srcFd, stagingDirFd: curFd,
+                                           fileName: leaf, modificationDate: modificationDate)
     }
 
     private enum StagedEllesmereUI {
@@ -2421,21 +2659,27 @@ enum AddonSync {
     /// Executes a planned Mac → Device push.
     ///
     /// Any `EllesmereUI.lua` item with `preserveEllesmereScale` enabled is fetched and merged **before**
-    /// uploading any file, so a merge failure stops cleanly with zero writes to the device. Every other
-    /// source file is opened via descriptor-anchored `O_NOFOLLOW` and copied into an owner-only `0600` file
-    /// inside a `0700` staging directory before calling `copyFile` (so `devicectl` and its retries never
-    /// reopen mutable source paths), cleaned up file-by-file so temporary disk usage stays bounded.
-    /// `CancellationError` always propagates unwrapped.
+    /// uploading any file, so a merge failure stops cleanly with zero writes to the device. When
+    /// `folderBatcher` is provided and `addonBatchFiles > 0`, `Interface/AddOns/` files are staged into
+    /// bounded folder trees (after one single-file copy establishes the destination directory, starting
+    /// with a small probe batch, keeping each addon together where possible, and bounding temporary disk
+    /// use to one batch at a time), verified via a post-batch device listing, and fallen back to single
+    /// files on any non-drop failure, missing arrival, or repeat drop. Existing device files must still
+    /// be listed after every batch; if any disappears, folder batching stops immediately and the push
+    /// fails clearly. SavedVariables and anything outside `Interface/AddOns/` always go one by one in
+    /// today's order. `CancellationError` always propagates unwrapped.
     static func executePush(
         plan: Plan,
         onProgress: (@Sendable (Progress) -> Void)? = nil,
+        folderBatcher: AddonFolderBatcher? = nil,
         fetchFile: (_ devicePath: String, _ localDestination: URL,
                     _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void,
         copyFile: (_ localSource: URL, _ deviceDestination: String,
                    _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void
     ) async throws -> PushResult {
         let started = ProcessInfo.processInfo.systemUptime
-        let staging = try makePrivateStagingDirectory(prefix: "sp-addonsync-push")
+        removeLeftoverPushStagingDirectories()
+        let staging = try makePrivateStagingDirectory(prefix: "sp-addonsync-push-\(getpid())")
         guard let stagingFd = try openVerifiedDirectory(staging, displayPath: "staging") else {
             throw SyncError.invalidSource(message: "Couldn't open private staging directory.")
         }
@@ -2536,8 +2780,374 @@ enum AddonSync {
             }
         }
 
-        for (idx, item) in plan.copies.enumerated() {
+        let addonsBase = "Documents/\(plan.flavor.folder)/Interface/AddOns"
+        let addonsPrefix = addonsBase + "/"
+        var batchingEnabled = folderBatcher != nil && Self.addonBatchFiles > 0
+        var sentFirstAddon = false
+        var sentAnyBatch = false
+        var provedFolderMerge = false
+        var batchAttempted: Set<String> = []
+        var confirmedInBatch: Set<String> = []
+        var presentOnDevice: [String: (size: Int64, date: Date)] = [:]
+        if let batcher = folderBatcher {
+            for (path, info) in normalizeDeviceDocuments(batcher.presentDeviceFiles) where path.hasPrefix(addonsPrefix) {
+                presentOnDevice[path] = info
+            }
+        }
+        let journalStore = folderBatcher?.journalStore
+        var journal = journalStore?.load() ?? AddonJournal()
+        let batchDroppedBefore = journal.batchDroppedBefore
+        let preExistingDirty = journal.dirty
+        func persistJournal() { journalStore?.save(journal) }
+
+        func addonName(of item: PlannedCopy) -> String? {
+            if case .addon(let name) = item.kind { return name }
+            return nil
+        }
+
+        /// Builds the next bounded batch of addon files starting at `startIdx`, keeping a single addon's
+        /// files together where possible and avoiding case-insensitive staging collisions within a batch.
+        func nextAddonBatch(from startIdx: Int) -> [PlannedCopy] {
+            let maxFiles = max(1, Self.addonBatchFiles)
+            let fileLimit = sentAnyBatch ? maxFiles : min(maxFiles, max(1, Self.addonBatchLeast))
+            let byteLimit = Self.addonBatchBytes
+            var batch: [PlannedCopy] = []
+            var batchBytes: Int64 = 0
+            var batchLowerPaths: Set<String> = []
+            var currentAddon: String?
+
+            var j = startIdx
+            while j < plan.copies.count {
+                let candidate = plan.copies[j]
+                guard let name = addonName(of: candidate) else { break }
+                if confirmedInBatch.contains(candidate.destination) {
+                    j += 1
+                    continue
+                }
+                guard !batchAttempted.contains(candidate.destination),
+                      !candidate.looksSent,
+                      candidate.size <= byteLimit else {
+                    break
+                }
+                // When entering a new addon and we already have a full-enough batch, keep the new addon
+                // together in the next batch if it fits whole in a fresh batch but overflows this one.
+                if let prev = currentAddon, prev != name, batch.count >= Self.addonBatchLeast {
+                    var addonFiles = 0
+                    var addonBytes: Int64 = 0
+                    var k = j
+                    while k < plan.copies.count && addonFiles <= maxFiles {
+                        let nextItem = plan.copies[k]
+                        guard addonName(of: nextItem) == name else { break }
+                        if !confirmedInBatch.contains(nextItem.destination)
+                            && !batchAttempted.contains(nextItem.destination)
+                            && !nextItem.looksSent
+                            && nextItem.size <= byteLimit {
+                            addonFiles += 1
+                            addonBytes += nextItem.size
+                        }
+                        k += 1
+                    }
+                    let fitsWholeInFreshBatch = addonFiles <= maxFiles && addonBytes <= byteLimit
+                    let overflowsCurrent = batch.count + addonFiles > fileLimit || batchBytes + addonBytes > byteLimit
+                    if fitsWholeInFreshBatch && overflowsCurrent {
+                        break
+                    }
+                }
+                guard batch.count < fileLimit, batchBytes + candidate.size <= byteLimit else { break }
+                let lowerRel = candidate.sourceRelativeComponents.joined(separator: "/").lowercased()
+                guard batchLowerPaths.insert(lowerRel).inserted else { break }
+                batch.append(candidate)
+                batchBytes += candidate.size
+                currentAddon = name
+                j += 1
+            }
+            return batch
+        }
+
+        func sendAddonBatch(_ batch: [PlannedCopy], using batcher: AddonFolderBatcher) async throws {
+            let distinctAddons = Array(Set(batch.compactMap(addonName))).sorted()
+            let singleAddon = distinctAddons.count == 1 ? distinctAddons[0] : nil
+            let singleAddonPrefix = singleAddon.map { "\(addonsBase)/\($0)/" }
+            let targetSubdir: String
+            let stagedRootName: String
+            let stripAddonPrefix: Bool
+            if let addon = singleAddon, let prefix = singleAddonPrefix,
+               presentOnDevice.keys.contains(where: { $0.hasPrefix(prefix) }) {
+                targetSubdir = "\(addonsBase)/\(addon)"
+                stagedRootName = addon
+                stripAddonPrefix = true
+            } else {
+                targetSubdir = addonsBase
+                stagedRootName = "AddOns"
+                stripAddonPrefix = false
+            }
+
+            let batchDests = batch.map(\.destination)
+            let unsure = preExistingDirty.intersection(batchDests)
+            batchAttempted.formUnion(batchDests)
+            journal.dirty.formUnion(batchDests)
+            persistJournal()
+
+            let batchLabel: String = if let addon = singleAddon {
+                "\(addon) (\(SetupStatus.count(batch.count, "file")))"
+            } else if let first = distinctAddons.first {
+                "\(first) and \(distinctAddons.count - 1) more (\(SetupStatus.count(batch.count, "file")))"
+            } else {
+                SetupStatus.count(batch.count, "addon file")
+            }
+
+            let curCompletedFiles = completedFiles
+            let curCompletedBytes = completedBytes
+            emit(curCompletedFiles, curCompletedBytes, batchLabel, nil)
+
+            // Stage ONLY this batch's files into a private 0700 folder tree, deleted immediately after
+            // copyFolder returns so temporary disk usage stays bounded to one batch.
+            let batchContainerName = "batch-\(UUID().uuidString)"
+            let batchContainerURL = staging.appending(path: batchContainerName, directoryHint: .isDirectory)
+            defer { try? FileManager.default.removeItem(at: batchContainerURL) }
+
+            struct StagedEntry {
+                var item: PlannedCopy
+                var relPath: String
+                var stagedSize: Int64
+                var stagedDate: Date
+            }
+
+            var stagedEntries: [StagedEntry] = []
+            stagedEntries.reserveCapacity(batch.count)
+            let batchRootURL = batchContainerURL.appending(path: stagedRootName, directoryHint: .isDirectory)
+            do {
+                let batchRootFd = try createVerifiedDirectory(batchRootURL, displayPath: "batch staging", mode: 0o700)
+                defer { close(batchRootFd) }
+
+                for item in batch {
+                    try Task.checkCancellation()
+                    guard let opened = try openAnchoredRegularFile(root: item.sourceRoot,
+                                                                   components: item.sourceRelativeComponents,
+                                                                   displayPath: item.displayName) else {
+                        throw SyncError.invalidSource(message: "Source file disappeared before it could be copied (\(sanitizePathForLog(item.displayName, redacting: redacted))).")
+                    }
+                    let stagedRelComponents: [String] = stripAddonPrefix
+                        ? Array(item.sourceRelativeComponents.dropFirst())
+                        : item.sourceRelativeComponents
+                    let bytesWritten: Int64
+                    do {
+                        defer { close(opened.fd) }
+                        bytesWritten = try stageFileIntoTree(
+                            srcFd: opened.fd,
+                            rootDirFd: batchRootFd,
+                            relativeComponents: stagedRelComponents,
+                            modificationDate: opened.date,
+                            displayPath: item.displayName)
+                    }
+                    let relPath = stagedRelComponents.joined(separator: "/")
+                    stagedEntries.append(StagedEntry(
+                        item: item, relPath: relPath, stagedSize: bytesWritten, stagedDate: opened.date))
+                }
+            } catch let e as CancellationError {
+                throw e
+            } catch let e as SyncError {
+                switch e {
+                case .symlinkRefused, .unsupportedFileType:
+                    throw e
+                default:
+                    throw PartialFailure(operation: "Syncing addons and profiles",
+                                         failedLabel: batch.first?.displayName ?? batchLabel,
+                                         failedSide: .target,
+                                         underlying: e,
+                                         completedFiles: completedFiles, totalFiles: totalFiles,
+                                         completedBytes: completedBytes, totalBytes: totalBytes,
+                                         redactedAccounts: redacted)
+                }
+            } catch {
+                // E.g. Mac temp volume ran out of space staging a multi-megabyte batch: fall back to
+                // one-by-one staging (which needs room for only one file at a time).
+                batchingEnabled = false
+                Device.log("[companion] couldn't stage \(batch.count) addon files together (\(sanitizeDeviceError(error, redacting: redacted))); sending them one by one")
+                return
+            }
+
+            let targetPrefix = targetSubdir + "/"
+            let existingUnderTarget: [String: (size: Int64, date: Date)] = presentOnDevice.filter {
+                $0.key.hasPrefix(targetPrefix)
+            }
+
+            func isEntryVerified(_ entry: StagedEntry, in listed: [String: (size: Int64, date: Date)]) -> Bool {
+                guard let have = listed[entry.relPath], have.size == entry.stagedSize else { return false }
+                let mustCheckDate = unsure.contains(entry.item.destination)
+                    || (entry.item.replacing > 0 && entry.item.replacing == entry.stagedSize)
+                if mustCheckDate {
+                    return abs(have.date.timeIntervalSince(entry.stagedDate)) < 1
+                }
+                return true
+            }
+
+            /// Lists `targetSubdir` recursively, asking once more and merging if any batch file or any
+            /// pre-existing device file is missing from the first answer (devicectl can truncate listings).
+            func look() async throws -> [String: (size: Int64, date: Date)] {
+                let onDrop: @Sendable (Device.DropEvent) -> Void = { event in
+                    let activeRetry: Device.DropEvent? = if case .retrying = event.phase { event } else { nil }
+                    emit(curCompletedFiles, curCompletedBytes, batchLabel, activeRetry)
+                }
+                var files = try await batcher.listFolder(targetSubdir, onDrop)
+                let allBatchOK = stagedEntries.allSatisfy { isEntryVerified($0, in: files) }
+                let allExistingOK = existingUnderTarget.keys.allSatisfy {
+                    files[String($0.dropFirst(targetPrefix.count))] != nil
+                }
+                if !allBatchOK || !allExistingOK {
+                    let second = try await batcher.listFolder(targetSubdir, onDrop)
+                    files.merge(second) { $1 }
+                }
+                return files
+            }
+
+            var listed: [String: (size: Int64, date: Date)]?
+            var sent = false
+            do {
+                try await batcher.copyFolder(batchRootURL, targetSubdir) { event in
+                    let activeRetry: Device.DropEvent? = if case .retrying = event.phase { event } else { nil }
+                    emit(curCompletedFiles, curCompletedBytes, batchLabel, activeRetry)
+                }
+                try Task.checkCancellation()
+                sent = true
+                listed = try await look()
+                try Task.checkCancellation()
+            } catch {
+                let cancelled = error is CancellationError || Task.isCancelled
+                if cancelled {
+                    persistJournal()
+                    throw CancellationError()
+                }
+                let dropped = (error as? Signing.Problem)?.isConnectionDrop == true
+                if dropped && !batchDroppedBefore {
+                    journal.batchDroppedBefore = true
+                    persistJournal()
+                    throw PartialFailure(operation: "Syncing addons and profiles",
+                                         failedLabel: batchLabel,
+                                         failedSide: .target,
+                                         underlying: error,
+                                         completedFiles: completedFiles, totalFiles: totalFiles,
+                                         completedBytes: completedBytes, totalBytes: totalBytes,
+                                         redactedAccounts: redacted)
+                }
+                batchingEnabled = false
+                Device.log("[companion] couldn't send \(batch.count) addon files together (\(sanitizeDeviceError(error, redacting: redacted))); sending them one by one")
+                if !sent {
+                    listed = try? await look()
+                }
+                try Task.checkCancellation()
+                sent = false
+            }
+
+            // Verify every file that was already on the device under `targetSubdir` is still listed.
+            // devicectl can truncate a long listing twice in a row, so wait briefly and re-list a third
+            // time before concluding existing files aren't listed.
+            if var currentListed = listed, !existingUnderTarget.isEmpty {
+                var missingExisting = existingUnderTarget.keys.filter {
+                    currentListed[String($0.dropFirst(targetPrefix.count))] == nil
+                }
+                if !missingExisting.isEmpty {
+                    try await Task.sleep(for: Self.missingFileRecheckWait)
+                    try Task.checkCancellation()
+                    let thirdOnDrop: @Sendable (Device.DropEvent) -> Void = { event in
+                        let activeRetry: Device.DropEvent? = if case .retrying = event.phase { event } else { nil }
+                        emit(curCompletedFiles, curCompletedBytes, batchLabel, activeRetry)
+                    }
+                    if let third = try? await batcher.listFolder(targetSubdir, thirdOnDrop) {
+                        currentListed.merge(third) { $1 }
+                        listed = currentListed
+                        missingExisting = existingUnderTarget.keys.filter {
+                            currentListed[String($0.dropFirst(targetPrefix.count))] == nil
+                        }
+                    }
+                }
+                if !missingExisting.isEmpty {
+                    batchingEnabled = false
+                    Device.log("[companion] \(missingExisting.count) existing addon files on the device aren't listed after a folder copy; stopping folder batching")
+                    persistJournal()
+                    throw PartialFailure(operation: "Syncing addons and profiles",
+                                         failedLabel: batchLabel,
+                                         failedSide: .target,
+                                         underlying: SyncError.existingFilesMissingAfterBatch(count: missingExisting.count),
+                                         completedFiles: completedFiles, totalFiles: totalFiles,
+                                         completedBytes: completedBytes, totalBytes: totalBytes,
+                                         redactedAccounts: redacted)
+                }
+            }
+
+            guard sent, let listed else { return }
+
+            sentAnyBatch = true
+            var arrivedCount = 0
+            for entry in stagedEntries {
+                guard isEntryVerified(entry, in: listed), let have = listed[entry.relPath] else { continue }
+                confirmedInBatch.insert(entry.item.destination)
+                presentOnDevice[entry.item.destination] = (entry.stagedSize, have.date)
+                journal.dirty.remove(entry.item.destination)
+                copiedFiles += 1
+                copiedBytes += entry.stagedSize
+                completedFiles += 1
+                completedBytes += entry.item.size
+                arrivedCount += 1
+            }
+            if arrivedCount == stagedEntries.count && journal.batchDroppedBefore {
+                journal.batchDroppedBefore = false
+            }
+            persistJournal()
+            emit(completedFiles, completedBytes, nil, nil)
+
+            if arrivedCount < stagedEntries.count {
+                if arrivedCount == 0 {
+                    batchingEnabled = false
+                }
+                Device.log("[companion] \(stagedEntries.count - arrivedCount) of \(stagedEntries.count) addon files sent together didn't show up as expected; sending \(batchingEnabled ? "those" : "the rest") one by one")
+            }
+        }
+
+        var idx = 0
+        while idx < plan.copies.count {
             try Task.checkCancellation()
+            let item = plan.copies[idx]
+            if confirmedInBatch.contains(item.destination) {
+                idx += 1
+                continue
+            }
+
+            if batchingEnabled, let batcher = folderBatcher, sentFirstAddon,
+               case .addon = item.kind,
+               !batchAttempted.contains(item.destination),
+               !item.looksSent,
+               item.size <= Self.addonBatchBytes {
+                let batch = nextAddonBatch(from: idx)
+                if batch.count >= Self.addonBatchLeast {
+                    if !provedFolderMerge {
+                        provedFolderMerge = true
+                        if let copyTmp = batcher.copyToTemporary, let listTmp = batcher.listTemporary {
+                            let curF = completedFiles, curB = completedBytes
+                            let ok = try await proveTemporaryFolderMerge(
+                                staging: staging,
+                                copyToTemporary: copyTmp,
+                                listTemporary: listTmp,
+                                onDrop: { event in
+                                    let activeRetry: Device.DropEvent? = if case .retrying = event.phase { event } else { nil }
+                                    emit(curF, curB, "checking folder copy support", activeRetry)
+                                })
+                            if !ok {
+                                batchingEnabled = false
+                            }
+                        }
+                    }
+                    if batchingEnabled {
+                        try await sendAddonBatch(batch, using: batcher)
+                        try Task.checkCancellation()
+                        if confirmedInBatch.contains(item.destination) {
+                            idx += 1
+                            continue
+                        }
+                    }
+                }
+            }
+
             let curCompletedFiles = completedFiles
             let curCompletedBytes = completedBytes
             emit(curCompletedFiles, curCompletedBytes, item.displayName, nil)
@@ -2545,6 +3155,7 @@ enum AddonSync {
             let uploadURL: URL
             let stagedFileName: String
             let uploadSize: Int64
+            var stagedDate = item.sourceDate
 
             if let preStaged = preStagedEllesmere[idx] {
                 switch preStaged {
@@ -2554,6 +3165,7 @@ enum AddonSync {
                     completedFiles += 1
                     completedBytes += item.size
                     emit(completedFiles, completedBytes, nil, nil)
+                    idx += 1
                     continue
                 case .staged(let url, let fileName, let size, let keys):
                     preservedKeys = keys
@@ -2594,6 +3206,7 @@ enum AddonSync {
                     defer { close(opened.fd) }
                     uploadSize = try copyDescriptorToNewFile(srcFd: opened.fd, stagingDirFd: stagingFd,
                                                              fileName: fileName, modificationDate: opened.date)
+                    stagedDate = opened.date
                     stagedFileName = fileName
                     uploadURL = staging.appending(path: fileName)
                 } catch let e as CancellationError {
@@ -2609,8 +3222,24 @@ enum AddonSync {
                 }
             }
 
+            let isAddon = addonName(of: item) != nil
+            if isAddon && journalStore != nil {
+                journal.dirty.insert(item.destination)
+                persistJournal()
+            }
+
             defer { _ = unlinkat(stagingFd, stagedFileName, 0) }
             do {
+                if item.looksSent && uploadSize > 0 {
+                    let emptyName = "empty-\(UUID().uuidString)"
+                    let emptyURL = staging.appending(path: emptyName)
+                    try writeBytesToNewFile(Data(), stagingDirFd: stagingFd, fileName: emptyName, modificationDate: Date())
+                    defer { _ = unlinkat(stagingFd, emptyName, 0) }
+                    try await copyFile(emptyURL, item.destination) { event in
+                        let activeRetry: Device.DropEvent? = if case .retrying = event.phase { event } else { nil }
+                        emit(curCompletedFiles, curCompletedBytes, item.displayName, activeRetry)
+                    }
+                }
                 try await copyFile(uploadURL, item.destination) { event in
                     let activeRetry: Device.DropEvent? = if case .retrying = event.phase { event } else { nil }
                     emit(curCompletedFiles, curCompletedBytes, item.displayName, activeRetry)
@@ -2628,11 +3257,35 @@ enum AddonSync {
             }
 
             try Task.checkCancellation()
+            if isAddon {
+                sentFirstAddon = true
+                presentOnDevice[item.destination] = (uploadSize, stagedDate)
+                if journal.dirty.remove(item.destination) != nil {
+                    persistJournal()
+                }
+            }
             copiedFiles += 1
             copiedBytes += uploadSize
             completedFiles += 1
             completedBytes += item.size
             emit(completedFiles, completedBytes, nil, nil)
+            idx += 1
+        }
+
+        // At the end of a finished sync, clear batchDroppedBefore and prune any stale dirty entries for
+        // this flavor that are no longer in the plan's source or on the device (e.g. a deleted addon).
+        if journalStore != nil {
+            var changed = false
+            if journal.batchDroppedBefore {
+                journal.batchDroppedBefore = false
+                changed = true
+            }
+            if plan.includedAddons {
+                let before = journal.dirty.count
+                journal.dirty = journal.dirty.filter { !$0.hasPrefix(addonsPrefix) }
+                if journal.dirty.count != before { changed = true }
+            }
+            if changed { persistJournal() }
         }
 
         return PushResult(
@@ -3273,6 +3926,7 @@ enum AddonSync {
     static func runPushWorkflow(
         targetDeviceName: String,
         pollInterval: Duration = .seconds(2),
+        journalStore: AddonJournal.Store? = nil,
         listTargetFiles: () async throws -> [String: (size: Int64, date: Date)],
         makePlan: ([String: (size: Int64, date: Date)]) async throws -> Plan,
         onPlanned: (Plan, _ replanned: Bool) async -> Void = { _, _ in },
@@ -3282,15 +3936,38 @@ enum AddonSync {
         sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         onTransferStart: () async -> Void = {},
         onProgress: (@Sendable (Progress) -> Void)? = nil,
+        copyFolder: (@Sendable (_ localDirectory: URL, _ deviceDestination: String,
+                                _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void)? = nil,
+        listFolder: (@Sendable (_ deviceSubdirectory: String,
+                                _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> [String: (size: Int64, date: Date)])? = nil,
+        copyToTemporary: (@Sendable (_ localDirectory: URL, _ destination: String, _ domainID: String,
+                                     _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void)? = nil,
+        listTemporary: (@Sendable (_ subdirectory: String, _ domainID: String,
+                                   _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> [String: (size: Int64, date: Date)])? = nil,
         fetchFile: (_ devicePath: String, _ localDestination: URL,
                     _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void,
         copyFile: (_ localSource: URL, _ deviceDestination: String,
                    _ onDrop: @escaping @Sendable (Device.DropEvent) -> Void) async throws -> Void
     ) async throws -> PushWorkflowOutcome {
-        let initialFiles = try await listTargetFiles()
-        var plan = try await makePlan(initialFiles)
+        func pruneStaleJournalOnUpToDate(_ upToDatePlan: Plan) {
+            guard let journalStore, upToDatePlan.includedAddons else { return }
+            let prefix = "Documents/\(upToDatePlan.flavor.folder)/Interface/AddOns/"
+            var journal = journalStore.load()
+            let before = journal.dirty.count
+            journal.dirty = journal.dirty.filter { !$0.hasPrefix(prefix) }
+            if journal.dirty.count != before || journal.batchDroppedBefore {
+                journal.batchDroppedBefore = false
+                journalStore.save(journal)
+            }
+        }
+
+        var latestTargetFiles = try await listTargetFiles()
+        var plan = try await makePlan(latestTargetFiles)
         await onPlanned(plan, false)
-        guard !plan.copies.isEmpty else { return .upToDate(plan) }
+        guard !plan.copies.isEmpty else {
+            pruneStaleJournalOnUpToDate(plan)
+            return .upToDate(plan)
+        }
 
         if let preservedKeys = try await checkOnlyEllesmereMatchesPush(plan: plan, fetchFile: fetchFile) {
             return .synced(plan, PushResult(
@@ -3314,17 +3991,32 @@ enum AddonSync {
         if didWait {
             // WoW may have flushed SavedVariables (including a first-time EllesmereUI.lua or account folder)
             // before Slashplayed closed; refresh the destination listing and replan against the latest state.
-            let refreshedFiles = try await listTargetFiles()
-            plan = try await makePlan(refreshedFiles)
+            latestTargetFiles = try await listTargetFiles()
+            plan = try await makePlan(latestTargetFiles)
             await onPlanned(plan, true)
-            guard !plan.copies.isEmpty else { return .upToDate(plan) }
+            guard !plan.copies.isEmpty else {
+                pruneStaleJournalOnUpToDate(plan)
+                return .upToDate(plan)
+            }
             try await checkFreeSpace(plan)
         }
 
         await onTransferStart()
+        let batcher: AddonFolderBatcher? = if let copyFolder, let listFolder {
+            AddonFolderBatcher(
+                presentDeviceFiles: latestTargetFiles,
+                journalStore: journalStore,
+                copyFolder: copyFolder,
+                listFolder: listFolder,
+                copyToTemporary: copyToTemporary,
+                listTemporary: listTemporary)
+        } else {
+            nil
+        }
         let result = try await executePush(
             plan: plan,
             onProgress: onProgress,
+            folderBatcher: batcher,
             fetchFile: fetchFile,
             copyFile: copyFile)
         return .synced(plan, result)
