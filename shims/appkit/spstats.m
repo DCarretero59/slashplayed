@@ -384,7 +384,7 @@ static void sp_stats_start(void) {
             BOOL warning = [name isEqual:UIApplicationDidReceiveMemoryWarningNotification];
             if (![thermal containsObject:name])
                 atomic_store_explicit(warning ? &sp_frame_warned_ns : &sp_frame_away_ns, sp_frame_now(), memory_order_relaxed);
-            if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
+            if ([thermal containsObject:name]) sp_thermal_on_state_change();
             if (warning)
                 sp_memory_pressure_relief("memory warning");
             BOOL ui = ![thermal containsObject:name];  // those two may come on any thread

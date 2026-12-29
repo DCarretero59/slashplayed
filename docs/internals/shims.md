@@ -872,9 +872,9 @@ figures here and in [research.md](../research.md) are from builds that added the
 
 **Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
 **Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz iPhones
-and iPads; Unlimited, 48, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to
+and iPads; Unlimited, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to
 60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or 30 fps on 120 Hz
-ProMotion iPads, which do not support 48 Hz; default Unlimited) and an opt-in **Thermal
+ProMotion iPads; default Unlimited) and an opt-in **Thermal
 Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
 `SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
 defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
@@ -896,15 +896,24 @@ clears the cadence (clamping fast requests to `presentAfterMinimumDuration:` and
 enqueueing cannot bypass the cap and a discarded predecessor cannot advance a later target early).
 Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
 leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
-(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 48, 40, and 30 fps
-hit native ProMotion and 60 Hz/90 Hz intervals cleanly (48 fps uses its native 1/48 s ProMotion step
-on 120 Hz screens). Because Apple's ProMotion documentation does not specify whether `CAMetalLayer`
-presentation on an iPhone without `CADisableMinimumFrameDurationOnPhone` switches to 48 Hz or 40 Hz
-or quantizes to 60 Hz, `spthermal.m` watches actual hardware `presentedTime` gaps in
+(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps
+hit native ProMotion and 60 Hz/90 Hz intervals cleanly. An iPhone's ProMotion
+screen stays on 60 Hz steps for a `CAMetalLayer`'s presents alone, which shows a 40 fps cap's
+frames for 33.3 ms (measured on an iPhone with an A20 Pro, with and without
+`CADisableMinimumFrameDurationOnPhone`; 48 fps was granted 60 Hz and is not offered). So while a
+40 fps cap is in effect on a ProMotion iPhone,
+`spscreenrate.m` runs a `CADisplayLink` that draws nothing, on a thread of its own, with 40 as its
+`preferredFrameRateRange`, and logs once what iOS granted (`asked the screen for 40 fps, got 40.0`).
+While Low Power Mode is enabled (`NSProcessInfo.lowPowerModeEnabled`), iOS pins ProMotion screens to
+60 Hz, so a 40 fps cap on a ProMotion iPhone runs at 30 fps without marking 40 failed (shown in the
+in-game Display menu as `(Low Power Mode)`); when Low Power Mode turns off
+(`NSProcessInfoPowerStateDidChangeNotification`), the cap returns to 40 fps and the cadence guard
+ignores the first 5 s while the screen switches back. iOS
+can still refuse, so `spthermal.m` watches actual hardware `presentedTime` gaps in
 `addPresentedHandler:`: a late frame counts against the display only when `GPUEndTime` finished at
 least `SP_THERMAL_PACER_MARGIN_S` (4.5 ms) plus measured sleep overshoot before the target refresh
 (missing GPU timestamps and early gaps after a game-late frame do not count). If two consecutive
-60-frame windows fail to land on time, it logs once, marks only that rate failed (`48 -> 40 -> 30`,
+60-frame windows fail to land on time, it logs once, marks 40 failed (`40 -> 30`,
 leaving 60, 30, and 20 untouched), and surfaces the active rate in the in-game Display menu as
 `(Fallback)`. While a cap is active, holding only presentation
 lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so

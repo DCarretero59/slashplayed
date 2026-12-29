@@ -390,13 +390,6 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(cap40.fps, 40.0, accuracy: 0.1)
         XCTAssertEqual(cap40.gapsOver34, 0)
         XCTAssertLessThan(cap40.medianMs, 40.0)
-
-        // Cap 48 @ 120 Hz on a native 48 Hz ProMotion grid (20.833 ms) with presenter thread + overshoot
-        let cap48 = simulate(hz: 48, cap: 48, cpuMs: 5, gpuMs: 11, mode: SP_CAP_QUEUE_ON,
-                             jitterFrac: 0.10, presenterDelayMs: 1.5, overshootMs: 1.5)
-        XCTAssertEqual(cap48.fps, 48.0, accuracy: 0.2)
-        XCTAssertEqual(cap48.gapsOver34, 0)
-        XCTAssertLessThan(cap48.medianMs, 35.0)
     }
 
     func testCapShownLineAndRuntimeCadenceFallback() throws {
@@ -429,6 +422,7 @@ final class CapLatencyTests: XCTestCase {
             SPThermalRuntimeHarness.flushPresentQueue()
         }
         XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 30, "uneven 40 fps must fall back to 30 fps")
+        XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0, "a rate given up isn't asked for any more")
         let shownLine = try XCTUnwrap(SPThermalRuntimeHarness.takeShownLine())
         XCTAssertTrue(shownLine.hasPrefix("cap shown: "), "got: \(shownLine)")
         XCTAssertTrue(shownLine.contains("on time "), "got: \(shownLine)")
@@ -436,6 +430,81 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertTrue(shownLine.contains("1 late "), "got: \(shownLine)")
         XCTAssertTrue(shownLine.contains("later "), "got: \(shownLine)")
         XCTAssertNil(SPThermalRuntimeHarness.takeShownLine(), "second take in same empty window must be nil")
+    }
+
+    /// A 40 fps cap on a ProMotion iPhone asks the screen for 40 Hz, and nothing else does.
+    func testScreenIsAskedForTheCapsRateOnlyForIPhones40() {
+        func wanted(hz: Int, isPhone: Bool, key: Bool, cap: Int32) -> Int32 {
+            SPThermalRuntimeHarness.reset(withDisplayHz: hz, isPhone: isPhone, phoneHighRefresh: key)
+            SPThermalRuntimeHarness.applyUserFpsCap(cap)
+            XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0, "asked before the game has a layer")
+            SPThermalRuntimeHarness.attachLayer(NSObject())
+            return SPThermalRuntimeHarness.screenRateWanted()
+        }
+        for key in [false, true] {
+            XCTAssertEqual(wanted(hz: 120, isPhone: true, key: key, cap: 40), 40)
+            for cap: Int32 in [0, 30, 60] { XCTAssertEqual(wanted(hz: 120, isPhone: true, key: key, cap: cap), 0) }
+        }
+        for cap: Int32 in [0, 30, 40, 60] {
+            XCTAssertEqual(wanted(hz: 60, isPhone: true, key: false, cap: cap), 0)
+            XCTAssertEqual(wanted(hz: 120, isPhone: false, key: false, cap: cap), 0)
+        }
+
+        // A change in the game follows at once, and lifting the cap ends the wish.
+        XCTAssertEqual(wanted(hz: 120, isPhone: true, key: false, cap: 40), 40)
+        for (cap, rate): (Int32, Int32) in [(30, 0), (40, 40), (0, 0)] {
+            SPThermalRuntimeHarness.applyUserFpsCap(cap)
+            XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), rate, "cap \(cap)")
+        }
+    }
+
+    /// Low Power Mode steps 40 -> 30 on a ProMotion iPhone without marking 40 failed; turning it off
+    /// restores 40 and ignores the first 5 s of 60 Hz transition frames.
+    func testLowPowerModePauses40AndGraceWindowPreventsFalseFallback() {
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 120, isPhone: true, phoneHighRefresh: false)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(10.0)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        SPThermalRuntimeHarness.applyUserFpsCap(40)
+        SPThermalRuntimeHarness.flushPresentQueue()
+
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40)
+        XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 40)
+        XCTAssertEqual(SPThermalRuntimeHarness.lowPowerCapped(), 0)
+
+        // Turn Low Power Mode ON: runs at 30, stops asking for 40 Hz.
+        SPThermalRuntimeHarness.setLowPowerMode(true)
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 30)
+        XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0)
+        XCTAssertEqual(SPThermalRuntimeHarness.lowPowerCapped(), 1)
+
+        // Turn Low Power Mode OFF at t = 20.0: back to 40, asks for 40 Hz again, 5 s grace window.
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(20.0)
+        SPThermalRuntimeHarness.setLowPowerMode(false)
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40)
+        XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 40)
+        XCTAssertEqual(SPThermalRuntimeHarness.lowPowerCapped(), 0)
+
+        // Feed 3.5 s of 60 Hz steps (33.3 ms) right after Low Power Mode turns off: must NOT fall back.
+        var t = 20.0
+        for i in 0..<105 {
+            let d = SPTestThermalDrawable(label: "lp\(i)", layer: layer)
+            let cb = SPTestThermalCommandBuffer()
+            XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+            ))
+            cb.fireScheduled()
+            SPThermalRuntimeHarness.flushPresentQueue()
+            let prev = t
+            t += 1.0 / 30.0
+            cb.status = MTLCommandBufferStatus.completed.rawValue
+            cb.gpuEndTime = prev + 0.010
+            d.completePresented(atTime: t)
+            SPThermalRuntimeHarness.flushPresentQueue()
+        }
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40, "3.5 s of 60 Hz transition after Low Power Mode must not fail 40")
+        XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 40)
     }
 
     func testDrawableBoundTimestampsAndNoInflightCountLeak() {
@@ -952,68 +1021,59 @@ final class CapLatencyTests: XCTestCase {
     }
 
     func testCadenceFallbackSweepOn3DrawableQueue() {
-        // A. 120 Hz screen that DOES follow 40 and 48: zero false fallbacks across loads, jitter,
-        // long GPU-/CPU-bound stretches (43 fps under 48, 33 fps under 40), and 30..300-frame bursts.
+        // A. 120 Hz screen that DOES follow 40 fps: zero false fallbacks across loads, jitter,
+        // long GPU-/CPU-bound stretches (~33 fps under 40), and 30..300-frame bursts.
         var goodCases = 0
-        for (cap, panelPeriod) in [(40, 1.0 / 120.0), (48, 1.0 / 48.0)] {
-            for cpu in [5.0, 12.0, 20.0, 24.0] {
-                for gpu in [10.0, 17.0, 22.0, 24.0] {
-                    for jit in [0.15, 0.25] {
-                        let r = simulateCadenceQueue(
-                            reportedHz: 120, panelPeriodS: panelPeriod, isPhone: true, phoneHighRefresh: false,
-                            cap: cap, cpuMs: cpu, gpuMs: gpu, jitterFrac: jit, frames: 240
-                        )
-                        goodCases += 1
-                        XCTAssertEqual(r.finalFps, Int32(cap),
-                                       "false fallback on following screen: cap=\(cap) cpu=\(cpu) gpu=\(gpu) jit=\(jit)")
-                    }
+        for cpu in [5.0, 12.0, 20.0, 24.0] {
+            for gpu in [10.0, 17.0, 22.0, 24.0] {
+                for jit in [0.15, 0.25] {
+                    let r = simulateCadenceQueue(
+                        reportedHz: 120, panelPeriodS: 1.0 / 120.0, isPhone: true, phoneHighRefresh: false,
+                        cap: 40, cpuMs: cpu, gpuMs: gpu, jitterFrac: jit, frames: 240
+                    )
+                    goodCases += 1
+                    XCTAssertEqual(r.finalFps, 40,
+                                   "false fallback on following screen: cap=40 cpu=\(cpu) gpu=\(gpu) jit=\(jit)")
                 }
             }
         }
-        // Long overloaded stretches: ~43 fps under 48 cap, ~33 fps under 40 cap (both GPU- and CPU-bound).
-        for (cap, panelPeriod, cpu, gpu) in [
-            (48, 1.0 / 48.0, 8.0, 23.2), (48, 1.0 / 48.0, 23.2, 12.0),
-            (40, 1.0 / 120.0, 8.0, 30.0), (40, 1.0 / 120.0, 30.0, 12.0),
-        ] {
+        // Long overloaded stretches: ~33 fps under 40 cap (both GPU- and CPU-bound).
+        for (cpu, gpu) in [(8.0, 30.0), (30.0, 12.0)] {
             let r = simulateCadenceQueue(
-                reportedHz: 120, panelPeriodS: panelPeriod, isPhone: true, phoneHighRefresh: false,
-                cap: cap, cpuMs: cpu, gpuMs: gpu, jitterFrac: 0.15, frames: 300
+                reportedHz: 120, panelPeriodS: 1.0 / 120.0, isPhone: true, phoneHighRefresh: false,
+                cap: 40, cpuMs: cpu, gpuMs: gpu, jitterFrac: 0.15, frames: 300
             )
             goodCases += 1
-            XCTAssertEqual(r.finalFps, Int32(cap), "false fallback on overloaded stretch cap=\(cap) cpu=\(cpu) gpu=\(gpu)")
+            XCTAssertEqual(r.finalFps, 40, "false fallback on overloaded stretch cap=40 cpu=\(cpu) gpu=\(gpu)")
         }
-        // Heavy bursts of 30, 60, 120, 300 frames under 40 and 48 caps.
-        for (cap, panelPeriod) in [(40, 1.0 / 120.0), (48, 1.0 / 48.0)] {
-            for burstLen in [30, 60, 120, 300] {
-                let r = simulateCadenceQueue(
-                    reportedHz: 120, panelPeriodS: panelPeriod, isPhone: true, phoneHighRefresh: false,
-                    cap: cap, cpuMs: 7.0, gpuMs: 14.0, jitterFrac: 0.20,
-                    burstStart: 40, burstLen: burstLen, burstCpuMs: 26.0, burstGpuMs: 28.0,
-                    frames: burstLen + 120
-                )
-                goodCases += 1
-                XCTAssertEqual(r.finalFps, Int32(cap), "false fallback on burst cap=\(cap) len=\(burstLen)")
-            }
+        // Heavy bursts of 30, 60, 120, 300 frames under 40 cap.
+        for burstLen in [30, 60, 120, 300] {
+            let r = simulateCadenceQueue(
+                reportedHz: 120, panelPeriodS: 1.0 / 120.0, isPhone: true, phoneHighRefresh: false,
+                cap: 40, cpuMs: 7.0, gpuMs: 14.0, jitterFrac: 0.20,
+                burstStart: 40, burstLen: burstLen, burstCpuMs: 26.0, burstGpuMs: 28.0,
+                frames: burstLen + 120
+            )
+            goodCases += 1
+            XCTAssertEqual(r.finalFps, 40, "false fallback on burst cap=40 len=\(burstLen)")
         }
-        XCTAssertEqual(goodCases, 76)
+        XCTAssertEqual(goodCases, 38)
 
         // B. Screen quantized to 60 Hz multiples: when the game keeps up, always falls back within ~6 s.
         var badCases = 0
-        for cap in [40, 48] {
-            for cpu in [5.0, 9.0, 12.0] {
-                for gpu in [10.0, 14.0, 17.0] {
-                    let r = simulateCadenceQueue(
-                        reportedHz: 120, panelPeriodS: 1.0 / 60.0, isPhone: true, phoneHighRefresh: false,
-                        cap: cap, cpuMs: cpu, gpuMs: gpu, jitterFrac: 0.15, frames: 260
-                    )
-                    badCases += 1
-                    XCTAssertEqual(r.finalFps, 30, "expected 60 Hz-quantized fallback to 30 for cap=\(cap) cpu=\(cpu) gpu=\(gpu)")
-                    let fbS = r.fallbackAtSeconds ?? 999.0
-                    XCTAssertLessThanOrEqual(fbS, 6.0, "fallback took too long (\(fbS) s) for cap=\(cap) cpu=\(cpu) gpu=\(gpu)")
-                }
+        for cpu in [5.0, 9.0, 12.0] {
+            for gpu in [10.0, 14.0, 17.0] {
+                let r = simulateCadenceQueue(
+                    reportedHz: 120, panelPeriodS: 1.0 / 60.0, isPhone: true, phoneHighRefresh: false,
+                    cap: 40, cpuMs: cpu, gpuMs: gpu, jitterFrac: 0.15, frames: 260
+                )
+                badCases += 1
+                XCTAssertEqual(r.finalFps, 30, "expected 60 Hz-quantized fallback to 30 for cap=40 cpu=\(cpu) gpu=\(gpu)")
+                let fbS = r.fallbackAtSeconds ?? 999.0
+                XCTAssertLessThanOrEqual(fbS, 6.0, "fallback took too long (\(fbS) s) for cap=40 cpu=\(cpu) gpu=\(gpu)")
             }
         }
-        XCTAssertEqual(badCases, 18)
+        XCTAssertEqual(badCases, 9)
     }
 
     func testIPhoneUnlimitedWithHighRefreshKeyIsPlainEven60WithNoAddedLatency() {
