@@ -1,13 +1,17 @@
 import XCTest
 
 /// SP_STAY_CONNECTED's decisions (shims/appkit/spstay.h), on a made-up clock: how long the game is kept running
-/// while the player is away, everything that ends it sooner, the way back, and what the log says of it.
+/// while the player is away, everything that ends it sooner, memory warnings and growth, system pressure, heat,
+/// the way back, and what the log says of it.
 final class StayConnectedTests: XCTestCase {
+    private static let mb: UInt64 = 1 << 20
+
     /// A trip to the background, ticked once a second as spstay.m does.
     private struct Trip {
         var state = spstay()
-        var facts = spstay_facts(now: 1000, cpu: 50, links: 2, room: .max, interrupted: false, other_audio: false,
-                                 critical: false, low_power: false, warned: false)
+        var facts = spstay_facts(now: 1000, cpu: 50, links: 2, room: .max, warnings: 0,
+                                 pressure: SPSTAY_PRESSURE_NORMAL, interrupted: false, other_audio: false,
+                                 serious: false, critical: false, low_power: false)
 
         mutating func leave() -> spstay_why { spstay_leave(&state, &facts) }
 
@@ -75,10 +79,14 @@ final class StayConnectedTests: XCTestCase {
 
     func testEverythingThatEndsItSooner() {
         let cases: [(spstay_why, (inout spstay_facts) -> Void)] = [
-            (SPSTAY_NO_LINK, { $0.links = 0 }), (SPSTAY_INTERRUPTED, { $0.interrupted = true }),
-            (SPSTAY_OTHER_AUDIO, { $0.other_audio = true }), (SPSTAY_HEAT, { $0.critical = true }),
-            (SPSTAY_LOW_POWER, { $0.low_power = true }), (SPSTAY_WARNING, { $0.warned = true }),
-            (SPSTAY_MEMORY, { $0.room = 100 << 20 }),
+            (SPSTAY_NO_LINK, { $0.links = 0 }),
+            (SPSTAY_INTERRUPTED, { $0.interrupted = true }),
+            (SPSTAY_OTHER_AUDIO, { $0.other_audio = true }),
+            (SPSTAY_HEAT, { $0.critical = true }),
+            (SPSTAY_LOW_POWER, { $0.low_power = true }),
+            (SPSTAY_WARNING, { $0.warnings += 1 }),  // room is unknown (.max): must stop at once
+            (SPSTAY_PRESSURE, { $0.pressure = SPSTAY_PRESSURE_CRITICAL }),
+            (SPSTAY_MEMORY, { $0.room = 200 * Self.mb }),
         ]
         for (why, change) in cases {
             var trip = Trip()
@@ -93,8 +101,14 @@ final class StayConnectedTests: XCTestCase {
     /// What's already so on leaving: it isn't kept running at all, except beside music that was playing before.
     func testWhatIsAlreadySoOnLeaving() {
         let cases: [(spstay_why, (inout spstay_facts) -> Void)] = [
-            (SPSTAY_NO_LINK, { $0.links = 0 }), (SPSTAY_NO_LINK, { $0.links = -1 }), (SPSTAY_INTERRUPTED, { $0.interrupted = true }),
-            (SPSTAY_HEAT, { $0.critical = true }), (SPSTAY_LOW_POWER, { $0.low_power = true }), (SPSTAY_GO, { $0.other_audio = true }),
+            (SPSTAY_NO_LINK, { $0.links = 0 }),
+            (SPSTAY_NO_LINK, { $0.links = -1 }),
+            (SPSTAY_INTERRUPTED, { $0.interrupted = true }),
+            (SPSTAY_HEAT, { $0.critical = true }),
+            (SPSTAY_LOW_POWER, { $0.low_power = true }),
+            (SPSTAY_PRESSURE, { $0.pressure = SPSTAY_PRESSURE_CRITICAL }),
+            (SPSTAY_GO, { $0.other_audio = true }),
+            (SPSTAY_GO, { $0.serious = true }),
         ]
         for (why, change) in cases {
             var trip = Trip()
@@ -128,8 +142,184 @@ final class StayConnectedTests: XCTestCase {
         XCTAssertNil(trip.run(4))
         trip.facts.room = 2 << 30
         XCTAssertNil(trip.run(100))
-        trip.facts.room = 127 << 20
+        trip.facts.room = 255 * Self.mb
         XCTAssertEqual(trip.run(1)?.why, SPSTAY_MEMORY)
+    }
+
+    // MARK: - Memory warnings, margins, growth, pressure, and serious heat
+
+    /// Duo session B: warning at 1 s (542 MB left), Metal unwires to 700 MB, 2nd warning at 6 s (719 MB left),
+    /// then steady at 775 MB — stays connected for the full 300 s and switches to 4 Hz polling after warning #1.
+    func testWarningWithClearMarginContinuesAndPollsFaster() {
+        var trip = Trip()
+        trip.facts.room = 540 * Self.mb
+        XCTAssertEqual(trip.leave(), SPSTAY_GO)
+        XCTAssertEqual(spstay_poll_interval(&trip.state), SPSTAY_POLL_NORMAL)
+
+        let stop = trip.run(300) { second, facts in
+            switch second {
+            case 1:
+                facts.room = 542 * Self.mb
+                facts.warnings = 1
+            case 2:
+                facts.room = 699 * Self.mb
+            case 6:
+                facts.room = 719 * Self.mb
+                facts.warnings = 2
+            case 32:
+                facts.room = 775 * Self.mb
+            default:
+                break
+            }
+        }
+        XCTAssertEqual(stop?.why, SPSTAY_TIME)
+        XCTAssertEqual(stop?.at, 300)
+        XCTAssertEqual(trip.state.warnings, 2)
+        XCTAssertEqual(trip.state.room_min, 540 * Self.mb)
+    }
+
+    /// Duo session A with sp_aside: 47 MB left at 1 s while Metal unwires, settles to 669 MB by 3 s -> continues.
+    /// If it fails to settle above 384 MB by 5 s, it stops right at 5 s.
+    func testWarningDuringSettleWindow() {
+        var settled = Trip()
+        settled.facts.room = 47 * Self.mb
+        XCTAssertEqual(settled.leave(), SPSTAY_GO)
+        let ok = settled.run(300) { second, facts in
+            if second == 1 { facts.warnings = 1 }
+            if second == 3 { facts.room = 669 * Self.mb }
+        }
+        XCTAssertEqual(ok?.why, SPSTAY_TIME)
+        XCTAssertEqual(spstay_poll_interval(&settled.state), SPSTAY_POLL_NORMAL, "back to normal once stopped")
+
+        var tight = Trip()
+        tight.facts.room = 47 * Self.mb
+        XCTAssertEqual(tight.leave(), SPSTAY_GO)
+        let stop = tight.run(20) { second, facts in
+            if second == 1 { facts.warnings = 1 }
+            if second == 3 { facts.room = 340 * Self.mb }  // below 384 MB post-warning floor
+        }
+        XCTAssertEqual(stop?.why, SPSTAY_MEMORY)
+        XCTAssertEqual(stop?.at, 5)
+    }
+
+    /// Warnings within 2 s coalesce into one burst; a 2nd warning needs >= 512 MB and no shrink; a 3rd always stops.
+    func testSecondAndThirdWarnings() {
+        // Burst of 3 notifications in the same second counts as 1 warning event.
+        var burst = Trip()
+        burst.facts.room = 450 * Self.mb
+        XCTAssertEqual(burst.leave(), SPSTAY_GO)
+        XCTAssertNil(burst.run(10) { second, facts in
+            if second == 6 { facts.warnings = 3 }
+        })
+        XCTAssertEqual(burst.state.warnings, 1)
+        XCTAssertEqual(spstay_poll_interval(&burst.state), SPSTAY_POLL_WARNED)
+
+        // 2nd distinct warning below 512 MB stops at once.
+        var lowSecond = Trip()
+        lowSecond.facts.room = 450 * Self.mb
+        _ = lowSecond.leave()
+        let stopLow = lowSecond.run(30) { second, facts in
+            if second == 6 { facts.warnings = 1 }
+            if second == 10 { facts.warnings = 2 }
+        }
+        XCTAssertEqual(stopLow?.why, SPSTAY_WARNING)
+        XCTAssertEqual(stopLow?.at, 10)
+
+        // 2nd distinct warning with shrinking room (>= 32 MB drop since 1st warning) stops even above 512 MB.
+        var shrinking = Trip()
+        shrinking.facts.room = 700 * Self.mb
+        _ = shrinking.leave()
+        let stopShrink = shrinking.run(30) { second, facts in
+            if second == 6 { facts.warnings = 1 }
+            if second == 15 {
+                facts.room = 660 * Self.mb  // -40 MB since warning #1
+                facts.warnings = 2
+            }
+        }
+        XCTAssertEqual(stopShrink?.why, SPSTAY_WARNING)
+        XCTAssertEqual(stopShrink?.at, 15)
+
+        // 3rd distinct warning stops unconditionally even with 1 GB left.
+        var third = Trip()
+        third.facts.room = 1024 * Self.mb
+        _ = third.leave()
+        let stopThird = third.run(60) { second, facts in
+            if second == 6 { facts.warnings = 1 }
+            if second == 15 { facts.warnings = 2 }
+            if second == 25 { facts.warnings = 3 }
+        }
+        XCTAssertEqual(stopThird?.why, SPSTAY_WARNING)
+        XCTAssertEqual(stopThird?.at, 25)
+    }
+
+    /// Rapid memory growth (single jump, 10 s window, or cumulative post-warning drift) stops well above the limit.
+    func testRapidAndCumulativeMemoryGrowth() {
+        // Fast 4 Hz sub-tick catches a sudden 64 MB drop immediately.
+        var fast = Trip()
+        fast.facts.room = 800 * Self.mb
+        _ = fast.leave()
+        XCTAssertNil(fast.run(6) { second, facts in if second == 1 { facts.warnings = 1 } })
+        XCTAssertEqual(spstay_poll_interval(&fast.state), SPSTAY_POLL_WARNED)
+        XCTAssertEqual(spstay_check_memory(&fast.state, fast.facts.now + 0.25, 736 * Self.mb, 1, SPSTAY_PRESSURE_NORMAL),
+                       SPSTAY_MEMORY_GROWTH)
+        XCTAssertFalse(fast.state.awake)
+
+        // 10 MB/s growth hits the 64 MB / 10 s guard in 7 s with > 700 MB still left.
+        var steady = Trip()
+        steady.facts.room = 800 * Self.mb
+        _ = steady.leave()
+        let stopSteady = steady.run(40) { second, facts in
+            if second >= 10 { facts.room -= 10 * Self.mb }
+        }
+        XCTAssertEqual(stopSteady?.why, SPSTAY_MEMORY_GROWTH)
+        XCTAssertEqual(stopSteady?.at, 17)
+
+        // Slow 4 MB/s leak after a warning stays under 64 MB / 10 s, caught by the 128 MB cumulative guard.
+        var slow = Trip()
+        slow.facts.room = 800 * Self.mb
+        _ = slow.leave()
+        let stopSlow = slow.run(100) { second, facts in
+            if second == 1 { facts.warnings = 1 }
+            if second >= 10 { facts.room -= 4 * Self.mb }
+        }
+        XCTAssertEqual(stopSlow?.why, SPSTAY_MEMORY_GROWTH)
+        XCTAssertEqual(stopSlow?.at, 41)
+
+        // Small 10 MB fluctuations do not false-trigger.
+        var jitter = Trip()
+        jitter.facts.room = 700 * Self.mb
+        _ = jitter.leave()
+        XCTAssertNil(jitter.run(120) { second, facts in
+            if second == 1 { facts.warnings = 1 }
+            facts.room = (second % 2 == 0 ? 700 : 690) * Self.mb
+        })
+    }
+
+    /// Critical system-wide memory pressure stops at once, even during settle and with plenty of per-process room.
+    func testCriticalSystemPressureStopsImmediately() {
+        var trip = Trip()
+        trip.facts.room = 2048 * Self.mb
+        _ = trip.leave()
+        let stop = trip.run(10) { second, facts in
+            if second == 2 { facts.pressure = SPSTAY_PRESSURE_CRITICAL }
+        }
+        XCTAssertEqual(stop?.why, SPSTAY_PRESSURE)
+        XCTAssertEqual(stop?.at, 2)
+    }
+
+    /// Serious heat allows idle backgrounding (the GPU is off and the phone cools), with a tighter 5 s / 60 s CPU cap.
+    func testSeriousHeatTightensCPUBudgetWithoutStoppingIdleGame() {
+        var idle = Trip()
+        idle.facts.serious = true
+        XCTAssertEqual(idle.leave(), SPSTAY_GO)
+        XCTAssertNil(idle.run(120, cpuPerSecond: 0.02))
+
+        var busy = Trip()
+        busy.facts.serious = true
+        XCTAssertEqual(busy.leave(), SPSTAY_GO)
+        let stop = busy.run(60, cpuPerSecond: 0.25)
+        XCTAssertEqual(stop?.why, SPSTAY_CPU)
+        XCTAssertEqual(stop?.at, 20)  // 20 s * 0.25 = 5.0 s CPU
     }
 
     /// Well under the 48 s in any 60 that iOS ends an app for, however the work falls.
@@ -189,6 +379,16 @@ final class StayConnectedTests: XCTestCase {
             XCTAssertEqual(trip.back().text, "back after 2 s, kept running for 2 s")
             XCTAssertNil(trip.run(3))
         }
+    }
+
+    func testMemoryLogTextFormatting() {
+        var out = [CChar](repeating: 0, count: 128)
+        spstay_memory_text(542 * Self.mb, 1, SPSTAY_PRESSURE_NORMAL, &out, out.count)
+        XCTAssertEqual(String(cString: out), "542 MB left, 1 warning, pressure normal")
+        spstay_memory_text(.max, 0, SPSTAY_PRESSURE_WARN, &out, out.count)
+        XCTAssertEqual(String(cString: out), "? MB left, 0 warnings, pressure warn")
+        spstay_memory_text(300 * Self.mb, 2, SPSTAY_PRESSURE_CRITICAL, &out, out.count)
+        XCTAssertEqual(String(cString: out), "300 MB left, 2 warnings, pressure critical")
     }
 
     // MARK: - Connections
@@ -254,8 +454,13 @@ final class StayConnectedTests: XCTestCase {
         _ = trip.leave()
         _ = trip.run(28)
         trip.facts.now += 98
-        let whys = (0...SPSTAY_NO_AUDIO.rawValue).map { "14:01:00 [sp:AppKit] away: " + String(cString: spstay_why_text(spstay_why($0))) }
-        let lines = whys + ["14:03:00 [sp:AppKit] away: \(trip.back().text) | battery 80% -> 79% | footprint 9000 -> 4100 MB"]
+        let whys = (0...SPSTAY_NO_AUDIO.rawValue).map {
+            "14:01:00 [sp:AppKit] away: no longer kept running after 40 s: " + String(cString: spstay_why_text(spstay_why($0))) + " (340 MB left, 1 warning, pressure warn)"
+        }
+        let lines = whys + [
+            "14:02:00 [sp:AppKit] away: 30 s, still running | CPU time 0.3 s | 719 MB left, 2 warnings, pressure normal | server connections: #1 open, 2 KB in, 310 B out",
+            "14:03:00 [sp:AppKit] away: \(trip.back().text) | battery 80% -> 79% | footprint 9000 -> 4100 MB (min 542 MB left, 2 warnings, pressure normal)",
+        ]
         let last = (1...5).map { "14:04:0\($0) end" }
         XCTAssertEqual(DeviceLogs.summarize(([stats] + lines + last).joined(separator: "\n"), name: "x"),
                        DeviceLogs.summarize(([stats] + last).joined(separator: "\n"), name: "x"))

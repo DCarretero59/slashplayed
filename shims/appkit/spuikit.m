@@ -98,9 +98,10 @@ static void sp_gpu_enter_background(void);  // spgpu.m
 static void sp_gpu_enter_foreground(void);  // spgpu.m
 static BOOL sp_gpu_is_paused(void);  // spgpu.m
 static NSUInteger sp_gpu_release_completed(void);  // spgpu.m
-static void sp_aside_leave(void);  // spaside.m
+static void sp_aside_leave_margin(uint64_t margin);  // spaside.m
 static void sp_aside_forget(void);  // spaside.m
 static void sp_stay_scene(spstay_event event);  // spstay.m
+static uint64_t sp_stay_aside_margin(void);  // spstay.m
 
 // Lightweight memory pressure relief safe to call on sceneWillResignActive: and memory warnings
 // without pausing GPU submissions or blocking the main run loop: releases completed command buffers
@@ -158,8 +159,9 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
     // background task can hold the network connection without triggering iOS background GPU
     // rejection (kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted) and DeviceLost.
     sp_gpu_enter_background();
-    // Then get under the background's lower memory limit, if the game is over it.
-    sp_aside_leave();
+    // Then get under the background's lower memory limit, if the game is over it (with a wider margin
+    // when SP_STAY_CONNECTED=awake is on so the game has room to stay awake for up to 5 minutes).
+    sp_aside_leave_margin(sp_stay_aside_margin());
     sp_stay_scene(SPSTAY_LEFT);
     UIApplication *app = UIApplication.sharedApplication;
     if (sp_bg_task_running) return;

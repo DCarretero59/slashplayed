@@ -176,7 +176,8 @@ it's 6,143 MB against 8,191 in front, and it applies from the end of the backgro
 scene is active again (up to 2 s after). Forever plays there at 5.9 to 6.3 GB, so leaving it for longer than
 the task lasts could put it over, and iOS kills an app over its limit (inferred: no such kill has been seen).
 
-`shims/appkit/spaside.m` gets it under. When the footprint on leaving is above the lower limit less 256 MB:
+`shims/appkit/spaside.m` gets it under. When the footprint on leaving is above the lower limit less 256 MB
+(512 MB when `SP_STAY_CONNECTED=awake` is enabled, so the app has room to stay awake for up to 5 minutes):
 
 1. The GPU gate (`spgpu.m`) pauses and drains the GPU. If the drain times out, nothing more happens.
 2. Just enough of the client's private Metal memory is copied to an unlinked file in the app's temporary
@@ -241,10 +242,24 @@ other way, also from the home screen, has it off.
 - **It starts in front**, when the scene resigns active, because iOS may refuse to start audio in the background. If
   the player doesn't leave after all (Control Center, a notification), it stops when the scene is active again.
 - **It ends after 5 minutes at most**, and then iOS suspends the game as it always did. It ends sooner on a
-  critical thermal state, a memory warning, less than 128 MB left under the background's memory limit (from 5 s in, once
-  the footprint has settled), Low Power Mode, an audio interruption (a call), another app that starts audio
-  of its own, more than 20 s of CPU time in 60 s (iOS ends an app at 48), or no server connection left.
-  With no server connection on leaving (the start screen, the login screen), it doesn't start.
+  critical thermal state, critical system-wide memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`), Low
+  Power Mode, an audio interruption (a call), another app that starts audio of its own, too much CPU time (20 s
+  in 60 s normally, 5 s in 60 s under serious heat — iOS ends an app at 48), or no server connection left.
+  With no server connection on leaving (the start screen, the login screen), it doesn't start. Serious heat
+  alone doesn't end it, because the GPU is off while away and the phone cools.
+- **Memory warnings and margins.** iOS sends `UIApplicationDidReceiveMemoryWarningNotification` at ~80% of the
+  process's dirty memory limit, so on an iPhone with a 6,144 MB background limit Forever gets a warning ~1 s
+  after leaving even with 700 MB left and a paused game. On leaving with `SP_STAY_CONNECTED=awake`, `spaside.m`
+  targets a 512 MB margin under the lower background limit (instead of 256 MB). After the 5 s settle window
+  while Metal releases wired memory, `spstay.h` keeps running only while `os_proc_available_memory()` stays
+  above clear absolute floors (256 MB unwarned, 384 MB after 1 warning, 512 MB after 2 warnings — absolute bytes
+  so 6 GB and 8 GB devices get the same headroom buffer). A warning with unknown headroom stops at once, a 2nd
+  distinct warning (outside a 2 s burst window) stops if headroom shrank by 32 MB or is under 512 MB, and a 3rd
+  stops unconditionally. After any warning, a lightweight 4 Hz (`250 ms`) `os_proc_available_memory()` timer
+  watches for growth and stops at once on a 64 MB drop in 10 s (or one check) or 128 MB cumulative drop from
+  the post-settle peak. `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` separates critical system-wide pressure (immediate
+  stop regardless of per-process room) from per-process warnings; `UIApplicationDidReceiveMemoryWarningNotification`
+  alone can mean either, so both warning count and system pressure state are logged on every `away:` line.
 - **Nothing is heard, and no other app's audio changes.** The session is the game's own, which mixes. The app's
   Info.plist has `UIBackgroundModes: audio` for this, so a unit of the client's that started in the background would now
   play there: the shim notes such a start and does it on the way back. Music that was already playing on leaving doesn't
@@ -277,11 +292,12 @@ summary and `pull-logs.sh` count, and hold no address, host, or port:
   footprint, the memory left, and the battery.
 - *server connection #1 closed 62 s after leaving, by the server or the network*: who, from its TCP state just
   before the client closed its socket.
-- *no longer kept running after 300 s*: with the reason.
-- *back after 126 s, kept running for 126 s*: with CPU time, battery and footprint before and after, and what
-  each connection sent and received meanwhile. "suspended 28 s after leaving DESPITE THE SILENCE" means that
-  iOS didn't go along, and "NOT SUSPENDED in the 90 s since" that it let the game run on after the end, which it
-  mustn't.
+- *no longer kept running after 300 s*: with the reason, how much memory was left, the warning count, and system
+  memory pressure (`normal`, `warn`, or `critical`).
+- *back after 126 s, kept running for 126 s*: with CPU time, battery and footprint before and after, the lowest
+  memory left, warnings, and peak system pressure seen while away, and what each connection sent and received
+  meanwhile. "suspended 28 s after leaving DESPITE THE SILENCE" means that iOS didn't go along, and
+  "NOT SUSPENDED in the 90 s since" that it let the game run on after the end, which it mustn't.
 - *15 s after coming back*: the connections again, since one that the server gave up on while the game was suspended
   shows only then.
 

@@ -17,12 +17,19 @@ static inline bool sp_aside_limit_drops(uint64_t lowest, uint64_t now) {
     return lowest >= 1024 * SP_ASIDE_MB && now > lowest + 256 * SP_ASIDE_MB;
 }
 
-// How much has to leave the footprint before the app is held to the lowest limit. 0: there's room.
-static inline uint64_t sp_aside_need(uint64_t footprint, uint64_t lowest, uint64_t now) {
+// How much has to leave the footprint before the app is held to the lowest limit, with a chosen margin.
+// 0: there's room.
+static inline uint64_t sp_aside_need_margin(uint64_t footprint, uint64_t lowest, uint64_t now, uint64_t margin) {
     if (!sp_aside_limit_drops(lowest, now)) return 0;
-    uint64_t goal = lowest - SP_ASIDE_MARGIN;
+    if (margin >= lowest) return 0;
+    uint64_t goal = lowest - margin;
     if (footprint <= goal) return 0;
     return footprint - goal < SP_ASIDE_MOST ? footprint - goal : SP_ASIDE_MOST;
+}
+
+// How much has to leave the footprint before the app is held to the lowest limit. 0: there's room.
+static inline uint64_t sp_aside_need(uint64_t footprint, uint64_t lowest, uint64_t now) {
+    return sp_aside_need_margin(footprint, lowest, now, SP_ASIDE_MARGIN);
 }
 
 // The next of n sizes, largest first and starting at i, to take when `left` bytes are still wanted: the
