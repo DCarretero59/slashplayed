@@ -1038,6 +1038,28 @@ half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
 
+### The worker pool on the slow cores (SP_POOL_CORES)
+
+`SP_POOL_CORES=1`, off by default (`shims/appkit/sppool.m`, its rules in `sppool.h`). The client's five "ThreadPool High"
+threads do a part of every frame, at a priority just under the main thread's, so iOS runs about a third of their time on
+the fast cores. Under a frame rate cap that part has time to spare. So while a cap holds, they run at priority 20, the
+utility class's, which keeps them on the slow cores.
+
+On an iPhone in a crowded place at a 40 fps cap, that took the CPU from about 1,265 mW to 961 (one 30 s window against its two
+neighbours, 1,201 and 1,284), with 2 late frames of 1,194: the pool's energy fell from 12.0 to 3.6 mJ a frame, though it took
+28.7 ms instead of 17.5 on more cores at once. That window had them at priority 4; one at 20, cut short, kept them off the fast
+cores just the same, and 20 leaves them ahead of the background's work.
+
+They're lowered after two seconds of frames in a row on time, by `cap shown:`'s count, and have their own priority back
+
+- after three late frames in 40, for 10 s, then 20, 40, up to 5 minutes; a minute without trouble starts that over,
+- a quarter of a second after the last frame: a loading screen or a hitch, where their work is what's waited for,
+- without a cap, in Low Power Mode, and when the app isn't in front.
+
+Each change is read back from the kernel and logged (`pool: …`). The client set these threads' priority with
+`pthread_setschedparam`, which leaves them without a class, so setting it again takes nothing from them; if one ever has a
+class, none is touched, and the log says so. A priority the client sets meanwhile stays.
+
 ### The main thread's class (SP_MAIN_QOS)
 
 An experiment, off by default, that no player has. `main priority` above says `qos 0x0` in every session so far: iOS starts

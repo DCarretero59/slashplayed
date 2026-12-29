@@ -81,6 +81,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)resetSleepStats;
 + (nullable NSString *)takeLatencyLine;
 + (nullable NSString *)takeShownLine;
+/// What the pool's rules (sppool.m) were told since the reset: "120 frames, 60 late, 40 fps".
++ (NSString *)poolFrames;
 @end
 
 NS_ASSUME_NONNULL_END

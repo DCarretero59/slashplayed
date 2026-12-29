@@ -249,6 +249,7 @@ __attribute__((visibility("hidden")))
 
 static BOOL sp_thermal_publish_locked(void);
 
+static void sp_pool_shown(BOOL late, int fps);  // sppool.m
 static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double pt,
                                       double gpu_end_s, SPThermalDrawableToken *token) {
     if (token) [token retire];
@@ -257,6 +258,8 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
     int was_held = (token && token->_wasHeld) ? 1 : 0;
     BOOL should_drain = NO;
     int fell_back = 0;
+    int shown_fps = 0;  // set once this frame's gap is counted
+    BOOL shown_late = NO;
     int fb_from = 0, fb_to = 0, fb_on = 0, fb_early = 0, fb_late = 0;
     sp_thermal_pacer_disable_reason disabled_reason = SP_PACER_DISABLE_NONE;
     os_unfair_lock_lock(&sp_thermal_lock);
@@ -276,9 +279,13 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
                 sp_thermal_latency_record(&sp_thermal_latency, (pt - input_s) * 1000.0);
             }
             double cadence_margin = SP_THERMAL_PACER_MARGIN_S + sp_thermal_pacer_max_overshoot(&sp_thermal_pacer);
+            int late = sp_thermal_shown.one_late + sp_thermal_shown.later;
+            int in_time = sp_thermal_shown.on_time + sp_thermal_shown.early;
             fell_back = sp_thermal_cadence_observe(&sp_thermal_cadence, &sp_thermal_st, &sp_thermal_shown,
                                                    pt, gpu_end_s, cadence_margin,
                                                    &fb_from, &fb_to, &fb_on, &fb_early, &fb_late);
+            shown_late = sp_thermal_shown.one_late + sp_thermal_shown.later != late;
+            if (shown_late || sp_thermal_shown.on_time + sp_thermal_shown.early != in_time) shown_fps = eff;
             if (fell_back) {
                 sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
                 if (sp_thermal_publish_locked()) should_drain = YES;
@@ -287,6 +294,7 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
     }
     if (sp_thermal_deferred_count > 0) should_drain = YES;
     os_unfair_lock_unlock(&sp_thermal_lock);
+    if (shown_fps) sp_pool_shown(shown_late, shown_fps);
     if (disabled_reason != SP_PACER_DISABLE_NONE) sp_thermal_log_pacer_disabled(disabled_reason);
     if (fell_back) {
         sp_thermal_say([NSString stringWithFormat:@"display not following %d fps (on time %d/%d, early %d, late %d); falling back to %d fps",
