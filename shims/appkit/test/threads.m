@@ -93,10 +93,23 @@ static double cost_ms_from(NSString *rep) {
 static void boot(const char *env_val) {
     if (env_val) setenv("SP_THREAD_REPORT", env_val, 1);
     else unsetenv("SP_THREAD_REPORT");
+    unsetenv("SP_MAIN_SAMPLES");
     unsetenv("SP_HITCH_STACKS");
     unsetenv("SP_MEMORY_TAGS");
     sp_NSApp = [NSObject new];
     sp_stats_second = 1e12;  // keep sp_stats_watch quiet during short tests
+    sp_uikit_start();
+}
+
+static void boot_main(const char *report_val, const char *main_val) {
+    if (report_val) setenv("SP_THREAD_REPORT", report_val, 1);
+    else unsetenv("SP_THREAD_REPORT");
+    if (main_val) setenv("SP_MAIN_SAMPLES", main_val, 1);
+    else unsetenv("SP_MAIN_SAMPLES");
+    unsetenv("SP_HITCH_STACKS");
+    unsetenv("SP_MEMORY_TAGS");
+    sp_NSApp = [NSObject new];
+    sp_stats_second = 1e12;
     sp_uikit_start();
 }
 
@@ -113,6 +126,23 @@ static volatile uint64_t burn_sink;
 
 __attribute__((noinline)) void toy_worker_leaf(void) {
     for (int i = 0; i < 4000; i++) burn_sink += (uint64_t)i * 2654435761ull;
+}
+
+__attribute__((noinline)) void toy_main_burn(int iters) {
+    for (int i = 0; i < iters; i++) burn_sink += (uint64_t)i * 11400714819323198485ull;
+}
+
+static void *volatile malloc_sink;
+__attribute__((noinline)) void toy_shim_malloc(int iters) {
+    for (int i = 0; i < iters; i++) {
+        void *p = malloc(128 + ((size_t)i & 1023));
+        malloc_sink = p;
+        if (p) {
+            memset(p, 0x3c, 64);
+            free(p);
+        }
+        burn_sink++;
+    }
 }
 
 static void *burn_worker(void *arg) {
@@ -201,6 +231,13 @@ static void trigger_background_mid_report(void) {
     }
 }
 
+static void trigger_background_mid_main(int nsamples) {
+    if (nsamples >= 2 && atomic_exchange(&mid_hook_fired, 1) == 0) {
+        gate_closed = YES;
+        sp_stats_set_mode(SP_MODE_BACKGROUND);
+    }
+}
+
 static BOOL wait_for_reports(NSUInteger want, int max_frames) {
     for (int i = 0; i < max_frames; i++) {
         sp_uikit_pump(NO);
@@ -230,6 +267,14 @@ int main(int argc, char **argv) {
         CHECK(sptr_parse("2") == 5, "under 5 clamped to 5 s");
         CHECK(sptr_parse("45") == 45, "45 -> 45 s");
         CHECK(sptr_parse("9999") == 600, "over 600 clamped to 600 s");
+        CHECK(sptr_parse_main_samples(NULL) == 0, "main null -> off");
+        CHECK(sptr_parse_main_samples("") == 0, "main empty -> off");
+        CHECK(sptr_parse_main_samples("0") == 0, "main 0 -> off");
+        CHECK(sptr_parse_main_samples("-5") == 0, "main negative -> off");
+        CHECK(sptr_parse_main_samples("abc") == 0, "main non-number -> off");
+        CHECK(sptr_parse_main_samples("1") == 60, "main 1 -> 60 default");
+        CHECK(sptr_parse_main_samples("30") == 30, "main 30 -> 30");
+        CHECK(sptr_parse_main_samples("999") == SPTR_MAIN_MAX_SAMPLES, "main over max clamped");
         return 0;
     }
 
@@ -411,6 +456,231 @@ int main(int argc, char **argv) {
         double proc_cpu_ms = ((r1.ri_user_time - r0.ri_user_time) + (r1.ri_system_time - r0.ri_system_time)) * to_ms;
         fprintf(out, "mode=%s wall=%.2fs reports=%lu max_report_cpu=%.3fms proc_cpu=%.1fms\n",
                 is_on ? "ON " : "OFF", (t1 - t0) / 1e9, (unsigned long)reps.count, max_cost, proc_cpu_ms);
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-no-report") == 0) {
+        boot_main(NULL, "60");
+        drive_frames(15, 10000);
+        CHECK(sptr_interval_s == 0 && sptr_main_samples == 0, "disabled when SP_THREAD_REPORT is off");
+        CHECK(sptr_wake == nil, "no semaphore allocated");
+        CHECK(!has_thread_named("sp threads"), "no sp threads thread");
+        CHECK([log_text() containsString:@"SP_MAIN_SAMPLES=60 ignored because SP_THREAD_REPORT is off"],
+              "logged warning when SP_MAIN_SAMPLES set without SP_THREAD_REPORT");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-report") == 0 || strcmp(mode, "main-sample") == 0) {
+        sptr_second = 6e7;  // 5 s interval -> 300 ms real time
+        boot_main("5", "20");
+        uint64_t deadline = sp_frame_now() + 2500000000ull;
+        while (sp_frame_now() < deadline && reports().count < 1) {
+            sp_uikit_pump(NO);
+            uint64_t b0 = sp_frame_now();
+            while (sp_frame_now() - b0 < 4000000ull) toy_main_burn(20000);
+            usleep(1500);
+            sp_stats_frame(nil);
+        }
+        NSArray<NSString *> *reps = reports();
+        CHECK(reps.count >= 1, "main-report emitted a report");
+        NSString *rep = reps.firstObject;
+        if (strcmp(mode, "main-sample") == 0) {
+            fprintf(out, "%s\n", rep.UTF8String);
+            unlink(log_path);
+            return 0;
+        }
+        CHECK([rep containsString:@"main: fast "] && [rep containsString:@" per cycle"], "has main clock and IPC");
+        CHECK([rep containsString:@"M instructions/frame"], "has main instructions/frame");
+        CHECK([rep containsString:@"main samples: "] && [rep containsString:@"running,"] && [rep containsString:@"waiting)"],
+              "has main samples running/waiting counts");
+        CHECK([rep containsString:@"cap 500 us/sample, 5000 us/report"], "states per-sample and per-report caps");
+        CHECK([rep containsString:@"main running by image ("], "has running by image breakdown");
+        CHECK([rep containsString:@"main non-client leaves (running, top 12):"], "has non-client leaves");
+        CHECK([rep containsString:@"toy_main_burn"], "names main burn leaf");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-client-shim") == 0) {
+        // Treat this test binary as the client -> running samples grouped under "client" with image+offset leaves.
+        const char *slash = strrchr(argv[0], '/');
+        const char *self_img = slash ? slash + 1 : argv[0];
+        sptr_second = 6e7;
+        sptr_test_client_image = self_img;
+        boot_main("5", "20");
+        uint64_t deadline = sp_frame_now() + 2500000000ull;
+        while (sp_frame_now() < deadline && reports().count < 1) {
+            sp_uikit_pump(NO);
+            uint64_t b0 = sp_frame_now();
+            while (sp_frame_now() - b0 < 6000000ull) toy_main_burn(20000);
+            sp_stats_frame(nil);
+        }
+        NSArray<NSString *> *reps = reports();
+        CHECK(reps.count >= 1, "client classification report emitted");
+        NSString *rep = reps.firstObject;
+        CHECK([rep containsString:@"client "], "client samples grouped as client in image breakdown");
+        NSString *prefix = [NSString stringWithFormat:@"%s+0x", self_img];
+        CHECK([rep containsString:@"main client: "] && [rep containsString:prefix],
+              "client section prints count and image+offset leaves");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-shim-above") == 0) {
+        // Treat this test binary as a shim while main hammers malloc/free -> non-client malloc leaves show "via <imgname> (toy_shim_malloc)".
+        const char *slash = strrchr(argv[0], '/');
+        const char *self_img = slash ? slash + 1 : argv[0];
+        sptr_second = 6e7;
+        sptr_test_shim_image = self_img;
+        boot_main("5", "30");
+        uint64_t deadline = sp_frame_now() + 2500000000ull;
+        while (sp_frame_now() < deadline && reports().count < 1) {
+            sp_uikit_pump(NO);
+            uint64_t b0 = sp_frame_now();
+            while (sp_frame_now() - b0 < 6000000ull) toy_shim_malloc(500);
+            sp_stats_frame(nil);
+        }
+        NSArray<NSString *> *reps = reports();
+        CHECK(reps.count >= 1, "shim-above report emitted");
+        NSString *rep = reps.firstObject;
+        NSString *via = [NSString stringWithFormat:@" via %s (toy_shim_malloc)", self_img];
+        CHECK([rep containsString:via], "non-client leaf attributes first shim frame above it");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-malloc") == 0) {
+        sptr_second = 4e7;  // 200 ms
+        boot_main("5", "30");
+        uint64_t deadline = sp_frame_now() + 3000000000ull;
+        while (sp_frame_now() < deadline && reports().count < 2) {
+            sp_uikit_pump(NO);
+            toy_shim_malloc(1000);
+            sp_stats_frame(nil);
+        }
+        CHECK(reports().count >= 2, "sampled malloc-heavy main thread across 2 reports without deadlock");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-hitch") == 0) {
+        sptr_second = 5e7;  // 250 ms
+        atomic_store_explicit(&sp_hitch_want, 12345ull, memory_order_release);
+        boot_main("5", "15");
+        BOOL got = wait_for_reports(1, 80);
+        atomic_store_explicit(&sp_hitch_want, 0, memory_order_release);
+        NSArray<NSString *> *reps = reports();
+        CHECK(got && reps.count >= 1, "report emitted while hitch watcher active");
+        NSString *rep = reps.firstObject;
+        CHECK([rep containsString:@"main samples: 0 (0 running, 0 waiting)"], "took 0 main samples while hitch watcher active");
+        CHECK([rep containsString:@"skipped (hitch)"], "recorded hitch skips");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-caps") == 0) {
+        sptr_second = 5e7;
+        sptr_main_stop_budget_ns = 1;  // 1 ns cap: first sample trips total budget
+        boot_main("5", "20");
+        BOOL got = wait_for_reports(1, 80);
+        NSArray<NSString *> *reps = reports();
+        CHECK(got && reps.count >= 1, "report emitted with tiny stop cap");
+        NSString *rep = reps.firstObject;
+        CHECK([rep containsString:@"main samples: 1 ("], "stopped after 1 sample once cap tripped");
+        CHECK([rep containsString:@"[report cap hit]"], "flagged report cap hit");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-background") == 0) {
+        sptr_second = 6e7;
+        sptr_main_mid_hook = trigger_background_mid_main;
+        boot_main("5", "20");
+        for (int i = 0; i < 80 && !atomic_load(&mid_hook_fired); i++) {
+            sp_uikit_pump(NO);
+            toy_main_burn(40000);
+            usleep(5000);
+            sp_stats_frame(nil);
+        }
+        CHECK(atomic_load(&mid_hook_fired) == 1, "mid-interval background hook fired during main sampling");
+        usleep(100000);
+        CHECK(reports().count == 0, "aborted mid-interval emitted no partial report");
+
+        sptr_main_mid_hook = NULL;
+        gate_closed = NO;
+        sp_stats_set_mode(SP_MODE_ACTIVE);
+        BOOL got = wait_for_reports(1, 100);
+        CHECK(got && reports().count >= 1, "main sampling resumed cleanly after returning to foreground");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "main-bench") == 0) {
+        // Synthetic ~60 fps loop: fixed deterministic CPU work + fixed 6 ms sleep (no sleep
+        // compensation, so any main-thread stop shows directly in both work_ms and frame_ms).
+        // Usage: ./threads main-bench <0|60> <secs>
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        const char *ms_val = argc >= 3 ? argv[2] : "0";
+        double run_s = argc >= 4 ? atof(argv[3]) : 2.5;
+        if (run_s < 1.0) run_s = 1.0;
+        if (atoi(ms_val) > 0) {
+            // Scale 30 s report interval to 80% of run_s so a full 60-sample report always finishes in the window.
+            sptr_second = ((run_s * 0.80) / 30.0) * 1e9;
+            boot_main("30", ms_val);
+        } else {
+            boot_main(NULL, NULL);
+        }
+
+        int burn_iters = 5000000;
+        int cap_frames = (int)(run_s * 200.0) + 64;
+        double *ft = calloc((size_t)cap_frames, sizeof *ft);
+        double *wt = calloc((size_t)cap_frames, sizeof *wt);
+        // Warmup 10 frames.
+        for (int i = 0; i < 10; i++) {
+            sp_uikit_pump(NO);
+            toy_main_burn(burn_iters);
+            toy_shim_malloc(200);
+            usleep(6000);
+            sp_stats_frame(nil);
+        }
+        uint64_t bench_start = sp_frame_now();
+        uint64_t bench_ns = (uint64_t)(run_s * 1e9);
+        int nframes = 0;
+        while (sp_frame_now() - bench_start < bench_ns && nframes < cap_frames) {
+            uint64_t f0 = sp_frame_now();
+            sp_uikit_pump(NO);
+            toy_main_burn(burn_iters);
+            toy_shim_malloc(200);
+            uint64_t w1 = sp_frame_now();
+            usleep(6000);
+            sp_stats_frame(nil);
+            uint64_t f1 = sp_frame_now();
+            wt[nframes] = (double)(w1 - f0) / 1e6;
+            ft[nframes] = (double)(f1 - f0) / 1e6;
+            nframes++;
+        }
+        for (int i = 1; i < nframes; i++) {
+            double kf = ft[i], kw = wt[i];
+            int jf = i - 1, jw = i - 1;
+            while (jf >= 0 && ft[jf] > kf) { ft[jf + 1] = ft[jf]; jf--; }
+            ft[jf + 1] = kf;
+            while (jw >= 0 && wt[jw] > kw) { wt[jw + 1] = wt[jw]; jw--; }
+            wt[jw + 1] = kw;
+        }
+        NSArray<NSString *> *reps = reports();
+        NSString *stopped_line = @"(none)";
+        for (NSString *rep in reps) {
+            for (NSString *line in [rep componentsSeparatedByString:@"\n"]) {
+                if ([line containsString:@"main samples:"]) stopped_line = line;
+            }
+        }
+        fprintf(out, "main_samples=%s frames=%d work_med=%.3f frame_med=%.3f p95=%.3f max=%.3f reports=%lu | %s\n",
+                ms_val, nframes, wt[nframes / 2], ft[nframes / 2], ft[(int)(nframes * 0.95)], ft[nframes - 1],
+                (unsigned long)reps.count, stopped_line.UTF8String);
+        free(ft);
+        free(wt);
         unlink(log_path);
         return 0;
     }

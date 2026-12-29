@@ -1,21 +1,29 @@
-// Periodic per-thread CPU, fast-core share, wakeup/context-switch, and non-main stack report:
-// SP_THREAD_REPORT=<seconds> (1: 30), off by default. #included by spstats.m.
+// Periodic per-thread CPU, fast-core share, wakeup/context-switch, non-main stack report, and
+// optional jittered main-thread sampling:
+//   SP_THREAD_REPORT=<seconds> (1: 30, clamped 5..600), off by default.
+//   SP_MAIN_SAMPLES=<n> (1: 60, clamped 1..240; requires SP_THREAD_REPORT), off by default.
+// #included by spstats.m.
 //
 // Off, there's one getenv at sp_stats_start: no thread, no semaphore, and no memory allocated.
 // On, a utility-QoS thread wakes every interval (sooner if the app leaves active play), diffs
 // per-thread CPU time (THREAD_EXTENDED_INFO) and P/E cluster times (PROC_PIDTHREADCOUNTS) plus
 // task context switches (TASK_EVENTS_INFO) and wakeups (RUSAGE_INFO_V6), and briefly samples
 // the top SPTR_TOP_SAMPLE busiest non-main threads with sp_stack_sample (spstack.h).
+// When SP_MAIN_SAMPLES is also set, it takes n jittered samples of the main thread spread over
+// each report interval and appends a compact private summary (running by image, waiting calls,
+// top 12 non-client leaves with the first shim frame above each, client leaf count + top 8
+// image+offset leaves, and main's fast/slow clock, IPC, instructions/frame, and energy/frame).
 //
 // Safety rules (same as sphitch.m / spstack.h):
-// - Never suspend self, main, or the hitch watcher ("sp hitch").
+// - Never suspend self or the hitch watcher ("sp hitch"); never suspend main unless
+//   SP_MAIN_SAMPLES is on, and never while the hitch watcher is sampling main.
 // - Pre-allocate and pre-touch all buffers before any thread_suspend.
 // - Between thread_suspend and thread_resume: only Mach kernel calls and pre-touched memory;
 //   no malloc, no locks, no dladdr, no logging, no ObjC.
-// - Raise self QoS to USER_INTERACTIVE during the sampling burst so this thread cannot be
+// - Raise self QoS to USER_INTERACTIVE during any sampling call so this thread cannot be
 //   preempted by a lower-priority thread while holding a target stopped; restore UTILITY after.
 // - Abort sampling immediately if the app leaves active play mid-report, and cap samples in both
-//   count and time (wall time and cumulative stopped time).
+//   count and stopped time (per sample and cumulative per report).
 // - Stacks go straight to stderr (Documents/spconsole.log), never os_log: private log only.
 
 #include <stdlib.h>
@@ -29,13 +37,21 @@ enum {
     SPTR_TOP_SAMPLE = 3,
     SPTR_SAMPLES = 6,
     SPTR_PRINT_FRAMES = 8,
-    SPTR_SYM_CACHE = 128,
+    SPTR_SYM_CACHE = 512,
     SPTR_TEXT = 24 << 10,
+    SPTR_MAIN_DEFAULT_SAMPLES = 60,
+    SPTR_MAIN_MAX_SAMPLES = 240,
+    SPTR_MAIN_TOP_IMAGES = 16,
+    SPTR_MAIN_TOP_WAIT = 8,
+    SPTR_MAIN_TOP_LEAVES = 12,
+    SPTR_MAIN_TOP_CLIENT = 8,
 };
 
-#define SPTR_SAMPLE_EVERY_NS  5000000ull   // 5 ms between sample rounds
-#define SPTR_SAMPLE_BUDGET_NS 80000000ull  // 80 ms hard wall-time cap per burst
-#define SPTR_STOP_BUDGET_NS   2000000ull   // 2 ms hard cumulative stopped-time cap per report
+#define SPTR_SAMPLE_EVERY_NS     5000000ull   // 5 ms between non-main sample rounds
+#define SPTR_SAMPLE_BUDGET_NS    80000000ull  // 80 ms hard wall-time cap per non-main burst
+#define SPTR_STOP_BUDGET_NS      2000000ull   // 2 ms hard cumulative stopped-time cap per non-main burst
+#define SPTR_MAIN_SAMPLE_CAP_NS  500000ull    // 500 us hard stopped-time cap per main sample
+#define SPTR_MAIN_STOP_BUDGET_NS 5000000ull   // 5000 us (5 ms) hard cumulative stopped-time cap per report
 
 typedef struct {
     uint64_t instructions;
@@ -99,8 +115,52 @@ typedef struct {
 
 typedef struct {
     uintptr_t pc;
+    char image[64];
+    char sym[128];
     char name[192];
+    uintptr_t offset;
+    BOOL is_client;
+    BOOL is_shim;
 } sptr_sym;
+
+typedef struct {
+    char image[64];
+    int count;
+} sptr_main_img;
+
+typedef struct {
+    char image[64];
+    char sym[128];
+    char shim_image[64];
+    char shim_sym[128];
+    uintptr_t offset;
+    int count;
+} sptr_main_leaf;
+
+typedef struct {
+    uintptr_t pc;
+    char image[64];
+    uintptr_t offset;
+    int count;
+} sptr_main_client_leaf;
+
+// Allocated and pre-touched inside sptr_watch ONLY when SP_MAIN_SAMPLES is enabled.
+typedef struct {
+    sptr_sample samples[SPTR_MAIN_MAX_SAMPLES];
+    int nsamples;
+    int skipped_hitch;
+    uint64_t total_held;
+    uint64_t worst_held;
+    BOOL cap_sample_hit;
+    BOOL cap_total_hit;
+    uint64_t rng;
+    // Scratch aggregation buffers used only during formatting (main running).
+    sptr_main_img images[SPTR_MAIN_MAX_SAMPLES];
+    sptr_main_leaf leaves[SPTR_MAIN_MAX_SAMPLES];
+    sptr_main_leaf waits[SPTR_MAIN_MAX_SAMPLES];
+    sptr_main_client_leaf client_leaves[SPTR_MAIN_MAX_SAMPLES];
+    uint64_t held_sorted[SPTR_MAIN_MAX_SAMPLES];
+} sptr_main_state;
 
 // Allocated once inside sptr_watch when SP_THREAD_REPORT is enabled; never allocated when off.
 typedef struct {
@@ -121,13 +181,23 @@ typedef struct {
     uint64_t last_int_wkup;
     uint64_t last_idle_wkup;
     BOOL wkup_known;
+    sptr_ptcd prev_main_ptc[2];
+    BOOL prev_main_ptc_ok;
+    sptr_ptcd main_ptc_delta[2];
+    BOOL main_ptc_delta_ok;
 } sptr_state;
 
 static double sptr_interval_s;           // 0: off
+static int sptr_main_samples;            // 0: off
 static double sptr_second = 1e9;         // tests shorten this
 static uint64_t sptr_min_sample_ns = 0;  // 0: auto (0.5% of a core over the interval)
+static uint64_t sptr_main_sample_cap_ns = SPTR_MAIN_SAMPLE_CAP_NS;
+static uint64_t sptr_main_stop_budget_ns = SPTR_MAIN_STOP_BUDGET_NS;
+static const char *sptr_test_client_image;  // test override; NULL in production
+static const char *sptr_test_shim_image;    // test override; NULL in production
 static dispatch_semaphore_t sptr_wake;   // NULL when off
 static void (*sptr_mid_hook)(void);      // test hook called mid-sampling; NULL in production
+static void (*sptr_main_mid_hook)(int nsamples);  // test hook called after each main sample
 
 static void sptr_wake_signal(void) {
     if (sptr_wake) dispatch_semaphore_signal(sptr_wake);
@@ -138,6 +208,16 @@ static double sptr_parse(const char *v) {
     double s = v ? atof(v) : 0;
     if (!(s > 0)) return 0;
     return s == 1 ? 30 : s < 5 ? 5 : s > 600 ? 600 : s;
+}
+
+// Main-thread samples per report from SP_MAIN_SAMPLES; 0 for off. "1" selects the 60 default.
+static int sptr_parse_main_samples(const char *v) {
+    if (!v || !*v) return 0;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v || n <= 0) return 0;
+    if (n == 1) return SPTR_MAIN_DEFAULT_SAMPLES;
+    return n > SPTR_MAIN_MAX_SAMPLES ? SPTR_MAIN_MAX_SAMPLES : (int)n;
 }
 
 static BOOL sptr_away(uint64_t since) {
@@ -167,14 +247,38 @@ __attribute__((format(printf, 2, 3))) static void sptr_add(sptr_text *t, const c
     if (n > 0) t->n = MIN(t->n + (size_t)n, t->size - 1);
 }
 
-static const char *sptr_sym_lookup(sptr_state *st, uintptr_t pc) {
+static const sptr_sym *sptr_pc_lookup(sptr_state *st, uintptr_t pc) {
     for (int i = 0; i < st->nsyms; i++) {
-        if (st->syms[i].pc == pc) return st->syms[i].name;
+        if (st->syms[i].pc == pc) return &st->syms[i];
     }
     int slot = st->nsyms < SPTR_SYM_CACHE ? st->nsyms++ : (int)(pc % SPTR_SYM_CACHE);
-    st->syms[slot].pc = pc;
-    sp_frame_name(pc, st->syms[slot].name, sizeof st->syms[slot].name);
-    return st->syms[slot].name;
+    sptr_sym *e = &st->syms[slot];
+    e->pc = pc;
+    Dl_info info;
+    if (!sp_frame_dladdr((void *)pc, &info) || !info.dli_fname) {
+        snprintf(e->image, sizeof e->image, "?");
+        snprintf(e->sym, sizeof e->sym, "?");
+        e->offset = 0;
+        e->is_client = NO;
+        e->is_shim = NO;
+        snprintf(e->name, sizeof e->name, "0x%lx", (unsigned long)pc);
+        return e;
+    }
+    const char *slash = strrchr(info.dli_fname, '/');
+    const char *base = slash ? slash + 1 : info.dli_fname;
+    snprintf(e->image, sizeof e->image, "%s", base);
+    snprintf(e->sym, sizeof e->sym, "%s", info.dli_sname ?: "?");
+    e->offset = pc - (uintptr_t)info.dli_fbase;
+    e->is_client = (strncmp(base, "wow-", 4) == 0) ||
+                   (sptr_test_client_image && strcmp(base, sptr_test_client_image) == 0);
+    e->is_shim = (strncmp(base, "libsp", 5) == 0) ||
+                 (sptr_test_shim_image && strcmp(base, sptr_test_shim_image) == 0);
+    snprintf(e->name, sizeof e->name, "%s+0x%lx (%s)", e->image, (unsigned long)e->offset, e->sym);
+    return e;
+}
+
+static const char *sptr_sym_lookup(sptr_state *st, uintptr_t pc) {
+    return sptr_pc_lookup(st, pc)->name;
 }
 
 static BOOL sptr_sample_equal(const sptr_sample *a, const sptr_sample *b) {
@@ -221,6 +325,254 @@ static void sptr_format_target(sptr_state *st, sptr_text *t, const sptr_target *
         }
         for (int f = 2; f < lim; f++) {
             sptr_add(t, "\n      %d %s", f - 1, sptr_sym_lookup(st, s->pcs[f]));
+        }
+    }
+}
+
+static uint64_t sptr_diff_u64(uint64_t cur, uint64_t prev) {
+    return cur >= prev ? cur - prev : 0;
+}
+
+static void sptr_format_main_clock(const sptr_state *st, sptr_text *t, uint64_t frames) {
+    if (!st->main_ptc_delta_ok) return;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    double to_ms = (double)tb.numer / tb.denom / 1e6;
+    const sptr_ptcd *f = &st->main_ptc_delta[0];
+    const sptr_ptcd *s = &st->main_ptc_delta[1];
+    double fast_ms = (double)(f->user_time_mach + f->system_time_mach) * to_ms;
+    double slow_ms = (double)(s->user_time_mach + s->system_time_mach) * to_ms;
+    double tot_ms = fast_ms + slow_ms;
+    bool f_hot = fast_ms > 0 && f->cycles > 0;
+    bool s_hot = slow_ms > 0 && s->cycles > 0;
+    uint64_t tot_instr = f->instructions + s->instructions;
+    uint64_t tot_energy = f->energy_nj + s->energy_nj;
+
+    sptr_add(t, "\n  main: fast %s GHz, %s per cycle (%.0f%%), slow %s GHz, %s per cycle (%.0f%%)",
+             spf_num(f_hot, f_hot ? (double)f->cycles / fast_ms / 1e6 : 0, 2).s,
+             spf_num(f_hot, f_hot ? (double)f->instructions / (double)f->cycles : 0, 1).s,
+             tot_ms > 0 ? 100.0 * fast_ms / tot_ms : 0.0,
+             spf_num(s_hot, s_hot ? (double)s->cycles / slow_ms / 1e6 : 0, 2).s,
+             spf_num(s_hot, s_hot ? (double)s->instructions / (double)s->cycles : 0, 1).s,
+             tot_ms > 0 ? 100.0 * slow_ms / tot_ms : 0.0);
+    if (frames > 0 && tot_instr > 0) {
+        sptr_add(t, ", %.1f M instructions/frame", (double)tot_instr / 1e6 / (double)frames);
+    } else if (tot_instr > 0) {
+        sptr_add(t, ", %.1f M instructions", (double)tot_instr / 1e6);
+    }
+    if (tot_energy > 0) {
+        if (frames > 0) {
+            sptr_add(t, ", %.1f mJ/frame", (double)tot_energy / 1e6 / (double)frames);
+        } else {
+            sptr_add(t, ", %.1f mJ", (double)tot_energy / 1e6);
+        }
+    }
+}
+
+static void sptr_format_main_summary(sptr_state *st, sptr_main_state *mst, sptr_text *t) {
+    if (!mst) return;
+    int n = mst->nsamples;
+    int running = 0, waiting = 0;
+    for (int i = 0; i < n; i++) {
+        if (mst->samples[i].waiting) waiting++;
+        else running++;
+        mst->held_sorted[i] = mst->samples[i].held;
+    }
+    // Insertion sort held times for median.
+    for (int i = 1; i < n; i++) {
+        uint64_t key = mst->held_sorted[i];
+        int j = i - 1;
+        while (j >= 0 && mst->held_sorted[j] > key) {
+            mst->held_sorted[j + 1] = mst->held_sorted[j];
+            j--;
+        }
+        mst->held_sorted[j + 1] = key;
+    }
+    uint64_t med_held = n > 0 ? mst->held_sorted[n / 2] : 0;
+
+    sptr_add(t, "\n  main samples: %d (%d running, %d waiting) | stopped %.0f us median, %.0f us max, %.0f us total (cap %llu us/sample, %llu us/report)",
+             n, running, waiting, med_held / 1e3, mst->worst_held / 1e3, mst->total_held / 1e3,
+             (unsigned long long)(sptr_main_sample_cap_ns / 1000ull),
+             (unsigned long long)(sptr_main_stop_budget_ns / 1000ull));
+    if (mst->skipped_hitch > 0) sptr_add(t, ", %d skipped (hitch)", mst->skipped_hitch);
+    if (mst->cap_sample_hit) sptr_add(t, " [sample cap hit]");
+    if (mst->cap_total_hit) sptr_add(t, " [report cap hit]");
+    if (n == 0) return;
+
+    int nimg = 0, nwait = 0, nleaf = 0, nclient = 0, client_running = 0;
+    for (int i = 0; i < n; i++) {
+        const sptr_sample *s = &mst->samples[i];
+        if (s->n <= 0) continue;
+        // Copy leaf info out of the cache before looking up caller frames (which may evict slots).
+        sptr_sym leaf = *sptr_pc_lookup(st, s->pcs[0]);
+
+        if (s->waiting) {
+            const char *wimg = leaf.is_client ? "client" : leaf.image;
+            const char *wsym = leaf.is_client ? "?" : leaf.sym;
+            uintptr_t woff = (strcmp(wsym, "?") == 0) ? leaf.offset : 0;
+            int k = -1;
+            for (int j = 0; j < nwait; j++) {
+                if (strcmp(mst->waits[j].image, wimg) == 0 &&
+                    strcmp(mst->waits[j].sym, wsym) == 0 &&
+                    mst->waits[j].offset == woff) { k = j; break; }
+            }
+            if (k < 0 && nwait < SPTR_MAIN_MAX_SAMPLES) {
+                k = nwait++;
+                memset(&mst->waits[k], 0, sizeof mst->waits[k]);
+                snprintf(mst->waits[k].image, sizeof mst->waits[k].image, "%s", wimg);
+                snprintf(mst->waits[k].sym, sizeof mst->waits[k].sym, "%s", wsym);
+                mst->waits[k].offset = woff;
+            }
+            if (k >= 0) mst->waits[k].count++;
+            continue;
+        }
+
+        // Running sample: aggregate by image.
+        const char *img_label = leaf.is_client ? "client" : leaf.image;
+        int ik = -1;
+        for (int j = 0; j < nimg; j++) {
+            if (strcmp(mst->images[j].image, img_label) == 0) { ik = j; break; }
+        }
+        if (ik < 0 && nimg < SPTR_MAIN_MAX_SAMPLES) {
+            ik = nimg++;
+            snprintf(mst->images[ik].image, sizeof mst->images[ik].image, "%s", img_label);
+            mst->images[ik].count = 0;
+        }
+        if (ik >= 0) mst->images[ik].count++;
+
+        if (leaf.is_client) {
+            client_running++;
+            int ck = -1;
+            for (int j = 0; j < nclient; j++) {
+                if (mst->client_leaves[j].pc == s->pcs[0]) { ck = j; break; }
+            }
+            if (ck < 0 && nclient < SPTR_MAIN_MAX_SAMPLES) {
+                ck = nclient++;
+                mst->client_leaves[ck].pc = s->pcs[0];
+                snprintf(mst->client_leaves[ck].image, sizeof mst->client_leaves[ck].image, "%s", leaf.image);
+                mst->client_leaves[ck].offset = leaf.offset;
+                mst->client_leaves[ck].count = 0;
+            }
+            if (ck >= 0) mst->client_leaves[ck].count++;
+        } else {
+            // Non-client running leaf: find the first frame of our shims above it (unless the leaf itself is a shim).
+            char simg[64] = {0}, ssym[128] = {0};
+            if (!leaf.is_shim) {
+                for (int f = 1; f < s->n; f++) {
+                    if (f == 2 && s->pcs[1] == s->pcs[2]) continue;
+                    const sptr_sym *caller = sptr_pc_lookup(st, s->pcs[f]);
+                    if (caller->is_shim) {
+                        snprintf(simg, sizeof simg, "%s", caller->image);
+                        snprintf(ssym, sizeof ssym, "%s", caller->sym);
+                        break;
+                    }
+                }
+            }
+            uintptr_t loff = (strcmp(leaf.sym, "?") == 0) ? leaf.offset : 0;
+            int lk = -1;
+            for (int j = 0; j < nleaf; j++) {
+                if (strcmp(mst->leaves[j].image, leaf.image) == 0 &&
+                    strcmp(mst->leaves[j].sym, leaf.sym) == 0 &&
+                    mst->leaves[j].offset == loff &&
+                    strcmp(mst->leaves[j].shim_image, simg) == 0 &&
+                    strcmp(mst->leaves[j].shim_sym, ssym) == 0) { lk = j; break; }
+            }
+            if (lk < 0 && nleaf < SPTR_MAIN_MAX_SAMPLES) {
+                lk = nleaf++;
+                memset(&mst->leaves[lk], 0, sizeof mst->leaves[lk]);
+                snprintf(mst->leaves[lk].image, sizeof mst->leaves[lk].image, "%s", leaf.image);
+                snprintf(mst->leaves[lk].sym, sizeof mst->leaves[lk].sym, "%s", leaf.sym);
+                snprintf(mst->leaves[lk].shim_image, sizeof mst->leaves[lk].shim_image, "%s", simg);
+                snprintf(mst->leaves[lk].shim_sym, sizeof mst->leaves[lk].shim_sym, "%s", ssym);
+                mst->leaves[lk].offset = loff;
+            }
+            if (lk >= 0) mst->leaves[lk].count++;
+        }
+    }
+
+    // Sort and print running by image.
+    for (int i = 1; i < nimg; i++) {
+        sptr_main_img key = mst->images[i];
+        int j = i - 1;
+        while (j >= 0 && mst->images[j].count < key.count) { mst->images[j + 1] = mst->images[j]; j--; }
+        mst->images[j + 1] = key;
+    }
+    if (running > 0) {
+        sptr_add(t, "\n  main running by image (%d):", running);
+        int lim = MIN(nimg, SPTR_MAIN_TOP_IMAGES);
+        int other = 0;
+        for (int i = 0; i < nimg; i++) {
+            if (i < lim) {
+                sptr_add(t, "%s %s %d (%.0f%%)", i ? "," : "", mst->images[i].image,
+                         mst->images[i].count, 100.0 * mst->images[i].count / (double)running);
+            } else {
+                other += mst->images[i].count;
+            }
+        }
+        if (other > 0) sptr_add(t, ", other %d", other);
+    }
+
+    // Sort and print waiting calls.
+    for (int i = 1; i < nwait; i++) {
+        sptr_main_leaf key = mst->waits[i];
+        int j = i - 1;
+        while (j >= 0 && mst->waits[j].count < key.count) { mst->waits[j + 1] = mst->waits[j]; j--; }
+        mst->waits[j + 1] = key;
+    }
+    if (waiting > 0) {
+        sptr_add(t, "\n  main waiting (%d):", waiting);
+        int lim = MIN(nwait, SPTR_MAIN_TOP_WAIT);
+        int other = 0;
+        for (int i = 0; i < nwait; i++) {
+            if (i < lim) {
+                if (strcmp(mst->waits[i].sym, "?") != 0) {
+                    sptr_add(t, "%s %s (%s) %d", i ? "," : "", mst->waits[i].sym, mst->waits[i].image, mst->waits[i].count);
+                } else {
+                    sptr_add(t, "%s %s+0x%lx %d", i ? "," : "", mst->waits[i].image, (unsigned long)mst->waits[i].offset, mst->waits[i].count);
+                }
+            } else {
+                other += mst->waits[i].count;
+            }
+        }
+        if (other > 0) sptr_add(t, ", other %d", other);
+    }
+
+    // Sort and print top 12 non-client running leaves (with first shim frame above each when present).
+    for (int i = 1; i < nleaf; i++) {
+        sptr_main_leaf key = mst->leaves[i];
+        int j = i - 1;
+        while (j >= 0 && mst->leaves[j].count < key.count) { mst->leaves[j + 1] = mst->leaves[j]; j--; }
+        mst->leaves[j + 1] = key;
+    }
+    if (nleaf > 0) {
+        sptr_add(t, "\n  main non-client leaves (running, top %d):", SPTR_MAIN_TOP_LEAVES);
+        int lim = MIN(nleaf, SPTR_MAIN_TOP_LEAVES);
+        for (int i = 0; i < lim; i++) {
+            const sptr_main_leaf *l = &mst->leaves[i];
+            if (strcmp(l->sym, "?") != 0) {
+                sptr_add(t, "\n    %3dx %s (%s)", l->count, l->image, l->sym);
+            } else {
+                sptr_add(t, "\n    %3dx %s+0x%lx (?)", l->count, l->image, (unsigned long)l->offset);
+            }
+            if (l->shim_image[0]) {
+                sptr_add(t, " via %s (%s)", l->shim_image, l->shim_sym);
+            }
+        }
+    }
+
+    // Sort and print client running count + top 8 image+offset leaves.
+    for (int i = 1; i < nclient; i++) {
+        sptr_main_client_leaf key = mst->client_leaves[i];
+        int j = i - 1;
+        while (j >= 0 && mst->client_leaves[j].count < key.count) { mst->client_leaves[j + 1] = mst->client_leaves[j]; j--; }
+        mst->client_leaves[j + 1] = key;
+    }
+    if (client_running > 0) {
+        sptr_add(t, "\n  main client: %d running (top %d leaves):", client_running, SPTR_MAIN_TOP_CLIENT);
+        int lim = MIN(nclient, SPTR_MAIN_TOP_CLIENT);
+        for (int i = 0; i < lim; i++) {
+            const sptr_main_client_leaf *c = &mst->client_leaves[i];
+            sptr_add(t, "\n    %3dx %s+0x%lx", c->count, c->image, (unsigned long)c->offset);
         }
     }
 }
@@ -314,15 +666,40 @@ static void sptr_take_snapshot(sptr_state *st, double secs, uint64_t self_tid, u
             // proc_pidinfo(PROC_PIDTHREADCOUNTS) walks the task's threads by tid in the kernel (O(N)),
             // so only query threads that used >= 0.1 ms in this interval (carrying forward idle threads'
             // previous counts). Keeps 100+ thread snapshots well under 1 ms even on E-cores.
+            BOOL is_main = (ident.thread_id == main_tid);
             BOOL ptc_ok = prev_ptc;
             uint64_t fast_m = prev_fast, slow_m = prev_slow;
-            if ((!emit && cpu_ns >= 100000ull) || (emit && delta_ns >= 100000ull)) {
-                sptr_ptc ptc;
+            sptr_ptc ptc;
+            BOOL ptc_queried = NO;
+            if ((!emit && (cpu_ns >= 100000ull || (is_main && sptr_main_samples > 0))) ||
+                (emit && (delta_ns >= 100000ull || (is_main && sptr_main_samples > 0)))) {
                 memset(&ptc, 0, sizeof ptc);
                 int pret = proc_pidinfo(pid, SPTR_PROC_PIDTHREADCOUNTS, ident.thread_id, &ptc, sizeof ptc);
                 ptc_ok = pret >= (int)(8 + 2 * sizeof(sptr_ptcd)) && ptc.ptc_len >= 2;
+                ptc_queried = ptc_ok;
                 fast_m = ptc_ok ? ptc.ptc_counts[0].user_time_mach + ptc.ptc_counts[0].system_time_mach : 0;
                 slow_m = ptc_ok ? ptc.ptc_counts[1].user_time_mach + ptc.ptc_counts[1].system_time_mach : 0;
+            }
+            if (is_main && sptr_main_samples > 0) {
+                if (ptc_queried) {
+                    if (emit && st->prev_main_ptc_ok) {
+                        for (int cidx = 0; cidx < 2; cidx++) {
+                            st->main_ptc_delta[cidx].instructions = sptr_diff_u64(ptc.ptc_counts[cidx].instructions, st->prev_main_ptc[cidx].instructions);
+                            st->main_ptc_delta[cidx].cycles = sptr_diff_u64(ptc.ptc_counts[cidx].cycles, st->prev_main_ptc[cidx].cycles);
+                            st->main_ptc_delta[cidx].user_time_mach = sptr_diff_u64(ptc.ptc_counts[cidx].user_time_mach, st->prev_main_ptc[cidx].user_time_mach);
+                            st->main_ptc_delta[cidx].system_time_mach = sptr_diff_u64(ptc.ptc_counts[cidx].system_time_mach, st->prev_main_ptc[cidx].system_time_mach);
+                            st->main_ptc_delta[cidx].energy_nj = sptr_diff_u64(ptc.ptc_counts[cidx].energy_nj, st->prev_main_ptc[cidx].energy_nj);
+                        }
+                        st->main_ptc_delta_ok = YES;
+                    } else {
+                        st->main_ptc_delta_ok = NO;
+                    }
+                    st->prev_main_ptc[0] = ptc.ptc_counts[0];
+                    st->prev_main_ptc[1] = ptc.ptc_counts[1];
+                    st->prev_main_ptc_ok = YES;
+                } else if (emit) {
+                    st->main_ptc_delta_ok = NO;
+                }
             }
 
             st->next_prev[nnext++] = (sptr_prev){ident.thread_id, cpu_ns, fast_m, slow_m, ptc_ok};
@@ -332,7 +709,6 @@ static void sptr_take_snapshot(sptr_state *st, double secs, uint64_t self_tid, u
                 uint64_t fast_d = (f_ok && fast_m >= prev_fast) ? fast_m - prev_fast : 0;
                 uint64_t slow_d = (f_ok && slow_m >= prev_slow) ? slow_m - prev_slow : 0;
 
-                BOOL is_main = (ident.thread_id == main_tid);
                 BOOL is_self = (ident.thread_id == self_tid);
                 BOOL presents = !is_main && !x.pth_name[0] && presenter &&
                                 pthread_from_mach_thread_np(port) == (pthread_t)presenter;
@@ -395,7 +771,64 @@ static void sptr_release_targets(sptr_state *st, int ntargets) {
     }
 }
 
-static void sptr_report_once(sptr_state *st, uint64_t self_tid, uint64_t main_tid) {
+static uint64_t sptr_xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    if (!x) x = 0x9e3779b97f4a7c15ull;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static void sptr_sample_main_once(sptr_state *st, sptr_main_state *mst, thread_act_t main_port,
+                                  uint64_t interval_start) {
+    if (!mst || main_port == MACH_PORT_NULL) return;
+    if (mst->nsamples >= sptr_main_samples || mst->nsamples >= SPTR_MAIN_MAX_SAMPLES) return;
+    if (mst->cap_sample_hit || mst->cap_total_hit) return;
+    if (mst->total_held >= sptr_main_stop_budget_ns) { mst->cap_total_hit = YES; return; }
+    if (sptr_away(interval_start)) return;
+    if (atomic_load_explicit(&sp_hitch_want, memory_order_acquire) != 0) {
+        mst->skipped_hitch++;
+        return;
+    }
+    if (atomic_exchange_explicit(&sp_main_sampling, YES, memory_order_acquire)) {
+        mst->skipped_hitch++;
+        return;
+    }
+    if (atomic_load_explicit(&sp_hitch_want, memory_order_acquire) != 0 || sptr_away(interval_start)) {
+        atomic_store_explicit(&sp_main_sampling, NO, memory_order_release);
+        mst->skipped_hitch++;
+        return;
+    }
+
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t cb = THREAD_BASIC_INFO_COUNT;
+    BOOL ok = thread_info(main_port, THREAD_BASIC_INFO, (thread_info_t)&bi, &cb) == KERN_SUCCESS;
+    int n = 0;
+    uint64_t held = 0;
+    sptr_sample *s = &mst->samples[mst->nsamples];
+    if (ok) {
+        s->waiting = (bi.run_state == TH_STATE_WAITING || bi.run_state == TH_STATE_UNINTERRUPTIBLE);
+        s->held = 0;
+        n = sp_stack_sample(main_port, s->pcs, st->page, &held);
+    }
+    atomic_store_explicit(&sp_main_sampling, NO, memory_order_release);
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+
+    if (n > 0) {
+        s->n = n;
+        s->held = held;
+        mst->nsamples++;
+        mst->total_held += held;
+        if (held > mst->worst_held) mst->worst_held = held;
+        if (held >= sptr_main_sample_cap_ns) mst->cap_sample_hit = YES;
+        if (mst->total_held >= sptr_main_stop_budget_ns) mst->cap_total_hit = YES;
+    }
+}
+
+static void sptr_report_once(sptr_state *st, sptr_main_state *mst, uint64_t self_tid, uint64_t main_tid) {
     uint64_t report_start = sp_frame_now();
     if (sptr_away(report_start)) return;
 
@@ -555,6 +988,10 @@ static void sptr_report_once(sptr_state *st, uint64_t self_tid, uint64_t main_ti
     for (int i = 0; i < ntargets; i++) {
         sptr_format_target(st, &t, &st->targets[i]);
     }
+    if (mst && sptr_main_samples > 0) {
+        sptr_format_main_clock(st, &t, frames);
+        sptr_format_main_summary(st, mst, &t);
+    }
 
     uint64_t cpu_fmt_end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     double report_cpu_ms = ((cpu_after_snap - cpu_start) + (cpu_fmt_end - cpu_fmt_start)) / 1e6;
@@ -580,9 +1017,25 @@ static void *sptr_watch(void *unused) {
     char warm[64];
     sp_frame_name((uintptr_t)&sptr_watch, warm, sizeof warm);
 
+    sptr_main_state *mst = NULL;
+    if (sptr_main_samples > 0) {
+        if (posix_memalign((void **)&mst, 16, sizeof *mst) == 0 && mst) {
+            // Pre-touch main sample buffers so no first-touch fault occurs during thread_suspend.
+            memset(mst, 1, sizeof *mst);
+            mst->nsamples = 0;
+            mst->skipped_hitch = 0;
+            mst->total_held = 0;
+            mst->worst_held = 0;
+            mst->cap_sample_hit = NO;
+            mst->cap_total_hit = NO;
+            mst->rng = sp_frame_now() ^ (uintptr_t)mst;
+        }
+    }
+
     uint64_t self_tid = 0, main_tid = 0;
     pthread_threadid_np(pthread_self(), &self_tid);
     if (sp_frame_main) pthread_threadid_np(sp_frame_main, &main_tid);
+    thread_act_t main_port = sp_frame_main ? pthread_mach_thread_np(sp_frame_main) : MACH_PORT_NULL;
 
     // Establish initial baseline without emitting a report.
     st->last_frames = atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
@@ -603,14 +1056,52 @@ static void *sptr_watch(void *unused) {
             sptr_take_snapshot(st, 0, self_tid, main_tid, NO, &dummy_u, &dummy_i, &dummy_t, &d1, &b1, &d2, &d3, &b2);
             continue;
         }
-        BOOL cut = sptr_rest(mode, sptr_interval_s);
-        if (cut || sptr_away(0)) {
-            st->last_frames = atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
-            st->last_ns = sp_frame_now();
-            sptr_take_snapshot(st, 0, self_tid, main_tid, NO, &dummy_u, &dummy_i, &dummy_t, &d1, &b1, &d2, &d3, &b2);
-            continue;
+        BOOL cut = NO;
+        if (mst && sptr_main_samples > 0) {
+            mst->nsamples = 0;
+            mst->skipped_hitch = 0;
+            mst->total_held = 0;
+            mst->worst_held = 0;
+            mst->cap_sample_hit = NO;
+            mst->cap_total_hit = NO;
+
+            int target_n = sptr_main_samples;
+            double slot = sptr_interval_s / (double)target_n;
+            uint64_t interval_start = sp_frame_now();
+            for (int k = 0; k < target_n && !cut; k++) {
+                // Stratified jitter in [0.1, 0.9] of slot k avoids locking onto frame cadence.
+                double u = 0.1 + 0.8 * ((double)(sptr_xorshift64(&mst->rng) >> 11) * (1.0 / 9007199254740992.0));
+                double sample_at = ((double)k + u) * slot;
+                double now_s = (double)(sp_frame_now() - interval_start) / sptr_second;
+                double wait_s = sample_at - now_s;
+                if (wait_s > 0) cut = sptr_rest(mode, wait_s);
+                if (cut || sptr_away(interval_start)) { cut = YES; break; }
+                sptr_sample_main_once(st, mst, main_port, interval_start);
+                if (sptr_main_mid_hook) sptr_main_mid_hook(mst->nsamples);
+                if (sptr_away(interval_start)) { cut = YES; break; }
+            }
+            if (!cut) {
+                double now_s = (double)(sp_frame_now() - interval_start) / sptr_second;
+                double rem_s = sptr_interval_s - now_s;
+                if (rem_s > 0) cut = sptr_rest(mode, rem_s);
+            }
+            if (cut || sptr_away(interval_start)) {
+                mst->nsamples = 0;
+                st->last_frames = atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
+                st->last_ns = sp_frame_now();
+                sptr_take_snapshot(st, 0, self_tid, main_tid, NO, &dummy_u, &dummy_i, &dummy_t, &d1, &b1, &d2, &d3, &b2);
+                continue;
+            }
+        } else {
+            cut = sptr_rest(mode, sptr_interval_s);
+            if (cut || sptr_away(0)) {
+                st->last_frames = atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
+                st->last_ns = sp_frame_now();
+                sptr_take_snapshot(st, 0, self_tid, main_tid, NO, &dummy_u, &dummy_i, &dummy_t, &d1, &b1, &d2, &d3, &b2);
+                continue;
+            }
         }
-        sptr_report_once(st, self_tid, main_tid);
+        sptr_report_once(st, mst, self_tid, main_tid);
     }
     return NULL;
 }
@@ -618,16 +1109,31 @@ static void *sptr_watch(void *unused) {
 // Called from sp_stats_start on the main thread.
 static void sptr_start(void) {
     double s = sptr_parse(getenv("SP_THREAD_REPORT"));
-    if (s <= 0) return;
+    int ms = sptr_parse_main_samples(getenv("SP_MAIN_SAMPLES"));
+    if (s <= 0) {
+        if (ms > 0) {
+            fprintf(stderr, "[sp:AppKit] threads: SP_MAIN_SAMPLES=%d ignored because SP_THREAD_REPORT is off\n", ms);
+        }
+        return;
+    }
     sptr_interval_s = s;
+    sptr_main_samples = ms;
     sptr_wake = dispatch_semaphore_create(0);
     pthread_t t;
     if (pthread_create(&t, NULL, sptr_watch, NULL) != 0) {
         sptr_interval_s = 0;
+        sptr_main_samples = 0;
         sptr_wake = nil;
         return;
     }
     pthread_detach(t);
-    fprintf(stderr, "[sp:AppKit] threads: reporting every %.0f s (top %d non-main sampled, up to %d samples each)\n",
-            s, SPTR_TOP_SAMPLE, SPTR_SAMPLES);
+    if (ms > 0) {
+        fprintf(stderr, "[sp:AppKit] threads: reporting every %.0f s (top %d non-main sampled, up to %d samples each; main: %d jittered samples/report, cap %llu us/sample, %llu us/report)\n",
+                s, SPTR_TOP_SAMPLE, SPTR_SAMPLES, ms,
+                (unsigned long long)(SPTR_MAIN_SAMPLE_CAP_NS / 1000ull),
+                (unsigned long long)(SPTR_MAIN_STOP_BUDGET_NS / 1000ull));
+    } else {
+        fprintf(stderr, "[sp:AppKit] threads: reporting every %.0f s (top %d non-main sampled, up to %d samples each)\n",
+                s, SPTR_TOP_SAMPLE, SPTR_SAMPLES);
+    }
 }

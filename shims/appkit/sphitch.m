@@ -195,7 +195,7 @@ static void *sphi_watch(void *unused) {
             if (!missed++) fprintf(stderr, "[sp:AppKit] hitch: %u in a minute, the most: no more until it's over\n", in_minute);
             continue;
         }
-        atomic_store_explicit(&sp_hitch_want, last, memory_order_relaxed);
+        atomic_store_explicit(&sp_hitch_want, last, memory_order_release);
         int n = 0;
         BOOL away = NO;
         sphi_cpu first = {0}, latest = {0};
@@ -206,7 +206,13 @@ static void *sphi_watch(void *unused) {
                 sphi_sample *s = &v[n];
                 sphi_cpu cpu = latest;
                 s->waiting = sphi_look(main_thread, &cpu);
-                s->n = sp_stack_sample(main_thread, s->pcs, page, &s->held);
+                if (!atomic_exchange_explicit(&sp_main_sampling, YES, memory_order_acquire)) {
+                    s->n = sp_stack_sample(main_thread, s->pcs, page, &s->held);
+                    atomic_store_explicit(&sp_main_sampling, NO, memory_order_release);
+                } else {
+                    s->n = 0;
+                    s->held = 0;
+                }
                 // One that may be of the next frame doesn't count, but its stop does.
                 if (s->n) sphi_worst_held = MAX(sphi_worst_held, s->held);
                 if (s->n && atomic_load_explicit(&sp_stats_last_ns, memory_order_relaxed) == last) {
@@ -228,7 +234,7 @@ static void *sphi_watch(void *unused) {
             if (gap) end = last + (uint64_t)(gap->gap * 1e6);
             sphi_report(gap, last, end, v, n, first, latest);
         }
-        atomic_store_explicit(&sp_hitch_want, 0, memory_order_relaxed);
+        atomic_store_explicit(&sp_hitch_want, 0, memory_order_release);
         if (in_session >= sphi_per_session) {
             fprintf(stderr, "[sp:AppKit] hitch: %u this session, the most: no more until the next launch\n", in_session);
             return NULL;
