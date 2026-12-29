@@ -29,18 +29,20 @@
 // normalize any unknown value to 0 (Unlimited).
 #define SP_FPS_CAP_AUTO (-2)
 
-// Automatic frame-rate switching thresholds (ProMotion iPhones only). Measured on-device CPU
-// energy per frame is ~4-13 mJ in quiet places at 60 fps, ~4-7 mJ at 40 fps, and ~28-32 mJ in a
-// crowded city at 40 fps; GPU ms/frame cannot separate them because iOS DVFS scales GPU clocks to
-// fill the frame.
-// - Drop 60 -> 40 when the 5 s rolling average exceeds 18 mJ/frame (between quiet 60 and crowds),
-//   or when >10% of frames in those 5 s are late at 60 (>19 ms gap, <=500 ms).
-// - Return 40 -> 60 after 15 s continuously below 12 mJ/frame (6 mJ hysteresis band). If 60 is
-//   left again within 60 s, the return wait doubles up to 5 min, resetting to 15 s after 60 holds
-//   for 60 s.
+// Automatic frame-rate switching thresholds (ProMotion iPhones only). CPU energy per frame follows
+// DVFS clock, heat, and P/E core placement (the same crowd swings 21-63 mJ/frame, and efficiency
+// cores lower it further), whereas CPU instructions per frame (ri_instructions) follow the scene's
+// work alone at every rate: ~43-75 M in quiet places (at 60 or 40 fps), 75-90 M in between, and
+// 110-190 M in crowds. GPU ms/frame also cannot separate them because iOS scales GPU clocks to fill
+// the frame.
+// - Drop 60 -> 40 when the 5 s rolling average exceeds 80 M instructions/frame, or when >10% of
+//   frames in those 5 s are late at 60 (>19 ms gap, <=500 ms).
+// - Return 40 -> 60 after 15 s continuously below 68 M instructions/frame (12 M hysteresis band).
+//   If 60 is left again within 60 s, the return wait doubles up to 5 min, resetting to 15 s after
+//   60 holds for 60 s.
 // - Suppress switching while loading, in the background, or for 5 s after either ends; start at 60.
-#define SP_THERMAL_AUTO_DROP_MJ 18.0
-#define SP_THERMAL_AUTO_RETURN_MJ 12.0
+#define SP_THERMAL_AUTO_DROP_MINSTR 80.0
+#define SP_THERMAL_AUTO_RETURN_MINSTR 68.0
 #define SP_THERMAL_AUTO_DROP_WINDOW_S 5.0
 #define SP_THERMAL_AUTO_LATE_FRAC 0.10
 #define SP_THERMAL_AUTO_RETURN_FIRST_S 15.0
@@ -464,28 +466,28 @@ SP_THERMAL_API int sp_thermal_retry_failed_rate(sp_thermal_state *st, double now
 
 typedef enum {
     SP_THERMAL_AUTO_REASON_NONE = 0,
-    SP_THERMAL_AUTO_REASON_ENERGY_HIGH = 1,  // 60 -> 40: 5 s avg CPU mJ/frame > SP_THERMAL_AUTO_DROP_MJ
+    SP_THERMAL_AUTO_REASON_INSTR_HIGH = 1,   // 60 -> 40: 5 s avg CPU M instructions/frame > SP_THERMAL_AUTO_DROP_MINSTR
     SP_THERMAL_AUTO_REASON_LATE_FRAMES = 2,  // 60 -> 40: >10% late frames at 60 over 5 s
-    SP_THERMAL_AUTO_REASON_ENERGY_LOW = 3,   // 40 -> 60: CPU mJ/frame < SP_THERMAL_AUTO_RETURN_MJ for return_wait_s
+    SP_THERMAL_AUTO_REASON_INSTR_LOW = 3,    // 40 -> 60: CPU M instructions/frame < SP_THERMAL_AUTO_RETURN_MINSTR for return_wait_s
 } sp_thermal_auto_reason;
 
 typedef struct {
-    double dt_s;          // sample duration (s)
-    double energy_mj;     // process CPU energy in this sample (mJ), 0 if !energy_valid
-    uint64_t frames;      // frames shown in this sample
-    uint64_t late_frames; // frames > 19 ms (and <= 500 ms) in this sample
-    int energy_valid;     // 1 if energy_mj was read validly, 0 otherwise
+    double dt_s;              // sample duration (s)
+    uint64_t instructions;    // process CPU instructions in this sample, 0 if !instructions_valid
+    uint64_t frames;          // frames shown in this sample
+    uint64_t late_frames;     // frames > 19 ms (and <= 500 ms) in this sample
+    int instructions_valid;   // 1 if instructions counter advanced validly, 0 otherwise
 } sp_thermal_auto_sample;
 
 typedef struct {
     int rate;             // 60 (default at launch) or 40
     int in_pause;         // 1 while loading or backgrounded
     int returned_to_60;   // 1 after a 40 -> 60 return (arms doubling backoff if 60 is left within 60 s)
-    int low_active;       // 1 while a continuous < 12 mJ/frame streak is underway at 40 fps
+    int low_active;       // 1 while a continuous < 68 M instructions/frame streak is underway at 40 fps
     double grace_until_s; // monotonic s until which switching is suppressed (5 s after launch/loading/bg)
     double entered_60_s;  // monotonic s when 60 was last entered
-    double return_wait_s; // sustained low-energy duration needed for 40 -> 60 (15..300 s)
-    double low_since_s;   // monotonic s when the current < 12 mJ/frame streak began
+    double return_wait_s; // sustained low-work duration needed for 40 -> 60 (15..300 s)
+    double low_since_s;   // monotonic s when the current < 68 M instructions/frame streak began
     int ring_count;       // populated entries in ring (0..SP_THERMAL_AUTO_DROP_RING)
     int ring_head;        // next write slot in ring
     sp_thermal_auto_sample ring[SP_THERMAL_AUTO_DROP_RING];
@@ -501,11 +503,11 @@ SP_THERMAL_API void sp_thermal_auto_set_paused(sp_thermal_auto_state *a, int pau
 
 // Advances the Automatic state machine with one ~1 s sample at monotonic time `now_s`.
 // Returns 1 iff `a->rate` changed (60 -> 40 or 40 -> 60), populating optional `reason_out`,
-// `metric_out` (mJ/frame for energy reasons, late % for SP_THERMAL_AUTO_REASON_LATE_FRAMES), and
-// `window_s_out` (elapsed seconds for the trigger).
+// `metric_out` (M instructions/frame for instruction reasons, late % for
+// SP_THERMAL_AUTO_REASON_LATE_FRAMES), and `window_s_out` (elapsed seconds for the trigger).
 SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_s, double dt_s,
                                            uint64_t frames, uint64_t late_frames,
-                                           double energy_mj, int energy_valid, int paused,
+                                           uint64_t instructions, int instructions_valid, int paused,
                                            sp_thermal_auto_reason *reason_out,
                                            double *metric_out, double *window_s_out);
 

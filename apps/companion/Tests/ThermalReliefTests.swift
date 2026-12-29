@@ -1018,52 +1018,55 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertEqual(a.rate, 60)
         XCTAssertEqual(a.return_wait_s, 15.0, accuracy: 1e-9)
 
+        func instr(_ frames: UInt64, _ minstrPerFrame: Double) -> UInt64 {
+            UInt64(Double(frames) * minstrPerFrame * 1_000_000.0)
+        }
+
         var reason = SP_THERMAL_AUTO_REASON_NONE
         var metric = 0.0
         var winS = 0.0
 
-        // First 5 s after launch are grace: even 30 mJ/frame must not drop 60 -> 40.
+        // First 5 s after launch are grace: even 150 M instructions/frame must not drop 60 -> 40.
         for s in 1...4 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 60, 0, 60.0 * 30.0, 1, 0, &reason, &metric, &winS), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 60, 0, instr(60, 150.0), 1, 0, &reason, &metric, &winS), 0)
             XCTAssertEqual(a.rate, 60)
         }
 
-        // Exact boundary 18.0 mJ/frame for 5 s must NOT drop (requires strictly > 18.0).
+        // Exact boundary 80.0 M instructions/frame for 5 s must NOT drop (requires strictly > 80.0).
         for s in 5...9 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 60, 0, 60.0 * 18.0, 1, 0, &reason, &metric, &winS), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 60, 0, instr(60, 80.0), 1, 0, &reason, &metric, &winS), 0)
             XCTAssertEqual(a.rate, 60)
         }
 
-        // Above 18 mJ/frame over 5 s (22 mJ/frame) drops 60 -> 40 once the 5 s average crosses 18.
-        // At s=10 (4s@18 + 1s@22 = 18.8 mJ/frame > 18) it drops immediately!
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 10.0, 1.0, 60, 0, 60.0 * 22.0, 1, 0, &reason, &metric, &winS), 1)
+        // Above 80 M instructions/frame over 5 s (4s@80 + 1s@100 = 84.0 M/frame > 80) drops 60 -> 40.
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 10.0, 1.0, 60, 0, instr(60, 100.0), 1, 0, &reason, &metric, &winS), 1)
         XCTAssertEqual(a.rate, 40)
-        XCTAssertEqual(reason, SP_THERMAL_AUTO_REASON_ENERGY_HIGH)
-        XCTAssertEqual(metric, 18.8, accuracy: 1e-6)
+        XCTAssertEqual(reason, SP_THERMAL_AUTO_REASON_INSTR_HIGH)
+        XCTAssertEqual(metric, 84.0, accuracy: 1e-6)
         XCTAssertEqual(winS, 5.0, accuracy: 1e-6)
 
-        // At 40 fps: exact boundary 12.0 mJ/frame must NOT count toward return (requires strictly < 12.0).
+        // At 40 fps: exact boundary 68.0 M instructions/frame must NOT count toward return (requires strictly < 68.0).
         for s in 11...30 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 40.0 * 12.0, 1, 0, &reason, &metric, &winS), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, instr(40, 68.0), 1, 0, &reason, &metric, &winS), 0)
             XCTAssertEqual(a.rate, 40)
         }
 
-        // 14 s of 8 mJ/frame is not enough; a single 13 mJ/frame spike resets the streak.
+        // 14 s of 55 M instructions/frame is not enough; a single 72 M spike resets the streak.
         for s in 31...44 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 40.0 * 8.0, 1, 0, &reason, &metric, &winS), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, instr(40, 55.0), 1, 0, &reason, &metric, &winS), 0)
         }
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 45.0, 1.0, 40, 0, 40.0 * 13.0, 1, 0, &reason, &metric, &winS), 0)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 45.0, 1.0, 40, 0, instr(40, 72.0), 1, 0, &reason, &metric, &winS), 0)
         XCTAssertEqual(a.rate, 40)
 
-        // Full 15 s continuously < 12 mJ/frame returns 40 -> 60 on the 15th second.
+        // Full 15 s continuously < 68 M instructions/frame returns 40 -> 60 on the 15th second.
         for s in 46...59 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 40.0 * 8.0, 1, 0, &reason, &metric, &winS), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, instr(40, 55.0), 1, 0, &reason, &metric, &winS), 0)
             XCTAssertEqual(a.rate, 40)
         }
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 60.0, 1.0, 40, 0, 40.0 * 8.0, 1, 0, &reason, &metric, &winS), 1)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 60.0, 1.0, 40, 0, instr(40, 55.0), 1, 0, &reason, &metric, &winS), 1)
         XCTAssertEqual(a.rate, 60)
-        XCTAssertEqual(reason, SP_THERMAL_AUTO_REASON_ENERGY_LOW)
-        XCTAssertEqual(metric, 8.0, accuracy: 1e-6)
+        XCTAssertEqual(reason, SP_THERMAL_AUTO_REASON_INSTR_LOW)
+        XCTAssertEqual(metric, 55.0, accuracy: 1e-6)
         XCTAssertEqual(winS, 15.0, accuracy: 1e-6)
     }
 
@@ -1072,93 +1075,131 @@ final class ThermalReliefTests: XCTestCase {
         sp_thermal_auto_init(&a, 0.0)
         var t = 5.0  // past initial 5 s grace
 
-        func runSeconds(_ n: Int, frames: UInt64, mjPerFrame: Double) -> Int32 {
+        func runSeconds(_ n: Int, frames: UInt64, minstrPerFrame: Double) -> Int32 {
             var switched: Int32 = 0
+            let perSec = UInt64(Double(frames) * minstrPerFrame * 1_000_000.0)
             for _ in 0..<n {
                 t += 1.0
-                if sp_thermal_auto_observe(&a, t, 1.0, frames, 0, Double(frames) * mjPerFrame, 1, 0, nil, nil, nil) == 1 {
+                if sp_thermal_auto_observe(&a, t, 1.0, frames, 0, perSec, 1, 0, nil, nil, nil) == 1 {
                     switched = 1
                 }
             }
             return switched
         }
 
-        // First drop 60 -> 40 (5 s heavy): initial return wait stays 15 s.
-        XCTAssertEqual(runSeconds(5, frames: 60, mjPerFrame: 25.0), 1)
+        // First drop 60 -> 40 (5 s crowd at 130 M/frame): initial return wait stays 15 s.
+        XCTAssertEqual(runSeconds(5, frames: 60, minstrPerFrame: 130.0), 1)
         XCTAssertEqual(a.rate, 40)
         XCTAssertEqual(a.return_wait_s, 15.0, accuracy: 1e-9)
 
-        // Return 40 -> 60 after 15 s quiet.
-        XCTAssertEqual(runSeconds(15, frames: 40, mjPerFrame: 6.0), 1)
+        // Return 40 -> 60 after 15 s quiet (55 M/frame).
+        XCTAssertEqual(runSeconds(15, frames: 40, minstrPerFrame: 55.0), 1)
         XCTAssertEqual(a.rate, 60)
 
         // Leave 60 within 60 s -> wait doubles: 30, 60, 120, 240, 300, 300 (capped at 5 min).
         let expectedWaits = [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
         for expected in expectedWaits {
-            XCTAssertEqual(runSeconds(5, frames: 60, mjPerFrame: 25.0), 1)
+            XCTAssertEqual(runSeconds(5, frames: 60, minstrPerFrame: 130.0), 1)
             XCTAssertEqual(a.rate, 40)
             XCTAssertEqual(a.return_wait_s, expected, accuracy: 1e-9)
-            XCTAssertEqual(runSeconds(Int(expected) - 1, frames: 40, mjPerFrame: 6.0), 0)
+            XCTAssertEqual(runSeconds(Int(expected) - 1, frames: 40, minstrPerFrame: 55.0), 0)
             XCTAssertEqual(a.rate, 40)
-            XCTAssertEqual(runSeconds(1, frames: 40, mjPerFrame: 6.0), 1)
+            XCTAssertEqual(runSeconds(1, frames: 40, minstrPerFrame: 55.0), 1)
             XCTAssertEqual(a.rate, 60)
         }
 
         // Hold 60 for a full minute (60 s quiet), then drop -> wait resets back to 15 s.
-        XCTAssertEqual(runSeconds(60, frames: 60, mjPerFrame: 8.0), 0)
+        XCTAssertEqual(runSeconds(60, frames: 60, minstrPerFrame: 55.0), 0)
         XCTAssertEqual(a.return_wait_s, 15.0, accuracy: 1e-9)
-        XCTAssertEqual(runSeconds(5, frames: 60, mjPerFrame: 25.0), 1)
+        XCTAssertEqual(runSeconds(5, frames: 60, minstrPerFrame: 130.0), 1)
         XCTAssertEqual(a.rate, 40)
         XCTAssertEqual(a.return_wait_s, 15.0, accuracy: 1e-9)
     }
 
-    func testAutomaticPolicyLoadingBackgroundGraceAndMissingEnergyAndEdgeFrames() {
+    func testAutomaticPolicySteadyInstructionsInvariantToHeatAndClock() {
+        // In a crowd (~130 M instructions/frame), lowering CPU energy (e.g. efficiency-core placement
+        // or DVFS clock drop) must NOT return Automatic to 60 fps, and in a quiet scene (~55 M/frame)
+        // thermal state changes (with Thermal Saver off) must NOT drop Automatic to 40 fps.
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, SP_FPS_CAP_AUTO, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 0)
+
+        var a = sp_thermal_auto_state()
+        sp_thermal_auto_init(&a, 0.0)
+
+        // Quiet 55 M/frame at 60 fps stays at 60 across nominal -> fair -> serious (Thermal Saver off).
+        let quiet60 = UInt64(60.0 * 55.0 * 1_000_000.0)
+        for s in 5...20 {
+            let level = s < 10 ? SP_THERMAL_NOMINAL : (s < 15 ? SP_THERMAL_FAIR : SP_THERMAL_SERIOUS)
+            XCTAssertEqual(sp_thermal_update(&st, level, UInt64(s) * Self.sec), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 60, 0, quiet60, 1, 0, nil, nil, nil), 0)
+            XCTAssertEqual(a.rate, 60)
+        }
+
+        // Crowded 130 M/frame: after 2 s the 5 s rolling average (3x55 + 2x130 = 85 M/frame > 80)
+        // drops 60 -> 40, and it stays at 40 across 30 s even as heat cools to nominal.
+        let crowd60 = UInt64(60.0 * 130.0 * 1_000_000.0)
+        let crowd40 = UInt64(40.0 * 130.0 * 1_000_000.0)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 21.0, 1.0, 60, 0, crowd60, 1, 0, nil, nil, nil), 0)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 22.0, 1.0, 60, 0, crowd60, 1, 0, nil, nil, nil), 1)
+        XCTAssertEqual(a.rate, 40)
+        st.auto_rate = 40
+        for s in 23...55 {
+            XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, UInt64(s) * Self.sec), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, crowd40, 1, 0, nil, nil, nil), 0)
+            XCTAssertEqual(a.rate, 40)
+            XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+        }
+    }
+
+    func testAutomaticPolicyLoadingBackgroundGraceAndMissingInstructionsAndEdgeFrames() {
         var a = sp_thermal_auto_state()
         sp_thermal_auto_init(&a, 0.0)
         var reason = SP_THERMAL_AUTO_REASON_NONE
         var metric = 0.0
 
-        // Missing energy: 10% exact late frames (6/60) over 5 s does NOT drop; >10% (7/60) DOES drop.
+        // Missing instructions (0 or !valid): 10% exact late frames (6/60) over 5 s does NOT drop; >10% (7/60) DOES drop.
         for s in 5...9 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 60, 6, 0.0, 0, 0, &reason, &metric, nil), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 60, 6, 0, 0, 0, &reason, &metric, nil), 0)
             XCTAssertEqual(a.rate, 60)
         }
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 10.0, 1.0, 60, 7, 0.0, 0, 0, &reason, &metric, nil), 1)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 10.0, 1.0, 60, 7, 0, 0, 0, &reason, &metric, nil), 1)
         XCTAssertEqual(a.rate, 40)
         XCTAssertEqual(reason, SP_THERMAL_AUTO_REASON_LATE_FRAMES)
         XCTAssertGreaterThan(metric, 10.0)
 
-        // At 40 with energy missing: stays at 40 (never returns blindly).
+        // At 40 with instructions missing (or 0): stays at 40 (never returns blindly).
         for s in 11...40 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 0.0, 0, 0, nil, nil, nil), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 0, 0, 0, nil, nil, nil), 0)
             XCTAssertEqual(a.rate, 40)
         }
 
-        // Loading / background pause clears low-energy streak and enforces 5 s grace on resume.
+        // Loading / background pause clears low-work streak and enforces 5 s grace on resume.
+        let quiet40 = UInt64(40.0 * 55.0 * 1_000_000.0)
         for s in 41...50 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 40.0 * 6.0, 1, 0, nil, nil, nil), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, quiet40, 1, 0, nil, nil, nil), 0)
         }
-        // Enter pause (e.g. loading screen or background) at s=51..53.
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 51.0, 1.0, 0, 0, 0.0, 0, 1, nil, nil, nil), 0)
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 52.0, 1.0, 3, 0, 10.0, 1, 0, nil, nil, nil), 0)  // <10 fps = loading
+        // Enter pause (e.g. loading screen or background) at s=51..52.
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 51.0, 1.0, 0, 0, 0, 0, 1, nil, nil, nil), 0)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 52.0, 1.0, 3, 0, 100_000_000, 1, 0, nil, nil, nil), 0)  // <10 fps = loading
         // Resume at s=53: arms 5 s grace (until 58.0); s=54..57 are grace and don't count.
         for s in 53...57 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 40.0 * 6.0, 1, 0, nil, nil, nil), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, quiet40, 1, 0, nil, nil, nil), 0)
             XCTAssertEqual(a.rate, 40)
         }
         // Now 14 s post-grace (58..71) still at 40, 15th s (72) returns to 60.
         for s in 58...71 {
-            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, 40.0 * 6.0, 1, 0, nil, nil, nil), 0)
+            XCTAssertEqual(sp_thermal_auto_observe(&a, Double(s), 1.0, 40, 0, quiet40, 1, 0, nil, nil, nil), 0)
             XCTAssertEqual(a.rate, 40)
         }
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 72.0, 1.0, 40, 0, 40.0 * 6.0, 1, 0, &reason, nil, nil), 1)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 72.0, 1.0, 40, 0, quiet40, 1, 0, &reason, nil, nil), 1)
         XCTAssertEqual(a.rate, 60)
-        XCTAssertEqual(reason, SP_THERMAL_AUTO_REASON_ENERGY_LOW)
+        XCTAssertEqual(reason, SP_THERMAL_AUTO_REASON_INSTR_LOW)
 
-        // Edge frames: NaN/Inf/zero dt/late > frames never crash or corrupt state.
-        XCTAssertEqual(sp_thermal_auto_observe(&a, Double.nan, 1.0, 60, 0, 100.0, 1, 0, nil, nil, nil), 0)
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 73.0, 0.0, 60, 0, 100.0, 1, 0, nil, nil, nil), 0)
-        XCTAssertEqual(sp_thermal_auto_observe(&a, 74.0, 1.0, 60, 999, Double.infinity, 1, 0, nil, nil, nil), 0)
-        XCTAssertEqual(sp_thermal_auto_observe(nil, 75.0, 1.0, 60, 0, 100.0, 1, 0, nil, nil, nil), 0)
+        // Edge frames: NaN/zero dt/late > frames/zero instructions never crash or corrupt state.
+        XCTAssertEqual(sp_thermal_auto_observe(&a, Double.nan, 1.0, 60, 0, quiet40, 1, 0, nil, nil, nil), 0)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 73.0, 0.0, 60, 0, quiet40, 1, 0, nil, nil, nil), 0)
+        XCTAssertEqual(sp_thermal_auto_observe(&a, 74.0, 1.0, 60, 999, 0, 1, 0, nil, nil, nil), 0)
+        XCTAssertEqual(sp_thermal_auto_observe(nil, 75.0, 1.0, 60, 0, quiet40, 1, 0, nil, nil, nil), 0)
     }
 }

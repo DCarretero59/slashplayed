@@ -67,14 +67,14 @@ static double sp_test_sleep_overshoot_s;
 static int sp_test_phone_high_refresh;
 static _Atomic int sp_test_low_power_mode;
 static _Atomic int sp_test_screen_rate;
-static _Atomic int sp_test_energy_readable = 1;
-static _Atomic uint64_t sp_test_energy_nj;
+static _Atomic int sp_test_instr_readable = 1;
+static _Atomic uint64_t sp_test_instructions;
 
 static void sp_screen_rate_want(int fps) { atomic_store(&sp_test_screen_rate, fps); }
 
-static BOOL sp_thermal_read_energy_nj(uint64_t *energy_nj_out) {
-    if (!atomic_load_explicit(&sp_test_energy_readable, memory_order_acquire)) return NO;
-    if (energy_nj_out) *energy_nj_out = atomic_load_explicit(&sp_test_energy_nj, memory_order_acquire);
+static BOOL sp_thermal_read_instructions(uint64_t *instructions_out) {
+    if (!atomic_load_explicit(&sp_test_instr_readable, memory_order_acquire)) return NO;
+    if (instructions_out) *instructions_out = atomic_load_explicit(&sp_test_instructions, memory_order_acquire);
     return YES;
 }
 
@@ -262,8 +262,8 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_test_phone_high_refresh = phoneHighRefresh ? 1 : 0;
     atomic_store_explicit(&sp_test_low_power_mode, 0, memory_order_release);
     atomic_store(&sp_test_screen_rate, 0);
-    atomic_store_explicit(&sp_test_energy_readable, 1, memory_order_release);
-    atomic_store_explicit(&sp_test_energy_nj, 0, memory_order_release);
+    atomic_store_explicit(&sp_test_instr_readable, 1, memory_order_release);
+    atomic_store_explicit(&sp_test_instructions, 0, memory_order_release);
     SPTestUIDevice.currentDevice.userInterfaceIdiom = isPhone ? SPTestUserInterfaceIdiomPhone : SPTestUserInterfaceIdiomPad;
 
     SPTestScreen *screen = [SPTestScreen new];
@@ -469,17 +469,17 @@ static void sp_thermal_sleep_seconds(double s) {
     return [NSString stringWithUTF8String:buf];
 }
 
-+ (void)setEnergyReadable:(BOOL)readable {
-    atomic_store_explicit(&sp_test_energy_readable, readable ? 1 : 0, memory_order_release);
++ (void)setInstructionsReadable:(BOOL)readable {
+    atomic_store_explicit(&sp_test_instr_readable, readable ? 1 : 0, memory_order_release);
 }
 
-+ (void)setEnergyNanojoules:(uint64_t)nj {
-    atomic_store_explicit(&sp_test_energy_nj, nj, memory_order_release);
++ (void)setInstructions:(uint64_t)instructions {
+    atomic_store_explicit(&sp_test_instructions, instructions, memory_order_release);
 }
 
-+ (void)addEnergyMillijoules:(double)mj {
-    if (mj > 0.0)
-        atomic_fetch_add_explicit(&sp_test_energy_nj, (uint64_t)(mj * 1e6), memory_order_acq_rel);
++ (void)addMillionsOfInstructions:(double)millions {
+    if (millions > 0.0)
+        atomic_fetch_add_explicit(&sp_test_instructions, (uint64_t)(millions * 1e6), memory_order_acq_rel);
 }
 
 + (void)notePresentGapNs:(uint64_t)gapNs {

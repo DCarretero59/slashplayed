@@ -961,19 +961,21 @@ locks or syscalls.
 **Automatic Frame Rate (`spthermal_policy.c`, `spthermal.m`, `spstats.m`).** On 120 Hz ProMotion
 iPhones only (opt-in, stored in `sp_fps_cap` as `-2`), Automatic starts at 60 fps at launch and
 switches between 60 fps (zero pacing, identical to Unlimited) and 40 fps (identical to the 40 fps
-cap) using the process's CPU energy per frame (`proc_pid_rusage(RUSAGE_INFO_V6).ri_energy_nj`,
+cap) using the process's CPU instructions per frame (`proc_pid_rusage(RUSAGE_INFO_V6).ri_instructions`,
 sampled ~1 Hz off the main thread by `sp_stats_watch` without adding a timer or thread; completely
-off unless Automatic is active). Measured on-device CPU energy is ~4–13 mJ/frame in quiet places at
-60 fps, ~4–7 at 40 fps, and ~28–32 in a crowded city at 40 fps, whereas GPU ms/frame cannot separate
-them because iOS DVFS scales GPU clocks to fill the frame. Automatic drops `60 -> 40` when the 5 s
-rolling average exceeds 18 mJ/frame or more than 10% of frames in those 5 s are late at 60 (>19 ms
-gap, <=500 ms; if energy cannot be read, only late frames decide). It returns `40 -> 60` once CPU
-energy stays below 12 mJ/frame for 15 s; if 60 is left again within 60 s, the next return wait
-doubles up to 5 minutes, resetting to 15 s after 60 holds for a minute. Switching is suppressed
-while loading (`!sp_loading_presented`, <10 fps, or >500 ms stall), in the background, and for 5 s
-after either ends. Low Power Mode, Thermal Saver, and 40 fps cadence fallback/retries compose on top
-with the lowest rate winning. Each switch logs once (`thermal: automatic: …`), and the in-game
-Display menu shows `Frame Rate: Automatic (60 fps)` or `(40 fps)`.
+off unless Automatic is active). CPU energy per frame follows DVFS clock, heat, and P/E core
+placement (the same crowd swings 21–63 mJ/frame), whereas instructions per frame follow the scene's
+work alone at every rate (~43–75 M in quiet places, 75–90 M in between, 110–190 M in crowds), and
+GPU ms/frame cannot separate them because iOS scales GPU clocks to fill the frame. Automatic drops
+`60 -> 40` when the 5 s rolling average exceeds 80 M instructions/frame or more than 10% of frames
+in those 5 s are late at 60 (>19 ms gap, <=500 ms; if instructions cannot be read, only late frames
+decide). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
+again within 60 s, the next return wait doubles up to 5 minutes, resetting to 15 s after 60 holds
+for a minute. Switching is suppressed while loading (`!sp_loading_presented`, <10 fps, or >500 ms
+stall), in the background, and for 5 s after either ends. Low Power Mode, Thermal Saver, and 40 fps
+cadence fallback/retries compose on top with the lowest rate winning. Each switch logs once
+(`thermal: automatic: …`), and the in-game Display menu shows `Frame Rate: Automatic (60 fps)` or
+`(40 fps)`.
 
 With
 **Thermal Saver** enabled, `Serious` steps the effective cap down immediately to 30 fps (never raising it

@@ -83,9 +83,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)takeShownLine;
 
 // Automatic 60 <-> 40 fps test hooks
-+ (void)setEnergyReadable:(BOOL)readable;
-+ (void)setEnergyNanojoules:(uint64_t)nj;
-+ (void)addEnergyMillijoules:(double)mj;
++ (void)setInstructionsReadable:(BOOL)readable;
++ (void)setInstructions:(uint64_t)instructions;
++ (void)addMillionsOfInstructions:(double)millions;
 + (void)notePresentGapNs:(uint64_t)gapNs;
 + (void)autoTickWithTotalFrames:(uint64_t)totalFrames activeMode:(BOOL)activeMode;
 + (int)autoWantedFlag;

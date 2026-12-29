@@ -341,8 +341,8 @@ final class QuickControlsTests: XCTestCase {
             SPThermalRuntimeHarness.reset(withDisplayHz: 120, isPhone: true, phoneHighRefresh: false)
             SPThermalRuntimeHarness.setVirtualClockEnabled(true)
             SPThermalRuntimeHarness.setVirtualTimeSeconds(100.0)
-            SPThermalRuntimeHarness.setEnergyReadable(true)
-            SPThermalRuntimeHarness.setEnergyNanojoules(1_000_000_000)
+            SPThermalRuntimeHarness.setInstructionsReadable(true)
+            SPThermalRuntimeHarness.setInstructions(1_000_000_000)
 
             let layer = NSObject()
             SPThermalRuntimeHarness.attachLayer(layer)
@@ -355,22 +355,22 @@ final class QuickControlsTests: XCTestCase {
             XCTAssertEqual(SPThermalRuntimeHarness.capPacingActiveFlag(), 0)
             XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0)
 
-            // Baseline tick at t=100, then grace ticks (t=101..104, < 105.0) with heavy energy must NOT drop.
+            // Baseline tick at t=100, then grace ticks (t=101..104, < 105.0) with heavy work must NOT drop.
             var totalFrames: UInt64 = 0
             SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
             for _ in 0..<4 {
                 SPThermalRuntimeHarness.advanceVirtualTimeSeconds(1.0)
                 totalFrames += 60
-                SPThermalRuntimeHarness.addEnergyMillijoules(60.0 * 30.0)
+                SPThermalRuntimeHarness.addMillions(ofInstructions:60.0 * 140.0)
                 SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
                 XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 60)
             }
 
-            // 5 s heavy post-grace (t=105..109, 28 mJ/frame) drops 60 -> 40 on the 5th second and engages 40 fps pacing.
+            // 5 s heavy post-grace (t=105..109, 130 M instructions/frame) drops 60 -> 40 on the 5th second and engages 40 fps pacing.
             for i in 1...5 {
                 SPThermalRuntimeHarness.advanceVirtualTimeSeconds(1.0)
                 totalFrames += 60
-                SPThermalRuntimeHarness.addEnergyMillijoules(60.0 * 28.0)
+                SPThermalRuntimeHarness.addMillions(ofInstructions:60.0 * 130.0)
                 SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
                 if i < 5 {
                     XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 60)
@@ -397,11 +397,11 @@ final class QuickControlsTests: XCTestCase {
             XCTAssertEqual(sp_qc_frame_rate_menu_title(userCap, effFps, thermalCap, false, false, false),
                            "Frame Rate: Automatic (40 fps)")
 
-            // 15 s quiet (6 mJ/frame at 40 fps) returns 40 -> 60 and restores zero-interception Unlimited presentation.
+            // 15 s quiet (55 M instructions/frame at 40 fps) returns 40 -> 60 and restores zero-interception Unlimited presentation.
             for i in 1...15 {
                 SPThermalRuntimeHarness.advanceVirtualTimeSeconds(1.0)
                 totalFrames += 40
-                SPThermalRuntimeHarness.addEnergyMillijoules(40.0 * 6.0)
+                SPThermalRuntimeHarness.addMillions(ofInstructions:40.0 * 55.0)
                 SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
                 if i < 15 {
                     XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 40)
@@ -438,7 +438,7 @@ final class QuickControlsTests: XCTestCase {
                 XCTAssertEqual(SPThermalRuntimeHarness.autoWantedFlag(), 0)
                 XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), choice)
                 SPThermalRuntimeHarness.advanceVirtualTimeSeconds(10.0)
-                SPThermalRuntimeHarness.addEnergyMillijoules(60.0 * 30.0)
+                SPThermalRuntimeHarness.addMillions(ofInstructions:60.0 * 140.0)
                 SPThermalRuntimeHarness.autoTick(withTotalFrames: 600, activeMode: true)
                 XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), choice)
             }

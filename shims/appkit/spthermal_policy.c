@@ -916,7 +916,7 @@ SP_THERMAL_API void sp_thermal_auto_set_paused(sp_thermal_auto_state *a, int pau
 
 SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_s, double dt_s,
                                            uint64_t frames, uint64_t late_frames,
-                                           double energy_mj, int energy_valid, int paused,
+                                           uint64_t instructions, int instructions_valid, int paused,
                                            sp_thermal_auto_reason *reason_out,
                                            double *metric_out, double *window_s_out) {
     if (reason_out) *reason_out = SP_THERMAL_AUTO_REASON_NONE;
@@ -942,7 +942,7 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
         return 0;
     }
 
-    int e_ok = (energy_valid && isfinite(energy_mj) && energy_mj > 0.0) ? 1 : 0;
+    int instr_ok = (instructions_valid && instructions > 0) ? 1 : 0;
     uint64_t clamped_late = late_frames > frames ? frames : late_frames;
 
     if (a->rate == 60) {
@@ -954,26 +954,26 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
 
         sp_thermal_auto_sample *slot = &a->ring[a->ring_head];
         slot->dt_s = dt_s;
-        slot->energy_mj = e_ok ? energy_mj : 0.0;
+        slot->instructions = instr_ok ? instructions : 0;
         slot->frames = frames;
         slot->late_frames = clamped_late;
-        slot->energy_valid = e_ok;
+        slot->instructions_valid = instr_ok;
         a->ring_head = (a->ring_head + 1) % SP_THERMAL_AUTO_DROP_RING;
         if (a->ring_count < SP_THERMAL_AUTO_DROP_RING) a->ring_count++;
 
         // Walk backwards across the most recent 5 s of clean samples.
-        double total_dt = 0.0, energy_dt = 0.0, total_energy = 0.0;
-        uint64_t total_frames = 0, total_late = 0, energy_frames = 0;
+        double total_dt = 0.0, instr_dt = 0.0, total_instr = 0.0;
+        uint64_t total_frames = 0, total_late = 0, instr_frames = 0;
         for (int i = 0; i < a->ring_count; i++) {
             int idx = (a->ring_head - 1 - i + SP_THERMAL_AUTO_DROP_RING) % SP_THERMAL_AUTO_DROP_RING;
             const sp_thermal_auto_sample *s = &a->ring[idx];
             total_dt += s->dt_s;
             total_frames += s->frames;
             total_late += s->late_frames;
-            if (s->energy_valid) {
-                energy_dt += s->dt_s;
-                energy_frames += s->frames;
-                total_energy += s->energy_mj;
+            if (s->instructions_valid) {
+                instr_dt += s->dt_s;
+                instr_frames += s->frames;
+                total_instr += (double)s->instructions;
             }
             if (total_dt >= SP_THERMAL_AUTO_DROP_WINDOW_S - 1e-6) break;
         }
@@ -981,11 +981,11 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
 
         sp_thermal_auto_reason reason = SP_THERMAL_AUTO_REASON_NONE;
         double metric = 0.0;
-        if (energy_dt >= SP_THERMAL_AUTO_DROP_WINDOW_S - 1e-6 && energy_frames > 0) {
-            double avg_mj = total_energy / (double)energy_frames;
-            if (avg_mj > SP_THERMAL_AUTO_DROP_MJ) {
-                reason = SP_THERMAL_AUTO_REASON_ENERGY_HIGH;
-                metric = avg_mj;
+        if (instr_dt >= SP_THERMAL_AUTO_DROP_WINDOW_S - 1e-6 && instr_frames > 0) {
+            double avg_minstr = (total_instr / (double)instr_frames) / 1e6;
+            if (avg_minstr > SP_THERMAL_AUTO_DROP_MINSTR) {
+                reason = SP_THERMAL_AUTO_REASON_INSTR_HIGH;
+                metric = avg_minstr;
             }
         }
         if (reason == SP_THERMAL_AUTO_REASON_NONE) {
@@ -1014,15 +1014,15 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
         return 1;
     }
 
-    // Currently at 40 fps: return to 60 once energy stays below 12 mJ/frame for return_wait_s.
-    // Without energy readings, stay at 40 (only late frames at 60 can decide drops).
-    if (!e_ok) {
+    // Currently at 40 fps: return to 60 once instructions stay below 68 M/frame for return_wait_s.
+    // Without instruction readings, stay at 40 (only late frames at 60 can decide drops).
+    if (!instr_ok) {
         a->low_active = 0;
         a->low_since_s = 0.0;
         return 0;
     }
-    double mj_frame = energy_mj / (double)frames;
-    if (mj_frame < SP_THERMAL_AUTO_RETURN_MJ) {
+    double minstr_frame = ((double)instructions / (double)frames) / 1e6;
+    if (minstr_frame < SP_THERMAL_AUTO_RETURN_MINSTR) {
         if (!a->low_active) {
             a->low_active = 1;
             a->low_since_s = now_s - dt_s;
@@ -1034,8 +1034,8 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
             a->entered_60_s = now_s;
             a->returned_to_60 = 1;
             sp_thermal_auto_clear_windows(a);
-            if (reason_out) *reason_out = SP_THERMAL_AUTO_REASON_ENERGY_LOW;
-            if (metric_out) *metric_out = mj_frame;
+            if (reason_out) *reason_out = SP_THERMAL_AUTO_REASON_INSTR_LOW;
+            if (metric_out) *metric_out = minstr_frame;
             if (window_s_out) *window_s_out = held_s;
             return 1;
         }

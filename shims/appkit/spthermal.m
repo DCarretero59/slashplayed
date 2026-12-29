@@ -116,11 +116,11 @@ static void sp_thermal_sleep_seconds(double s) {
     nanosleep(&ts, NULL);
 }
 
-static BOOL sp_thermal_read_energy_nj(uint64_t *energy_nj_out) {
+static BOOL sp_thermal_read_instructions(uint64_t *instructions_out) {
     struct rusage_info_v6 r;
     memset(&r, 0, sizeof r);
     if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&r) != 0) return NO;
-    if (energy_nj_out) *energy_nj_out = r.ri_energy_nj;
+    if (instructions_out) *instructions_out = r.ri_instructions;
     return YES;
 }
 #endif
@@ -1302,20 +1302,20 @@ static void sp_thermal_note_present_gap(uint64_t gap_ns) {
 }
 
 // Called ~1 Hz off the main thread by sp_stats_watch (and by ThermalRuntimeHarness) only while
-// Automatic is active. Reads the process's CPU energy counter outside sp_thermal_lock, feeds the
-// pure-C policy in spthermal_policy.c, publishes any 60 <-> 40 switch, and logs each switch once.
+// Automatic is active. Reads the process's CPU instruction counter outside sp_thermal_lock, feeds
+// the pure-C policy in spthermal_policy.c, publishes any 60 <-> 40 switch, and logs each switch once.
 static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) {
     if (!atomic_load_explicit(&sp_thermal_auto_active, memory_order_acquire)) return;
 
     static uint64_t prev_gen;
-    static uint64_t prev_ns, prev_frames, prev_late, prev_stalls, prev_energy_nj;
-    static BOOL has_baseline, has_prev_energy;
+    static uint64_t prev_ns, prev_frames, prev_late, prev_stalls, prev_instructions;
+    static BOOL has_baseline, has_prev_instructions;
 
     uint64_t now_ns = sp_thermal_now_ns();
     uint64_t late_now = atomic_load_explicit(&sp_thermal_auto_late_60, memory_order_relaxed);
     uint64_t stalls_now = atomic_load_explicit(&sp_thermal_auto_stalls, memory_order_relaxed);
-    uint64_t energy_nj = 0;
-    BOOL energy_read_ok = sp_thermal_read_energy_nj(&energy_nj);
+    uint64_t instr_now = 0;
+    BOOL instr_read_ok = sp_thermal_read_instructions(&instr_now);
     int loading = !atomic_load_explicit(&sp_loading_presented, memory_order_relaxed);
     int gpu_paused = sp_gpu_is_paused() ? 1 : 0;
 
@@ -1332,8 +1332,8 @@ static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) {
             prev_frames = total_frames;
             prev_late = late_now;
             prev_stalls = stalls_now;
-            prev_energy_nj = energy_nj;
-            has_prev_energy = energy_read_ok;
+            prev_instructions = instr_now;
+            has_prev_instructions = instr_read_ok;
             has_baseline = YES;
             if (!is_active_mode || loading || gpu_paused)
                 sp_thermal_auto_set_paused(&sp_thermal_auto, 1, (double)now_ns / 1e9);
@@ -1343,23 +1343,23 @@ static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) {
             uint64_t d_frames = total_frames >= prev_frames ? total_frames - prev_frames : 0;
             uint64_t d_late = late_now >= prev_late ? late_now - prev_late : 0;
             uint64_t d_stalls = stalls_now >= prev_stalls ? stalls_now - prev_stalls : 0;
-            int energy_valid = (energy_read_ok && has_prev_energy && energy_nj > prev_energy_nj) ? 1 : 0;
-            double energy_mj = energy_valid ? (double)(energy_nj - prev_energy_nj) / 1e6 : 0.0;
+            int instr_valid = (instr_read_ok && has_prev_instructions && instr_now > prev_instructions) ? 1 : 0;
+            uint64_t d_instr = instr_valid ? (instr_now - prev_instructions) : 0;
             int paused = (!is_active_mode || loading || gpu_paused || d_stalls > 0) ? 1 : 0;
 
             prev_ns = now_ns;
             prev_frames = total_frames;
             prev_late = late_now;
             prev_stalls = stalls_now;
-            if (energy_read_ok) {
-                prev_energy_nj = energy_nj;
-                has_prev_energy = YES;
+            if (instr_read_ok) {
+                prev_instructions = instr_now;
+                has_prev_instructions = YES;
             } else {
-                has_prev_energy = NO;
+                has_prev_instructions = NO;
             }
 
             switched = sp_thermal_auto_observe(&sp_thermal_auto, now_s, dt_s, d_frames, d_late,
-                                               energy_mj, energy_valid, paused,
+                                               d_instr, instr_valid, paused,
                                                &reason, &metric, &window_s);
             if (switched) {
                 new_rate = sp_thermal_auto.rate;
@@ -1375,14 +1375,14 @@ static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) {
     if (switched) {
         NSString *detail;
         switch (reason) {
-        case SP_THERMAL_AUTO_REASON_ENERGY_HIGH:
-            detail = [NSString stringWithFormat:@"%.1f mJ/frame over %.0f s", metric, window_s];
+        case SP_THERMAL_AUTO_REASON_INSTR_HIGH:
+            detail = [NSString stringWithFormat:@"%.0f M instructions a frame over %.0f s", metric, window_s];
             break;
         case SP_THERMAL_AUTO_REASON_LATE_FRAMES:
             detail = [NSString stringWithFormat:@"%.0f%% late frames over %.0f s", metric, window_s];
             break;
-        case SP_THERMAL_AUTO_REASON_ENERGY_LOW:
-            detail = [NSString stringWithFormat:@"%.1f mJ/frame for %.0f s", metric, window_s];
+        case SP_THERMAL_AUTO_REASON_INSTR_LOW:
+            detail = [NSString stringWithFormat:@"%.0f M instructions a frame for %.0f s", metric, window_s];
             break;
         case SP_THERMAL_AUTO_REASON_NONE:
         default:
