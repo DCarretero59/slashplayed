@@ -390,6 +390,52 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(cap40.fps, 40.0, accuracy: 0.1)
         XCTAssertEqual(cap40.gapsOver34, 0)
         XCTAssertLessThan(cap40.medianMs, 40.0)
+
+        // Cap 48 @ 120 Hz on a native 48 Hz ProMotion grid (20.833 ms) with presenter thread + overshoot
+        let cap48 = simulate(hz: 48, cap: 48, cpuMs: 5, gpuMs: 11, mode: SP_CAP_QUEUE_ON,
+                             jitterFrac: 0.10, presenterDelayMs: 1.5, overshootMs: 1.5)
+        XCTAssertEqual(cap48.fps, 48.0, accuracy: 0.2)
+        XCTAssertEqual(cap48.gapsOver34, 0)
+        XCTAssertLessThan(cap48.medianMs, 35.0)
+    }
+
+    func testCapShownLineAndRuntimeCadenceFallback() throws {
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 120, isPhone: true, phoneHighRefresh: false)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(1.0)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        // Uncapped emits no `cap shown:` line.
+        XCTAssertNil(SPThermalRuntimeHarness.takeShownLine())
+
+        // At 40 fps on a display quantized to 60 Hz (alternating 16.7 / 33.3 ms), runtime falls back to 30 fps
+        // and emits `cap shown:` with early and 1-late gap counts.
+        SPThermalRuntimeHarness.applyUserFpsCap(40)
+        SPThermalRuntimeHarness.flushPresentQueue()
+        var t = 1.0
+        for i in 0..<130 {
+            let gap = (i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)
+            let d = SPTestThermalDrawable(label: "fb\(i)", layer: layer)
+            let cb = SPTestThermalCommandBuffer()
+            XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+            ))
+            cb.fireScheduled()
+            SPThermalRuntimeHarness.flushPresentQueue()
+            t += gap
+            cb.status = MTLCommandBufferStatus.completed.rawValue
+            cb.gpuEndTime = (t - gap) + 0.010  // finished well before target refresh
+            d.completePresented(atTime: t)
+            SPThermalRuntimeHarness.flushPresentQueue()
+        }
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 30, "uneven 40 fps must fall back to 30 fps")
+        let shownLine = try XCTUnwrap(SPThermalRuntimeHarness.takeShownLine())
+        XCTAssertTrue(shownLine.hasPrefix("cap shown: "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("on time "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("early "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("1 late "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("later "), "got: \(shownLine)")
+        XCTAssertNil(SPThermalRuntimeHarness.takeShownLine(), "second take in same empty window must be nil")
     }
 
     func testDrawableBoundTimestampsAndNoInflightCountLeak() {
@@ -695,21 +741,17 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(count, 108)
     }
 
-    func testCapLatencyLineCountsLateShownFramesIdenticallyAcrossModes() throws {
-        // Pure-C unit check: 30 fps on 60 Hz (step 33.33 ms, vsync 16.67 ms):
-        // <= 41.67 ms on time, 50 ms = late 1r, >= 66.67 ms = late >1r.
-        var s = sp_thermal_latency_stats()
+    func testCapShownLineCountsLateShownFramesIdenticallyAcrossModes() throws {
+        // Pure-C unit check: 30 fps on 60 Hz (step 33.33 ms, vsync 16.67 ms, tol 2.5 ms):
+        // 33.3 ms on time, 50 ms = 1 late, 66.7 ms and 100 ms = later.
         let step = sp_thermal_cadence_step(30, 60)
-        sp_thermal_latency_record_shown(&s, 1.000, step, 60)
-        sp_thermal_latency_record_shown(&s, 1.03333, step, 60)  // on time (33.3 ms)
-        sp_thermal_latency_record_shown(&s, 1.08333, step, 60)  // +1 refresh (50.0 ms)
-        sp_thermal_latency_record_shown(&s, 1.15000, step, 60)  // >1 refresh (66.7 ms)
-        sp_thermal_latency_record_shown(&s, 1.25000, step, 60)  // >1 refresh (100.0 ms)
-        XCTAssertEqual(s.late_one, 1)
-        XCTAssertEqual(s.late_more, 2)
+        XCTAssertEqual(sp_thermal_classify_shown_gap(1.0 / 30.0, step, 60), SP_THERMAL_GAP_ON_TIME)
+        XCTAssertEqual(sp_thermal_classify_shown_gap(3.0 / 60.0, step, 60), SP_THERMAL_GAP_ONE_LATE)
+        XCTAssertEqual(sp_thermal_classify_shown_gap(4.0 / 60.0, step, 60), SP_THERMAL_GAP_LATER)
+        XCTAssertEqual(sp_thermal_classify_shown_gap(6.0 / 60.0, step, 60), SP_THERMAL_GAP_LATER)
 
-        // End-to-end check in both SP_CAP_QUEUE_OFF (unset) and SP_CAP_QUEUE_ON (held):
-        for mode in [SP_CAP_QUEUE_OFF, SP_CAP_QUEUE_ON] {
+        // End-to-end check in SP_CAP_QUEUE_OFF (unset), SP_CAP_QUEUE_ON (held), and SP_CAP_QUEUE_AB (not held):
+        for mode in [SP_CAP_QUEUE_OFF, SP_CAP_QUEUE_ON, SP_CAP_QUEUE_AB] {
             let layer = NSObject()
             SPThermalRuntimeHarness.reset(withDisplayHz: 60)
             SPThermalRuntimeHarness.setVirtualClockEnabled(true)
@@ -719,7 +761,7 @@ final class CapLatencyTests: XCTestCase {
             SPThermalRuntimeHarness.setCapQueue(mode)
             SPThermalRuntimeHarness.flushPresentQueue()
 
-            let shownTimes = [10.03333, 10.06667, 10.11667, 10.18333]  // gaps: 33.3, 50.0 (1r), 66.7 (>1r)
+            let shownTimes = [10.03333, 10.06667, 10.11667, 10.18333]  // gaps: 33.3 (on time), 50.0 (1 late), 66.7 (later)
             for (i, shown) in shownTimes.enumerated() {
                 SPThermalRuntimeHarness.setVirtualTimeSeconds(shown - 0.025)
                 SPThermalRuntimeHarness.paceFrameStart()
@@ -736,11 +778,263 @@ final class CapLatencyTests: XCTestCase {
                 d.completePresented(atTime: shown)
                 SPThermalRuntimeHarness.flushPresentQueue()
             }
-            let line = try XCTUnwrap(SPThermalRuntimeHarness.takeLatencyLine())
+            let latLine = try XCTUnwrap(SPThermalRuntimeHarness.takeLatencyLine())
             let expectedPrefix = mode == SP_CAP_QUEUE_ON ? "cap latency: held, median " : "cap latency: not held, median "
-            XCTAssertTrue(line.hasPrefix(expectedPrefix), "got: \(line)")
-            XCTAssertTrue(line.hasSuffix(", late 1r 1, >1r 1"), "got: \(line)")
+            XCTAssertTrue(latLine.hasPrefix(expectedPrefix), "got: \(latLine)")
+            XCTAssertFalse(latLine.contains("late 1r"), "duplicate late counts must be removed from cap latency: \(latLine)")
+            let shownLine = try XCTUnwrap(SPThermalRuntimeHarness.takeShownLine())
+            XCTAssertEqual(shownLine, "cap shown: 30 fps, on time 1, early 0, 1 late 1, later 1 (3 gaps)")
         }
+    }
+
+    // MARK: - 3-drawable cadence fallback sweep & iPhone Unlimited-with-key parity
+
+    private func simulateCadenceQueue(
+        reportedHz: Int,
+        panelPeriodS: Double,
+        isPhone: Bool,
+        phoneHighRefresh: Bool,
+        cap: Int,
+        cpuMs: Double,
+        gpuMs: Double,
+        jitterFrac: Double,
+        burstStart: Int = -1,
+        burstLen: Int = 0,
+        burstCpuMs: Double = 0.0,
+        burstGpuMs: Double = 0.0,
+        frames: Int = 260
+    ) -> (finalFps: Int32, fallbackAtSeconds: Double?, avgFps: Double, medianLatMs: Double, p95LatMs: Double, gapsOver17: Int) {
+        UserDefaults.standard.removeObject(forKey: SP_FPS_CAP_KEY)
+        UserDefaults.standard.removeObject(forKey: SP_THERMAL_SAVER_KEY)
+        defer {
+            UserDefaults.standard.removeObject(forKey: SP_FPS_CAP_KEY)
+            UserDefaults.standard.removeObject(forKey: SP_THERMAL_SAVER_KEY)
+        }
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: reportedHz, isPhone: isPhone, phoneHighRefresh: phoneHighRefresh)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(10.0)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        if cap > 0 { SPThermalRuntimeHarness.applyUserFpsCap(Int32(cap)) }
+        SPThermalRuntimeHarness.setCapQueue(SP_CAP_QUEUE_OFF)
+        SPThermalRuntimeHarness.flushPresentQueue()
+
+        let startFps = SPThermalRuntimeHarness.effectiveFps()
+        var fallbackAt: Double? = nil
+
+        struct DisplayItem {
+            let drawable: SPTestThermalDrawable
+            let cb: SPTestThermalCommandBuffer
+            let gpuEndTime: Double
+            let minDuration: Double
+            let index: Int
+        }
+
+        final class QState {
+            var displayQ: [DisplayItem] = []
+            var onScreen = false
+            var freeCount = 3
+            var lastShown = 0.0
+            var gpuFree = 10.0
+            var shownByIndex: [Double]
+            init(total: Int) { shownByIndex = [Double](repeating: 0.0, count: total) }
+        }
+
+        let st = QState(total: frames)
+        var inputByIndex = [Double](repeating: 0.0, count: frames)
+
+        func advanceDisplay(until untilT: Double) {
+            while !st.displayQ.isEmpty {
+                let item = st.displayQ[0]
+                let minTarget = st.lastShown > 0.0 ? (st.lastShown + item.minDuration) : 0.0
+                let eligible = max(item.gpuEndTime, minTarget)
+                var shown = nextVsync(eligible, period: panelPeriodS)
+                if st.lastShown > 0.0 && shown <= st.lastShown + 1e-6 {
+                    shown = nextVsync(st.lastShown + panelPeriodS, period: panelPeriodS)
+                }
+                if shown > untilT + 1e-9 { break }
+                st.displayQ.removeFirst()
+                st.lastShown = shown
+                if st.onScreen { st.freeCount += 1 }
+                st.onScreen = true
+                item.cb.status = MTLCommandBufferStatus.completed.rawValue
+                item.cb.gpuEndTime = item.gpuEndTime
+                item.drawable.completePresented(atTime: shown)
+                SPThermalRuntimeHarness.flushPresentQueue()
+                st.shownByIndex[item.index] = shown
+                if fallbackAt == nil && SPThermalRuntimeHarness.effectiveFps() != startFps {
+                    fallbackAt = shown - 10.0
+                }
+            }
+        }
+
+        var rng: UInt32 = 0x51a7f00d
+        for i in 0..<frames {
+            rng = rng &* 1664525 &+ 1013904223
+            let u1 = (Double(rng >> 8) / Double(1 << 24)) * 2.0 - 1.0
+            rng = rng &* 1664525 &+ 1013904223
+            let u2 = (Double(rng >> 8) / Double(1 << 24)) * 2.0 - 1.0
+
+            let inBurst = burstStart >= 0 && i >= burstStart && i < burstStart + burstLen
+            let frameCpu = max(1.0, (inBurst ? burstCpuMs : cpuMs) * (1.0 + u1 * jitterFrac)) / 1000.0
+            let frameGpu = max(1.0, (inBurst ? burstGpuMs : gpuMs) * (1.0 + u2 * jitterFrac)) / 1000.0
+
+            advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+            SPThermalRuntimeHarness.paceFrameStart()
+            inputByIndex[i] = SPThermalRuntimeHarness.nowSeconds()
+
+            SPThermalRuntimeHarness.advanceVirtualTimeSeconds(frameCpu * 0.85)
+            advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+
+            let ndStart = SPThermalRuntimeHarness.nowSeconds()
+            while st.freeCount <= 0 {
+                guard let head = st.displayQ.first else { break }
+                let minTarget = st.lastShown > 0.0 ? (st.lastShown + head.minDuration) : 0.0
+                let eligible = max(head.gpuEndTime, minTarget)
+                var shown = nextVsync(eligible, period: panelPeriodS)
+                if st.lastShown > 0.0 && shown <= st.lastShown + 1e-6 {
+                    shown = nextVsync(st.lastShown + panelPeriodS, period: panelPeriodS)
+                }
+                if shown > SPThermalRuntimeHarness.nowSeconds() {
+                    SPThermalRuntimeHarness.setVirtualTimeSeconds(shown)
+                }
+                advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+            }
+            let ndBlocked = SPThermalRuntimeHarness.nowSeconds() - ndStart
+            st.freeCount -= 1
+
+            let d = SPTestThermalDrawable(label: "q\(i)", layer: layer)
+            SPThermalRuntimeHarness.onNextDrawable(d, layer: layer, waitSeconds: ndBlocked)
+            SPThermalRuntimeHarness.advanceVirtualTimeSeconds(frameCpu * 0.15)
+            advanceDisplay(until: SPThermalRuntimeHarness.nowSeconds())
+
+            let submitT = SPThermalRuntimeHarness.nowSeconds()
+            let cb = SPTestThermalCommandBuffer()
+            var appliedMinDur = 0.0
+            let curEff = SPThermalRuntimeHarness.effectiveFps()
+            let expectedMinDur = curEff > 0 ? sp_thermal_present_duration(curEff, Int32(reportedHz)) : 0.0
+            d.onPresent = { _, selector, _ in
+                if selector == "presentAfterMinimumDuration:" { appliedMinDur = expectedMinDur }
+            }
+            let intercepted = SPThermalRuntimeHarness.interceptPresent(
+                cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+            )
+            if intercepted {
+                cb.fireScheduled()
+                SPThermalRuntimeHarness.flushPresentQueue()
+            }
+            let gpuStart = max(submitT, st.gpuFree)
+            let gpuEnd = gpuStart + frameGpu
+            st.gpuFree = gpuEnd
+            st.displayQ.append(DisplayItem(drawable: d, cb: cb, gpuEndTime: gpuEnd, minDuration: appliedMinDur, index: i))
+        }
+        advanceDisplay(until: 1e9)
+
+        let warmup = min(24, frames / 4)
+        var lats: [Double] = []
+        var gapsOver17 = 0
+        for i in warmup..<frames {
+            lats.append((st.shownByIndex[i] - inputByIndex[i]) * 1000.0)
+            if i > warmup && (st.shownByIndex[i] - st.shownByIndex[i - 1]) * 1000.0 > 17.5 {
+                gapsOver17 += 1
+            }
+        }
+        lats.sort()
+        let avgFps = Double(frames - 1 - warmup) / (st.shownByIndex[frames - 1] - st.shownByIndex[warmup])
+        return (
+            SPThermalRuntimeHarness.effectiveFps(),
+            fallbackAt,
+            avgFps,
+            lats[lats.count / 2],
+            lats[Int(Double(lats.count - 1) * 0.95)],
+            gapsOver17
+        )
+    }
+
+    func testCadenceFallbackSweepOn3DrawableQueue() {
+        // A. 120 Hz screen that DOES follow 40 and 48: zero false fallbacks across loads, jitter,
+        // long GPU-/CPU-bound stretches (43 fps under 48, 33 fps under 40), and 30..300-frame bursts.
+        var goodCases = 0
+        for (cap, panelPeriod) in [(40, 1.0 / 120.0), (48, 1.0 / 48.0)] {
+            for cpu in [5.0, 12.0, 20.0, 24.0] {
+                for gpu in [10.0, 17.0, 22.0, 24.0] {
+                    for jit in [0.15, 0.25] {
+                        let r = simulateCadenceQueue(
+                            reportedHz: 120, panelPeriodS: panelPeriod, isPhone: true, phoneHighRefresh: false,
+                            cap: cap, cpuMs: cpu, gpuMs: gpu, jitterFrac: jit, frames: 240
+                        )
+                        goodCases += 1
+                        XCTAssertEqual(r.finalFps, Int32(cap),
+                                       "false fallback on following screen: cap=\(cap) cpu=\(cpu) gpu=\(gpu) jit=\(jit)")
+                    }
+                }
+            }
+        }
+        // Long overloaded stretches: ~43 fps under 48 cap, ~33 fps under 40 cap (both GPU- and CPU-bound).
+        for (cap, panelPeriod, cpu, gpu) in [
+            (48, 1.0 / 48.0, 8.0, 23.2), (48, 1.0 / 48.0, 23.2, 12.0),
+            (40, 1.0 / 120.0, 8.0, 30.0), (40, 1.0 / 120.0, 30.0, 12.0),
+        ] {
+            let r = simulateCadenceQueue(
+                reportedHz: 120, panelPeriodS: panelPeriod, isPhone: true, phoneHighRefresh: false,
+                cap: cap, cpuMs: cpu, gpuMs: gpu, jitterFrac: 0.15, frames: 300
+            )
+            goodCases += 1
+            XCTAssertEqual(r.finalFps, Int32(cap), "false fallback on overloaded stretch cap=\(cap) cpu=\(cpu) gpu=\(gpu)")
+        }
+        // Heavy bursts of 30, 60, 120, 300 frames under 40 and 48 caps.
+        for (cap, panelPeriod) in [(40, 1.0 / 120.0), (48, 1.0 / 48.0)] {
+            for burstLen in [30, 60, 120, 300] {
+                let r = simulateCadenceQueue(
+                    reportedHz: 120, panelPeriodS: panelPeriod, isPhone: true, phoneHighRefresh: false,
+                    cap: cap, cpuMs: 7.0, gpuMs: 14.0, jitterFrac: 0.20,
+                    burstStart: 40, burstLen: burstLen, burstCpuMs: 26.0, burstGpuMs: 28.0,
+                    frames: burstLen + 120
+                )
+                goodCases += 1
+                XCTAssertEqual(r.finalFps, Int32(cap), "false fallback on burst cap=\(cap) len=\(burstLen)")
+            }
+        }
+        XCTAssertEqual(goodCases, 76)
+
+        // B. Screen quantized to 60 Hz multiples: when the game keeps up, always falls back within ~6 s.
+        var badCases = 0
+        for cap in [40, 48] {
+            for cpu in [5.0, 9.0, 12.0] {
+                for gpu in [10.0, 14.0, 17.0] {
+                    let r = simulateCadenceQueue(
+                        reportedHz: 120, panelPeriodS: 1.0 / 60.0, isPhone: true, phoneHighRefresh: false,
+                        cap: cap, cpuMs: cpu, gpuMs: gpu, jitterFrac: 0.15, frames: 260
+                    )
+                    badCases += 1
+                    XCTAssertEqual(r.finalFps, 30, "expected 60 Hz-quantized fallback to 30 for cap=\(cap) cpu=\(cpu) gpu=\(gpu)")
+                    let fbS = r.fallbackAtSeconds ?? 999.0
+                    XCTAssertLessThanOrEqual(fbS, 6.0, "fallback took too long (\(fbS) s) for cap=\(cap) cpu=\(cpu) gpu=\(gpu)")
+                }
+            }
+        }
+        XCTAssertEqual(badCases, 18)
+    }
+
+    func testIPhoneUnlimitedWithHighRefreshKeyIsPlainEven60WithNoAddedLatency() {
+        // Baseline: 60 Hz iPhone without key, Unlimited (native 60 Hz, effective_fps == 0).
+        let baseline = simulateCadenceQueue(
+            reportedHz: 60, panelPeriodS: 1.0 / 60.0, isPhone: true, phoneHighRefresh: false,
+            cap: 0, cpuMs: 7.0, gpuMs: 15.0, jitterFrac: 0.05, frames: 200
+        )
+        // With CADisableMinimumFrameDurationOnPhone=YES on 120 Hz iPhone, Unlimited must be a plain,
+        // even 60 fps with no added delay from queued frames beyond baseline.
+        let withKey = simulateCadenceQueue(
+            reportedHz: 120, panelPeriodS: 1.0 / 120.0, isPhone: true, phoneHighRefresh: true,
+            cap: 0, cpuMs: 7.0, gpuMs: 15.0, jitterFrac: 0.05, frames: 200
+        )
+        XCTAssertEqual(withKey.finalFps, 60)
+        XCTAssertEqual(withKey.avgFps, 60.0, accuracy: 0.1)
+        XCTAssertEqual(withKey.gapsOver17, 0, "Unlimited with key must be an even 60 fps")
+        XCTAssertLessThanOrEqual(withKey.medianLatMs, baseline.medianLatMs + 0.5,
+                                 "Unlimited with key added latency: \(withKey.medianLatMs) vs \(baseline.medianLatMs)")
+        XCTAssertLessThanOrEqual(withKey.p95LatMs, baseline.p95LatMs + 0.5,
+                                 "Unlimited with key added p95 latency: \(withKey.p95LatMs) vs \(baseline.p95LatMs)")
     }
 
     func testShortSlowBurstAndTransitionsDoNotDisablePacer() {

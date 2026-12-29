@@ -35,6 +35,8 @@ static os_unfair_lock sp_thermal_lock = OS_UNFAIR_LOCK_INIT;
 static sp_thermal_state sp_thermal_st;
 static sp_thermal_pacer_state sp_thermal_pacer;
 static sp_thermal_latency_stats sp_thermal_latency;
+static sp_thermal_cadence_guard sp_thermal_cadence;
+static sp_thermal_shown_stats sp_thermal_shown;
 static sp_thermal_cap_queue_mode sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;
 static BOOL sp_thermal_started;
 static uint64_t sp_thermal_timing_gen;    // bumped under sp_thermal_lock on layer attach/detach and uncap
@@ -107,10 +109,13 @@ static sp_thermal_level sp_thermal_current_level(void) {
     return SP_THERMAL_NOMINAL;
 }
 
-static int sp_thermal_read_display_hz(void) {
+static void sp_thermal_device_caps(int *is_phone_out, int *high_refresh_out) {
 #if TARGET_OS_VISION
-    // visionOS has no UIScreen refresh query; 90 Hz is the nominal rate for dev SP_FPS_CAP overrides.
-    return sp_thermal_effective_display_hz(90, 0, 0);
+    if (is_phone_out) *is_phone_out = 0;
+    if (high_refresh_out) *high_refresh_out = 0;
+#elif defined(SP_THERMAL_TEST_HOOKS)
+    if (is_phone_out) *is_phone_out = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 1 : 0;
+    if (high_refresh_out) *high_refresh_out = sp_test_phone_high_refresh ? 1 : 0;
 #else
     static int is_phone, high_refresh;
     static dispatch_once_t once;
@@ -118,6 +123,18 @@ static int sp_thermal_read_display_hz(void) {
         is_phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 1 : 0;
         high_refresh = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CADisableMinimumFrameDurationOnPhone"] boolValue] ? 1 : 0;
     });
+    if (is_phone_out) *is_phone_out = is_phone;
+    if (high_refresh_out) *high_refresh_out = high_refresh;
+#endif
+}
+
+static int sp_thermal_read_display_hz(void) {
+#if TARGET_OS_VISION
+    // visionOS has no UIScreen refresh query; 90 Hz is the nominal rate for dev SP_FPS_CAP overrides.
+    return sp_thermal_effective_display_hz(90, 0, 0);
+#else
+    int is_phone = 0, high_refresh = 0;
+    sp_thermal_device_caps(&is_phone, &high_refresh);
     NSInteger raw = sp_window.windowScene ? sp_window.windowScene.screen.maximumFramesPerSecond : 0;
     return sp_thermal_effective_display_hz((int)raw, is_phone, high_refresh);
 #endif
@@ -214,6 +231,8 @@ __attribute__((visibility("hidden")))
 }
 @end
 
+static BOOL sp_thermal_publish_locked(void);
+
 static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double pt,
                                       double gpu_end_s, SPThermalDrawableToken *token) {
     if (token) [token retire];
@@ -221,6 +240,8 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
     double nd_s = token ? token->_ndS : 0.0;
     int was_held = (token && token->_wasHeld) ? 1 : 0;
     BOOL should_drain = NO;
+    int fell_back = 0;
+    int fb_from = 0, fb_to = 0, fb_on = 0, fb_early = 0, fb_late = 0;
     sp_thermal_pacer_disable_reason disabled_reason = SP_PACER_DISABLE_NONE;
     os_unfair_lock_lock(&sp_thermal_lock);
     if (sp_thermal_timing_gen == gen) {
@@ -228,7 +249,6 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
         int eff = sp_thermal_started ? sp_thermal_effective_fps(&sp_thermal_st) : 0;
         if (eff > 0 && pt > 0.0) {
             double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
-            sp_thermal_latency_record_shown(&sp_thermal_latency, pt, step_s, sp_thermal_st.display_max_hz);
             if (sp_thermal_cap_mode != SP_CAP_QUEUE_OFF && !sp_thermal_pacer.disabled) {
                 if (sp_thermal_pacer_on_presented(&sp_thermal_pacer, pt, gpu_end_s, input_s, nd_s,
                                                   step_s, sp_thermal_st.display_max_hz, was_held)) {
@@ -239,11 +259,23 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
             if (input_s > 0.0 && pt >= input_s && (pt - input_s) < 2.0) {
                 sp_thermal_latency_record(&sp_thermal_latency, (pt - input_s) * 1000.0);
             }
+            double cadence_margin = SP_THERMAL_PACER_MARGIN_S + sp_thermal_pacer_max_overshoot(&sp_thermal_pacer);
+            fell_back = sp_thermal_cadence_observe(&sp_thermal_cadence, &sp_thermal_st, &sp_thermal_shown,
+                                                   pt, gpu_end_s, cadence_margin,
+                                                   &fb_from, &fb_to, &fb_on, &fb_early, &fb_late);
+            if (fell_back) {
+                sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+                if (sp_thermal_publish_locked()) should_drain = YES;
+            }
         }
     }
-    should_drain = sp_thermal_deferred_count > 0;
+    if (sp_thermal_deferred_count > 0) should_drain = YES;
     os_unfair_lock_unlock(&sp_thermal_lock);
     if (disabled_reason != SP_PACER_DISABLE_NONE) sp_thermal_log_pacer_disabled(disabled_reason);
+    if (fell_back) {
+        sp_thermal_say([NSString stringWithFormat:@"display not following %d fps (on time %d/%d, early %d, late %d); falling back to %d fps",
+                        fb_from, fb_on, SP_THERMAL_CADENCE_WINDOW, fb_early, fb_late, fb_to]);
+    }
     if (should_drain) sp_thermal_drain_deferred_async();
 }
 
@@ -500,8 +532,8 @@ static BOOL sp_thermal_publish_locked(void) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+        sp_thermal_cadence_reset(&sp_thermal_cadence);
         sp_thermal_clear_inflight_locked();
-        sp_thermal_latency.prev_shown_s = 0.0;
         sp_thermal_main_input_valid = NO;
         sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
@@ -509,7 +541,7 @@ static BOOL sp_thermal_publish_locked(void) {
         // A thermal step, cap change, or display Hz transition resets pacer evaluation windows
         // without clearing a sticky session disable.
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
-        sp_thermal_latency.prev_shown_s = 0.0;
+        sp_thermal_cadence_reset(&sp_thermal_cadence);
     }
     sp_thermal_last_published_fps = fps;
     atomic_store_explicit(&sp_thermal_cap_pacing_active, (sp_thermal_started && fps > 0) ? 1 : 0, memory_order_release);
@@ -518,8 +550,10 @@ static BOOL sp_thermal_publish_locked(void) {
     uint32_t packed_thermal = (packed_fps > 0 && sp_thermal_is_thermal_capped(&sp_thermal_st)) ? 1u : 0u;
     atomic_store_explicit(&sp_thermal_cached_cap_packed, packed_fps | (packed_thermal << 16), memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_cached_hz, sp_thermal_st.display_max_hz, memory_order_relaxed);
+    int unlimited_cap = sp_thermal_unlimited_cap(sp_thermal_st.display_max_hz, sp_thermal_st.is_phone,
+                                                 sp_thermal_st.phone_high_refresh);
     atomic_store_explicit(&sp_thermal_feature_active,
-                          (sp_thermal_st.user_fps_cap > 0 || sp_thermal_st.saver_enabled) ? 1 : 0,
+                          (sp_thermal_st.user_fps_cap > 0 || sp_thermal_st.saver_enabled || unlimited_cap > 0) ? 1 : 0,
                           memory_order_relaxed);
     uint64_t deadline = 0;
     if (sp_thermal_st.cooldown_active) {
@@ -617,8 +651,8 @@ static void sp_thermal_detach_layer(CALayer *old) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+        sp_thermal_cadence_reset(&sp_thermal_cadence);
         sp_thermal_clear_inflight_locked();
-        sp_thermal_latency.prev_shown_s = 0.0;
         sp_thermal_main_input_valid = NO;
         sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
@@ -660,6 +694,8 @@ static void sp_thermal_note_hover_off(void) {
 // backgrounding) its CAMetalLayer. Initializes settings on the first attach so changes made on the
 // start screen's Settings sheet apply immediately to the game started next.
 static void sp_thermal_attach_layer(CALayer *layer) {
+    int is_phone = 0, high_refresh = 0;
+    sp_thermal_device_caps(&is_phone, &high_refresh);
     int hz = sp_thermal_read_display_hz();
     int max_drawables = 3;
     if ([layer respondsToSelector:@selector(maximumDrawableCount)]) {
@@ -682,8 +718,8 @@ static void sp_thermal_attach_layer(CALayer *layer) {
     sp_thermal_timing_gen++;
     sp_thermal_reset_timing(&sp_thermal_st);
     sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+    sp_thermal_cadence_reset(&sp_thermal_cadence);
     sp_thermal_clear_inflight_locked();
-    sp_thermal_latency.prev_shown_s = 0.0;
     sp_thermal_max_drawables = max_drawables;
     sp_thermal_main_input_valid = NO;
     sp_thermal_main_was_held = NO;
@@ -710,12 +746,14 @@ static void sp_thermal_attach_layer(CALayer *layer) {
         }
 #endif
         sp_thermal_init(&sp_thermal_st, cap, saver, init_level, hz);
+        sp_thermal_set_device_caps(&sp_thermal_st, is_phone, high_refresh);
         sp_thermal_last_poll_ns = now;
         sp_thermal_started = YES;
         if (sp_thermal_publish_locked()) should_drain = YES;
         snap = sp_thermal_st;
         first_start = YES;
     } else {
+        sp_thermal_set_device_caps(&sp_thermal_st, is_phone, high_refresh);
         hz_changed = sp_thermal_set_display_hz(&sp_thermal_st, hz);
         if (sp_thermal_publish_locked()) should_drain = YES;
         if (hz_changed) snap = sp_thermal_st;
@@ -732,6 +770,9 @@ static void sp_thermal_attach_layer(CALayer *layer) {
         if (snap.thermal_cap > 0) {
             startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz -> capping at %d fps (state %s)",
                            cap_str, saver_str, hz, eff, sp_thermal_level_name(snap.level)];
+        } else if (cap <= 0 && eff > 0) {
+            startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz -> holding %d fps ceiling on iPhone",
+                           cap_str, saver_str, hz, eff];
         } else {
             startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz",
                            cap_str, saver_str, hz];
@@ -836,7 +877,9 @@ static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *e
     if (cap_env_out) *cap_env_out = cap_env;
     if (saver_env_out) *saver_env_out = saver_env;
     if (options_out && options_capacity > 0) {
-        int n = sp_thermal_cap_options(hz, (int64_t)user_cap, options_out, options_capacity);
+        int is_phone = 0;
+        sp_thermal_device_caps(&is_phone, NULL);
+        int n = sp_thermal_cap_options(hz, is_phone, (int64_t)user_cap, options_out, options_capacity);
         if (option_count_out) *option_count_out = n;
     } else if (option_count_out) {
         *option_count_out = 0;
@@ -863,6 +906,7 @@ static void sp_thermal_apply_user_fps_cap(int cap) {
         prev_eff = sp_thermal_effective_fps(&sp_thermal_st);
         sp_thermal_set_display_hz(&sp_thermal_st, hz);
         sp_thermal_set_user_fps_cap(&sp_thermal_st, (int64_t)norm);
+        sp_thermal_cadence_reset(&sp_thermal_cadence);
         new_eff = sp_thermal_effective_fps(&sp_thermal_st);
         should_drain = sp_thermal_publish_locked();
         if (prev_eff != new_eff && sp_thermal_deferred_count > 0)
@@ -959,8 +1003,8 @@ static void sp_thermal_flush_for_background(void) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+        sp_thermal_cadence_reset(&sp_thermal_cadence);
         sp_thermal_clear_inflight_locked();
-        sp_thermal_latency.prev_shown_s = 0.0;
         sp_thermal_main_input_valid = NO;
         sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
@@ -1129,8 +1173,23 @@ static BOOL sp_thermal_take_latency_line(char *out, size_t size) {
     double med = 0.0, p95 = 0.0, med_hold = 0.0;
     int n = sp_thermal_latency_summarize(&snap, &med, &p95, &med_hold);
     if (n <= 0) return NO;
-    snprintf(out, size, "cap latency: %s, median %.1f ms, p95 %.1f ms, hold %.1f ms (%d frames), late 1r %d, >1r %d",
-             snap.was_held ? "held" : "not held", med, p95, med_hold, n, snap.late_one, snap.late_more);
+    snprintf(out, size, "cap latency: %s, median %.1f ms, p95 %.1f ms, hold %.1f ms (%d frames)",
+             snap.was_held ? "held" : "not held", med, p95, med_hold, n);
+    return YES;
+}
+
+// Called once per stats window from spstats.m (background thread), separate from `cap latency:`.
+// Reports actual shown-frame gap buckets (on time, early, one refresh late, later) while a cap is on.
+static BOOL sp_thermal_take_shown_line(char *out, size_t size) {
+    if (!out || size == 0) return NO;
+    sp_thermal_shown_stats snap;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    sp_thermal_shown_detach(&sp_thermal_shown, &snap);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    int total = snap.on_time + snap.early + snap.one_late + snap.later;
+    if (total <= 0) return NO;
+    snprintf(out, size, "cap shown: %d fps, on time %d, early %d, 1 late %d, later %d (%d gaps)",
+             snap.target_fps, snap.on_time, snap.early, snap.one_late, snap.later, total);
     return YES;
 }
 
