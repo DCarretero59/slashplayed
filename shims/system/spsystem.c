@@ -61,15 +61,17 @@
 extern void *sp_real_dlsym(void *handle, const char *sym);  // libspdl.dylib
 
 static void vlog(const char *fmt, ...) {
-    char buf[512];
+    char line[12 + 512];
+    memcpy(line, "[sp:System] ", 12);
+    char *buf = line + 12;
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    int n = vsnprintf(buf, 512, fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof buf - 1) n = sizeof buf - 1;
+    if (n < 0) n = 0;
+    else if (n > 511) n = 511;
     os_log(OS_LOG_DEFAULT, "[sp:System] %{public}s", buf);
-    write(2, "[sp:System] ", 12);
-    write(2, buf, n);
+    write(2, line, 12 + (size_t)n);
 }
 
 // The client's __TEXT, and the RW alias it was copied in through. The client is the game's unchanged
