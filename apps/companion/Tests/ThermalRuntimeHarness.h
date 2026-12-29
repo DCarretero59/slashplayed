@@ -19,6 +19,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// deterministically without sleeps or race timing assumptions.
 @interface SPTestThermalCommandBuffer : NSObject
 @property (nonatomic) NSUInteger status;
+@property (nonatomic) double GPUEndTime;
 - (void)fireScheduled;
 @end
 
@@ -46,10 +47,32 @@ NS_ASSUME_NONNULL_BEGIN
                       capacity:(int)optionsCapacity
                    optionCount:(int *)optionCountOut;
 + (int)interceptActiveFlag;
++ (int)capPacingActiveFlag;
++ (int)capQueueHoldingFlag;
++ (int)inflightDrawables;
 + (int)deferredCount;
 + (int)effectiveFps;
 + (double)nowSeconds;
 + (void)flushPresentQueue;
++ (void)flushForBackground;
+
+// Start-of-frame cap pacer test hooks
++ (void)setVirtualClockEnabled:(BOOL)enabled;
++ (void)setVirtualTimeSeconds:(double)seconds;
++ (void)advanceVirtualTimeSeconds:(double)delta;
++ (void)setSleepOvershootSeconds:(double)overshoot;
++ (void)setLoadingPresented:(BOOL)presented;
++ (void)setGpuPaused:(BOOL)paused;
++ (void)setInUIKit:(BOOL)inUIKit;
++ (void)setCapQueueMode:(sp_thermal_cap_queue_mode)mode;
++ (void)onNextDrawable:(id)drawable layer:(id)layer waitSeconds:(double)waitSeconds;
++ (void)paceFrameStart;
++ (void)noteDrawableStarvation;
++ (int)sleepCount;
++ (double)lastSleepSeconds;
++ (double)totalSleepSeconds;
++ (void)resetSleepStats;
++ (nullable NSString *)takeLatencyLine;
 @end
 
 NS_ASSUME_NONNULL_END

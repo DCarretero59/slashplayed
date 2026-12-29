@@ -13,7 +13,9 @@
 // tracking via addPresentedHandler: and a FIFO deferred queue for future atTime: deadlines), leaving
 // backing scale, coordinates, cursor alignment, and Metal drawable dimensions untouched.
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
 
@@ -31,10 +33,19 @@ _Static_assert(SP_QC_MAX_CAP_OPTIONS == SP_THERMAL_MAX_CAP_OPTIONS, "cap option 
 
 static os_unfair_lock sp_thermal_lock = OS_UNFAIR_LOCK_INIT;
 static sp_thermal_state sp_thermal_st;
+static sp_thermal_pacer_state sp_thermal_pacer;
+static sp_thermal_latency_stats sp_thermal_latency;
+static sp_thermal_cap_queue_mode sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;
 static BOOL sp_thermal_started;
 static uint64_t sp_thermal_timing_gen;    // bumped under sp_thermal_lock on layer attach/detach and uncap
 static uint64_t sp_thermal_last_poll_ns;  // monotonic floor preventing stale concurrent poll overwrites
 static int sp_thermal_deferred_count;     // mirrors sp_thermal_deferred_queue.count under sp_thermal_lock
+static int sp_thermal_inflight_drawables; // drawables handed out by nextDrawable and not yet shown/dropped
+static int sp_thermal_max_drawables = 3;  // client layer's maximumDrawableCount (read on attach)
+static uint64_t sp_thermal_main_input_ns; // main-thread input sample timestamp for the upcoming drawable
+static BOOL sp_thermal_main_input_valid;
+static uint64_t sp_thermal_last_paced_seq = UINT64_MAX;  // main-thread-only: once-per-frame gate
+static char sp_thermal_drawable_key;      // associated-object key tying SPThermalDrawableToken to drawable
 #if !TARGET_OS_VISION
 // Live session quick-control overrides (under sp_thermal_lock) so pre-attach quick-control picks
 // persist into first attach and menu labels distinguish active dev env overrides from live picks.
@@ -46,14 +57,20 @@ static BOOL sp_thermal_cap_from_env;
 static BOOL sp_thermal_saver_from_env;
 #endif
 
-// Lock-free cache read on hot paths (Metal present thread and main-thread event pump).
+// Lock-free cache read on hot paths (Metal present thread, nextDrawable, and main-thread event pump).
 static _Atomic int sp_thermal_intercept_active;          // 1 when effective fps > 0 or deferred drawables remain
+static _Atomic int sp_thermal_cap_pacing_active;         // 1 only when effective fps > 0 (zero-cost uncapped check)
+static _Atomic int sp_thermal_cap_queue_holding;         // 1 when start-of-frame holds are active (SP_CAP_QUEUE=1 or ab held window)
+static _Atomic uint64_t sp_thermal_drawable_seq;         // incremented on main when nextDrawable returns a client-layer drawable
 static _Atomic uint64_t sp_thermal_cooldown_deadline_ns; // 0 unless a step-up cooldown is pending
 static _Atomic int sp_thermal_cached_fps;                // effective fps for spstats.m
 static _Atomic uint32_t sp_thermal_cached_cap_packed;    // (fps | (thermal_capped << 16)) for sphud.m
 static _Atomic int sp_thermal_cached_hz;                 // effective display Hz for zero-lock screen checks
 static _Atomic int sp_thermal_feature_active;            // 1 when user cap > 0 or Thermal Saver enabled
 static _Atomic(void *) sp_thermal_client_layer;          // pointer-equality filter only; retained by sphover.m
+
+// Defined in sploading.m (or stubbed by ThermalRuntimeHarness.m).
+static _Atomic int sp_loading_presented;
 
 static void sp_thermal_drain_deferred_async(void);
 
@@ -62,9 +79,18 @@ static void sp_thermal_say(NSString *s) {
     fprintf(stderr, "[sp:AppKit] thermal: %s\n", s.UTF8String);
 }
 
+#ifndef SP_THERMAL_TEST_HOOKS
 static uint64_t sp_thermal_now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
+
+static void sp_thermal_sleep_seconds(double s) {
+    if (!(s > 0.0)) return;
+    uint64_t ns = (uint64_t)(s * 1e9);
+    struct timespec ts = { .tv_sec = (time_t)(ns / 1000000000ULL), .tv_nsec = (long)(ns % 1000000000ULL) };
+    nanosleep(&ts, NULL);
+}
+#endif
 
 static sp_thermal_level sp_thermal_current_level(void) {
     switch (NSProcessInfo.processInfo.thermalState) {
@@ -117,11 +143,64 @@ static dispatch_queue_t sp_thermal_present_queue(void) {
     return q;
 }
 
-static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double pt) {
+// Associated with each client-layer drawable returned by nextDrawable while capped. Ties main's
+// input sample timestamp and nextDrawable wait directly to the drawable (so a separate presenter
+// thread always sees the exact frame's timestamps) and decrements sp_thermal_inflight_drawables
+// exactly once on presentation, skip, or drawable dealloc (preventing leaks if never presented).
+__attribute__((visibility("hidden")))
+@interface SPThermalDrawableToken : NSObject {
+@public
+    uint64_t _gen;
+    double _inputS;
+    double _ndS;
+    _Atomic int _active;
+}
+- (instancetype)initWithGen:(uint64_t)gen inputS:(double)inputS ndS:(double)ndS;
+- (void)retire;
+@end
+
+@implementation SPThermalDrawableToken
+- (instancetype)initWithGen:(uint64_t)gen inputS:(double)inputS ndS:(double)ndS {
+    if ((self = [super init])) {
+        _gen = gen;
+        _inputS = inputS;
+        _ndS = ndS;
+        atomic_init(&_active, 1);
+    }
+    return self;
+}
+- (void)retire {
+    if (atomic_exchange_explicit(&_active, 0, memory_order_acq_rel) != 0) {
+        os_unfair_lock_lock(&sp_thermal_lock);
+        if (sp_thermal_timing_gen == _gen && sp_thermal_inflight_drawables > 0)
+            sp_thermal_inflight_drawables--;
+        os_unfair_lock_unlock(&sp_thermal_lock);
+    }
+}
+- (void)dealloc {
+    [self retire];
+}
+@end
+
+static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double pt,
+                                      double gpu_end_s, SPThermalDrawableToken *token) {
+    if (token) [token retire];
+    double input_s = token ? token->_inputS : 0.0;
+    double nd_s = token ? token->_ndS : 0.0;
     BOOL should_drain = NO;
     os_unfair_lock_lock(&sp_thermal_lock);
-    if (sp_thermal_timing_gen == gen)
+    if (sp_thermal_timing_gen == gen) {
         sp_thermal_on_presented(&sp_thermal_st, present_id, pt);
+        int eff = sp_thermal_started ? sp_thermal_effective_fps(&sp_thermal_st) : 0;
+        if (eff > 0 && pt > 0.0) {
+            double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
+            sp_thermal_pacer_on_presented(&sp_thermal_pacer, pt, gpu_end_s, input_s, nd_s,
+                                          step_s, sp_thermal_st.display_max_hz);
+            if (input_s > 0.0 && pt >= input_s && (pt - input_s) < 2.0) {
+                sp_thermal_latency_record(&sp_thermal_latency, (pt - input_s) * 1000.0);
+            }
+        }
+    }
     should_drain = sp_thermal_deferred_count > 0;
     os_unfair_lock_unlock(&sp_thermal_lock);
     if (should_drain) sp_thermal_drain_deferred_async();
@@ -133,28 +212,33 @@ __attribute__((visibility("hidden")))
 @interface SPThermalPresentGuard : NSObject {
     uint64_t _gen;
     uint64_t _presentId;
+    SPThermalDrawableToken *_token;
     _Atomic int _completed;
 }
-- (instancetype)initWithGen:(uint64_t)gen presentId:(uint64_t)presentId;
-- (void)completeWithPresentedTime:(double)pt;
+- (instancetype)initWithGen:(uint64_t)gen presentId:(uint64_t)presentId
+                      token:(SPThermalDrawableToken *)token;
+- (void)completeWithPresentedTime:(double)pt gpuEndTime:(double)gpuEndS;
 @end
 
 @implementation SPThermalPresentGuard
-- (instancetype)initWithGen:(uint64_t)gen presentId:(uint64_t)presentId {
+- (instancetype)initWithGen:(uint64_t)gen presentId:(uint64_t)presentId
+                      token:(SPThermalDrawableToken *)token {
     if ((self = [super init])) {
         _gen = gen;
         _presentId = presentId;
+        _token = token;
         atomic_init(&_completed, 0);
     }
     return self;
 }
-- (void)completeWithPresentedTime:(double)pt {
+- (void)completeWithPresentedTime:(double)pt gpuEndTime:(double)gpuEndS {
     if (atomic_exchange_explicit(&_completed, 1, memory_order_acq_rel) != 0) return;
-    sp_thermal_finish_present(_gen, _presentId, pt);
+    sp_thermal_finish_present(_gen, _presentId, pt, gpuEndS, _token);
+    _token = nil;
 }
 - (void)dealloc {
     if (atomic_exchange_explicit(&_completed, 1, memory_order_acq_rel) == 0)
-        sp_thermal_finish_present(_gen, _presentId, 0.0);
+        sp_thermal_finish_present(_gen, _presentId, 0.0, 0.0, _token);
 }
 @end
 
@@ -164,20 +248,28 @@ __attribute__((visibility("hidden")))
 @interface SPThermalDeferredPresent : NSObject {
 @public
     id<MTLDrawable> _drawable;
+    id<MTLCommandBuffer> _cb;
+    SPThermalDrawableToken *_token;
     sp_thermal_present_mode _mode;
     BOOL _explicitDur;
     double _value;
     uint64_t _gen;
 }
-- (instancetype)initWithDrawable:(id<MTLDrawable>)drawable mode:(sp_thermal_present_mode)mode
-                     explicitDur:(BOOL)explicitDur value:(double)value gen:(uint64_t)gen;
+- (instancetype)initWithDrawable:(id<MTLDrawable>)drawable cb:(id<MTLCommandBuffer>)cb
+                           token:(SPThermalDrawableToken *)token
+                            mode:(sp_thermal_present_mode)mode explicitDur:(BOOL)explicitDur
+                           value:(double)value gen:(uint64_t)gen;
 @end
 
 @implementation SPThermalDeferredPresent
-- (instancetype)initWithDrawable:(id<MTLDrawable>)drawable mode:(sp_thermal_present_mode)mode
-                     explicitDur:(BOOL)explicitDur value:(double)value gen:(uint64_t)gen {
+- (instancetype)initWithDrawable:(id<MTLDrawable>)drawable cb:(id<MTLCommandBuffer>)cb
+                           token:(SPThermalDrawableToken *)token
+                            mode:(sp_thermal_present_mode)mode explicitDur:(BOOL)explicitDur
+                           value:(double)value gen:(uint64_t)gen {
     if ((self = [super init])) {
         _drawable = drawable;
+        _cb = cb;
+        _token = token;
         _mode = mode;
         _explicitDur = explicitDur;
         _value = value;
@@ -191,10 +283,18 @@ __attribute__((visibility("hidden")))
 // sp_thermal_lock so completion callbacks never miss a newly appended item.
 static NSMutableArray<SPThermalDeferredPresent *> *sp_thermal_deferred_queue;
 
-static void sp_thermal_track_presented(id drawable, uint64_t gen, uint64_t present_id) {
-    SPThermalPresentGuard *guard = [[SPThermalPresentGuard alloc] initWithGen:gen presentId:present_id];
+static void sp_thermal_track_presented(id drawable, id<MTLCommandBuffer> cb,
+                                       SPThermalDrawableToken *token, uint64_t gen,
+                                       uint64_t present_id) {
+    SPThermalPresentGuard *guard = [[SPThermalPresentGuard alloc] initWithGen:gen presentId:present_id
+                                                                        token:token];
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-        [guard completeWithPresentedTime:presented.presentedTime];
+        double gpu_end = 0.0;
+        if (cb && [cb respondsToSelector:@selector(GPUEndTime)] &&
+            cb.status == MTLCommandBufferStatusCompleted) {
+            gpu_end = cb.GPUEndTime;
+        }
+        [guard completeWithPresentedTime:presented.presentedTime gpuEndTime:gpu_end];
     }];
 }
 
@@ -260,9 +360,11 @@ static int sp_thermal_drain_deferred_items_on_q(void) {
         if (!orphaned && action == SP_THERMAL_PACE_DEFER) break;
         [sp_thermal_deferred_queue removeObjectAtIndex:0];
         if (orphaned) {
+            if (item->_token) [item->_token retire];
             sp_thermal_present_original(item->_drawable, item->_mode, item->_explicitDur, item->_value);
         } else {
-            if (track_id) sp_thermal_track_presented(item->_drawable, track_gen, track_id);
+            if (track_id) sp_thermal_track_presented(item->_drawable, item->_cb, item->_token, track_gen, track_id);
+            else if (item->_token) [item->_token retire];
             sp_thermal_present_paced(item->_drawable, action, arg);
         }
         drained++;
@@ -288,7 +390,8 @@ static void sp_thermal_drain_deferred_async(void) {
 }
 
 // Runs exclusively on sp_thermal_present_queue() from a committed command buffer's addScheduledHandler:.
-static void sp_thermal_handle_scheduled_on_q(id<MTLDrawable> drawable, void *layer,
+static void sp_thermal_handle_scheduled_on_q(id<MTLDrawable> drawable, id<MTLCommandBuffer> cb,
+                                             SPThermalDrawableToken *token, void *layer,
                                              sp_thermal_present_mode mode, BOOL explicit_dur, double value) {
     int drained = sp_thermal_drain_deferred_items_on_q();
     BOOL has_deferred = sp_thermal_deferred_queue && sp_thermal_deferred_queue.count > 0;
@@ -328,17 +431,21 @@ static void sp_thermal_handle_scheduled_on_q(id<MTLDrawable> drawable, void *lay
         // it can never overtake older FIFO entries.
         if (sp_thermal_deferred_queue && sp_thermal_deferred_queue.count > 0)
             drained += sp_thermal_drain_deferred_items_on_q();
+        if (token) [token retire];
         sp_thermal_present_original(drawable, mode, explicit_dur, value);
         sp_thermal_commit_drain(drained);
     } else if (action == SP_THERMAL_PACE_DEFER) {
         if (!sp_thermal_deferred_queue) sp_thermal_deferred_queue = [NSMutableArray new];
         [sp_thermal_deferred_queue addObject:[[SPThermalDeferredPresent alloc] initWithDrawable:drawable
+                                                                                             cb:cb
+                                                                                          token:token
                                                                                            mode:mode
                                                                                     explicitDur:explicit_dur
                                                                                           value:value
                                                                                             gen:defer_gen]];
     } else {
-        if (track_id) sp_thermal_track_presented(drawable, track_gen, track_id);
+        if (track_id) sp_thermal_track_presented(drawable, cb, token, track_gen, track_id);
+        else if (token) [token retire];
         sp_thermal_present_paced(drawable, action, arg);
         sp_thermal_commit_drain(drained);
     }
@@ -351,8 +458,12 @@ static BOOL sp_thermal_publish_locked(void) {
     if (fps <= 0) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
+        sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+        sp_thermal_inflight_drawables = 0;
+        sp_thermal_main_input_valid = NO;
         should_drain = sp_thermal_deferred_count > 0;
     }
+    atomic_store_explicit(&sp_thermal_cap_pacing_active, (sp_thermal_started && fps > 0) ? 1 : 0, memory_order_release);
     atomic_store_explicit(&sp_thermal_cached_fps, fps, memory_order_relaxed);
     uint32_t packed_fps = fps > 0 ? (uint32_t)(fps > 0xFFFF ? 0xFFFF : fps) : 0u;
     uint32_t packed_thermal = (packed_fps > 0 && sp_thermal_is_thermal_capped(&sp_thermal_st)) ? 1u : 0u;
@@ -456,6 +567,9 @@ static void sp_thermal_detach_layer(CALayer *old) {
         atomic_store_explicit(&sp_thermal_client_layer, NULL, memory_order_relaxed);
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
+        sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+        sp_thermal_inflight_drawables = 0;
+        sp_thermal_main_input_valid = NO;
         should_drain = sp_thermal_deferred_count > 0;
     }
     os_unfair_lock_unlock(&sp_thermal_lock);
@@ -496,6 +610,11 @@ static void sp_thermal_note_hover_off(void) {
 // start screen's Settings sheet apply immediately to the game started next.
 static void sp_thermal_attach_layer(CALayer *layer) {
     int hz = sp_thermal_read_display_hz();
+    int max_drawables = 3;
+    if ([layer respondsToSelector:@selector(maximumDrawableCount)]) {
+        NSInteger md = [[layer valueForKey:@"maximumDrawableCount"] integerValue];
+        if (md >= 2 && md <= 8) max_drawables = (int)md;
+    }
     int cap = 0, saver = 0;
     const char *cap_src = NULL, *saver_src = NULL;
     if (!sp_thermal_started) sp_thermal_read_config(&cap, &cap_src, &saver, &saver_src);
@@ -511,8 +630,16 @@ static void sp_thermal_attach_layer(CALayer *layer) {
     atomic_store_explicit(&sp_thermal_client_layer, (__bridge void *)layer, memory_order_relaxed);
     sp_thermal_timing_gen++;
     sp_thermal_reset_timing(&sp_thermal_st);
+    sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+    sp_thermal_inflight_drawables = 0;
+    sp_thermal_max_drawables = max_drawables;
+    sp_thermal_main_input_valid = NO;
     should_drain = sp_thermal_deferred_count > 0;
     if (!sp_thermal_started) {
+        sp_thermal_cap_mode = sp_thermal_parse_cap_queue_mode(getenv("SP_CAP_QUEUE"));
+        int init_held = sp_thermal_cap_mode == SP_CAP_QUEUE_ON ? 1 : 0;
+        atomic_store_explicit(&sp_thermal_cap_queue_holding, init_held, memory_order_release);
+        sp_thermal_latency.was_held = init_held;
 #if !TARGET_OS_VISION
         if (sp_thermal_live_cap_set) {
             cap = sp_thermal_live_cap;
@@ -778,6 +905,9 @@ static void sp_thermal_flush_for_background(void) {
     if (sp_thermal_started) {
         sp_thermal_timing_gen++;
         sp_thermal_reset_timing(&sp_thermal_st);
+        sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+        sp_thermal_inflight_drawables = 0;
+        sp_thermal_main_input_valid = NO;
         should_drain = sp_thermal_deferred_count > 0;
         sp_thermal_sync_intercept_locked();
     }
@@ -790,6 +920,120 @@ static void sp_thermal_flush_for_background(void) {
             }
         });
     }
+}
+
+// Called on the main thread at the top of -[NSApplication nextEventMatchingMask:...] (spevent.m).
+// Uncapped fast path is one relaxed atomic load with zero locks or syscalls. While capped, runs at
+// most once per frame boundary (the first pump on main after main's nextDrawable returned a
+// client-layer drawable): holds briefly when SP_CAP_QUEUE is active (1 or ab held window), measures
+// any sleep overshoot, and records the input-sample timestamp for the upcoming drawable.
+static void sp_thermal_pace_frame_start(void) {
+    if (__builtin_expect(!atomic_load_explicit(&sp_thermal_cap_pacing_active, memory_order_relaxed), 1))
+        return;
+    if (!pthread_main_np() || sp_in_uikit || sp_gpu_is_paused()) return;
+    if (!atomic_load_explicit(&sp_loading_presented, memory_order_relaxed)) return;
+
+    uint64_t seq = atomic_load_explicit(&sp_thermal_drawable_seq, memory_order_acquire);
+    if (seq == sp_thermal_last_paced_seq) return;
+    sp_thermal_last_paced_seq = seq;
+
+    BOOL holding = atomic_load_explicit(&sp_thermal_cap_queue_holding, memory_order_acquire) != 0;
+    double hold_s = 0.0;
+    if (holding) {
+        double now_s = (double)sp_thermal_now_ns() / 1e9;
+        os_unfair_lock_lock(&sp_thermal_lock);
+        int eff = sp_thermal_started ? sp_thermal_effective_fps(&sp_thermal_st) : 0;
+        if (eff > 0) {
+            double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
+            hold_s = sp_thermal_pacer_hold_duration(&sp_thermal_pacer, now_s,
+                                                    sp_thermal_st.last_presented_s,
+                                                    sp_thermal_inflight_drawables,
+                                                    sp_thermal_max_drawables, step_s);
+        }
+        os_unfair_lock_unlock(&sp_thermal_lock);
+    }
+
+    double actual_hold_s = 0.0;
+    double overshoot_s = 0.0;
+    if (hold_s > 0.0) {
+        uint64_t before_ns = sp_thermal_now_ns();
+        sp_thermal_sleep_seconds(hold_s);
+        uint64_t after_ns = sp_thermal_now_ns();
+        actual_hold_s = after_ns > before_ns ? (double)(after_ns - before_ns) / 1e9 : 0.0;
+        overshoot_s = actual_hold_s > hold_s ? (actual_hold_s - hold_s) : 0.0;
+    }
+
+    uint64_t input_ns = sp_thermal_now_ns();
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (hold_s > 0.0) sp_thermal_pacer_on_hold(&sp_thermal_pacer, overshoot_s);
+    sp_thermal_latency_record_hold(&sp_thermal_latency, actual_hold_s * 1000.0);
+    sp_thermal_main_input_ns = input_ns;
+    sp_thermal_main_input_valid = YES;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+}
+
+// Called from spgpu.m right after -[CAMetalLayer nextDrawable] returns a non-nil drawable.
+// Uncapped fast path is one relaxed atomic load. While capped, ties main's input timestamp and
+// nextDrawable wait directly to `drawable` via an associated SPThermalDrawableToken and advances
+// main's frame-boundary sequence so the next event pump on main starts a new frame.
+static void sp_thermal_on_next_drawable(id layer, id drawable, uint64_t nd_ns) {
+    if (__builtin_expect(!atomic_load_explicit(&sp_thermal_cap_pacing_active, memory_order_relaxed), 1))
+        return;
+    if (!layer || !drawable) return;
+    if ((__bridge void *)layer != atomic_load_explicit(&sp_thermal_client_layer, memory_order_relaxed))
+        return;
+
+    uint64_t gen = 0;
+    double input_s = 0.0;
+    double nd_s = (double)nd_ns / 1e9;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    gen = sp_thermal_timing_gen;
+    if (sp_thermal_main_input_valid) {
+        input_s = (double)sp_thermal_main_input_ns / 1e9;
+        sp_thermal_main_input_valid = NO;
+    }
+    sp_thermal_inflight_drawables++;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+
+    SPThermalDrawableToken *tok = [[SPThermalDrawableToken alloc] initWithGen:gen inputS:input_s ndS:nd_s];
+    objc_setAssociatedObject(drawable, &sp_thermal_drawable_key, tok, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (pthread_main_np()) {
+        atomic_fetch_add_explicit(&sp_thermal_drawable_seq, 1, memory_order_release);
+    }
+}
+
+// Called from spgpu.m when nextDrawable returns nil while foreground-active and capped.
+static void sp_thermal_note_drawable_starvation(void) {
+    if (__builtin_expect(!atomic_load_explicit(&sp_thermal_cap_pacing_active, memory_order_relaxed), 1))
+        return;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    sp_thermal_pacer_on_starvation(&sp_thermal_pacer);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+}
+
+// Called once per stats window from spstats.m (background thread). Detaches samples under
+// sp_thermal_lock (flips SP_CAP_QUEUE=ab cleanly at the window boundary), then sorts and formats
+// outside the lock so main and present threads are never blocked by qsort.
+static BOOL sp_thermal_take_latency_line(char *out, size_t size) {
+    if (!out || size == 0) return NO;
+    sp_thermal_latency_stats snap;
+    os_unfair_lock_lock(&sp_thermal_lock);
+    int cur_held = atomic_load_explicit(&sp_thermal_cap_queue_holding, memory_order_relaxed);
+    int next_held = cur_held;
+    if (sp_thermal_cap_mode == SP_CAP_QUEUE_AB && sp_thermal_latency.count > 0) {
+        next_held = cur_held ? 0 : 1;
+        atomic_store_explicit(&sp_thermal_cap_queue_holding, next_held, memory_order_release);
+        sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+    }
+    sp_thermal_latency_detach(&sp_thermal_latency, &snap, next_held);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+
+    double med = 0.0, p95 = 0.0, med_hold = 0.0;
+    int n = sp_thermal_latency_summarize(&snap, &med, &p95, &med_hold);
+    if (n <= 0) return NO;
+    snprintf(out, size, "cap latency: %s, median %.1f ms, p95 %.1f ms, hold %.1f ms (%d frames)",
+             snap.was_held ? "held" : "not held", med, p95, med_hold, n);
+    return YES;
 }
 
 // Intercepts a presentDrawable* call when a cap is active on the client's layer or earlier deferred
@@ -812,12 +1056,16 @@ static BOOL sp_thermal_intercept_present(id cb, id drawable, void *client_layer,
     if (mode == SP_THERMAL_PRESENT_RELATIVE && !explicit_dur && ![drawable respondsToSelector:@selector(present)])
         return NO;
 
+    SPThermalDrawableToken *tok = objc_getAssociatedObject(drawable, &sp_thermal_drawable_key);
     id<MTLDrawable> d = (id<MTLDrawable>)drawable;
     [(id<MTLCommandBuffer>)cb addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
-        if (scheduled.status == MTLCommandBufferStatusError) return;
+        if (scheduled.status == MTLCommandBufferStatusError) {
+            if (tok) [tok retire];
+            return;
+        }
         dispatch_sync(sp_thermal_present_queue(), ^{
             @autoreleasepool {
-                sp_thermal_handle_scheduled_on_q(d, client_layer, mode, explicit_dur, value);
+                sp_thermal_handle_scheduled_on_q(d, scheduled, tok, client_layer, mode, explicit_dur, value);
             }
         });
     }];

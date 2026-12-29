@@ -896,10 +896,30 @@ enqueueing cannot bypass the cap and a discarded predecessor cannot advance a la
 Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
 leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
 (at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
-exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. Because pacing acts only on
-presentation cadence, backing scale, touch coordinate mapping, cursor alignment, and Metal drawable
-dimensions stay untouched; with both settings at their defaults, both the present hot path and
-`sp_window_track_scene`'s display-rate check perform only lock-free atomic loads with zero locks or syscalls.
+exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. While a cap is active, holding only
+presentation lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
+each shown frame answers input sampled up to three capped intervals earlier. An opt-in experiment, off by
+default (`SP_CAP_QUEUE=1` to enable, `SP_CAP_QUEUE=ab` to alternate not-held and held on each stats
+window; unset or `0` keeps presentation-only pacing), paces the start of each frame without lowering
+`maximumDrawableCount`: `sp_thermal_pace_frame_start` (called at the top of
+`-[NSApplication nextEventMatchingMask:…]` in `spevent.m`) runs once per main-thread frame boundary (the
+first pump after `nextDrawable` returns a client-layer drawable) and performs at most one timed
+`nanosleep` before the client samples input, targeting the next capped vsync minus the 16-frame rolling
+peak of measured input-to-GPU-end work (excluding `nextDrawable` waits), a 4.5 ms safety margin, and the
+16-hold worst sleep wake overshoot. Each acquired drawable carries its input timestamp and `nextDrawable`
+wait via an associated token so a separate presenter thread matches the exact frame and in-flight
+drawable counts retire cleanly on presentation, skip, dealloc, layer replace, or backgrounding. It never
+holds longer than one capped interval, skips holding while loading, in the background, or off the main
+thread, backs off immediately on late frames, and falls back to presentation-only pacing if presented
+callbacks stop, `GPUEndTime` is unavailable, or repeated `nextDrawable` starvation occurs. Whenever a cap
+is active (in every `SP_CAP_QUEUE` mode), `spstats.m` logs one `cap latency:` line per stats window
+(`held` or `not held`, median and p95 from input sample to `MTLDrawable.presentedTime`, and median hold),
+copying samples out under `sp_thermal_lock` and sorting on the background stats thread outside the lock.
+Because pacing acts only on presentation cadence and start-of-frame timing, backing scale, touch
+coordinate mapping, cursor alignment, and Metal drawable dimensions stay untouched; with both settings at
+their defaults, the present hot path, `nextEventMatchingMask:`'s pacer check, `nextDrawable`'s token
+hook, and `sp_window_track_scene`'s display-rate check perform only lock-free atomic loads with zero
+locks or syscalls.
 
 `sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
 `NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With
