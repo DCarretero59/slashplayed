@@ -9,6 +9,105 @@ final class VPNConnectTests: XCTestCase {
         let fd: Int32
         private(set) var address = sockaddr_in()
         private var fill: [Int32] = []
+        private var peers: [Int32] = []
+        private var woken = false
+        private var usesSocketpair = false
+
+        private static let tableLock = NSLock()
+        private static var silentPorts: [in_port_t: Port] = [:]
+        private static var trackedFds: Set<Int32> = []
+
+        /// Whether `listen(fd, 1)` with a full queue actually drops SYNs on this Mac's loopback.
+        /// Some virtualized macOS kernels reset or accept instead of dropping; in that case `.silent`
+        /// falls back to a full-send-buffer `socketpair` that blocks `poll(POLLOUT)` until timeout or `wake()`.
+        static let loopbackDropsFullQueue: Bool = {
+            if ProcessInfo.processInfo.environment["SP_TEST_FORCE_SOCKETPAIR_SILENT"] == "1" { return false }
+            let srv = socket(AF_INET, SOCK_STREAM, 0)
+            guard srv >= 0 else { return false }
+            defer { close(srv) }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let bound = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(srv, $0, size) == 0 && getsockname(srv, $0, &size) == 0 && listen(srv, 1) == 0
+                }
+            }
+            guard bound else { return false }
+            var fillers: [Int32] = []
+            defer { fillers.forEach { close($0) } }
+            for _ in 0..<8 {
+                let c = socket(AF_INET, SOCK_STREAM, 0)
+                if c < 0 { break }
+                _ = fcntl(c, F_SETFL, O_NONBLOCK)
+                _ = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, size) }
+                }
+                fillers.append(c)
+            }
+            usleep(20000)
+            let probe = socket(AF_INET, SOCK_STREAM, 0)
+            guard probe >= 0 else { return false }
+            defer { close(probe) }
+            _ = fcntl(probe, F_SETFL, O_NONBLOCK)
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(probe, $0, size) }
+            }
+            guard rc < 0 && errno == EINPROGRESS else { return false }
+            var pfd = pollfd(fd: probe, events: Int16(POLLOUT), revents: 0)
+            return poll(&pfd, 1, 60) == 0
+        }()
+
+        private static let beginOverride: @convention(c) (UnsafePointer<sockaddr>, socklen_t, UnsafeMutablePointer<Int32>) -> Int32 = { a, size, err in
+            if a.pointee.sa_family == sa_family_t(AF_INET) {
+                let sinPort = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_port }
+                let silent: Port? = tableLock.withLock { silentPorts[sinPort] }
+                if let silent {
+                    return silent.openSilentFd(err: err)
+                }
+            }
+            let fd = socket(Int32(a.pointee.sa_family), SOCK_STREAM, 0)
+            if fd < 0 {
+                err.pointee = errno
+                return -1
+            }
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            err.pointee = connect(fd, a, size) == 0 ? 0 : errno
+            if err.pointee == EINPROGRESS { return fd }
+            close(fd)
+            return -1
+        }
+
+        private func openSilentFd(err: UnsafeMutablePointer<Int32>) -> Int32 {
+            return Self.tableLock.withLock {
+                if woken {
+                    err.pointee = 0
+                    return -1
+                }
+                var sv: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else {
+                    err.pointee = errno
+                    return -1
+                }
+                _ = fcntl(sv[0], F_SETFL, O_NONBLOCK)
+                _ = fcntl(sv[1], F_SETFL, O_NONBLOCK)
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while write(sv[0], &buf, buf.count) > 0 {}
+                peers.append(sv[1])
+                Self.trackedFds.insert(sv[0])
+                err.pointee = EINPROGRESS
+                return sv[0]
+            }
+        }
+
+        static func openTrackedCount() -> Int {
+            tableLock.withLock {
+                trackedFds = trackedFds.filter { fcntl($0, F_GETFD) != -1 }
+                return trackedFds.count
+            }
+        }
 
         init(_ kind: Kind) {
             fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -24,22 +123,43 @@ final class VPNConnectTests: XCTestCase {
             // Port 1, which nothing listens on, refuses. (One bound but not listening doesn't on a Mac whose
             // firewall is in stealth mode.) Listening with its queue full, a port drops each SYN, as the network
             // does with 10.7.0.1's while the VPN is off.
-            if kind == .refuses { address.sin_port = in_port_t(1).bigEndian } else { listen(fd, kind == .silent ? 1 : 64) }
-            if kind == .silent {
-                for _ in 0..<4 {
-                    let c = socket(AF_INET, SOCK_STREAM, 0)
-                    _ = fcntl(c, F_SETFL, O_NONBLOCK)
-                    _ = withUnsafePointer(to: &address) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, size) }
-                    }
-                    fill.append(c)
+            if kind == .refuses {
+                address.sin_port = in_port_t(1).bigEndian
+            } else if kind == .silent && !Self.loopbackDropsFullQueue {
+                usesSocketpair = true
+                Self.tableLock.withLock {
+                    Self.silentPorts[address.sin_port] = self
+                    sp_connect_begin_override = Self.beginOverride
                 }
-                usleep(20000)
+            } else {
+                listen(fd, kind == .silent ? 1 : 64)
+                if kind == .silent {
+                    for _ in 0..<8 {
+                        let c = socket(AF_INET, SOCK_STREAM, 0)
+                        _ = fcntl(c, F_SETFL, O_NONBLOCK)
+                        _ = withUnsafePointer(to: &address) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, size) }
+                        }
+                        fill.append(c)
+                    }
+                    usleep(20000)
+                }
             }
         }
 
         /// A silent port starts answering, the SYNs sent again to it included.
         func wake() {
+            if usesSocketpair {
+                let toDrain: [Int32] = Self.tableLock.withLock {
+                    woken = true
+                    return peers
+                }
+                var buf = [UInt8](repeating: 0, count: 65536)
+                for p in toDrain {
+                    while read(p, &buf, buf.count) > 0 {}
+                }
+                return
+            }
             fill.forEach { close($0) }
             fill = []
             _ = fcntl(fd, F_SETFL, O_NONBLOCK)
@@ -50,6 +170,14 @@ final class VPNConnectTests: XCTestCase {
         }
 
         deinit {
+            if usesSocketpair {
+                Self.tableLock.withLock {
+                    Self.silentPorts.removeValue(forKey: address.sin_port)
+                    if Self.silentPorts.isEmpty { sp_connect_begin_override = nil }
+                    peers.forEach { close($0) }
+                    peers = []
+                }
+            }
             fill.forEach { close($0) }
             close(fd)
         }
@@ -66,7 +194,7 @@ final class VPNConnectTests: XCTestCase {
 
     /// This process's TCP sockets: what a wait left open shows here.
     static func sockets() -> Int {
-        (0..<getdtablesize()).filter {
+        let inet = (0..<getdtablesize()).filter {
             var type: Int32 = 0, size = socklen_t(4), name = sockaddr_storage(), length = socklen_t(MemoryLayout<sockaddr_storage>.size)
             guard getsockopt($0, SOL_SOCKET, SO_TYPE, &type, &size) == 0, type == SOCK_STREAM else { return false }
             let fd = $0
@@ -74,6 +202,7 @@ final class VPNConnectTests: XCTestCase {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
             } == 0 && name.ss_family == sa_family_t(AF_INET)
         }.count
+        return inet + Port.openTrackedCount()
     }
 
     func testOneConnect() {

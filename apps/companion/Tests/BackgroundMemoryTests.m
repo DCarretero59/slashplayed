@@ -91,16 +91,31 @@ static void limits(uint64_t footprint, uint64_t limit) {
 
 + (void)setUp {
     dev = MTLCreateSystemDefaultDevice();
-    if (!dev.supportsBCTextureCompression) dev = nil;  // no GPU, as on some CI machines
-    id<MTLBuffer> b = [dev newBufferWithLength:1 << 20 options:MTLResourceStorageModePrivate];
-    [b setPurgeableState:MTLPurgeableStateEmpty];
-    if ([b setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty) dev = nil;
+    // Same real-Apple-GPU check as DepthDrawTests/ColorDrawTests/GpuDumpTests: a paravirtual GPU on CI
+    // may advertise BC textures without real Apple Silicon private-memory, heap, or purgeable semantics.
+    if (![dev supportsFamily:MTLGPUFamilyApple7] || !dev.supportsBCTextureCompression) dev = nil;
+    if (dev) {
+        id<MTLBuffer> b = [dev newBufferWithLength:1 << 20 options:MTLResourceStorageModePrivate];
+        [b setPurgeableState:MTLPurgeableStateEmpty];
+        if (!b || b.allocatedSize < (1u << 20) ||
+            [b setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty) dev = nil;
+    }
+    if (dev) {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.size = 1 << 20;
+        if (![dev newHeapWithDescriptor:hd]) dev = nil;
+    }
+    limits(7 * MB, LOWER);
+    sp_aside_note_limit();
     if (!dev) return;
     queue = [dev newCommandQueue];
 
     // The same limit at launch as now: nothing may be hooked.
     Method m = class_getInstanceMethod(object_getClass(dev), @selector(newTextureWithDescriptor:));
     IMP before = method_getImplementation(m);
+    sp_aside_lowest = 0;
     limits(7 * MB, HIGHER);
     sp_aside_note_limit();
     sp_aside_attach(dev);
@@ -117,9 +132,7 @@ static void limits(uint64_t footprint, uint64_t limit) {
 }
 
 - (void)setUp {
-    if (!dev) XCTSkip(@"no GPU with BC textures and purgeable memory");
     self.continueAfterFailure = NO;
-    XCTAssertNotNil(sp_aside_device);
     test_disk = UINT64_MAX;
     test_unreadable = NO;
     test_reads = INT_MAX;
@@ -128,6 +141,10 @@ static void limits(uint64_t footprint, uint64_t limit) {
     sp_aside_save_ms = sp_aside_give_up_ms = 60000;  // however busy this Mac is
     test_slow_from = INT64_MAX;
     limits(6191 * MB, HIGHER);
+    SEL s = self.invocation.selector;
+    if (s == @selector(testDecisions) || s == @selector(testAMakerALaterSystemAddsIsNoticed)) return;
+    if (!dev) XCTSkip(@"no Apple GPU with BC textures, placement heaps, and purgeable memory");
+    XCTAssertNotNil(sp_aside_device);
 }
 
 - (void)tearDown {
@@ -332,7 +349,7 @@ static NSString *said(void (^run)(void)) {
 // ---- tests
 
 - (void)testDecisions {
-    XCTAssertTrue(inert_without_a_lower_limit);
+    if (dev) XCTAssertTrue(inert_without_a_lower_limit);
     XCTAssertEqual(sp_aside_lowest, LOWER);
     // The Duo's own numbers: 6,191 MB as it left, 6,143 allowed from the end of the background task on.
     XCTAssertEqual(sp_aside_need(6191 * MB, LOWER, HIGHER), 304 * MB);
