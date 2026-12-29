@@ -21,6 +21,10 @@
 #define SPDPso SPOwnershipDPso
 #define SPDStep SPOwnershipDStep
 #define SPDSplit SPOwnershipDSplit
+#define SPIPso SPOwnershipIPso
+#define SPIRead SPOwnershipIRead
+#define SPIDraw SPOwnershipIDraw
+#define SPIPass SPOwnershipIPass
 // And the depth draw's, which DepthDrawTests compiles.
 #define SPDDHeld SPOwnershipDDHeld
 #pragma clang diagnostic push

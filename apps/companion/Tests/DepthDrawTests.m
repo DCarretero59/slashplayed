@@ -29,6 +29,10 @@ static void spd_say(NSString *s) { keep(s); }
 #define SPDPso DepthDrawSPDPso
 #define SPDStep DepthDrawSPDStep
 #define SPDSplit DepthDrawSPDSplit
+#define SPIPso DepthDrawSPIPso
+#define SPIRead DepthDrawSPIRead
+#define SPIDraw DepthDrawSPIDraw
+#define SPIPass DepthDrawSPIPass
 #include "../../../shims/metal/spgpudump.m"
 #define SPDD_TEST
 static void spdd_say(NSString *s) { keep(s); }
