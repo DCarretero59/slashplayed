@@ -30,6 +30,7 @@
 #import <UIKit/UIKit.h>
 #import "spcdn.h"  // sp_slice_problem, sp_slice_retire
 #include "spguest.h"
+#include "spmainqos.h"
 
 void sp_launch_say(NSString *s);  // launcher.m
 NSString *sp_flavor_name(NSString *flavor);  // launcher.m
@@ -158,7 +159,7 @@ static void *sp_guest_symbol_hook(const char *name, void *context) {
     (void)context;
     if ((sp_qos_shape_on || sp_qos_observe_on) && name && strcmp(name, "_pthread_setname_np") == 0)
         return (void *)sp_guest_pthread_setname_np;
-    return NULL;
+    return name ? sp_main_qos_symbol(name) : NULL;
 }
 
 NSString *sp_guest_hooks_problem(void) {
@@ -204,13 +205,14 @@ int sp_guest_main(NSString *path, int argc, char **argv, void (^detached)(void),
     if (sp_qos_shape_on || sp_qos_observe_on)
         say([NSString stringWithFormat:@"qos: thread shaping %s, observation %s",
              sp_qos_shape_on ? "on" : "off", sp_qos_observe_on ? "on" : "off"]);
+    sp_main_qos_start(say_line);
 
     double t0 = now();
     char err[512];
     SPGuestOptions o = {
         .prepare_text = prepare_text,
         .rewrite = rewrite,
-        .symbol = (sp_qos_shape_on || sp_qos_observe_on) ? sp_guest_symbol_hook : NULL,
+        .symbol = (sp_qos_shape_on || sp_qos_observe_on || sp_main_qos.main) ? sp_guest_symbol_hook : NULL,
         .log = say_line,
     };
     SPGuest *g = spguest_load(path.fileSystemRepresentation, &o, err, sizeof err);
