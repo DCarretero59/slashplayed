@@ -1,7 +1,8 @@
 // Fast setjmp/longjmp in libspSystem on the Mac: proves setjmp skips the signal-mask/altstack syscalls
 // (fails without the shim), preserves callee-saved integer/FP registers, handles val==0, nested jumps,
-// cross-variant buffers, multiple threads, leaves sigsetjmp/siglongjmp untouched, and restores both the
-// pre-signal mask and SS_ONSTACK when longjmp exits a signal handler. Built against shims/system/build.sh:
+// cross-variant buffers, multiple threads, leaves sigsetjmp/siglongjmp's behavior alone, and restores both the
+// pre-signal mask and SS_ONSTACK when longjmp exits a signal handler, but not when it stays inside one. Built
+// against shims/system/build.sh:
 //   shims/system/build.sh macos <dir> @executable_path/
 //   clang -arch arm64 -O1 shims/system/test/setjmp.c <dir>/libspSystem.dylib <dir>/libspdl.dylib -o <dir>/setjmp
 //   <dir>/setjmp    # exits 1 with a line on stdout on a failure
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define CHECK(ok, ...) do { bool good = (ok); printf(__VA_ARGS__); puts(good ? "" : ": FAIL"); if (!good) exit(1); } while (0)
@@ -120,16 +122,160 @@ static void noop_handler(int sig) {
     sig_hits++;
 }
 
+// Jumps inside and between handlers, each run through Darwin's real pair (via dlsym) and through the shim's,
+// which must leave the same state behind. The system's runs install their handlers with the system's sigaction
+// too: its longjmp would otherwise leave the shim's trampoline without a word.
+typedef struct {
+    bool use_sys;
+    int flags1, flags2;  // SA_ONSTACK or 0, for the outer handler (SIGUSR1) and the inner one (SIGUSR2)
+    bool nested;         // the outer handler's jump comes from the inner one, not from itself
+    bool jump_out;       // then the outer handler jumps out too, instead of returning
+    void *alt;           // the thread's alternate stack
+} Scenario;
+
+typedef struct {
+    int inner_ret, outer_ret;
+    int in_usr1, in_usr2, in_onstack;           // in the outer handler, after the jump to its own buffer
+    int after_usr1, after_usr2, after_onstack;  // back in the thread
+} SigState;
+
+static int (*sys_sigaction)(int, const struct sigaction *, struct sigaction *);
+static int (*sys_setjmp)(jmp_buf);
+static void (*sys_longjmp)(jmp_buf, int);
+static Scenario scen;
+static SigState seen;
+static jmp_buf scen_outer;
+static jmp_buf *scen_inner;
+
+static __attribute__((noreturn, noinline)) void scen_longjmp(jmp_buf env, int v) {
+    if (scen.use_sys) sys_longjmp(env, v);
+    longjmp(env, v);
+}
+
+static void look(int *usr1, int *usr2, int *onstack) {
+    sigset_t m;
+    stack_t st;
+    pthread_sigmask(SIG_SETMASK, NULL, &m);
+    sigaltstack(NULL, &st);
+    *usr1 = sigismember(&m, SIGUSR1);
+    *usr2 = sigismember(&m, SIGUSR2);
+    *onstack = (st.ss_flags & SS_ONSTACK) != 0;
+}
+
+static void scen_inner_handler(int sig) {
+    (void)sig;
+    scen_longjmp(*scen_inner, 55);
+}
+
+static void scen_outer_handler(int sig) {
+    (void)sig;
+    jmp_buf mine;
+    scen_inner = &mine;
+    int r = scen.use_sys ? sys_setjmp(mine) : setjmp(mine);
+    if (r == 0) {
+        if (scen.nested) raise(SIGUSR2);
+        scen_longjmp(mine, 33);
+    }
+    seen.inner_ret = r;
+    look(&seen.in_usr1, &seen.in_usr2, &seen.in_onstack);
+    if (scen.jump_out) scen_longjmp(scen_outer, 77);
+}
+
+static void *scen_thread(void *arg) {
+    (void)arg;
+    stack_t ss = {.ss_sp = scen.alt, .ss_size = SIGSTKSZ};
+    struct sigaction outer = {.sa_handler = scen_outer_handler, .sa_flags = scen.flags1};
+    struct sigaction inner = {.sa_handler = scen_inner_handler, .sa_flags = scen.flags2};
+    int (*install)(int, const struct sigaction *, struct sigaction *) = scen.use_sys ? sys_sigaction : sigaction;
+    sigset_t none;
+    sigemptyset(&none);
+    pthread_sigmask(SIG_SETMASK, &none, NULL);
+    if (sigaltstack(&ss, NULL) || install(SIGUSR1, &outer, NULL) || install(SIGUSR2, &inner, NULL)) return (void *)1;
+    int r = scen.use_sys ? sys_setjmp(scen_outer) : setjmp(scen_outer);
+    if (r == 0) raise(SIGUSR1);
+    seen.outer_ret = r;
+    look(&seen.after_usr1, &seen.after_usr2, &seen.after_onstack);
+    if (scen.use_sys) return NULL;
+    // Nothing is left in the slot: an ordinary jump still skips the mask.
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    jmp_buf env;
+    if (setjmp(env) == 0) {
+        pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+        longjmp(env, 1);
+    }
+    int blocked, x, y;
+    look(&blocked, &x, &y);
+    return blocked ? NULL : (void *)2;
+}
+
+static SigState run_scenario(Scenario s) {
+    scen = s;
+    memset(&seen, 0, sizeof seen);
+    pthread_t t;
+    void *res = NULL;
+    CHECK(pthread_create(&t, NULL, scen_thread, NULL) == 0 && pthread_join(t, &res) == 0 && res == NULL,
+          "  %s run (%ld)", s.use_sys ? "system" : "shim", (long)(intptr_t)res);
+    return seen;
+}
+
+static void compare(const char *what, Scenario s, int in_onstack) {
+    s.use_sys = true;
+    SigState sys = run_scenario(s);
+    s.use_sys = false;
+    SigState shim = run_scenario(s);
+    CHECK(sys.inner_ret == (s.nested ? 55 : 33) && sys.outer_ret == (s.jump_out ? 77 : 0) && sys.in_usr1 == 1 &&
+              sys.in_usr2 == 0 && sys.in_onstack == in_onstack && !sys.after_usr1 && !sys.after_usr2 && !sys.after_onstack,
+          "%s: the system's pair", what);
+    CHECK(!memcmp(&sys, &shim, sizeof sys), "%s: the shim's matches (jumps %d %d, inside %d %d %d, after %d %d %d)", what,
+          shim.inner_ret, shim.outer_ret, shim.in_usr1, shim.in_usr2, shim.in_onstack, shim.after_usr1, shim.after_usr2,
+          shim.after_onstack);
+}
+
+// _longjmp and siglongjmp out of a handler, over and over at the same depth: they restore the mask or not just as
+// the system's do, but either way the handler is gone, so the next ordinary longjmp must leave the mask alone.
+static sigjmp_buf other_env;
+static volatile bool other_sig;
+static void other_handler(int sig) {
+    (void)sig;
+    if (other_sig) siglongjmp(other_env, 5);
+    _longjmp(other_env, 5);
+}
+
+static void *other_thread(void *arg) {
+    (void)arg;
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    if (signal(SIGUSR1, other_handler) == SIG_ERR) return (void *)1;
+    for (volatile int i = 0; i < 6; i++) {
+        other_sig = i & 1;
+        pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
+        if ((other_sig ? sigsetjmp(other_env, 1) : _setjmp(other_env)) == 0) raise(SIGUSR1);
+        int blocked, x, y;
+        look(&blocked, &x, &y);
+        if (blocked == other_sig) return (void *)2;
+        pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+        jmp_buf env;
+        if (setjmp(env) == 0) longjmp(env, 1);
+        look(&blocked, &x, &y);
+        if (!blocked) return (void *)3;
+    }
+    return NULL;
+}
+
 int main(void) {
     alarm(30);
 
-    // 1. Symbols: setjmp/longjmp are overridden by libspSystem; sigsetjmp/siglongjmp stay platform's.
+    // 1. Symbols: setjmp and every jump out are libspSystem's; sigsetjmp stays the platform's.
     void *plat = dlopen("/usr/lib/system/libsystem_platform.dylib", RTLD_NOLOAD | RTLD_LAZY);
     CHECK(plat != NULL, "libsystem_platform loaded");
     CHECK((void *)setjmp != dlsym(plat, "setjmp"), "setjmp comes from libspSystem, not libsystem_platform");
     CHECK((void *)longjmp != dlsym(plat, "longjmp"), "longjmp comes from libspSystem, not libsystem_platform");
     CHECK((void *)sigsetjmp == dlsym(plat, "sigsetjmp"), "sigsetjmp stays libsystem_platform's");
-    CHECK((void *)siglongjmp == dlsym(plat, "siglongjmp"), "siglongjmp stays libsystem_platform's");
+    CHECK((void *)_longjmp != dlsym(plat, "_longjmp"), "_longjmp comes from libspSystem, not libsystem_platform");
+    CHECK((void *)siglongjmp != dlsym(plat, "siglongjmp"), "siglongjmp comes from libspSystem, not libsystem_platform");
 
     // 2. No signal-mask/altstack syscalls on setjmp (fails without the shim):
     //    a) jmp_buf's signal slots (int[44], int[47]) stay untouched by setjmp.
@@ -249,6 +395,34 @@ int main(void) {
     }
     sigprocmask(SIG_SETMASK, NULL, &cur);
     CHECK(sigismember(&cur, SIGUSR1) == 1, "normal longjmp after handler return does not touch mask");
+
+    // 11. Jumps inside a handler and between nested ones leave what the system's pair leaves, with the
+    //     alternate stack below the threads' own stacks and above them.
+    sys_sigaction = dlsym(dlopen("/usr/lib/system/libsystem_c.dylib", RTLD_NOLOAD | RTLD_LAZY), "sigaction");
+    sys_setjmp = dlsym(plat, "setjmp");
+    sys_longjmp = dlsym(plat, "longjmp");
+    static char below[SIGSTKSZ] __attribute__((aligned(16)));
+    char *above = mmap((void *)0x300000000, SIGSTKSZ, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(sys_sigaction && sys_sigaction != sigaction && sys_setjmp && sys_longjmp && above != MAP_FAILED && (char *)&plat > below && (char *)&plat < above,
+          "the system's pair, and alternate stacks on both sides of the threads'");
+    for (int i = 0; i < 2; i++) {
+        char *alt_stack = i ? above : below;
+        for (int out = 0; out < 2; out++) {
+            compare("inside a handler", (Scenario){.jump_out = out, .alt = alt_stack}, 0);
+            compare("inside an SA_ONSTACK handler", (Scenario){.flags1 = SA_ONSTACK, .jump_out = out, .alt = alt_stack}, 1);
+            compare("nested", (Scenario){.nested = true, .jump_out = out, .alt = alt_stack}, 0);
+            compare("nested, both SA_ONSTACK",
+                    (Scenario){.flags1 = SA_ONSTACK, .flags2 = SA_ONSTACK, .nested = true, .jump_out = out, .alt = alt_stack}, 1);
+            compare("nested, only the inner one SA_ONSTACK",
+                    (Scenario){.flags2 = SA_ONSTACK, .nested = true, .jump_out = out, .alt = alt_stack}, 0);
+        }
+    }
+
+    // 12. The other jumps out of a handler.
+    pthread_t other;
+    void *res = NULL;
+    CHECK(pthread_create(&other, NULL, other_thread, NULL) == 0 && pthread_join(other, &res) == 0 && !res,
+          "_longjmp and siglongjmp out of a handler leave no handler behind (%ld)", (long)(intptr_t)res);
 
     sigprocmask(SIG_UNBLOCK, &usr1, NULL);
     sigprocmask(SIG_UNBLOCK, &usr2, NULL);

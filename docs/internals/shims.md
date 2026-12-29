@@ -68,12 +68,16 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   about 20% of main-thread samples in long frames. `libspSystem` exports its own `setjmp` as a bare
   arm64 assembly tail branch (`b __setjmp`, adding no stack frame since `setjmp` returns twice) and
   pairs it with a `longjmp` that checks a single thread-specific slot on the rare jump path before
-  tail-calling `_longjmp`. Every custom handler the client installs through `sigaction` or `signal`
-  runs inside `sp_signal_trampoline`, which records the outermost pre-signal `uc_sigmask` and
-  `uc_onstack` state in that TSD slot (with no heap allocation) and restores the previous value on
-  normal return; if `longjmp` exits a signal handler, it delegates to Darwin's real `longjmp` on a
-  copy populated with the saved mask and `SS_ONSTACK` flag so neither stays stuck. `sigsetjmp` and
-  `siglongjmp` stay re-exported straight from `libSystem.B`, and only the client's imports bind to
+  going to `_longjmp`. Every custom handler the client installs through `sigaction` or `signal` runs
+  inside `sp_signal_trampoline`, which links a record on its own stack into that slot (no heap
+  allocation): the interrupted code's signal mask, `SS_ONSTACK` state, and stack pointer. A `longjmp`
+  that leaves a handler goes through Darwin's real `longjmp` on a copy holding the outermost left
+  handler's mask and flag, so neither stays stuck; one that stays inside a handler leaves both alone.
+  Which it is goes by the buffer's address, against each handler's own stretch of stack (its record
+  down to where the next signal interrupted it), so handlers on different stacks work too; a static or
+  heap buffer set inside a handler counts as outside. `_longjmp` and `siglongjmp` behave as the
+  system's but take the handlers they leave out of the slot, or a dead one would hand its old mask to
+  the next `longjmp`. `_setjmp` and `sigsetjmp` are the system's, and only the client's imports bind to
   `libspSystem` (our own code and system libraries keep using the system's `setjmp`). Measured on an
   M4 Mac through the built shim (9 interleaved pairs): raw `setjmp` drops from 165.0 to 1.92 ns on
   fast cores (86x) and from 535.9 to 5.53 ns on slow cores (97x); a protected-call loop with 1 in
