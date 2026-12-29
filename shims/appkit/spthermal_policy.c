@@ -420,30 +420,42 @@ SP_THERMAL_API int sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
     }
     if (presented_s > p->prev_presented_s) p->prev_presented_s = presented_s;
 
+    double work = 0.0;
+    int work_valid = 0;
     if (isfinite(gpu_end_s) && gpu_end_s > 0.0 && isfinite(input_s) && input_s > 0.0) {
         double blocked = (isfinite(nd_s) && nd_s > 0.0) ? nd_s : 0.0;
-        double work = gpu_end_s - input_s - blocked;
-        if (work > 0.0 && work < 0.25) {
-            p->work_ring[p->work_idx] = work;
+        double w = gpu_end_s - input_s - blocked;
+        if (w > 0.0 && w < 0.25) {
+            work = w;
+            work_valid = 1;
+            p->work_ring[p->work_idx] = w;
             p->work_idx = (p->work_idx + 1) % SP_THERMAL_PACER_WINDOW;
             if (p->work_count < SP_THERMAL_PACER_WINDOW) p->work_count++;
             if (p->valid_presents < 1000000) p->valid_presents++;
         }
     }
 
-    if (was_held && !p->disabled) {
-        p->held_window_total++;
-        if (is_late) p->held_window_late++;
-        if (p->held_window_total >= SP_THERMAL_PACER_LATE_WINDOW) {
-            if (p->held_window_late >= SP_THERMAL_PACER_LATE_THRESHOLD) {
-                p->bad_windows++;
-            } else {
-                p->bad_windows = 0;
+    if (was_held && !p->disabled && step_s > 0.0 && work_valid) {
+        double max_overshoot = 0.0;
+        for (int i = 0; i < p->overshoot_count; i++) {
+            if (p->overshoot_ring[i] > max_overshoot) max_overshoot = p->overshoot_ring[i];
+        }
+        // Only evaluate held frames whose own work + margin + measured overshoot would have fitted
+        // inside step_s; frames too heavy for the step by themselves count neither as good nor bad.
+        if (work + SP_THERMAL_PACER_MARGIN_S + max_overshoot <= step_s) {
+            p->held_window_total++;
+            if (is_late) p->held_window_late++;
+            if (p->held_window_total >= SP_THERMAL_PACER_LATE_WINDOW) {
+                if (p->held_window_late >= SP_THERMAL_PACER_LATE_THRESHOLD) {
+                    p->bad_windows++;
+                } else {
+                    p->bad_windows = 0;
+                }
+                p->held_window_total = 0;
+                p->held_window_late = 0;
+                if (p->bad_windows >= SP_THERMAL_PACER_BAD_WINDOWS_LIMIT)
+                    return sp_thermal_pacer_trip_disable(p, SP_PACER_DISABLE_SUSTAINED_LATE);
             }
-            p->held_window_total = 0;
-            p->held_window_late = 0;
-            if (p->bad_windows >= SP_THERMAL_PACER_BAD_WINDOWS_LIMIT)
-                return sp_thermal_pacer_trip_disable(p, SP_PACER_DISABLE_SUSTAINED_LATE);
         }
     }
     return 0;
@@ -564,6 +576,19 @@ SP_THERMAL_API void sp_thermal_latency_record_hold(sp_thermal_latency_stats *s, 
     }
 }
 
+SP_THERMAL_API void sp_thermal_latency_record_shown(sp_thermal_latency_stats *s,
+                                                    double presented_s, double step_s,
+                                                    int display_max_hz) {
+    if (!s || !isfinite(presented_s) || presented_s <= 0.0 || step_s <= 0.0) return;
+    if (s->prev_shown_s > 0.0 && presented_s > s->prev_shown_s) {
+        double gap = presented_s - s->prev_shown_s;
+        double vsync = display_max_hz > 0 ? 1.0 / (double)display_max_hz : (1.0 / 60.0);
+        if (gap > step_s + vsync * 1.5) s->late_more++;
+        else if (gap > step_s + vsync * 0.5) s->late_one++;
+    }
+    if (presented_s > s->prev_shown_s) s->prev_shown_s = presented_s;
+}
+
 SP_THERMAL_API void sp_thermal_latency_detach(sp_thermal_latency_stats *src,
                                               sp_thermal_latency_stats *out,
                                               int next_was_held) {
@@ -573,6 +598,9 @@ SP_THERMAL_API void sp_thermal_latency_detach(sp_thermal_latency_stats *src,
     out->hold_count = src->hold_count;
     out->hold_total_seen = src->hold_total_seen;
     out->was_held = src->was_held;
+    out->prev_shown_s = src->prev_shown_s;
+    out->late_one = src->late_one;
+    out->late_more = src->late_more;
     if (src->count > 0)
         memcpy(out->samples_ms, src->samples_ms, (size_t)src->count * sizeof(float));
     if (src->hold_count > 0)
@@ -582,6 +610,8 @@ SP_THERMAL_API void sp_thermal_latency_detach(sp_thermal_latency_stats *src,
     src->hold_count = 0;
     src->hold_total_seen = 0;
     src->was_held = next_was_held ? 1 : 0;
+    src->late_one = 0;
+    src->late_more = 0;
 }
 
 static int sp_thermal_cmp_float(const void *a, const void *b) {

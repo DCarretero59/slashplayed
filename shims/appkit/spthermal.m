@@ -227,8 +227,9 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
         sp_thermal_on_presented(&sp_thermal_st, present_id, pt);
         int eff = sp_thermal_started ? sp_thermal_effective_fps(&sp_thermal_st) : 0;
         if (eff > 0 && pt > 0.0) {
+            double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
+            sp_thermal_latency_record_shown(&sp_thermal_latency, pt, step_s, sp_thermal_st.display_max_hz);
             if (sp_thermal_cap_mode != SP_CAP_QUEUE_OFF && !sp_thermal_pacer.disabled) {
-                double step_s = sp_thermal_cadence_step(eff, sp_thermal_st.display_max_hz);
                 if (sp_thermal_pacer_on_presented(&sp_thermal_pacer, pt, gpu_end_s, input_s, nd_s,
                                                   step_s, sp_thermal_st.display_max_hz, was_held)) {
                     disabled_reason = sp_thermal_pacer.disable_reason;
@@ -500,6 +501,7 @@ static BOOL sp_thermal_publish_locked(void) {
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
         sp_thermal_clear_inflight_locked();
+        sp_thermal_latency.prev_shown_s = 0.0;
         sp_thermal_main_input_valid = NO;
         sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
@@ -507,6 +509,7 @@ static BOOL sp_thermal_publish_locked(void) {
         // A thermal step, cap change, or display Hz transition resets pacer evaluation windows
         // without clearing a sticky session disable.
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
+        sp_thermal_latency.prev_shown_s = 0.0;
     }
     sp_thermal_last_published_fps = fps;
     atomic_store_explicit(&sp_thermal_cap_pacing_active, (sp_thermal_started && fps > 0) ? 1 : 0, memory_order_release);
@@ -615,6 +618,7 @@ static void sp_thermal_detach_layer(CALayer *old) {
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
         sp_thermal_clear_inflight_locked();
+        sp_thermal_latency.prev_shown_s = 0.0;
         sp_thermal_main_input_valid = NO;
         sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
@@ -679,6 +683,7 @@ static void sp_thermal_attach_layer(CALayer *layer) {
     sp_thermal_reset_timing(&sp_thermal_st);
     sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
     sp_thermal_clear_inflight_locked();
+    sp_thermal_latency.prev_shown_s = 0.0;
     sp_thermal_max_drawables = max_drawables;
     sp_thermal_main_input_valid = NO;
     sp_thermal_main_was_held = NO;
@@ -955,6 +960,7 @@ static void sp_thermal_flush_for_background(void) {
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
         sp_thermal_clear_inflight_locked();
+        sp_thermal_latency.prev_shown_s = 0.0;
         sp_thermal_main_input_valid = NO;
         sp_thermal_main_was_held = NO;
         should_drain = sp_thermal_deferred_count > 0;
@@ -1123,8 +1129,8 @@ static BOOL sp_thermal_take_latency_line(char *out, size_t size) {
     double med = 0.0, p95 = 0.0, med_hold = 0.0;
     int n = sp_thermal_latency_summarize(&snap, &med, &p95, &med_hold);
     if (n <= 0) return NO;
-    snprintf(out, size, "cap latency: %s, median %.1f ms, p95 %.1f ms, hold %.1f ms (%d frames)",
-             snap.was_held ? "held" : "not held", med, p95, med_hold, n);
+    snprintf(out, size, "cap latency: %s, median %.1f ms, p95 %.1f ms, hold %.1f ms (%d frames), late 1r %d, >1r %d",
+             snap.was_held ? "held" : "not held", med, p95, med_hold, n, snap.late_one, snap.late_more);
     return YES;
 }
 

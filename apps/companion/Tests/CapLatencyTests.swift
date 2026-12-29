@@ -483,6 +483,8 @@ final class CapLatencyTests: XCTestCase {
         leakAt: Int = -1,
         burstStart: Int = -1,
         burstLen: Int = 0,
+        burstCpuMs: Double = 15.0,
+        burstGpuMs: Double = 30.0,
         jitterFrac: Double = 0.0,
         frames: Int = 360,
         warmup: Int = 20
@@ -597,8 +599,8 @@ final class CapLatencyTests: XCTestCase {
             inputs[i] = SPThermalRuntimeHarness.nowSeconds()
 
             let inBurst = burstStart >= 0 && i >= warmup + burstStart && i < warmup + burstStart + burstLen
-            let fCpu = (inBurst ? 0.015 : 0.007) * (1.0 + u1 * jitterFrac)
-            let fGpu = (inBurst ? 0.030 : 0.017) * (1.0 + u2 * jitterFrac)
+            let fCpu = (inBurst ? (burstCpuMs / 1000.0) : 0.007) * (1.0 + u1 * jitterFrac)
+            let fGpu = (inBurst ? (burstGpuMs / 1000.0) : 0.017) * (1.0 + u2 * jitterFrac)
 
             SPThermalRuntimeHarness.advanceVirtualTimeSeconds(fCpu * 0.85)
             adv(until: SPThermalRuntimeHarness.nowSeconds())
@@ -648,14 +650,97 @@ final class CapLatencyTests: XCTestCase {
     }
 
     func testSustainedLatenessWhileHeldDisablesForSessionAndMatchesUnset() {
-        let unset = simulateGuard(mode: SP_CAP_QUEUE_OFF, hiddenGpuMs: 10.0)
-        let guarded = simulateGuard(mode: SP_CAP_QUEUE_ON, hiddenGpuMs: 10.0)
-        XCTAssertTrue(guarded.disabled, "sustained late held frames must disable pacer for session")
-        XCTAssertEqual(guarded.reason, SP_PACER_DISABLE_SUSTAINED_LATE)
-        XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0)
-        XCTAssertEqual(guarded.postDisableSleeps, 0, "must perform zero sleeps after session disable")
-        XCTAssertEqual(guarded.postDisableFps, unset.postDisableFps, accuracy: 0.1)
-        XCTAssertEqual(guarded.postDisableMedianMs, unset.postDisableMedianMs, accuracy: 1.0)
+        for hidden in [10.0, 15.0] {
+            let unset = simulateGuard(mode: SP_CAP_QUEUE_OFF, hiddenGpuMs: hidden)
+            let guarded = simulateGuard(mode: SP_CAP_QUEUE_ON, hiddenGpuMs: hidden)
+            XCTAssertTrue(guarded.disabled, "hidden +\(hidden) ms must disable pacer for session")
+            XCTAssertEqual(guarded.reason, SP_PACER_DISABLE_SUSTAINED_LATE)
+            XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 0)
+            XCTAssertEqual(guarded.postDisableSleeps, 0, "must perform zero sleeps after session disable")
+            XCTAssertEqual(guarded.postDisableFps, unset.postDisableFps, accuracy: 0.1)
+            XCTAssertEqual(guarded.postDisableMedianMs, unset.postDisableMedianMs, accuracy: 1.0)
+        }
+    }
+
+    func testBurstSweep108CasesNeverFalselyDisablesPacer() {
+        // 3 CPUs x 4 GPUs x 3 durations x 3 jitters = 108 cases (including 10 ms CPU, 34 ms GPU, 300 frames).
+        let cpus = [10.0, 30.0, 100.0]
+        let gpus = [20.0, 34.0, 45.0, 60.0]
+        let lens = [12, 60, 300]
+        let jitters = [0.0, 0.15, 0.30]
+        var count = 0
+        for cpu in cpus {
+            for gpu in gpus {
+                for len in lens {
+                    for jit in jitters {
+                        count += 1
+                        let r = simulateGuard(
+                            mode: SP_CAP_QUEUE_ON,
+                            burstStart: 30,
+                            burstLen: len,
+                            burstCpuMs: cpu,
+                            burstGpuMs: gpu,
+                            jitterFrac: jit,
+                            frames: len + 60,
+                            warmup: 20
+                        )
+                        XCTAssertFalse(
+                            r.disabled,
+                            "false shut-off on burst cpu=\(cpu) gpu=\(gpu) len=\(len) jit=\(jit) reason=\(r.reason.rawValue)"
+                        )
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(count, 108)
+    }
+
+    func testCapLatencyLineCountsLateShownFramesIdenticallyAcrossModes() throws {
+        // Pure-C unit check: 30 fps on 60 Hz (step 33.33 ms, vsync 16.67 ms):
+        // <= 41.67 ms on time, 50 ms = late 1r, >= 66.67 ms = late >1r.
+        var s = sp_thermal_latency_stats()
+        let step = sp_thermal_cadence_step(30, 60)
+        sp_thermal_latency_record_shown(&s, 1.000, step, 60)
+        sp_thermal_latency_record_shown(&s, 1.03333, step, 60)  // on time (33.3 ms)
+        sp_thermal_latency_record_shown(&s, 1.08333, step, 60)  // +1 refresh (50.0 ms)
+        sp_thermal_latency_record_shown(&s, 1.15000, step, 60)  // >1 refresh (66.7 ms)
+        sp_thermal_latency_record_shown(&s, 1.25000, step, 60)  // >1 refresh (100.0 ms)
+        XCTAssertEqual(s.late_one, 1)
+        XCTAssertEqual(s.late_more, 2)
+
+        // End-to-end check in both SP_CAP_QUEUE_OFF (unset) and SP_CAP_QUEUE_ON (held):
+        for mode in [SP_CAP_QUEUE_OFF, SP_CAP_QUEUE_ON] {
+            let layer = NSObject()
+            SPThermalRuntimeHarness.reset(withDisplayHz: 60)
+            SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+            SPThermalRuntimeHarness.setVirtualTimeSeconds(10.0)
+            SPThermalRuntimeHarness.attachLayer(layer)
+            SPThermalRuntimeHarness.applyUserFpsCap(30)
+            SPThermalRuntimeHarness.setCapQueue(mode)
+            SPThermalRuntimeHarness.flushPresentQueue()
+
+            let shownTimes = [10.03333, 10.06667, 10.11667, 10.18333]  // gaps: 33.3, 50.0 (1r), 66.7 (>1r)
+            for (i, shown) in shownTimes.enumerated() {
+                SPThermalRuntimeHarness.setVirtualTimeSeconds(shown - 0.025)
+                SPThermalRuntimeHarness.paceFrameStart()
+                let d = SPTestThermalDrawable(label: "l\(i)", layer: layer)
+                SPThermalRuntimeHarness.onNextDrawable(d, layer: layer, waitSeconds: 0.0)
+                let cb = SPTestThermalCommandBuffer()
+                XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                    cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+                ))
+                cb.fireScheduled()
+                SPThermalRuntimeHarness.flushPresentQueue()
+                cb.status = MTLCommandBufferStatus.completed.rawValue
+                cb.gpuEndTime = shown - 0.005
+                d.completePresented(atTime: shown)
+                SPThermalRuntimeHarness.flushPresentQueue()
+            }
+            let line = try XCTUnwrap(SPThermalRuntimeHarness.takeLatencyLine())
+            let expectedPrefix = mode == SP_CAP_QUEUE_ON ? "cap latency: held, median " : "cap latency: not held, median "
+            XCTAssertTrue(line.hasPrefix(expectedPrefix), "got: \(line)")
+            XCTAssertTrue(line.hasSuffix(", late 1r 1, >1r 1"), "got: \(line)")
+        }
     }
 
     func testShortSlowBurstAndTransitionsDoNotDisablePacer() {

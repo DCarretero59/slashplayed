@@ -231,6 +231,9 @@ typedef struct {
     int hold_count;
     int hold_total_seen;
     int was_held;    // 1 if start-of-frame holds were enabled for this window, else 0
+    double prev_shown_s;  // previous presentedTime for shown-frame lateness (preserved across windows)
+    int late_one;    // shown frames late by 1 display refresh (step + 0.5..1.5 vsync)
+    int late_more;   // shown frames late by >1 display refresh (> step + 1.5 vsync)
 } sp_thermal_latency_stats;
 
 // Parses SP_CAP_QUEUE: off by default (SP_CAP_QUEUE_OFF when unset, "0", or unrecognized);
@@ -290,6 +293,13 @@ SP_THERMAL_API void sp_thermal_latency_record(sp_thermal_latency_stats *s, doubl
 
 // Records one frame's actual hold duration (milliseconds, including 0.0 when no hold occurred).
 SP_THERMAL_API void sp_thermal_latency_record_hold(sp_thermal_latency_stats *s, double hold_ms);
+
+// Records one presented frame's hardware presentedTime to count shown frames that arrived late by
+// 1 display refresh (`late_one`) or more than 1 refresh (`late_more`), identically in held,
+// not-held, and SP_CAP_QUEUE-unset capped windows.
+SP_THERMAL_API void sp_thermal_latency_record_shown(sp_thermal_latency_stats *s,
+                                                    double presented_s, double step_s,
+                                                    int display_max_hz);
 
 // Copies out `src` into `out` and resets `src` for the next window (with `next_was_held`).
 // Intended to run under sp_thermal_lock with O(count) memcpy and zero sorting.
