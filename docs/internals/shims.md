@@ -646,6 +646,21 @@ what tracking might miss (a heap, an argument buffer, an untracked resource, a p
 last line counts those with the reason. A buffer's address handed over as a plain number is the one thing it can't see: in a
 free frame such a dependency between two dispatches would be lost.
 
+**What each draw was given.** A pass that reads the same as in the frame before draws the same, and might be kept instead.
+The client writes each frame's constants to another place in a shared buffer, so what's bound can't say so. A full dump
+has an `inputs` line for each render pass of up to 64 draws, in two frames in a row (`shims/metal/spgpuinputs.m`): a hash for each
+draw of its call, viewport, pipeline, textures, private buffers, and the bytes it reads of shared ones, taken at the commit; with one
+or two draws, also a short hash for each few rows of its constants. The reader compares the two frames and says which
+passes repeat and which rows change in the others. What differs is certain. The same is only a lead: of an array behind a pointer only
+the first element counts, samplers, depth, blending, and culling aren't in it, and what the GPU made is known by its number
+only, so the reader names it. A pass with a gap that's known is marked. If either frame ran beside another one, as after a
+late one, the reader leaves the pair out and names it, as it does when it compares whole frames.
+
+**A pass in parts.** A tile GPU keeps a pass's transformed geometry in memory until its fragments are drawn. A pass
+with too much of it is cut into parts, each with a load and a store of every target. Its `F=` then begins before its `V=` ends,
+which the reader lists as a suspect; on an M4 every pass that Metal itself refused for "too much geometry" showed it. Metal
+gives the buffer more room after the first time.
+
 Off, it's one `getenv`, and nothing is hooked. `apps/client/run.sh` passes it on. For an ordinary install, start
 the companion with it, `open --env DEVICECTL_CHILD_SP_GPU_DUMP=60 -a "Slashplayed Companion"`, and use its Play: the
 companion's `devicectl` inherits it. Any later launch without it, from the home screen too, has it off. Then, on a
@@ -929,8 +944,11 @@ The `memory parts:` line has the kernel's own accounts of the app (`task_info`; 
 - **`graphics`** is what Metal and IOSurface hold for the app. `internal` is the app's anonymous memory in RAM: malloc, stacks,
   and the client's image. `compressed` is anonymous memory the system has compressed, at its size before that. `purgeable in use` is
   purgeable memory that isn't volatile.
-- **They overlap.** A shared Metal buffer the CPU has written is in both `graphics` and `internal`; a private one is only in
-  `graphics` (measured on an M4). So don't add them up: the footprint less `graphics` is what isn't Metal's.
+- **They overlap, by little on a device.** On an M4 a shared Metal buffer the CPU has written is in both `graphics` and
+  `internal`; a private one is only in `graphics`. On an iPhone Duo, over 17 windows of play before and after an interruption,
+  `graphics`, its `compressed`, `internal`, and `compressed` added up to the footprint plus 56 to 61 MB. So graphics memory that's been
+  compressed is an item of its own, in neither `graphics` nor the last `compressed`, and at most about 60 MB is counted twice
+  there. Which memory that is isn't known. The footprint less `graphics` and its `compressed` is what isn't Metal's.
 - **`external`** (pages backed by files) and `reusable` (freed, but still there) aren't in the footprint.
 
 libspSystem writes the same line at a game's start: `memory parts, client loaded (52 MB of code)`, `memory parts, client's
@@ -948,10 +966,43 @@ page fault waited 0.05 to 0.13 ms on it. If the last line's footprint isn't lowe
 device didn't count the code twice. This is the app's memory limit only, about 1% of what Forever uses: the pages were there
 once all along, so it frees no RAM.
 
-**No malloc figures.** `malloc_zone_statistics` would tell memory in use from memory malloc only holds on to, but it keeps
+**No malloc figures on the regular line.** `malloc_zone_statistics` would tell memory in use from memory malloc only holds on to, but it keeps
 malloc's locks while it counts. On a busy M4 with a fragmented heap (1.9 of 3.2 GB in use), a call took 7 to 11 ms, and threads
 allocating meanwhile waited 5 to 6 ms (0.4 to 1.3 with a loop of the same length in its place), a third of a frame. `task_info`
 took 6 to 8 us there, on the stats' own thread, and held up no allocation measurably (medians of 60 calls, three runs).
+
+**Pressure relief says nothing about it.** `malloc_zone_pressure_relief` returned 0 on an M4 in all 18 cases tried (six block sizes, three
+patterns of what's kept), even with 491 MB just freed and the footprint still at 494 MB, which it didn't lower either.
+`malloc_zone_statistics` did count that memory as held but not in use. So a small figure from it isn't a sign that malloc's memory is
+in use.
+
+**What kinds of memory it is: `SP_MEMORY_TAGS`** (off by default; `shims/system/spmemtags.h`). `SP_MEMORY_TAGS=<seconds>` has the stats'
+thread look once at every region the app has mapped, and total them by the kernel's tag for who mapped it. It does so that long after
+the first window with a frame in it (`1` is 240 s), once a window has been `active` all through, so not in an
+interruption or just after one. If the app leaves play during the look, it's dropped within a few calls and made again after a later such
+window. The next window has the look's second in its length, and its CPU time in `cpu` (made-up figures):
+
+```
+memory tags: 251 s after the first frame, all: dirty 2210, compressed 1480, file 400 MB, 9120 regions | took 1.20 s, 380 ms of it in 16000 calls, the longest 0.90 ms
+memory tags: malloc small: dirty 700, compressed 600, resident 710, mapped 1500 MB, 190 regions
+memory tags: untagged: dirty 300, compressed 200, resident 700, mapped 82000 MB, 410 regions
+```
+
+- **`dirty`** and `compressed` are what a tag costs. `untagged` is what was mapped with no tag: the client's own `mmap` and
+  `vm_allocate`, and images. A number is a tag without a name here. Tags under 1 MB aren't listed.
+- They're counted by the page in each mapping, not by the kernel's accounts, so a page mapped twice is there twice, and the sum needn't be the
+  footprint. `CUT SHORT` means it stopped after 5 s, and the totals are too low.
+- **`,malloc`** after the seconds adds one line with how much of malloc's memory is in use. That stops every thread that
+  allocates while it counts (above), so expect one long frame.
+
+What the look costs others, on an M4 with about 2 GB of fragmented and mostly compressed heap, two threads allocating and two
+mapping, faulting, and unmapping: in ten runs of about 15,900 calls (256 pages at most each, a rest of 0.5 ms every 16) it took 1.1 to 1.4 s,
+0.3 to 0.4 s of it in the calls. Waits over 1 ms during the calls, against loops of the same lengths in their place, on a Mac busy with
+other work: 83 of 26 million allocations against 94 of 29 million, 122 of 5.9 million page faults against 78 of 6.5 million, and, in the four
+runs that timed unmapping too, 11 of 22,000 mappings against 6 of 24,000, all 11 in one run. So at worst it's a few more waits of 1 to 3 ms in
+the whole look, once. In the background class, the stats' thread's own, it took 32 s, so
+the thread is raised for the look. Asking for whole regions at once took 0.05 s and held nobody up either, but single calls
+took up to 10 ms, and a device's kernel may differ. The small steps don't depend on that.
 
 ### What a long frame was doing
 

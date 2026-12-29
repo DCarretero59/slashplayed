@@ -4,6 +4,16 @@ import XCTest
 /// the real library and a client of our own (shims/system/test/memory.c). And what the last of those is about: the alias
 /// of the client's code let go once it's rewritten (shims/system/spalias.h, test/alias.c).
 final class MemoryPartsTests: XCTestCase {
+    /// SP_MEMORY_TAGS (shims/system/spmemtags.h): known memory under known tags, once, and only when asked.
+    func testTheTags() throws {
+        let tool = FileManager.default.temporaryDirectory.appending(path: "sp-memtags-\(getpid())").path
+        defer { try? FileManager.default.removeItem(atPath: tool) }
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-O1", ClientAssemblyTests.repo.appending(path: "shims/system/test/memtags.c").path,
+                             "-o", tool], mergingStderr: true)
+        try TestShell.check(tool, [])
+    }
+
     /// Writes racing with the release, and a kernel that refuses any step of it.
     func testTheAliasStaysUsable() throws {
         let tool = FileManager.default.temporaryDirectory.appending(path: "sp-alias-\(getpid())").path

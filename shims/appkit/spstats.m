@@ -16,7 +16,7 @@
 #include <time.h>
 
 #include "spframe.m"
-#include "../system/spmemory.h"
+#include "../system/spmemtags.h"
 
 extern size_t os_proc_available_memory(void);
 
@@ -67,15 +67,6 @@ static NSString *sp_stats_state(void) {
     return [NSString stringWithFormat:@"footprint %llu MB (peak %llu), %zu MB left | thermal %s%s%@",
         vm.phys_footprint >> 20, vm.ledger_phys_footprint_peak >> 20, os_proc_available_memory() >> 20,
         sp_stats_thermal(), NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power" : "", cap_str];
-}
-
-// What the footprint is made of. On sp_stats_watch's thread only: nothing here waits for a lock the client takes.
-static void sp_stats_memory(void) {
-    task_vm_info_data_t vm;
-    char line[320];
-    if (!spm_read(&vm)) return;
-    spm_text(&vm, "", line, sizeof line);
-    sp_stats_say(line);
 }
 
 // ---- the display's side: what could make the same frame cost more after the app was interrupted
@@ -256,6 +247,18 @@ static void sp_stats_line(double secs, spf_window *w, uint32_t from, uint32_t to
     sp_stats_say(line);
 }
 
+static uint32_t sp_stats_window_mode;  // the stats thread's own: the mode's word as the last window ended
+static bool sp_stats_same_mode(void) { return atomic_load_explicit(&sp_stats_mode, memory_order_acquire) == sp_stats_window_mode; }
+
+// What the footprint is made of. On sp_stats_watch's thread only: nothing here waits for a lock the client takes,
+// but for the look SP_MEMORY_TAGS asks for (spmemtags.h), which is only for a window that was active all through.
+static void sp_stats_memory(double secs, uint32_t from, uint32_t to) {
+    sp_stats_window_mode = to;
+    BOOL play = from == to && (to & 3) == SP_MODE_ACTIVE;
+    spm_window(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed), secs >= SP_WINDOW_LEAST,
+               play ? sp_stats_same_mode : NULL, sp_stats_say);
+}
+
 // The gaps over 150 ms since the last call: eight at most, and how many more there were.
 static void sp_stats_gaps(void) {
     spf_gap g;
@@ -313,7 +316,7 @@ static void *sp_stats_watch(void *unused) {
         @autoreleasepool {
             sp_thermal_poll();
             sp_stats_line(secs, &w, mode, next);
-            if (secs >= SP_WINDOW_LEAST) sp_stats_memory();
+            sp_stats_memory(secs, mode, next);
         }
         last = now, mode = next;
     }

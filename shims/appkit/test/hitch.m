@@ -320,7 +320,9 @@ static void memory(void) {
         if (k == 1) gate_closed = YES, note(UISceneDidEnterBackgroundNotification);
         if (k == 2) note(UISceneWillEnterForegroundNotification), gate_closed = NO;
         NSUInteger from = log_text().length;
-        usleep(3500000);  // not a pump, so the main thread logs nothing itself
+        // Not a pump, so the main thread logs nothing itself. Longer than two windows on a busy Mac: the stats' thread comes last.
+        usleep(3500000);
+        for (int i = 0; i < 100 && ![[log_text() substringFromIndex:from] containsString:@"] memory parts: "]; i++) usleep(100000);
         NSArray<NSString *> *lines = [[log_text() substringFromIndex:from] componentsSeparatedByString:@"\n"];
         int parts = 0, stats = 0;
         for (NSString *l in lines) {
@@ -352,6 +354,28 @@ static NSArray<NSString *> *window_lines(NSUInteger from) {
 static NSArray<NSString *> *wait_lines(NSUInteger from, NSUInteger n) {
     for (int i = 0; i < 1000 && window_lines(from).count < n; i++) usleep(10000);
     return window_lines(from);
+}
+
+// SP_MEMORY_TAGS' look: due while the app is inactive, it waits for a window that was active all through, and comes once.
+static void tags(void) {
+    note(UIApplicationWillResignActiveNotification);
+    usleep(2500000);  // due by now
+    NSUInteger from = log_text().length;
+    CHECK([wait_lines(from, 2).lastObject containsString:@" s inactive"], "inactive windows");
+    CHECK(![log_text() containsString:@"memory tags: "], "none while inactive");
+    from = log_text().length;
+    note(UIApplicationDidBecomeActiveNotification);
+    NSString *(^since)(void) = ^{ return [log_text() substringFromIndex:from]; };
+    for (int i = 0; i < 1500 && ![since() containsString:@"memory tags: "]; i++) usleep(10000);
+    NSRange look = [since() rangeOfString:@"memory tags: "], active = [since() rangeOfString:@" s active"];
+    CHECK(look.length && active.length && active.location < look.location, "after an active window");
+    NSUInteger after = log_text().length;
+    wait_lines(after, 2);
+    int looks = 0;  // by the line's start: under Xcode os_log's copy is in there too
+    for (NSString *l in [log_text() componentsSeparatedByString:@"\n"])
+        looks += [l hasPrefix:@"[sp:AppKit] memory tags: "] && [l containsString:@"after the first frame, all: "];
+    CHECK(looks == 1, "%d look", looks);
+    for (NSString *l in window_lines(after)) CHECK([l containsString:@" s active"] && ![l containsString:@" late)"], "%s", l.UTF8String);
 }
 
 // A stats window ends when the app goes inactive and when it's back, and says which it was.
@@ -496,13 +520,14 @@ int main(int argc, char **argv) {
     int fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0600);
     if (fd < 0 || dup2(fd, 2) < 0) { perror("log"); return 2; }
     NSDictionary *modes = @{@"burn": @1, @"wait": @1, @"malloc": @1, @"normal": @1, @"away": @1, @"caps": @1, @"samples": @1, @"stall": @1, @"off": @0,
-                            @"parse": @0, @"memory": @0, @"windows": @0, @"cost": @2};
+                            @"parse": @0, @"memory": @0, @"windows": @0, @"tags": @0, @"cost": @2};
     NSNumber *kind = modes[mode];
     if (!kind) { fprintf(out, "usage: %s <%s>\n", argv[0], [modes.allKeys componentsJoinedByString:@"|"].UTF8String); return 2; }
     if (kind.intValue == 1) setenv("SP_HITCH_STACKS", "1", 1);
     if (kind.intValue == 0) unsetenv("SP_HITCH_STACKS");
     if ([mode isEqual:@"caps"]) sphi_per_minute = 3, sphi_per_session = 5, sphi_minute_ns = 6000000000;
-    if ([mode isEqual:@"memory"]) sp_stats_second = 0.05e9;  // the stats' 30 s pass in 1.5
+    if ([mode isEqual:@"memory"] || [mode isEqual:@"tags"]) sp_stats_second = 0.05e9;  // the stats' 30 s pass in 1.5
+    if ([mode isEqual:@"tags"]) setenv("SP_MEMORY_TAGS", "2", 1), alarm(120);  // several windows, on that thread
     @autoreleasepool {
         sp_uikit_start();
         // A hitch before NSApp is there: not one.
@@ -526,6 +551,7 @@ int main(int argc, char **argv) {
         else if ([mode isEqual:@"parse"]) parse();
         else if ([mode isEqual:@"memory"]) memory();
         else if ([mode isEqual:@"windows"]) windows();
+        else if ([mode isEqual:@"tags"]) tags();
         else cost();
     }
     unlink(log_path);
