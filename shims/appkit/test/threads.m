@@ -3,10 +3,11 @@
 // Catalyst with a UIApplicationMain of our own; one case per process:
 //   clang -target arm64-apple-ios26.0-macabi -isysroot "$SDK" -iframework "$SDK/System/iOSSupport/System/Library/Frameworks"
 //     -fobjc-arc -O1 -framework UIKit -framework Foundation -framework Metal shims/appkit/test/threads.m -o threads
-//   ./threads <parse|off|report|malloc|churn|many|background|sample|cost>
+//   ./threads <parse|off|report|malloc|churn|many|background|sample|cost|labels|queues|queues-gone>
 #import <UIKit/UIKit.h>
 #include <malloc/malloc.h>
 #include <stdatomic.h>
+#include <sys/mman.h>
 
 #define NSApplication SPThreadTestApplication
 #define NSAlert SPThreadTestAlert
@@ -255,7 +256,7 @@ static BOOL wait_for_reports(NSUInteger want, int max_frames) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: threads <parse|off|report|malloc|churn|many|background|sample|cost>\n");
+        fprintf(stderr, "usage: threads <parse|off|report|malloc|churn|many|background|sample|cost|labels|queues|queues-gone>\n");
         return 2;
     }
     const char *mode = argv[1];
@@ -329,6 +330,98 @@ int main(int argc, char **argv) {
         CHECK(![rep containsString:@"samples: main"], "never samples main thread");
         double cost = cost_ms_from(rep);
         CHECK(cost >= 0 && cost < 1.0, "report CPU outside samples under 1 ms (%.3f ms)", cost);
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "labels") == 0) {
+        CHECK(spqu_ready(), "the main queue's label is where libdispatch says");
+        char got[SPQU_LABEL];
+        // At the end of the last readable page, a label that ends there is read, and one that doesn't is refused.
+        size_t page = (size_t)getpagesize();
+        char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        mprotect(two + page, page, PROT_NONE);
+        strcpy(two + page - 11, "toy.at.end");
+        BOOL read = spqu_text((uint64_t)(two + page - 11), got);
+        CHECK(read && !strcmp(got, "toy.at.end"), "a label up to the page's end (%s)", got);
+        memset(two + page - 11, 'x', 11);
+        CHECK(!spqu_text((uint64_t)(two + page - 11), got), "text that runs off the page is refused");
+        CHECK(!spqu_text((uint64_t)(two + page), got) && !spqu_text(0, got), "an address that can't be read is refused");
+        CHECK(!spqu_text((uint64_t)"", got) && !spqu_text((uint64_t)"toy\x01", got) && !spqu_text((uint64_t)"to\xc3\xa9", got),
+              "what isn't plain text is refused");
+        char longer[200];
+        memset(longer, 'y', sizeof longer - 1), longer[199] = 0;
+        CHECK(spqu_text((uint64_t)longer, got) && strlen(got) == SPQU_LABEL - 1, "a long label is cut");
+        // A slot with nothing in it, with a queue that has no label, and one that can't be read.
+        uint64_t slot = 0;
+        spqu_name((uint64_t)&slot, got);
+        CHECK(!strcmp(got, "(between jobs)"), "no queue (%s)", got);
+        dispatch_queue_t bare = dispatch_queue_create(NULL, NULL);
+        slot = (uint64_t)(uintptr_t)(__bridge void *)bare;
+        spqu_name((uint64_t)&slot, got);
+        CHECK(!strcmp(got, "(no label)"), "a queue without a label (%s)", got);
+        slot = (uint64_t)(two + page);
+        spqu_name((uint64_t)&slot, got);
+        CHECK(!strcmp(got, "(no label)"), "a queue that's gone (%s)", got);
+        // More queues than rows: the rest are counted together.
+        spqu_survey *s = calloc(1, sizeof *s);
+        for (int i = 0; i < SPQU_ROWS + 5; i++) snprintf(got, sizeof got, "toy.%d", i), spqu_count(s, got, 20 + i);
+        CHECK(s->nrows == SPQU_ROWS && s->seen == SPQU_ROWS + 5, "every look is counted");
+        CHECK(!strcmp(s->rows[SPQU_ROWS - 1].label, "(others)") && s->rows[SPQU_ROWS - 1].seen == 6, "the rest share a row");
+        unlink(log_path);
+        return 0;
+    }
+
+    if (strcmp(mode, "queues") == 0 || strcmp(mode, "queues-gone") == 0) {
+        BOOL gone = strcmp(mode, "queues-gone") == 0;
+        sptr_second = 5e7;
+        boot("5");
+        dispatch_group_t all = dispatch_group_create();
+        // Two queues, one busy three times as long as the other, and a thread with a name, which isn't theirs.
+        __block uint64_t sum = 0;
+        void (^spin)(uint64_t) = ^(uint64_t ns) {
+            for (uint64_t end = sp_frame_now() + ns; sp_frame_now() < end;) sum++;
+        };
+        for (int k = 0; k < 2; k++) {
+            dispatch_queue_t q = dispatch_queue_create(k ? "toy.seldom" : "toy.often", NULL);
+            dispatch_group_async(all, q, ^{
+                while (!atomic_load(&stop_workers)) spin(k ? 1000000 : 3000000), usleep(k ? 3000 : 1000);
+            });
+        }
+        pthread_t named;
+        pthread_create(&named, NULL, burn_worker, (void *)"toy worker burn");
+        // Queues made, used and freed as fast as they go, so many are read as they disappear.
+        if (gone) for (int k = 0; k < 3; k++) dispatch_group_async(all, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            while (!atomic_load(&stop_workers)) @autoreleasepool {
+                dispatch_group_t one = dispatch_group_create();
+                for (int i = 0; i < 8; i++) {
+                    char *name = strdup("toy.gone");
+                    dispatch_queue_t q = dispatch_queue_create(name, NULL);
+                    memset(name, 1, strlen(name)), free(name);  // libdispatch keeps its own copy
+                    dispatch_group_async(one, q, ^{ spin(20000); });
+                }
+                dispatch_group_wait(one, DISPATCH_TIME_FOREVER);
+            }
+        });
+        BOOL got = wait_for_reports(gone ? 4 : 2, 400);
+        atomic_store(&stop_workers, YES);
+        pthread_join(named, NULL);
+        dispatch_group_wait(all, DISPATCH_TIME_FOREVER);
+        CHECK(got, "reports emitted");
+        int often = 0, seldom = 0, dead = 0, odd = 0;
+        for (NSString *rep in reports()) {
+            NSRange at = [rep rangeOfString:@"queues of the unnamed threads: "];
+            CHECK(at.length, "each report has the queues");
+            for (NSString *line in [[rep substringFromIndex:at.location] componentsSeparatedByString:@"\n"]) {
+                if ([line hasSuffix:@" toy.often"]) often += line.intValue;
+                else if ([line hasSuffix:@" toy.seldom"]) seldom += line.intValue;
+                else if ([line hasSuffix:@" toy.gone"]) dead += line.intValue;
+                else if ([line containsString:@"x "] && [line containsString:@"% ~"] && [line containsString:@"toy"]) odd++;
+            }
+        }
+        CHECK(!odd, "no broken labels");
+        if (gone) CHECK(dead > 0, "queues that come and go are named (%d)", dead);
+        else CHECK(often > seldom && seldom > 0, "the busier queue is seen more (%d and %d)", often, seldom);
         unlink(log_path);
         return 0;
     }

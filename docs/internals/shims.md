@@ -1311,14 +1311,18 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
   main                               7.10 ms/f ( 42.6%) fast  41% pri 47
   Worker 0                           1.15 ms/f (  6.9%) fast  32% pri 37
   Worker 1                           1.10 ms/f (  6.6%) fast  28% pri 37
-  other 55                           0.40 ms/f (  2.4%)
+  ? (x16)                            0.90 ms/f (  5.4%) fast  60% pri 47
+  other 39                           0.40 ms/f (  2.4%)
+  queues of the unnamed threads: 40 running in 230 looks over 200 ms (6.0 ms cpu)
+      22x  55% ~0.50 ms/f pri 47 com.Metal.CommandQueueDispatch
+      18x  45% ~0.40 ms/f pri 37-47 (between jobs)
   samples: Worker 0 (6 samples, 2 waiting)
     4x running:
       0 libspMetal.dylib+0x1200 (sp_metal_commit) < Metal+0x4400 (-[MTLIOAccelCommandBuffer commit])
       1 libsystem_pthread.dylib+0x6ce4 (_pthread_start)
     2x waiting:
       0 libsystem_kernel.dylib+0xbb4 (__psynch_cvwait)
-  cost: 0.22 ms cpu (outside samples) | 12 samples (stopped 24 us max, 180 us total)
+  cost: 0.22 ms cpu (outside samples and queues) | 12 samples (stopped 24 us max, 180 us total)
 ```
 
 - **Zero cost when off.** Off, `sptr_start` runs one `getenv` and returns: no thread, no semaphore, and no buffer is
@@ -1327,6 +1331,15 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
   per-tid `PROC_PIDTHREADCOUNTS` lookup, and PC symbol lookups are cached across reports). Sampling is capped to at most
   3 non-main threads, 6 samples per thread spaced by 5 ms, 80 ms of wall time, and 2 ms of cumulative thread-stopped
   time per report.
+- **The unnamed threads' queues.** Threads without a name (`?`) are mostly workqueue threads, which run whatever dispatch
+  queue needs them next, so `spqueues.h` has each report look at them for 200 ms, about every half a millisecond, and
+  count the queue of each one that's running: its label, its share of the group's CPU time (`~`), and the priorities it
+  was seen at. A burst has few counts, so add several reports up. `(between jobs)` is a worker with no queue at that
+  moment: waking up, looking for work, or going to sleep. The queue's place comes from the thread's own info
+  (`dispatch_qaddr`), and the label's from the table libdispatch exports for debuggers (`dispatch_queue_offsets`), tried
+  on the main queue first; without a right answer the log says so once, and there are no queues. Nothing is suspended,
+  so a queue can go away while it's read: every read is the kernel's copy, a label only counts when the thread is still
+  on that queue afterwards, and text that isn't plain ASCII is never logged.
 - **Same lock-safety rules as `SP_HITCH_STACKS`.** It shares `spstack.h` (`sp_stack_sample`), pre-touches its stack
   copy page and sample buffers before any `thread_suspend`, raises its own QoS to user-interactive only for the brief
   sampling burst so it cannot be preempted while holding a target stopped, and never suspends itself, the main thread,
@@ -1335,8 +1348,8 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
 - **Private log only.** Because stacks can contain image+offset frames from the client, reports go straight to `stderr`
   (`Documents/spconsole.log`), never `os_log`, and must never be posted publicly. `apps/client/run.sh` forwards
   `SP_THREAD_REPORT` and `SP_MAIN_SAMPLES`. The companion's `ThreadReportTests` cover parsing, off-mode zero allocation,
-  reporting, malloc-lock safety, threads exiting mid-read, 100+ threads, backgrounding mid-report, and main-thread
-  sampling.
+  reporting, malloc-lock safety, threads exiting mid-read, queue labels and queues freed mid-read, 100+ threads,
+  backgrounding mid-report, and main-thread sampling.
 
 ### What the main thread was doing in ordinary frames (SP_MAIN_SAMPLES)
 

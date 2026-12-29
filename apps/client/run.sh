@@ -61,7 +61,8 @@
 # SP_HITCH_STACKS=<ms> has the AppKit shim (shims/appkit/sphitch.m) log what the main thread was doing in each
 # frame longer than that (1: 80 ms, at least 50), as "hitch:" records with stacks in Documents/spconsole.log.
 # SP_THREAD_REPORT=<seconds> has the AppKit shim (shims/appkit/spthreads.m) log per-thread CPU, fast-core share,
-# context switches and wakeups, and stacks of the busiest non-main threads every N s (1: 30 s, 5..600 s).
+# context switches and wakeups, the unnamed threads' dispatch queues, and stacks of the busiest non-main threads
+# every N s (1: 30 s, 5..600 s).
 # SP_MAIN_SAMPLES=<n> (with SP_THREAD_REPORT on; 1: 60, max 240) takes n jittered samples of the main thread
 # across each report interval and summarizes where it ran, waited, and spent its clock/instructions/energy.
 # SP_MEMORY_TAGS=<seconds> has the AppKit shim (shims/system/spmemtags.h) log once, that long after the game's first
