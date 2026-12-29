@@ -36,7 +36,7 @@ final class DeviceLogsTests: XCTestCase {
         let log = """
             22:12:50 [sp:AppKit] gap: 618 ms, main busy | gpu 12, main cpu 590, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
             22:12:56 [sp:AppKit] stats: 36.1 fps, worst 618 ms, 24 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 95%, ThreadPool High 0 18%) | footprint 6116 MB (peak 7305), 2075 MB left | thermal nominal
-            22:12:56 [sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 259, over 24 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | gaps: gpu busy 2, main busy 22
+            22:12:56 [sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 259, over 24 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu energy 1850 mW (51.2 mJ/frame), fast 1120 mW (31.0 mJ/frame) | gaps: gpu busy 2, main busy 22
             """
         let summary = DeviceLogs.summarize(log, name: "spconsole.log")
         XCTAssertTrue(summary.contains("1 stats lines: 36.1 fps average, 36.1 lowest 30 s, worst frame 618 ms, 24 frames over 50 ms"), summary)

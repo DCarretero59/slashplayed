@@ -1,0 +1,23 @@
+[package]
+name = "sp-powermeter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+# Same pinned idevice commit as scripts/build-idevice.sh (v0.1.68), with diagnostics_relay enabled.
+# scripts/build-idevice.sh builds macOS with "usbmuxd remote_pairing rustcrypto" only, so this
+# standalone tool uses the Rust crate directly without changing the companion build.
+idevice = { version = "0.1.68", default-features = false, features = [
+  "rustcrypto",
+  "usbmuxd",
+  "diagnostics_relay",
+] }
+plist = "1.8"
+tokio = { version = "1.49", features = ["rt", "macros", "time", "signal"] }
+
+[patch.crates-io]
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "d32c8189c51c2789496b0768039419c3705498c3" }

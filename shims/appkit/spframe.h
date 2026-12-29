@@ -123,6 +123,40 @@ static inline spf_text spf_num(bool measured, double v, int digits) {
 }
 
 typedef struct {
+    bool valid;            // true when ri_energy_nj advanced over a positive window
+    double mw;             // average CPU power over the window, mW
+    double mj_frame;       // CPU energy per frame, mJ/frame (0 when frames == 0)
+    bool fast_valid;       // true when ri_penergy_nj advanced over a positive window
+    double fast_mw;        // average fast-core CPU power over the window, mW
+    double fast_mj_frame;  // fast-core CPU energy per frame, mJ/frame (0 when frames == 0)
+} spf_energy;
+
+// Process CPU energy over a window from two rusage_info_v6 snapshots (ri_energy_nj, ri_penergy_nj).
+// Returns valid=false when proc_pid_rusage failed, the window has non-positive length, or a counter
+// didn't advance (including going backwards).
+static inline spf_energy spf_compute_energy(bool ok, uint64_t prev_nj, uint64_t cur_nj,
+                                            uint64_t prev_pnj, uint64_t cur_pnj,
+                                            double secs, uint64_t frames) {
+    spf_energy e = {0};
+    if (!ok || !(secs > 0)) return e;
+    uint64_t d_nj = cur_nj > prev_nj ? cur_nj - prev_nj : 0;
+    uint64_t d_pnj = cur_pnj > prev_pnj ? cur_pnj - prev_pnj : 0;
+    if (d_nj > 0) {
+        double mj = (double)d_nj / 1e6;
+        e.valid = true;
+        e.mw = mj / secs;
+        e.mj_frame = frames > 0 ? mj / (double)frames : 0;
+    }
+    if (d_pnj > 0) {
+        double pmj = (double)d_pnj / 1e6;
+        e.fast_valid = true;
+        e.fast_mw = pmj / secs;
+        e.fast_mj_frame = frames > 0 ? pmj / (double)frames : 0;
+    }
+    return e;
+}
+
+typedef struct {
     double secs;
     uint64_t frames, bucket[SPF_BUCKETS], causes[SPF_CAUSES];
     spf_gpu gpu;
@@ -131,6 +165,7 @@ typedef struct {
     bool cpu_known, presenter_is_main;
     double cpu_ms, fast_ms, runnable_ms, main_ms, presenter_ms;
     double instructions, cycles, fast_instructions, fast_cycles;  // 0: this device doesn't say
+    spf_energy energy;
     int main_priority, main_qos;
     uint32_t main_core[16];
 } spf_window;
@@ -185,6 +220,20 @@ static inline void spf_frames_text(const spf_window *w, char *out, size_t size) 
     for (int i = 0; i < 16; i++) {
         if (!w->main_core[i]) continue;
         snprintf(t, sizeof t, " %d:%.0f%%", i, 100.0 * w->main_core[i] / seen);
+        spf_append(out, size, t);
+    }
+    if (w->energy.valid && w->energy.fast_valid) {
+        snprintf(t, sizeof t, " | cpu energy %.0f mW (%s mJ/frame), fast %.0f mW (%s mJ/frame)",
+                 w->energy.mw, spf_num(f, w->energy.mj_frame, 1).s,
+                 w->energy.fast_mw, spf_num(f, w->energy.fast_mj_frame, 1).s);
+        spf_append(out, size, t);
+    } else if (w->energy.valid) {
+        snprintf(t, sizeof t, " | cpu energy %.0f mW (%s mJ/frame)",
+                 w->energy.mw, spf_num(f, w->energy.mj_frame, 1).s);
+        spf_append(out, size, t);
+    } else if (w->energy.fast_valid) {
+        snprintf(t, sizeof t, " | cpu energy fast %.0f mW (%s mJ/frame)",
+                 w->energy.fast_mw, spf_num(f, w->energy.fast_mj_frame, 1).s);
         spf_append(out, size, t);
     }
     bool any = false;
