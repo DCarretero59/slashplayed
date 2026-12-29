@@ -8,7 +8,8 @@
 // On, a utility-QoS thread wakes every interval (sooner if the app leaves active play), diffs
 // per-thread CPU time (THREAD_EXTENDED_INFO) and P/E cluster times (PROC_PIDTHREADCOUNTS) plus
 // task context switches (TASK_EVENTS_INFO) and wakeups (RUSAGE_INFO_V6), and briefly samples
-// the top SPTR_TOP_SAMPLE busiest non-main threads with sp_stack_sample (spstack.h).
+// the top SPTR_TOP_SAMPLE busiest non-main threads with sp_stack_sample (spstack.h). Threads without a name
+// are mostly workqueue threads, so it also says which dispatch queues they were seen on (spqueues.h).
 // When SP_MAIN_SAMPLES is also set, it takes n jittered samples of the main thread spread over
 // each report interval and appends a compact private summary (running by image, waiting calls,
 // top 12 non-client leaves with the first shim frame above each, client leaf count + top 8
@@ -27,6 +28,7 @@
 // - Stacks go straight to stderr (Documents/spconsole.log), never os_log: private log only.
 
 #include <stdlib.h>
+#include "spqueues.h"
 
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
 
@@ -185,6 +187,7 @@ typedef struct {
     BOOL prev_main_ptc_ok;
     sptr_ptcd main_ptc_delta[2];
     BOOL main_ptc_delta_ok;
+    spqu_survey queues;
 } sptr_state;
 
 static double sptr_interval_s;           // 0: off
@@ -577,6 +580,22 @@ static void sptr_format_main_summary(sptr_state *st, sptr_main_state *mst, sptr_
     }
 }
 
+// The unnamed threads' time by queue. The counts are there so several reports can be added up: a burst alone
+// has few of them. `group_ns` is what those threads used over the whole interval.
+static void sptr_format_queues(const spqu_survey *q, sptr_text *t, uint64_t group_ns, uint64_t frames) {
+    if (!q->looks) return;
+    sptr_add(t, "\n  queues of the unnamed threads: %d running in %d looks over %.0f ms (%.1f ms cpu)",
+             q->seen, q->looks, q->took_ns / 1e6, q->cpu_ns / 1e6);
+    for (int i = 0; i < q->nrows; i++) {
+        const spqu_row *r = &q->rows[i];
+        double share = (double)r->seen / q->seen;
+        sptr_add(t, "\n    %4dx %3.0f%%", r->seen, 100 * share);
+        if (frames) sptr_add(t, " ~%.2f ms/f", share * group_ns / 1e6 / (double)frames);
+        if (r->lo == r->hi) sptr_add(t, " pri %d %s", r->hi, r->label);
+        else sptr_add(t, " pri %d-%d %s", r->lo, r->hi, r->label);
+    }
+}
+
 static void sptr_say(sptr_text *t) {
     if (t->n + 2 > t->size) memcpy(t->s + t->size - 8, " (cut)", 7), t->n = t->size - 2;
     t->s[t->n++] = '\n';
@@ -902,6 +921,10 @@ static void sptr_report_once(sptr_state *st, sptr_main_state *mst, uint64_t self
         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     }
     sptr_release_targets(st, ntargets);
+    // As a utility thread the looks would wait for a core exactly when the threads they're after are busy.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    spqu_look(&st->queues, main_tid, ^BOOL { return sptr_away(report_start); });
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     if (aborted || sptr_away(report_start)) return;
 
     // Aggregate per thread name and format (all threads running, no locks held).
@@ -985,6 +1008,9 @@ static void sptr_report_once(sptr_state *st, sptr_main_state *mst, uint64_t self
         else sptr_add(&t, "\n  other %-26d %6.2f ms   (%5.1f%%)", other_threads, ms, pct);
     }
 
+    for (int i = 0; i < ngroups; i++) {
+        if (!strcmp(st->groups[i].name, "?")) sptr_format_queues(&st->queues, &t, st->groups[i].delta_ns, frames);
+    }
     for (int i = 0; i < ntargets; i++) {
         sptr_format_target(st, &t, &st->targets[i]);
     }
@@ -995,7 +1021,7 @@ static void sptr_report_once(sptr_state *st, sptr_main_state *mst, uint64_t self
 
     uint64_t cpu_fmt_end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     double report_cpu_ms = ((cpu_after_snap - cpu_start) + (cpu_fmt_end - cpu_fmt_start)) / 1e6;
-    sptr_add(&t, "\n  cost: %.2f ms cpu (outside samples) | %d sample%s (stopped %.0f us max, %.0f us total)",
+    sptr_add(&t, "\n  cost: %.2f ms cpu (outside samples and queues) | %d sample%s (stopped %.0f us max, %.0f us total)",
              report_cpu_ms, total_samples, total_samples == 1 ? "" : "s",
              worst_held / 1e3, total_held / 1e3);
     sptr_say(&t);
@@ -1016,6 +1042,7 @@ static void *sptr_watch(void *unused) {
     // Resolve sp_frame_dladdr's one-time dlsym lookup up front so the first report stays under 1 ms.
     char warm[64];
     sp_frame_name((uintptr_t)&sptr_watch, warm, sizeof warm);
+    if (!spqu_ready()) fputs("[sp:AppKit] threads: this system doesn't say where a queue's label is, so no queues\n", stderr);
 
     sptr_main_state *mst = NULL;
     if (sptr_main_samples > 0) {
