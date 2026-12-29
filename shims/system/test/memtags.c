@@ -21,6 +21,8 @@ static volatile char *map(size_t mb, int tag, int prot) {
     if (p == MAP_FAILED) CHECK(false, "mmap");
     return p;
 }
+// What's written to, wherever it is: macOS compresses some of it as soon as it's short of memory, which no longer counts as dirty.
+static uint64_t written(const spt_look *l, int tag) { return l->tag[tag].dirty + l->tag[tag].compressed; }
 static void touch(volatile char *p, size_t mb) { for (size_t i = 0; i < mb * MB; i += 4096) p[i] = 1; }
 
 static _Atomic bool stop;
@@ -61,18 +63,18 @@ int main(void) {
     volatile char *plain = map(32, 0, PROT_READ | PROT_WRITE);  // as the client's own mmap: no tag
     touch(plain, 32);
     spt_take(&after, 20, always);
-#define GREW(t, field) ((long long)(after.tag[t].field - before.tag[t].field))
-    CHECK(spt_mb(after.tag[240].dirty) == 120 && after.tag[240].mapped == 200 * MB, "a tag: %llu MB dirty of 200", spt_mb(after.tag[240].dirty));
+#define GREW(t) ((long long)(written(&after, t) - written(&before, t)))
+    CHECK(spt_mb(written(&after, 240)) == 120 && after.tag[240].mapped == 200 * MB, "a tag: %llu MB written of 200", spt_mb(written(&after, 240)));
     CHECK(after.tag[241].mapped == 300 * MB && !after.tag[241].resident, "reserved, and nothing in it");
     long long mallocs = 0;
-    for (int t = VM_MEMORY_MALLOC; t <= VM_MEMORY_MALLOC_MEDIUM; t++) mallocs += GREW(t, dirty);
+    for (int t = VM_MEMORY_MALLOC; t <= VM_MEMORY_MALLOC_MEDIUM; t++) mallocs += GREW(t);
     CHECK(llabs(mallocs * (long long)vm_kernel_page_size / (long long)MB - 64) <= 2, "malloc's: %lld MB", mallocs * (long long)vm_kernel_page_size / (long long)MB);
-    long long untagged = GREW(0, dirty) * (long long)vm_kernel_page_size / (long long)MB;
+    long long untagged = GREW(0) * (long long)vm_kernel_page_size / (long long)MB;
     CHECK(llabs(untagged - 32) <= 2, "untagged: %lld MB", untagged);
     CHECK(!after.cut, "the whole of it");
     CHECK(!madvise((void *)half, 40 * MB, MADV_FREE_REUSABLE), "madvise");
     spt_take(&after, 20, always);
-    CHECK(spt_mb(after.tag[240].dirty) == 80, "less what's freed: %llu MB", spt_mb(after.tag[240].dirty));
+    CHECK(spt_mb(written(&after, 240)) == 80, "less what's freed: %llu MB", spt_mb(written(&after, 240)));
     spt_take(&after, 0, always);
     CHECK(after.cut, "stopped when it takes too long");
 
