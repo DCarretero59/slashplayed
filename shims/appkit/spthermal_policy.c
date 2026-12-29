@@ -167,11 +167,18 @@ SP_THERMAL_API void sp_thermal_init(sp_thermal_state *st, int user_fps_cap, int 
     }
 }
 
+static void sp_thermal_forget_failed_rates(sp_thermal_state *st) {
+    st->failed_rates = 0;
+    st->retry_wait_s = 0.0;
+    st->retry_at_s = 0.0;
+    st->retried_s = 0.0;
+}
+
 SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_max_hz) {
     if (!st) return 0;
     int prev_effective = sp_thermal_effective_fps(st);
     int new_hz = display_max_hz > 0 ? display_max_hz : 60;
-    if (new_hz != st->display_max_hz) st->failed_rates = 0;
+    if (new_hz != st->display_max_hz) sp_thermal_forget_failed_rates(st);
     st->display_max_hz = new_hz;
     if (st->saver_enabled && st->thermal_cap == SP_THERMAL_RECOVERY_FPS && st->display_max_hz < 120) {
         // Moved from a 120 Hz screen to a <= 60 Hz screen while in 40 fps recovery: align cap to 30 fps.
@@ -184,7 +191,7 @@ SP_THERMAL_QUICK_API int sp_thermal_set_user_fps_cap(sp_thermal_state *st, int64
     if (!st) return 0;
     int prev_effective = sp_thermal_effective_fps(st);
     st->user_fps_cap = sp_thermal_normalize_fps_cap(raw_fps_cap);
-    st->failed_rates = 0;
+    sp_thermal_forget_failed_rates(st);
     return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
 
@@ -734,6 +741,23 @@ SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_ther
     memset(src, 0, sizeof *src);
 }
 
+static void sp_thermal_fail_rate(sp_thermal_state *st, unsigned int rate, double now_s) {
+    double wait_s = st->retry_wait_s * 2.0;
+    if (wait_s <= 0.0 || now_s - st->retried_s >= SP_THERMAL_RETRY_HELD_S) wait_s = SP_THERMAL_RETRY_FIRST_S;
+    if (wait_s > SP_THERMAL_RETRY_LONGEST_S) wait_s = SP_THERMAL_RETRY_LONGEST_S;
+    st->failed_rates |= rate;
+    st->retry_wait_s = wait_s;
+    st->retry_at_s = now_s + wait_s;
+}
+
+SP_THERMAL_API int sp_thermal_retry_failed_rate(sp_thermal_state *st, double now_s) {
+    if (!st || !st->failed_rates || !isfinite(now_s) || now_s < st->retry_at_s) return 0;
+    int prev_effective = sp_thermal_effective_fps(st);
+    st->failed_rates = 0;
+    st->retried_s = now_s;
+    return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
+}
+
 SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_thermal_state *st,
                                               sp_thermal_shown_stats *shown,
                                               double presented_s, double gpu_end_s,
@@ -818,7 +842,7 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
     if (on_time < SP_THERMAL_CADENCE_WINDOW / 2) {
         g->bad_windows++;
         if (g->bad_windows >= SP_THERMAL_CADENCE_BAD_WINDOWS) {
-            if (eff == 40) st->failed_rates |= SP_THERMAL_FAILED_40;
+            if (eff == 40) sp_thermal_fail_rate(st, SP_THERMAL_FAILED_40, presented_s);
             int resolved = sp_thermal_apply_failed_rates(eff, st->failed_rates);
             g->bad_windows = 0;
             g->prev_game_late = 0;

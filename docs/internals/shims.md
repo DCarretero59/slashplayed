@@ -903,7 +903,8 @@ frames for 33.3 ms (measured on an iPhone with an A20 Pro, with and without
 `CADisableMinimumFrameDurationOnPhone`; 48 fps was granted 60 Hz and is not offered). So while a
 40 fps cap is in effect on a ProMotion iPhone,
 `spscreenrate.m` runs a `CADisplayLink` that draws nothing, on a thread of its own, with 40 as its
-`preferredFrameRateRange`, and logs once what iOS granted (`asked the screen for 40 fps, got 40.0`).
+`preferredFrameRateRange`, and logs what iOS granted, and again when that changes
+(`asked the screen for 40 fps, got 40.0`).
 While Low Power Mode is enabled (`NSProcessInfo.lowPowerModeEnabled`), iOS pins ProMotion screens to
 60 Hz, so a 40 fps cap on a ProMotion iPhone runs at 30 fps without marking 40 failed (shown in the
 in-game Display menu as `(Low Power Mode)`); when Low Power Mode turns off
@@ -913,9 +914,11 @@ can still refuse, so `spthermal.m` watches actual hardware `presentedTime` gaps 
 `addPresentedHandler:`: a late frame counts against the display only when `GPUEndTime` finished at
 least `SP_THERMAL_PACER_MARGIN_S` (4.5 ms) plus measured sleep overshoot before the target refresh
 (missing GPU timestamps and early gaps after a game-late frame do not count). If two consecutive
-60-frame windows fail to land on time, it logs once, marks 40 failed (`40 -> 30`,
+60-frame windows fail to land on time, it marks 40 failed (`40 -> 30`,
 leaving 60, 30, and 20 untouched), and surfaces the active rate in the in-game Display menu as
-`(Fallback)`. While a cap is active, holding only presentation
+`(Fallback)`. iOS has taken 40 Hz away like that on a cool phone with Low Power Mode off, so 40 is tried again
+after 5 s, then after twice the last wait, up to 5 minutes; a rate that held for a minute, or a new pick in the
+menu, starts at 5 s again. A try the screen doesn't follow costs about 3 s of 40 fps on 60 Hz steps. While a cap is active, holding only presentation
 lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
 each shown frame answers input sampled up to three capped intervals earlier. An opt-in experiment, off by
 default (`SP_CAP_QUEUE=1` to enable, `SP_CAP_QUEUE=ab` to alternate not-held and held on each stats
