@@ -1194,4 +1194,359 @@ final class ConfigPresetsTests: XCTestCase {
         XCTAssertEqual(try readRaw(configURL.path), "SET customExternal \"race_3\"\n")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: wtfDir.path), ["Config.wtf"])
     }
+
+    // MARK: - Optional Upscaling Setting (85% FSR 1.0)
+
+    func testUpscalingOffChangesNothingAndCreatesNoFiles() throws {
+        let docs = tempDir.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+
+        var status: SPUpscalingStatus = .on
+        var scale: Double = 0
+        var problem: NSString?
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(status, .off)
+        XCTAssertEqual(scale, 1.0, accuracy: 1e-6)
+        XCTAssertNil(sp_config_upscaling_note(status, .custom, scale))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: docs.appendingPathComponent("_forever_").path))
+
+        // Turning Upscaling Off when already Off creates nothing.
+        var backup: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", false, nil, &backup, &problem))
+        XCTAssertNil(problem)
+        XCTAssertNil(backup)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: docs.appendingPathComponent("_forever_").path))
+
+        // Turning Upscaling Off on an existing native Config.wtf does not rewrite it.
+        let cfg = docs.appendingPathComponent("_forever_/WTF/Config.wtf").path
+        try writeRaw(cfg, text: "SET portal \"us\"\nSET RenderScale \"1.0\"\n")
+        let inodeBefore = try inodeOf(cfg)
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", false, nil, &backup, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(try inodeOf(cfg), inodeBefore)
+    }
+
+    func testUpscalingWorksOnEveryPresetNeverRaisesLowerScalesAndSurvivesWoWExit() throws {
+        let docs = tempDir.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+
+        var problem: NSString?
+        // 1. Balanced and High: Upscaling On layers 0.85 + FSR 1.0 (ResampleSharpness 0.5) while
+        // keeping preset detection intact across all flavors, including after WoW's exit rewrite.
+        for flavor in ["forever", "retail", "classic_era", "anniversary", "classic"] {
+            for preset in [SPGraphicsPreset.balanced, .high] {
+                XCTAssertTrue(sp_config_apply_preset_in_root(docs.path, flavor, preset, &problem))
+                XCTAssertNil(problem)
+
+                var status: SPUpscalingStatus = .on
+                var scale: Double = 0
+                XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, flavor, &status, &scale, &problem))
+                XCTAssertEqual(status, .off)
+                XCTAssertEqual(scale, 1.0, accuracy: 1e-4)
+
+                var backup: NSDictionary?
+                XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, flavor, true, nil, &backup, &problem))
+                XCTAssertNil(problem)
+                let savedBackup = try XCTUnwrap(backup as? [String: String])
+                XCTAssertEqual(savedBackup["RenderScale"], "1.0")
+                XCTAssertEqual(savedBackup["ResampleQuality"], "3")
+                XCTAssertEqual(savedBackup["ResampleSharpness"], "0.2")
+
+                // Preset MUST still detect as Balanced/High (not Custom), and Upscaling as On.
+                var gp: ObjCBool = false
+                var detectedPreset: SPGraphicsPreset = .custom
+                XCTAssertTrue(sp_config_read_state_in_root(docs.path, flavor, &gp, &detectedPreset, &problem))
+                XCTAssertEqual(detectedPreset, preset, "Upscaling On broke preset detection for \(flavor)/\(preset)")
+                XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, flavor, &status, &scale, &problem))
+                XCTAssertEqual(status, .on)
+                XCTAssertEqual(scale, 0.85, accuracy: 1e-4)
+                XCTAssertEqual(sp_config_upscaling_note(status, detectedPreset, scale), "85% render scale (FSR 1.0)")
+
+                let managed = try XCTUnwrap(sp_config_read_managed_in_root(docs.path, flavor, &problem))
+                XCTAssertEqual(managed["RenderScale"], SPConfigUpscalingRenderScale)
+                XCTAssertEqual(managed["ResampleQuality"], SPConfigUpscalingResampleQuality)
+                XCTAssertEqual(managed["ResampleSharpness"], SPConfigUpscalingResampleSharpness)
+
+                // Simulate WoW rewriting Config.wtf on exit: 6-decimal floats and omitted default ResampleQuality.
+                let cfgPath = docs.appendingPathComponent("_\(flavor)_/WTF/Config.wtf").path
+                let raw = try readRaw(cfgPath)
+                let postExit = raw
+                    .replacingOccurrences(of: "SET RenderScale \"0.85\"", with: "SET RenderScale \"0.850000\"")
+                    .replacingOccurrences(of: "SET ResampleSharpness \"0.5\"", with: "SET ResampleSharpness \"0.500000\"")
+                    .replacingOccurrences(of: "SET ResampleQuality \"3\"\n", with: "")
+                try writeRaw(cfgPath, text: postExit)
+
+                XCTAssertTrue(sp_config_read_state_in_root(docs.path, flavor, &gp, &detectedPreset, &problem))
+                XCTAssertEqual(detectedPreset, preset, "Post-exit save broke preset detection for \(flavor)/\(preset)")
+                XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, flavor, &status, &scale, &problem))
+                XCTAssertEqual(status, .on)
+                XCTAssertEqual(scale, 0.85, accuracy: 1e-4)
+
+                // Turning Upscaling Off restores the preset's original RenderScale, ResampleQuality, and ResampleSharpness.
+                var afterOffBackup: NSDictionary?
+                XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, flavor, false, savedBackup, &afterOffBackup, &problem))
+                XCTAssertNil(problem)
+                XCTAssertNil(afterOffBackup)
+                XCTAssertTrue(sp_config_read_state_in_root(docs.path, flavor, &gp, &detectedPreset, &problem))
+                XCTAssertEqual(detectedPreset, preset)
+                XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, flavor, &status, &scale, &problem))
+                XCTAssertEqual(status, .off)
+                XCTAssertEqual(scale, 1.0, accuracy: 1e-4)
+                let restored = try XCTUnwrap(sp_config_read_managed_in_root(docs.path, flavor, &problem))
+                XCTAssertEqual(restored["RenderScale"], "1.0")
+                XCTAssertEqual(restored["ResampleQuality"], "3")
+                XCTAssertEqual(restored["ResampleSharpness"], "0.2")
+            }
+        }
+
+        // 2. Cool 60 (0.80) and Battery (0.65): already lower than 0.85 -> Upscaling On MUST NEVER raise RenderScale.
+        for (preset, expectedScale, expectedNote) in [
+            (SPGraphicsPreset.endurance, "0.8", "Cool 60 (Endurance) already uses 80% scale"),
+            (SPGraphicsPreset.battery, "0.65", "Battery / Handheld already uses 65% scale"),
+        ] {
+            XCTAssertTrue(sp_config_apply_preset_in_root(docs.path, "forever", preset, &problem))
+            XCTAssertNil(problem)
+            let cfgPath = docs.appendingPathComponent("_forever_/WTF/Config.wtf").path
+            let inodeBefore = try inodeOf(cfgPath)
+
+            var status: SPUpscalingStatus = .off
+            var scale: Double = 1.0
+            XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+            XCTAssertEqual(status, .lowerPreset)
+            XCTAssertEqual(sp_config_upscaling_note(status, preset, scale), expectedNote)
+
+            var backup: NSDictionary?
+            XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", true, nil, &backup, &problem))
+            XCTAssertNil(problem)
+            XCTAssertNil(backup)
+            XCTAssertEqual(try inodeOf(cfgPath), inodeBefore, "must not modify Config.wtf for lower-scale preset")
+            XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "forever", &problem)?["RenderScale"], expectedScale)
+        }
+
+        // 3. Switching presets while Upscaling is On preserves Upscaling on High/Balanced and lowers cleanly on Cool 60/Battery.
+        XCTAssertTrue(sp_config_apply_preset_in_root(docs.path, "forever", .balanced, &problem))
+        var backup: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", true, nil, &backup, &problem))
+
+        var highBackup: NSDictionary?
+        XCTAssertTrue(sp_config_apply_preset_preserving_upscaling_in_root(docs.path, "forever", .high, &highBackup, &problem))
+        XCTAssertNil(problem)
+        XCTAssertNotNil(highBackup)
+        var gp: ObjCBool = false
+        var detectedPreset: SPGraphicsPreset = .custom
+        var status: SPUpscalingStatus = .off
+        var scale: Double = 0
+        XCTAssertTrue(sp_config_read_state_in_root(docs.path, "forever", &gp, &detectedPreset, &problem))
+        XCTAssertEqual(detectedPreset, .high)
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+        XCTAssertEqual(status, .on)
+        XCTAssertEqual(scale, 0.85, accuracy: 1e-4)
+
+        var coolBackup: NSDictionary?
+        XCTAssertTrue(sp_config_apply_preset_preserving_upscaling_in_root(docs.path, "forever", .endurance, &coolBackup, &problem))
+        XCTAssertNil(problem)
+        XCTAssertNil(coolBackup)
+        XCTAssertTrue(sp_config_read_state_in_root(docs.path, "forever", &gp, &detectedPreset, &problem))
+        XCTAssertEqual(detectedPreset, .endurance)
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+        XCTAssertEqual(status, .lowerPreset)
+        XCTAssertEqual(scale, 0.80, accuracy: 1e-4)
+    }
+
+    func testUpscalingOffRestoresCustomAbsentAndFallbackValuesWithoutDisturbingFirstRunSeed() throws {
+        let docs = tempDir.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        var problem: NSString?
+
+        // Case A: Custom prior values (e.g. RenderScale 0.92, ResampleQuality 2, ResampleSharpness 0.7).
+        let customCfg = docs.appendingPathComponent("_retail_/WTF/Config.wtf").path
+        try writeRaw(customCfg, text: """
+        SET portal "eu"
+        SET RenderScale "0.92"
+        SET ResampleQuality "2"
+        SET ResampleSharpness "0.7"
+        """ + "\n")
+
+        var status: SPUpscalingStatus = .off
+        var scale: Double = 0
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "retail", &status, &scale, &problem))
+        XCTAssertEqual(status, .customInGame)
+        XCTAssertEqual(scale, 0.92, accuracy: 1e-4)
+        XCTAssertEqual(sp_config_upscaling_note(status, .custom, scale), "Set to 92% in the game")
+
+        var backup: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "retail", true, nil, &backup, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "retail", &problem)?["RenderScale"], "0.85")
+
+        // A minimal file with only Upscaling CVars must remain Custom (never mistaken for Balanced/High).
+        var gp: ObjCBool = false
+        var preset: SPGraphicsPreset = .balanced
+        XCTAssertTrue(sp_config_read_state_in_root(docs.path, "retail", &gp, &preset, &problem))
+        XCTAssertEqual(preset, .custom)
+
+        var afterOff: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "retail", false, backup as? [String: String], &afterOff, &problem))
+        XCTAssertNil(problem)
+        XCTAssertNil(afterOff)
+        let restored = try XCTUnwrap(sp_config_read_managed_in_root(docs.path, "retail", &problem))
+        XCTAssertEqual(restored["RenderScale"], "0.92")
+        XCTAssertEqual(restored["ResampleQuality"], "2")
+        XCTAssertEqual(restored["ResampleSharpness"], "0.7")
+
+        // Case B: Absent prior CVars (fresh game before first launch) -> toggling On then Off removes
+        // the added lines cleanly and leaves first-run iPhone 50% seeding completely undisturbed.
+        let freshCfg = docs.appendingPathComponent("_classic_era_/WTF/Config.wtf").path
+        try writeRaw(freshCfg, text: "SET portal \"us\"\n")
+        var freshBackup: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "classic_era", true, nil, &freshBackup, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "classic_era", &problem)?["RenderScale"], "0.85")
+
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "classic_era", false, freshBackup as? [String: String], &afterOff, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(try readRaw(freshCfg), "SET portal \"us\"\n")
+
+        var seeded: ObjCBool = false
+        XCTAssertTrue(sp_config_seed_default_renderscale_in_root(docs.path, "classic_era", &seeded, &problem))
+        XCTAssertNil(problem)
+        XCTAssertTrue(seeded.boolValue, "first-run 50% seed must still run after toggling Upscaling On then Off")
+        XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "classic_era", &problem)?["RenderScale"], "0.5")
+
+        // Once seeded at 50%, Upscaling detects .lowerInGame and refuses to raise 0.50 to 0.85.
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "classic_era", &status, &scale, &problem))
+        XCTAssertEqual(status, .lowerInGame)
+        XCTAssertEqual(sp_config_upscaling_note(status, .custom, scale), "Set to 50% in the game (below 85%)")
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "classic_era", true, nil, &backup, &problem))
+        XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "classic_era", &problem)?["RenderScale"], "0.5")
+
+        // Case C: Off with no backup (e.g. hand-edited or cleared defaults) restores preset/WoW defaults cleanly.
+        XCTAssertTrue(sp_config_apply_preset_in_root(docs.path, "forever", .balanced, &problem))
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", true, nil, &backup, &problem))
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", false, nil, &afterOff, &problem))
+        XCTAssertNil(problem)
+        XCTAssertTrue(sp_config_read_state_in_root(docs.path, "forever", &gp, &preset, &problem))
+        XCTAssertEqual(preset, .balanced)
+        XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "forever", &problem)?["RenderScale"], "1.0")
+    }
+
+    func testInGameScaleChangeWinsAndSettingsShowsItHonestly() throws {
+        let docs = tempDir.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        var problem: NSString?
+
+        // Start on Balanced + Upscaling On (0.85).
+        XCTAssertTrue(sp_config_apply_preset_in_root(docs.path, "forever", .balanced, &problem))
+        var backup: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", true, nil, &backup, &problem))
+        let cfgPath = docs.appendingPathComponent("_forever_/WTF/Config.wtf").path
+
+        // Player lowers RenderScale to 70% in the game (WoW writes "0.700000").
+        let to70 = (try readRaw(cfgPath)).replacingOccurrences(of: "SET RenderScale \"0.85\"", with: "SET RenderScale \"0.700000\"")
+        try writeRaw(cfgPath, text: to70)
+
+        var gp: ObjCBool = false
+        var preset: SPGraphicsPreset = .balanced
+        var status: SPUpscalingStatus = .on
+        var scale: Double = 0
+        XCTAssertTrue(sp_config_read_state_in_root(docs.path, "forever", &gp, &preset, &problem))
+        XCTAssertEqual(preset, .custom)
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+        XCTAssertEqual(status, .lowerInGame)
+        XCTAssertEqual(scale, 0.70, accuracy: 1e-4)
+        XCTAssertEqual(sp_config_upscaling_note(status, preset, scale), "Set to 70% in the game (below 85%)")
+
+        // Stale Off or On calls must NEVER overwrite the player's 70% in-game scale.
+        var nextBackup: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", false, backup as? [String: String], &nextBackup, &problem))
+        XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "forever", &problem)?["RenderScale"], "0.700000")
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", true, nil, &nextBackup, &problem))
+        XCTAssertEqual(sp_config_read_managed_in_root(docs.path, "forever", &problem)?["RenderScale"], "0.700000")
+
+        // Player sets RenderScale back to 100% in the game (WoW omits RenderScale on exit).
+        let to100 = to70.replacingOccurrences(of: "SET RenderScale \"0.700000\"\n", with: "")
+        try writeRaw(cfgPath, text: to100)
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+        XCTAssertEqual(status, .off)
+        XCTAssertEqual(scale, 1.0, accuracy: 1e-4)
+
+        // Player sets 85% with non-FSR ResampleQuality "0" (bilinear) in the game -> shown honestly as customInGame.
+        try writeRaw(cfgPath, text: "SET RenderScale \"0.850000\"\nSET ResampleQuality \"0\"\n")
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+        XCTAssertEqual(status, .customInGame)
+        XCTAssertEqual(sp_config_upscaling_note(status, .custom, scale), "Set to 85% without FSR in the game")
+    }
+
+    func testUpscalingHostileConfigsAndFailedWritePreserveState() throws {
+        let docs = tempDir.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        var problem: NSString?
+
+        // 1. Removal API rejects non-allowlisted CVars and update/removal conflicts.
+        XCTAssertNil(sp_config_apply_updates_and_removals("SET accountName \"x\"\n", nil, ["accountName"], nil, &problem))
+        XCTAssertNotNil(problem)
+        problem = nil
+        XCTAssertNil(sp_config_apply_updates_and_removals("", ["RenderScale": "0.85"], ["RenderScale"], nil, &problem))
+        XCTAssertNotNil(problem)
+
+        // 2. Hostile Config.wtf: BOM + CRLF + non-UTF-8 byte + account CVars + duplicate/malformed RenderScale.
+        let cfgPath = docs.appendingPathComponent("_forever_/WTF/Config.wtf").path
+        var raw = Data([0xEF, 0xBB, 0xBF])
+        raw.append(Data("# Header\r\nSET accountName \"player@example.com\"\r\nSET realmName \"Caf".utf8))
+        raw.append(0xE9)
+        raw.append(Data("\"\r\nSET renderScale \"0.5\"\r\nSET RenderScale \"bad!val\"\r\n".utf8))
+        try writeRaw(cfgPath, data: raw)
+
+        var status: SPUpscalingStatus = .on
+        var scale: Double = 0
+        XCTAssertTrue(sp_config_read_upscaling_in_root(docs.path, "forever", &status, &scale, &problem))
+        XCTAssertNil(problem)
+        XCTAssertEqual(status, .off)
+        XCTAssertLessThan(scale, 0)
+
+        var backup: NSDictionary?
+        XCTAssertTrue(sp_config_set_upscaling_in_root(docs.path, "forever", true, nil, &backup, &problem))
+        XCTAssertNil(problem)
+        // Unsafe prior value ("bad!val") is not backed up verbatim (stored as empty -> removed on Off).
+        XCTAssertEqual((backup as? [String: String])?["RenderScale"], "")
+        let afterOn = try Data(contentsOf: URL(fileURLWithPath: cfgPath))
+        XCTAssertTrue(afterOn.starts(with: [0xEF, 0xBB, 0xBF]))
+        XCTAssertTrue(afterOn.contains(0xE9))
+        let afterOnStr = try XCTUnwrap(String(data: afterOn, encoding: .isoLatin1))
+        XCTAssertTrue(afterOnStr.contains("SET accountName \"player@example.com\"\r\n"))
+        XCTAssertTrue(afterOnStr.contains("SET RenderScale \"0.85\"\r\n"))
+        XCTAssertEqual(afterOnStr.components(separatedBy: "RenderScale").count - 1, 1)
+
+        // 3. Failed write (read-only WTF folder): returns false, sets problem, and leaves Config.wtf intact.
+        let wtfDir = docs.appendingPathComponent("_forever_/WTF").path
+        let inodeBefore = try inodeOf(cfgPath)
+        let bytesBefore = try Data(contentsOf: URL(fileURLWithPath: cfgPath))
+        XCTAssertEqual(chmod(wtfDir, 0o555), 0)
+        defer { _ = chmod(wtfDir, 0o755) }
+
+        var failedBackup: NSDictionary?
+        problem = nil
+        XCTAssertFalse(sp_config_set_upscaling_in_root(docs.path, "forever", false, backup as? [String: String], &failedBackup, &problem))
+        XCTAssertNotNil(problem)
+        XCTAssertEqual(try inodeOf(cfgPath), inodeBefore)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: cfgPath)), bytesBefore)
+        _ = chmod(wtfDir, 0o755)
+
+        // 4. Symlinked Config.wtf is refused on both read and write without touching the target.
+        let victim = tempDir.appendingPathComponent("upscaling_victim.txt")
+        try "KEEP ME\n".write(to: victim, atomically: true, encoding: .utf8)
+        let retailWTF = docs.appendingPathComponent("_retail_/WTF", isDirectory: true)
+        try FileManager.default.createDirectory(at: retailWTF, withIntermediateDirectories: true)
+        let symCfg = retailWTF.appendingPathComponent("Config.wtf")
+        try FileManager.default.createSymbolicLink(at: symCfg, withDestinationURL: victim)
+
+        problem = nil
+        XCTAssertFalse(sp_config_read_upscaling_in_root(docs.path, "retail", &status, &scale, &problem))
+        XCTAssertNotNil(problem)
+        problem = nil
+        XCTAssertFalse(sp_config_set_upscaling_in_root(docs.path, "retail", true, nil, &failedBackup, &problem))
+        XCTAssertNotNil(problem)
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "KEEP ME\n")
+    }
 }

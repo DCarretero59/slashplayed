@@ -129,9 +129,10 @@ it to download the game program, with no Mac. The game then fetches its data as 
 Each game's folder is in the Files app, under On My iPad, On My iPhone, or On My Apple Vision Pro >
 Slashplayed. A game's **Open in Files** in Slashplayed's Settings opens it.
 
-- **Settings:** edit `WTF/Config.wtf`, or use each installed game's **Gamepad Mode** toggle and
-  **Graphics Preset** picker (**Battery / Handheld**, **Balanced**, and **High**) in Slashplayed's
-  Settings on the device to update them safely without touching your other `Config.wtf` settings.
+- **Settings:** edit `WTF/Config.wtf`, or use each installed game's **Gamepad Mode** toggle,
+  **Graphics Preset** picker (**Battery / Handheld**, **Cool 60 (Endurance)**, **Balanced**, and
+  **High**), and optional **Upscaling** toggle in Slashplayed's Settings on the device to update them
+  safely without touching your other `Config.wtf` settings.
 - **Addons:** put an addon's folder in `Interface/AddOns/`, making the folders if they aren't there. Or let
   Slashplayed install and update them (below).
 - **Leave `Data/` and `.build.info` alone.** Deleting files there makes the game quit with
@@ -238,8 +239,10 @@ A paid **Apple Developer Program** membership signs for a year, with none of tho
   the game install, and update checks. Changing the team or bundle ID
   prefix makes a new app on each device, with no game files: they're fetched or copied again.
 - **The device** (the gear on Slashplayed's start screen): the saved sign-in, each game's build and
-  where it came from, its region, its WoW account, its Gamepad Mode and Graphics Preset (**Battery /
-  Handheld**, **Balanced**, **High**, or **Custom** when customized; changes apply the next time the game
+  where it came from, its region, its WoW account, its Gamepad Mode, Graphics Preset (**Battery /
+  Handheld**, **Cool 60 (Endurance)**, **Balanced**, **High**, or **Custom** when customized), and
+  optional **Upscaling** toggle (off by default; draws the 3D world at 85% scale with FSR 1.0 to save
+  graphics work while keeping text, menus, and buttons sharp; changes apply the next time the game
   starts and can still be adjusted in the game), its addons, Open in Files, Reset Game Settings, and
   Display (backing scale, plus Frame Rate, Thermal Saver, and Performance Overlay on iPhone and iPad).
 

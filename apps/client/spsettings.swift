@@ -157,10 +157,14 @@ struct Snapshot {
         let account: String?  // its WoW account (sp_game_account), nil for none: the game asks
         let gamepadMode: Bool  // WTF/Config.wtf GamePadEnable (spconfig.m), read without writing
         let graphicsPreset: SPGraphicsPreset  // WTF/Config.wtf graphics preset match (spconfig.m)
+        let upscalingStatus: SPUpscalingStatus  // WTF/Config.wtf RenderScale/FSR status (spconfig.m)
+        let upscalingScale: Double  // Effective RenderScale (1.0 when omitted, -1 if malformed)
         let fastLoadingMode: String  // "auto" (cellular), "on", or "off" (sp_game_fast_loading_mode)
         let preferIPv6: Bool   // WTF/Config.wtf useIPv6 == "1" (spconfig.m)
         let configReadProblem: String?  // non-nil if WTF/Config.wtf couldn't be read (e.g. symlink)
         var picked: Bool { regionSource == "picked" }
+        var upscalingToggleable: Bool { upscalingStatus != .lowerPreset && upscalingStatus != .lowerInGame }
+        var upscalingNote: String? { sp_config_upscaling_note(upscalingStatus, graphicsPreset, upscalingScale) }
     }
     var saved = false
     var signedUntil: Date?  // when the app stops opening, unless it's renewed (sp_profile_expiry_details)
@@ -277,9 +281,14 @@ final class Settings: ObservableObject {
             let installed = sp_game_has_image(flavor)
             var gamepad: ObjCBool = false
             var preset: SPGraphicsPreset = .custom
+            var upscalingStatus: SPUpscalingStatus = .off
+            var upscalingScale: Double = 1.0
             var fastLoading: ObjCBool = false
             var ipv6: ObjCBool = false
             var configProblem = installed ? sp_game_config_read(flavor, &gamepad, &preset) : nil
+            if installed && configProblem == nil {
+                configProblem = sp_game_upscaling_read(flavor, &upscalingStatus, &upscalingScale)
+            }
             if installed && configProblem == nil {
                 configProblem = sp_game_network_read(flavor, &fastLoading, &ipv6)
             }
@@ -287,7 +296,8 @@ final class Settings: ObservableObject {
                          installed: installed, region: region["Region"] ?? "us",
                          regionSource: region["Source"] ?? "device", fallback: region["Default"] ?? "us", mac: region["Mac"] != nil,
                          account: sp_game_account(flavor), gamepadMode: gamepad.boolValue,
-                         graphicsPreset: preset, fastLoadingMode: sp_game_fast_loading_mode(flavor, fastLoading.boolValue),
+                         graphicsPreset: preset, upscalingStatus: upscalingStatus, upscalingScale: upscalingScale,
+                         fastLoadingMode: sp_game_fast_loading_mode(flavor, fastLoading.boolValue),
                          preferIPv6: ipv6.boolValue, configReadProblem: configProblem)
         }
         s.version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
@@ -371,6 +381,12 @@ final class Settings: ObservableObject {
     func setGraphicsPreset(_ flavor: String, _ preset: SPGraphicsPreset) {
         guard preset != .custom else { return }
         configErrorByFlavor[flavor] = sp_game_set_graphics_preset(flavor, preset)
+        reload()
+    }
+
+    // Per-game WTF/Config.wtf optional FSR 1.0 Upscaling toggle (85% render scale, off by default).
+    func setUpscaling(_ flavor: String, _ enabled: Bool) {
+        configErrorByFlavor[flavor] = sp_game_set_upscaling(flavor, enabled)
         reload()
     }
 
@@ -493,7 +509,8 @@ final class Settings: ObservableObject {
     // Overlay (iOS/iPadOS), so tests can set them without taps; each is saved, as a tap's is.
     // `files-<flavor>` is that game's Open in Files tapped. `region-<flavor>-<us|eu|kr|tw|follow>` picks that game's
     // Region, saved as a pick is (follow: Follow Mac, or Automatic, which deletes the pick). `gamepad-<flavor>-<0|1>`
-    // toggles that game's Gamepad Mode, and `graphics-<flavor>-<battery|balanced|high>` applies that Graphics Preset.
+    // toggles that game's Gamepad Mode, `graphics-<flavor>-<battery|endurance|balanced|high>` applies that Graphics
+    // Preset, and `upscaling-<flavor>-<0|1>` toggles that game's Upscaling option.
     // `addons-<flavor>` is that game's Addons
     // page, `addons-browse-<flavor>` its catalog, and `addons-link-<flavor>` Add from GitHub's field;
     // `addon-install-<flavor>-<catalog id>`, `addon-update-` and `addon-remove-<flavor>-<id>`, and `addon-link-<flavor>-<owner/repo>`
@@ -608,6 +625,12 @@ final class Settings: ObservableObject {
             let preset = sp_graphics_preset_from_slug(slug)
             if preset != .custom {
                 open = { self.setGraphicsPreset(f, preset); self.scrollTo?("game-" + f) }
+            }
+        }
+        if open == nil, let rest = suffix("upscaling-"), let dash = rest.lastIndex(of: "-"), flavors.contains(String(rest[..<dash])) {
+            let f = String(rest[..<dash]), arg = String(rest[rest.index(after: dash)...])
+            if let on = ["0": false, "1": true][arg] {
+                open = { self.setUpscaling(f, on); self.scrollTo?("game-" + f) }
             }
         }
         if open == nil, let i = ["scale-0", "scale-1", "scale-2"].firstIndex(of: state) {
@@ -892,6 +915,14 @@ struct SettingsView: View {
                     .labelsHidden()  // LabeledContent's is the label
                     .disabled(configUnavailable)
                 }
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Upscaling", isOn: Binding(get: { g.upscalingStatus == .on },
+                                                      set: { settings.setUpscaling(g.flavor, $0) }))
+                        .disabled(configUnavailable || !g.upscalingToggleable)
+                    if !configUnavailable, let note = g.upscalingNote {
+                        Text(note).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
                 LabeledContent("Fast Loading") {
                     Picker("Fast Loading", selection: Binding(get: { g.fastLoadingMode }, set: { settings.setFastLoadingMode(g.flavor, $0) })) {
                         Text("Always On").tag("on")
@@ -924,7 +955,7 @@ struct SettingsView: View {
             + " A change applies the next time the game starts."
             + " WoW Account is the one this game signs in to when your Battle.net account has several, by the name the game’s account list shows, such as WoW1. Leave it empty to choose in the game."
         if g.installed {
-            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling and sharpening, 8x anisotropic filtering, Secondary Lighting, GI, shadows, SSAO, compute/depth effects, triple buffering, and CMAA2 anti-aliasing in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sharp, sustained 60 fps with low heat; Balanced uses 100% native render scale with trimmed heavy effects). Fast Loading defers non-critical asset preloading on loading screens (worldPreloadNonCritical 0) — Always On (recommended) speeds up zoning and trims ~1.5 GB of peak RAM so switching apps stays under iOS’s background memory limit; Auto (Cellular) turns it on only on cellular or Personal Hotspot. Prefer IPv6 lets the client use native IPv6 on cellular carriers (useIPv6 1); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
+            text += " Gamepad Mode turns the game’s built-in controller support on or off in WTF/Config.wtf. Graphics Preset updates graphics quality, render scale, FSR upscaling and sharpening, 8x anisotropic filtering, Secondary Lighting, GI, shadows, SSAO, compute/depth effects, triple buffering, and CMAA2 anti-aliasing in WTF/Config.wtf while leaving your other settings untouched (Cool 60 is tuned for sharp, sustained 60 fps with low heat; Balanced uses 100% native render scale with trimmed heavy effects). Upscaling saves graphics work by drawing the 3D world with fewer pixels (85% render scale with FSR 1.0); the picture is slightly softer, while text, menus, and buttons stay sharp (presets or in-game scales already below 85% aren’t raised). Fast Loading defers non-critical asset preloading on loading screens (worldPreloadNonCritical 0) — Always On (recommended) speeds up zoning and trims ~1.5 GB of peak RAM so switching apps stays under iOS’s background memory limit; Auto (Cellular) turns it on only on cellular or Personal Hotspot. Prefer IPv6 lets the client use native IPv6 on cellular carriers (useIPv6 1); changes apply the next time the game starts and can still be adjusted in the game (separate Raid and Battleground graphics settings still apply in instances if turned on in the game)."
         }
         return text
     }

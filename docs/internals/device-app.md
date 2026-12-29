@@ -135,16 +135,25 @@ Settings, a stock dark inset-grouped sheet in SwiftUI (`spsettings.swift`), one 
   use, and thermal state in a non-interactive top pill ([Heat](shims.md#heat)).
 - **Each game's section** names where its client came from, from `spsource-<flavor>` (a client with no
   word reads as the device's own), and its **Region** ([A game's region](#a-games-region)). For each
-  installed game it also offers **Gamepad Mode** (`GamePadEnable`) and **Graphics Preset** (**Battery /
-  Handheld**, **Balanced**, **High**, or **Custom** when current CVars do not match a preset), backed by
-  `apps/client/spconfig.h`/`.m` (Foundation only, tested in `ConfigPresetsTests`). Only the explicit
-  allowlist (`GamePadEnable`, `graphicsQuality`, `RenderScale`, `graphicsShadowQuality`,
-  `graphicsLiquidDetail`, `graphicsParticleDensity`, `graphicsViewDistance`, `graphicsEnvironmentDetail`,
-  `graphicsGroundClutter`, and `MSAAQuality`) is inspected or updated; comments, unrelated CVars, UTF-8
-  BOMs, line endings, and ordering stay intact, reads never create or modify `Config.wtf`, writes refuse
-  symlinks (`O_NOFOLLOW`), enforce the 1 MiB file-size cap on both reads and writes, and replace
-  `Config.wtf` atomically via a sibling temp file, `fsync`, and atomic `renameatx_np(RENAME_EXCL)` on
-  creation or best-effort pre-rename snapshot verification with retry before `renameat` on updates.
+  installed game it also offers **Gamepad Mode** (`GamePadEnable`), **Graphics Preset** (**Battery /
+  Handheld**, **Cool 60 (Endurance)**, **Balanced**, **High**, or **Custom** when current CVars do not
+  match a preset), and an optional **Upscaling** toggle (off by default), backed by
+  `apps/client/spconfig.h`/`.m` (Foundation only, tested in `ConfigPresetsTests`). Upscaling layers
+  `RenderScale 0.85`, `ResampleQuality 3` (FSR 1.0), and tuned RCAS sharpening (`ResampleSharpness 0.5`)
+  on top of presets whose scale is above 85% (**Balanced** and **High**, which keep detecting as those
+  presets rather than **Custom**) or Custom configs without ever raising presets (**Cool 60** at 80%,
+  **Battery / Handheld** at 65%) or in-game scales already below 85%. Turning it on snapshots the prior
+  `RenderScale`, `ResampleQuality`, and `ResampleSharpness` in `sp_upscaling_backup_<flavor>` (cleared on
+  **Reset Game Settings**) so turning it off restores the previous state (removing CVars that were
+  previously absent so the iPhone's first-run 50% seed stays undisturbed), while any scale changed later
+  in the game wins and is shown honestly in Settings. Only the explicit
+  allowlist (`GamePadEnable`, the 28 graphics CVars including `RenderScale`, `ResampleQuality`, and
+  `ResampleSharpness`, plus the 2 cellular/network CVars) is inspected or updated; comments, unrelated
+  CVars, UTF-8 BOMs, line endings, and ordering stay intact, reads never create or modify `Config.wtf`,
+  writes refuse symlinks (`O_NOFOLLOW`), enforce the 1 MiB file-size cap on both reads and writes, and
+  replace `Config.wtf` atomically via a sibling temp file, `fsync`, and atomic
+  `renameatx_np(RENAME_EXCL)` on creation or best-effort pre-rename snapshot verification with retry
+  before `renameat` on updates.
   Flavor-aware detection accounts for each engine's compiled-in CVar defaults (including Forever's
   `GamePadEnable` default of `1` and graphics defaults, and Classic's omission of `graphicsViewDistance`).
   Logs record only the flavor, the preset or toggle state, and a generic failure category on error.

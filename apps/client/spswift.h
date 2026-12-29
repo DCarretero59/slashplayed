@@ -27,8 +27,10 @@ NSString *sp_game_reset(NSString *flavor);
 // a generic failure category on error (never account or unrelated Config.wtf values), and return nil
 // on success or a user-facing error.
 NSString *_Nullable sp_game_config_read(NSString *flavor, BOOL *gamepad, SPGraphicsPreset *preset);
+NSString *_Nullable sp_game_upscaling_read(NSString *flavor, SPUpscalingStatus *status, double *effectiveScale);
 NSString *_Nullable sp_game_set_gamepad(NSString *flavor, BOOL enabled);
 NSString *_Nullable sp_game_set_graphics_preset(NSString *flavor, SPGraphicsPreset preset);
+NSString *_Nullable sp_game_set_upscaling(NSString *flavor, BOOL enabled);
 NSString *_Nullable sp_game_network_read(NSString *flavor, BOOL *fastLoading, BOOL *ipv6);
 NSString *sp_game_fast_loading_mode(NSString *flavor, BOOL configFastLoading);
 NSString *_Nullable sp_game_set_fast_loading_mode(NSString *flavor, NSString *mode);
