@@ -39,8 +39,8 @@ final class MemoryPartsTests: XCTestCase {
         try TestShell.check(tool, [])
     }
 
-    /// libspSystem's stat() fast path and Interface/ negative directory cache (shims/system/spstatcache.h, test/stat.c).
-    func testStatFastPathAndCache() throws {
+    /// libspSystem's path redirection and login.txt fast path (shims/system/spsystem.c, test/stat.c).
+    func testStatRedirectAndLoginFastPath() throws {
         let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-stat-\(getpid())")
         let appBin = scratch.appending(path: "app/bin")
         let root = scratch.appending(path: "root")
@@ -49,7 +49,8 @@ final class MemoryPartsTests: XCTestCase {
         try FileManager.default.createDirectory(at: root.appending(path: "Interface"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: priv, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
-        FileManager.default.createFile(atPath: priv.appending(path: "login.txt").path, contents: Data())
+        let loginPriv = priv.appending(path: "login.txt").path
+        FileManager.default.createFile(atPath: loginPriv, contents: Data())
         let system = ClientAssemblyTests.repo.appending(path: "shims/system")
         try TestShell.check("/bin/sh", [system.appending(path: "build.sh").path, "macos", appBin.path, "@executable_path/"],
                             mergingStderr: true)
@@ -59,7 +60,7 @@ final class MemoryPartsTests: XCTestCase {
                              appBin.appending(path: "libspSystem.dylib").path, appBin.appending(path: "libspdl.dylib").path, "-o", tool],
                             mergingStderr: true)
         try TestShell.check("/usr/bin/env",
-                            ["SP_SYSTEM_ROOT=\(root.path)", "SP_LOGIN_FILE=\(priv.appending(path: "login.txt").path)", tool, root.path],
+                            ["SP_SYSTEM_ROOT=\(root.path)", "SP_LOGIN_FILE=\(loginPriv)", tool, root.path, loginPriv],
                             mergingStderr: true)
     }
 }

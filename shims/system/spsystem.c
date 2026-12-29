@@ -54,7 +54,6 @@
 #include "spnet_tune.h"
 #include "spmemory.h"
 #include "spalias.h"
-#include "spstatcache.h"
 
 #define PAGE 0x4000
 
@@ -276,7 +275,7 @@ static void *real(const char *name) {
 // is $SP_SYSTEM_FLAVOR, set by the flavor launcher (apps/client/launcher.m) before it loads the
 // client. That includes chdir, so relative paths follow. The Mac redirects only if SP_SYSTEM_ROOT is
 // set. Only the client's own libSystem calls are redirected, not Foundation's.
-static char from[PATH_MAX], bundle[PATH_MAX], to[PATH_MAX], root_real[PATH_MAX];
+static char from[PATH_MAX], bundle[PATH_MAX], to[PATH_MAX];
 static size_t from_len, bundle_len, to_len;
 
 static void login_setup(void);
@@ -307,7 +306,6 @@ static void init_redirect(void) {
     from_len = strlen(from);
     vlog("redirecting %s/* (except %s) to %s\n", from, bundle, to);
     login_setup();
-    spsc_init(to, to_len, real("open"), real("close"));
 }
 
 static _Atomic int redirect_ready = 0;
@@ -334,10 +332,6 @@ static void ensure_login_atexit(void) {
 __attribute__((visibility("default"))) void sp_login_arm_exit(void) {
     ensure_redirect();
     ensure_login_atexit();
-}
-
-__attribute__((visibility("default"))) void sp_stat_cache_invalidate(void) {
-    spsc_invalidate_all();
 }
 
 // Rewrites paths under `from` (except inside `bundle`) into `buf` under `to`. When `out_len` is non-NULL
@@ -503,13 +497,14 @@ static const char *login_target(void) { return login_real[0] ? login_real : logi
 // called standalone) so LIFO atexit runs before client C++ destructors; post-write link failures before
 // main are scrubbed directly by the launcher (launcher.m).
 static void login_setup(void) {
+    char root[PATH_MAX];
     login_realpath = real("realpath$DARWIN_EXTSN");
-    if (!login_realpath(to, root_real)) return;
+    if (!login_realpath(to, root)) return;
     login_open = real("open");
     login_write = real("write");
     login_close = real("close");
     login_unlink = real("unlink");
-    snprintf(login_txt, sizeof login_txt, "%s/login.txt", root_real);
+    snprintf(login_txt, sizeof login_txt, "%s/login.txt", root);
     const char *priv = getenv("SP_LOGIN_FILE");
     if (priv && priv[0]) {
         // Resolve the parent directory so /var -> /private/var matches F_GETPATH, while preserving the final
@@ -715,7 +710,6 @@ int sp_open(const char *path, int flags, ...) {
     }
     if (maybe_login && readonly && login_real[0] && login_names(AT_FDCWD, path)) actual = login_real;
     int r = fn(actual, flags, mode);
-    if ((flags & O_CREAT) && r >= 0) spsc_invalidate_path(path);
     TRACE("open(\"%s\", 0x%x) = %d %s", path, flags, r, ERR(r < 0));
     if (maybe_login && is_login(actual, r)) {
         login_fd = r;
@@ -752,10 +746,6 @@ int sp_openat(int dirfd, const char *path, int flags, ...) {
         actual = login_real;
     }
     int r = fn(use_dirfd, actual, flags, mode);
-    if ((flags & O_CREAT) && r >= 0) {
-        if (use_dirfd == AT_FDCWD) spsc_invalidate_path(rp);
-        else spsc_invalidate_all();
-    }
     if (is_login(actual, r)) {
         login_fd = r;
         login_opened("openat");
@@ -779,11 +769,9 @@ int sp_openat(int dirfd, const char *path, int flags, ...) {
             if (plen == (size_t)-1) plen = strlen(path); \
             maybe_login = is_login_basename(path, plen); \
         } \
-        int creating = mode && (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL); \
         if (maybe_login && login_real[0] && mode && mode[0] == 'r' && !strchr(mode, '+') && login_names(AT_FDCWD, path)) \
             actual = login_real; \
         FILE *r = fn(actual, mode); \
-        if (creating && r) spsc_invalidate_path(path); \
         TRACE("fopen(\"%s\", \"%s\") = %p %s", path, mode, r, ERR(!r)); \
         if (maybe_login && r && is_login(actual, fileno(r))) { \
             login_file = r; \
@@ -807,9 +795,8 @@ int sp_fclose(FILE *f) {
 }
 
 // Calls taking one path and returning int. LOOKS: 1 for a read-only call that looks for a file (redirects
-// login.txt to $SP_LOGIN_FILE and logs login_again); MUT: 1 if a successful call mutates a directory entry
-// (invalidates the Interface/ negative stat cache); ARGS: parameters after the path; CALL: those names.
-#define PATH_CALL(name, LOOKS, MUT, ARGS, CALL, fmt, ...) \
+// login.txt to $SP_LOGIN_FILE and logs login_again); ARGS: the parameters after the path; CALL: those names.
+#define PATH_CALL(name, LOOKS, ARGS, CALL, fmt, ...) \
     int sp_##name(const char *p ARGS) __asm__("_" #name); \
     int sp_##name(const char *p ARGS) { \
         REAL(int (*)(const char *p ARGS), #name); \
@@ -823,60 +810,17 @@ int sp_fclose(FILE *f) {
         } \
         const char *actual = (maybe_login && login_real[0] && login_names(AT_FDCWD, p)) ? login_real : p; \
         int r = fn(actual CALL); \
-        if (MUT && r == 0) spsc_invalidate_path(p); \
         TRACE(#name "(\"%s\"" fmt ") = %d %s", p, ##__VA_ARGS__, r, ERR(r < 0)); \
         if (maybe_login && login_deleted_at) login_again(AT_FDCWD, p, #name, r == 0, errno); \
         return r; \
     }
 #define COMMA ,
-PATH_CALL(mkdir, 0, 1, COMMA mode_t m, COMMA m, ", 0%o", m)
-PATH_CALL(access, 1, 0, COMMA int m, COMMA m, ", %d", m)
-PATH_CALL(unlink, 0, 1, , , "")
-PATH_CALL(rmdir, 0, 1, , , "")
-
-int sp_stat(const char *p, struct stat *st) __asm__("_stat");
-int sp_stat(const char *p, struct stat *st) {
-    REAL(int (*)(const char *, struct stat *), "stat");
-    char b[PATH_MAX];
-    size_t plen = (size_t)-1;
-    p = redirect_len(p, b, &plen);
-    if (p && plen == (size_t)-1) plen = strlen(p);
-    if (p && st && spsc_is_missing(p, plen)) {
-        errno = ENOENT;
-        TRACE("stat(\"%s\") = %d %s", p, -1, ERR(1));
-        return -1;
-    }
-    int maybe_login = (login_txt[0] && p) ? is_login_basename(p, plen) : 0;
-    const char *actual = (maybe_login && login_real[0] && login_names(AT_FDCWD, p)) ? login_real : p;
-    int r = fn(actual, st);
-    TRACE("stat(\"%s\") = %d %s", p, r, ERR(r < 0));
-    if (maybe_login && login_deleted_at) login_again(AT_FDCWD, p, "stat", r == 0, errno);
-    return r;
-}
-
-int sp_chdir(const char *p) __asm__("_chdir");
-int sp_chdir(const char *p) {
-    REAL(int (*)(const char *), "chdir");
-    char b[PATH_MAX];
-    p = redirect(p, b);
-    int r = fn(p);
-    if (r == 0 && p && to_len) {
-        if (strcmp(p, ".") != 0) {
-            size_t len = strlen(p);
-            while (len > 1 && p[len - 1] == '/') len--;
-            size_t tlen = to_len;
-            while (tlen > 1 && to[tlen - 1] == '/') tlen--;
-            int is_root = (len == tlen && memcmp(p, to, tlen) == 0);
-            if (!is_root && root_real[0] && login_realpath) {
-                char rp[PATH_MAX];
-                if (login_realpath(p, rp) && strcmp(rp, root_real) == 0) is_root = 1;
-            }
-            spsc_set_cwd_is_root(is_root);
-        }
-    }
-    TRACE("chdir(\"%s\") = %d %s", p, r, ERR(r < 0));
-    return r;
-}
+PATH_CALL(mkdir, 0, COMMA mode_t m, COMMA m, ", 0%o", m)
+PATH_CALL(stat, 1, COMMA struct stat *st, COMMA st, "")
+PATH_CALL(access, 1, COMMA int m, COMMA m, ", %d", m)
+PATH_CALL(chdir, 0, , , "")
+PATH_CALL(unlink, 0, , , "")
+PATH_CALL(rmdir, 0, , , "")
 
 // lstat passes through unredirected for non-login paths (preserving original behavior), redirecting only
 // login.txt when $SP_LOGIN_FILE is active and logging login_again after deletion.
@@ -936,10 +880,6 @@ int sp_rename(const char *a, const char *b) {
     a = redirect(a, ba);
     b = redirect(b, bb);
     int r = fn(a, b);
-    if (r == 0) {
-        spsc_invalidate_path(a);
-        spsc_invalidate_path(b);
-    }
     TRACE("rename(\"%s\", \"%s\") = %d %s", a, b, r, ERR(r < 0));
     return r;
 }

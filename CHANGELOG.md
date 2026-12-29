@@ -84,9 +84,7 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
-- Faster file lookups under `Interface/` cut repeated missing-file checks at game start and during
-  interface reloads (`/reload`), while immediately reflecting files added, edited, renamed, or
-  removed by the game, addon sync, or the Files app.
+- Lower per-call path-redirection overhead in `libspSystem` for `stat`, `access`, `open`, and `fopen`.
 - The first **Copy Game Files from This Mac** to an iPad, iPhone, or Vision Pro spends much less time on the
   game's roughly 1,500 small index files: they now go many at a time instead of one by one. Any that don't
   arrive are sent again by themselves.
