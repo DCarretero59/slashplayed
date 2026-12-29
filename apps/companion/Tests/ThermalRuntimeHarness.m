@@ -65,6 +65,7 @@ static double sp_test_last_sleep_s;
 static double sp_test_total_sleep_s;
 static double sp_test_sleep_overshoot_s;
 static int sp_test_phone_high_refresh;
+static _Atomic int sp_test_low_power_mode;
 static _Atomic int sp_test_screen_rate;
 
 static void sp_screen_rate_want(int fps) { atomic_store(&sp_test_screen_rate, fps); }
@@ -246,6 +247,7 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_test_total_sleep_s = 0.0;
     sp_test_sleep_overshoot_s = 0.0;
     sp_test_phone_high_refresh = phoneHighRefresh ? 1 : 0;
+    atomic_store_explicit(&sp_test_low_power_mode, 0, memory_order_release);
     atomic_store(&sp_test_screen_rate, 0);
     SPTestUIDevice.currentDevice.userInterfaceIdiom = isPhone ? SPTestUserInterfaceIdiomPhone : SPTestUserInterfaceIdiomPad;
 
@@ -260,6 +262,18 @@ static void sp_thermal_sleep_seconds(double s) {
 
 + (int)screenRateWanted {
     return atomic_load(&sp_test_screen_rate);
+}
+
++ (void)setLowPowerMode:(BOOL)enabled {
+    atomic_store_explicit(&sp_test_low_power_mode, enabled ? 1 : 0, memory_order_release);
+    sp_thermal_on_state_change();
+}
+
++ (int)lowPowerCapped {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    int capped = sp_thermal_is_low_power_capped(&sp_thermal_st);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return capped;
 }
 
 + (void)attachLayer:(id)layer {
@@ -297,7 +311,7 @@ static void sp_thermal_sleep_seconds(double s) {
                        options:(int *)optionsOut
                       capacity:(int)optionsCapacity
                    optionCount:(int *)optionCountOut {
-    sp_thermal_quick_status(userCapOut, saverOnOut, effectiveFpsOut, thermalCapOut,
+    sp_thermal_quick_status(userCapOut, saverOnOut, effectiveFpsOut, thermalCapOut, NULL,
                             inactiveOut, capEnvOut, saverEnvOut,
                             optionsOut, optionsCapacity, optionCountOut);
 }

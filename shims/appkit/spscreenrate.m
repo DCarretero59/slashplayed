@@ -1,4 +1,4 @@
-// Asks iOS for the screen rate a 40 or 48 fps cap needs. #included in spthermal.m.
+// Asks iOS for the screen rate a 40 fps cap needs. #included in spthermal.m.
 //
 // A CAMetalLayer's presents alone leave an iPhone's ProMotion screen on 60 Hz steps: a 40 fps cap then
 // shows every frame for 33.3 ms, 30 fps. An app's wish for a rate goes through a CADisplayLink's
@@ -69,7 +69,7 @@ static void sp_screen_rate_apply(int fps) {  // main only
     link.paused = NO;
 }
 
-// 40 or 48, or 0 for no wish. Called with sp_thermal_lock held, on any thread: it only hands the wish to
+// 40, or 0 for no wish. Called with sp_thermal_lock held, on any thread: it only hands the wish to
 // main, and only when it changed.
 static void sp_screen_rate_want(int fps) {
     static _Atomic int wanted;

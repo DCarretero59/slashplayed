@@ -117,6 +117,14 @@ static sp_thermal_level sp_thermal_current_level(void) {
     return SP_THERMAL_NOMINAL;
 }
 
+static int sp_thermal_current_low_power(void) {
+#ifdef SP_THERMAL_TEST_HOOKS
+    return atomic_load_explicit(&sp_test_low_power_mode, memory_order_acquire) ? 1 : 0;
+#else
+    return NSProcessInfo.processInfo.lowPowerModeEnabled ? 1 : 0;
+#endif
+}
+
 static void sp_thermal_device_caps(int *is_phone_out, int *high_refresh_out) {
 #if TARGET_OS_VISION
     if (is_phone_out) *is_phone_out = 0;
@@ -595,22 +603,36 @@ static void sp_thermal_poll(void) {
     @autoreleasepool {
         uint64_t now = sp_thermal_now_ns();
         sp_thermal_level level = sp_thermal_current_level();
+        int lp = sp_thermal_current_low_power();
         sp_thermal_state snap;
-        int changed = 0, new_fps = 0;
+        int thermal_changed = 0, lp_changed = 0, new_fps = 0;
         BOOL should_drain = NO;
         os_unfair_lock_lock(&sp_thermal_lock);
         if (sp_thermal_started && now >= sp_thermal_last_poll_ns) {
             sp_thermal_last_poll_ns = now;
-            changed = sp_thermal_update(&sp_thermal_st, level, now);
+            int prev_lp = sp_thermal_st.low_power_mode;
+            lp_changed = sp_thermal_set_low_power_mode(&sp_thermal_st, lp);
+            thermal_changed = sp_thermal_update(&sp_thermal_st, level, now);
             should_drain = sp_thermal_publish_locked();
-            if (changed) {
+            if (prev_lp && !lp && sp_thermal_effective_fps(&sp_thermal_st) == 40) {
+                sp_thermal_cadence_ignore_for(&sp_thermal_cadence, (double)now / 1e9,
+                                              SP_THERMAL_LOW_POWER_GRACE_S);
+            }
+            if (thermal_changed || lp_changed) {
                 snap = sp_thermal_st;
                 new_fps = sp_thermal_effective_fps(&snap);
             }
         }
         os_unfair_lock_unlock(&sp_thermal_lock);
         if (should_drain) sp_thermal_drain_deferred_async();
-        if (changed) sp_thermal_say(sp_thermal_transition_message(&snap, new_fps));
+        if (lp_changed) {
+            if (lp && sp_thermal_is_low_power_capped(&snap)) {
+                sp_thermal_say(@"low power mode on -> 30 fps (40 fps paused)");
+            } else if (!lp && new_fps == 40) {
+                sp_thermal_say(@"low power mode off -> 40 fps (5 s cadence grace)");
+            }
+        }
+        if (thermal_changed) sp_thermal_say(sp_thermal_transition_message(&snap, new_fps));
     }
 }
 
@@ -716,6 +738,7 @@ static void sp_thermal_attach_layer(CALayer *layer) {
     if (!sp_thermal_started) sp_thermal_read_config(&cap, &cap_src, &saver, &saver_src);
     uint64_t now = sp_thermal_now_ns();
     sp_thermal_level init_level = sp_thermal_current_level();
+    int init_lp = sp_thermal_current_low_power();
 
     sp_thermal_state snap;
     BOOL first_start = NO;
@@ -756,6 +779,7 @@ static void sp_thermal_attach_layer(CALayer *layer) {
 #endif
         sp_thermal_init(&sp_thermal_st, cap, saver, init_level, hz);
         sp_thermal_set_device_caps(&sp_thermal_st, is_phone, high_refresh);
+        sp_thermal_set_low_power_mode(&sp_thermal_st, init_lp);
         sp_thermal_last_poll_ns = now;
         sp_thermal_started = YES;
         if (sp_thermal_publish_locked()) should_drain = YES;
@@ -763,6 +787,7 @@ static void sp_thermal_attach_layer(CALayer *layer) {
         first_start = YES;
     } else {
         sp_thermal_set_device_caps(&sp_thermal_st, is_phone, high_refresh);
+        sp_thermal_set_low_power_mode(&sp_thermal_st, init_lp);
         hz_changed = sp_thermal_set_display_hz(&sp_thermal_st, hz);
         if (sp_thermal_publish_locked()) should_drain = YES;
         if (hz_changed) snap = sp_thermal_st;
@@ -819,12 +844,13 @@ static void sp_thermal_check_cooldown(void) {
 // displays always presents accurate Frame Rate options, and surfaces SP_HOVER_OFF inactivity and dev
 // env overrides cleanly.
 static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *effective_fps_out,
-                                    int *thermal_cap_out,
+                                    int *thermal_cap_out, int *low_power_capped_out,
                                     int *inactive_out, int *cap_env_out, int *saver_env_out,
                                     int *options_out, int options_capacity, int *option_count_out) {
     sp_thermal_check_cooldown();
     int hz = sp_thermal_read_display_hz();
-    int user_cap = 0, saver_on = 0, eff = 0, thermal_cap = 0;
+    int lp = sp_thermal_current_low_power();
+    int user_cap = 0, saver_on = 0, eff = 0, thermal_cap = 0, lp_capped = 0;
     int inactive = getenv("SP_HOVER_OFF") != NULL ? 1 : 0;
     int cap_env = 0, saver_env = 0;
     BOOL started = NO, should_drain = NO;
@@ -840,10 +866,20 @@ static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *e
             hz_changed = sp_thermal_set_display_hz(&sp_thermal_st, hz);
             should_drain = sp_thermal_publish_locked();
         }
+        if (lp != sp_thermal_st.low_power_mode) {
+            int prev_lp = sp_thermal_st.low_power_mode;
+            sp_thermal_set_low_power_mode(&sp_thermal_st, lp);
+            if (sp_thermal_publish_locked()) should_drain = YES;
+            if (prev_lp && !lp && sp_thermal_effective_fps(&sp_thermal_st) == 40) {
+                sp_thermal_cadence_ignore_for(&sp_thermal_cadence, (double)sp_thermal_now_ns() / 1e9,
+                                              SP_THERMAL_LOW_POWER_GRACE_S);
+            }
+        }
         user_cap = sp_thermal_st.user_fps_cap;
         saver_on = sp_thermal_st.saver_enabled;
         eff = sp_thermal_effective_fps(&sp_thermal_st);
         thermal_cap = sp_thermal_st.thermal_cap;
+        lp_capped = sp_thermal_is_low_power_capped(&sp_thermal_st);
         hz = sp_thermal_st.display_max_hz;
         cap_env = sp_thermal_cap_from_env ? 1 : 0;
         saver_env = sp_thermal_saver_from_env ? 1 : 0;
@@ -874,7 +910,10 @@ static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *e
         } else {
             saver_env = (saver_src && strcmp(saver_src, "SP_THERMAL_SAVER") == 0) ? 1 : 0;
         }
-        eff = user_cap;
+        int is_phone = 0;
+        sp_thermal_device_caps(&is_phone, NULL);
+        lp_capped = (lp && is_phone && hz >= 120 && user_cap == 40) ? 1 : 0;
+        eff = lp_capped ? 30 : user_cap;
         thermal_cap = 0;
     }
 
@@ -882,6 +921,7 @@ static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *e
     if (saver_on_out) *saver_on_out = saver_on;
     if (effective_fps_out) *effective_fps_out = eff;
     if (thermal_cap_out) *thermal_cap_out = thermal_cap;
+    if (low_power_capped_out) *low_power_capped_out = lp_capped;
     if (inactive_out) *inactive_out = inactive;
     if (cap_env_out) *cap_env_out = cap_env;
     if (saver_env_out) *saver_env_out = saver_env;

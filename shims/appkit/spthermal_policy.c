@@ -47,7 +47,8 @@ static double sp_thermal_present_margin(double step_s, int display_max_hz) {
 }
 
 SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw) {
-    return (raw == 30 || raw == 40 || raw == 48 || raw == 60) ? (int)raw : 0;
+    if (raw == 48) return 40;
+    return (raw == 30 || raw == 40 || raw == 60) ? (int)raw : 0;
 }
 
 SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int is_phone, int64_t current_cap,
@@ -59,7 +60,6 @@ SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int is_phone
     int n = 0;
     if (n < out_capacity) out_caps[n++] = 0;
     if (((high_refresh && !phone) || norm_current == 60) && n < out_capacity) out_caps[n++] = 60;
-    if (((high_refresh && phone) || norm_current == 48) && n < out_capacity) out_caps[n++] = 48;
     if ((high_refresh || norm_current == 40) && n < out_capacity) out_caps[n++] = 40;
     if (n < out_capacity) out_caps[n++] = 30;
     return n;
@@ -81,6 +81,13 @@ SP_THERMAL_API int sp_thermal_set_device_caps(sp_thermal_state *st, int is_phone
     int prev_effective = sp_thermal_effective_fps(st);
     st->is_phone = is_phone ? 1 : 0;
     st->phone_high_refresh = phone_high_refresh_enabled ? 1 : 0;
+    return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
+}
+
+SP_THERMAL_API int sp_thermal_set_low_power_mode(sp_thermal_state *st, int low_power_enabled) {
+    if (!st) return 0;
+    int prev_effective = sp_thermal_effective_fps(st);
+    st->low_power_mode = low_power_enabled ? 1 : 0;
     return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
 
@@ -196,12 +203,11 @@ SP_THERMAL_QUICK_API int sp_thermal_set_saver_enabled(sp_thermal_state *st, int 
 }
 
 static int sp_thermal_apply_failed_rates(int fps, unsigned int failed_rates) {
-    if (fps == 48 && (failed_rates & SP_THERMAL_FAILED_48)) fps = 40;
     if (fps == 40 && (failed_rates & SP_THERMAL_FAILED_40)) fps = 30;
     return fps;
 }
 
-SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
+static int sp_thermal_base_effective_fps(const sp_thermal_state *st) {
     if (!st) return 0;
     int u = st->user_fps_cap > 0
                 ? st->user_fps_cap
@@ -214,10 +220,20 @@ SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
     return sp_thermal_apply_failed_rates(eff, st->failed_rates);
 }
 
+SP_THERMAL_API int sp_thermal_is_low_power_capped(const sp_thermal_state *st) {
+    if (!st || !st->low_power_mode || !st->is_phone || st->display_max_hz < 120) return 0;
+    return sp_thermal_base_effective_fps(st) == 40 ? 1 : 0;
+}
+
+SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
+    int eff = sp_thermal_base_effective_fps(st);
+    if (eff == 40 && sp_thermal_is_low_power_capped(st)) return 30;
+    return eff;
+}
+
 SP_THERMAL_API int sp_thermal_screen_rate(const sp_thermal_state *st) {
     if (!st || !st->is_phone || st->display_max_hz <= 60) return 0;
-    int fps = sp_thermal_effective_fps(st);
-    return (fps == 48 || fps == 40) ? fps : 0;
+    return sp_thermal_effective_fps(st) == 40 ? 40 : 0;
 }
 
 SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st) {
@@ -271,8 +287,6 @@ SP_THERMAL_API int sp_thermal_update(sp_thermal_state *st, sp_thermal_level new_
 SP_THERMAL_API double sp_thermal_cadence_step(int effective_fps, int display_max_hz) {
     if (effective_fps <= 0) return 0.0;
     int hz = display_max_hz > 0 ? display_max_hz : 60;
-    // ProMotion iPhones natively support 48 Hz (20.833 ms = 240/5), which does not divide 120 evenly.
-    if (effective_fps == 48 && hz >= 120) return 1.0 / 48.0;
     if (effective_fps <= hz) {
         int refreshes = (hz + effective_fps - 1) / effective_fps;
         return (double)refreshes / (double)hz;
@@ -681,9 +695,7 @@ SP_THERMAL_API double sp_thermal_shown_tolerance(int display_max_hz) {
 }
 
 SP_THERMAL_API int sp_thermal_next_lower_even_fps(int fps) {
-    if (fps == 48) return 40;
-    if (fps == 40) return 30;
-    return 0;
+    return fps == 40 ? 30 : 0;
 }
 
 SP_THERMAL_API sp_thermal_shown_bucket sp_thermal_classify_shown_gap(double gap_s, double step_s,
@@ -702,6 +714,18 @@ SP_THERMAL_API sp_thermal_shown_bucket sp_thermal_classify_shown_gap(double gap_
 SP_THERMAL_API void sp_thermal_cadence_reset(sp_thermal_cadence_guard *g) {
     if (!g) return;
     memset(g, 0, sizeof *g);
+}
+
+SP_THERMAL_API void sp_thermal_cadence_ignore_for(sp_thermal_cadence_guard *g, double now_s, double duration_s) {
+    if (!g || !isfinite(now_s) || !isfinite(duration_s) || duration_s <= 0.0) return;
+    double until_s = now_s + duration_s;
+    g->prev_presented_s = 0.0;
+    g->win_on_time = 0;
+    g->win_early = 0;
+    g->win_late = 0;
+    g->bad_windows = 0;
+    g->prev_game_late = 0;
+    if (until_s > g->ignore_until_s) g->ignore_until_s = until_s;
 }
 
 SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_thermal_shown_stats *out) {
@@ -749,6 +773,14 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
         return 0;
     }
 
+    if (g->ignore_until_s > 0.0) {
+        if (presented_s < g->ignore_until_s) {
+            g->prev_game_late = 0;
+            return 0;
+        }
+        g->ignore_until_s = 0.0;
+    }
+
     // Only blame a late frame on the display if GPU finished with at least `req_margin` to spare
     // before the target refresh (defaulting to SP_THERMAL_PACER_MARGIN_S = 4.5 ms, plus any measured
     // pacer overshoot). On iOS, DVFS often lets GPU finish 1-3 ms before refresh (~92% busy);
@@ -786,8 +818,7 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
     if (on_time < SP_THERMAL_CADENCE_WINDOW / 2) {
         g->bad_windows++;
         if (g->bad_windows >= SP_THERMAL_CADENCE_BAD_WINDOWS) {
-            if (eff == 48) st->failed_rates |= SP_THERMAL_FAILED_48;
-            else if (eff == 40) st->failed_rates |= SP_THERMAL_FAILED_40;
+            if (eff == 40) st->failed_rates |= SP_THERMAL_FAILED_40;
             int resolved = sp_thermal_apply_failed_rates(eff, st->failed_rates);
             g->bad_windows = 0;
             g->prev_game_late = 0;

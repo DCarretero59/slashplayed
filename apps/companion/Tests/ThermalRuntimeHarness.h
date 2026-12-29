@@ -28,8 +28,10 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SPThermalRuntimeHarness : NSObject
 + (void)resetWithDisplayHz:(NSInteger)hz;
 + (void)resetWithDisplayHz:(NSInteger)hz isPhone:(BOOL)isPhone phoneHighRefresh:(BOOL)phoneHighRefresh;
-/// What spthermal.m last asked the screen for: 48, 40, or 0 for no wish.
+/// What spthermal.m last asked the screen for: 40, or 0 for no wish.
 + (int)screenRateWanted;
++ (void)setLowPowerMode:(BOOL)enabled;
++ (int)lowPowerCapped;
 + (void)attachLayer:(id)layer;
 + (void)detachLayer:(id)layer;
 + (void)applyUserFpsCap:(int)cap;

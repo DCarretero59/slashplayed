@@ -9,10 +9,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 ### Added
 
 - On 120 Hz ProMotion iPhones, **Settings > Display > Frame Rate** and the in-game two-finger touch
-  menu's **Display** submenu now offer **48 fps** and **40 fps** caps between **Unlimited** (which
-  stays at up to 60 fps on iPhone) and **30 fps**, giving you middle-ground choices between smoothness
-  and battery life. If the display cannot hold 48 or 40 fps evenly, Slashplayed automatically steps
-  down to the next lower even rate.
+  menu's **Display** submenu now offer a **40 fps** cap between **Unlimited** (which stays at up to
+  60 fps on iPhone) and **30 fps**, giving you a middle-ground choice between smoothness and battery
+  life. While Low Power Mode is on (or if the display cannot hold 40 fps evenly), Slashplayed
+  automatically steps down to 30 fps and returns to 40 fps once Low Power Mode turns off.
 
 - When another VPN is on, Slashplayed's **Use Slashplayed's VPN?** screen now has an unticked **Don't ask
   again** option (off by default) so you can agree once to switch to Slashplayed's VPN automatically at every

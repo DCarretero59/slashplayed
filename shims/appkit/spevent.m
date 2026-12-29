@@ -761,7 +761,7 @@ static BOOL sp_keyboard_return_pending(void);
 
 // spthermal.m: live mid-session Display quick controls (Frame Rate cap and Thermal Saver).
 static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *effective_fps_out,
-                                    int *thermal_cap_out,
+                                    int *thermal_cap_out, int *low_power_capped_out,
                                     int *inactive_out, int *cap_env_out, int *saver_env_out,
                                     int *options_out, int options_capacity, int *option_count_out);
 static void sp_thermal_apply_user_fps_cap(int cap);
@@ -1074,11 +1074,11 @@ static BOOL sp_chord_early_drag(void) {
     if (!sp_can_center_cursor()) centerCursor.attributes |= UIMenuElementAttributesDisabled;
     [items addObject:centerCursor];
 
-    int user_cap = 0, saver_on = 0, eff_fps = 0, thermal_cap = 0;
+    int user_cap = 0, saver_on = 0, eff_fps = 0, thermal_cap = 0, lp_capped = 0;
     int inactive = 0, cap_env = 0, saver_env = 0;
     int cap_options[SP_QC_MAX_CAP_OPTIONS] = {0};
     int cap_count = 0;
-    sp_thermal_quick_status(&user_cap, &saver_on, &eff_fps, &thermal_cap,
+    sp_thermal_quick_status(&user_cap, &saver_on, &eff_fps, &thermal_cap, &lp_capped,
                             &inactive, &cap_env, &saver_env,
                             cap_options, SP_QC_MAX_CAP_OPTIONS, &cap_count);
 
@@ -1092,6 +1092,7 @@ static BOOL sp_chord_early_drag(void) {
         [fpsActions addObject:act];
     }
     UIMenu *fpsMenu = [UIMenu menuWithTitle:sp_qc_frame_rate_menu_title(user_cap, eff_fps, thermal_cap,
+                                                                        lp_capped != 0,
                                                                         inactive != 0, cap_env != 0)
                                       image:[UIImage systemImageNamed:@"speedometer"]
                                  identifier:nil options:0 children:fpsActions];

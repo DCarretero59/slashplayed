@@ -159,13 +159,17 @@ final class QuickControlsTests: XCTestCase {
         var source: UnsafePointer<CChar>?
 
         // Valid presets persist as integers and resolve as "Settings".
-        for preset: Int64 in [60, 48, 40, 30] {
+        for preset: Int64 in [60, 40, 30] {
             sp_qc_persist_fps_cap(defaults, preset, capKey)
             XCTAssertEqual(defaults.object(forKey: capKey) as? Int, Int(preset))
             let resolved = sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: capKey)), &source)
             XCTAssertEqual(resolved, Int32(preset))
             XCTAssertEqual(source.map(String.init(cString:)), "Settings")
         }
+
+        // Legacy 48 persists as 40 (not Unlimited).
+        sp_qc_persist_fps_cap(defaults, 48, capKey)
+        XCTAssertEqual(defaults.object(forKey: capKey) as? Int, 40)
 
         // Unlimited (0) removes the key cleanly rather than leaving a stale integer.
         sp_qc_persist_fps_cap(defaults, 0, capKey)
@@ -202,26 +206,26 @@ final class QuickControlsTests: XCTestCase {
     // MARK: - Refresh-rate-filtered cap menu options and titles
 
     func testRefreshRateFilteredCapMenuOptions() {
-        // 120 Hz ProMotion iPad (with or without key): Unlimited, 60, 40, 30 (no 48).
+        // 120 Hz ProMotion iPad (with or without key): Unlimited, 60, 40, 30.
         for key: Int32 in [0, 1] {
             let ipad120 = sp_thermal_effective_display_hz(120, 0, key)
             XCTAssertEqual(ipad120, 120)
             XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 0), [0, 60, 40, 30])
             XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 30), [0, 60, 40, 30])
             XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 60), [0, 60, 40, 30])
-            // Persisted 48 from a phone backup stays visible on a 120 Hz iPad.
-            XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 48), [0, 60, 48, 40, 30])
+            // Legacy saved 48 normalizes to 40, so 48 never appears.
+            XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 48), [0, 60, 40, 30])
         }
 
-        // 120 Hz ProMotion iPhone (with or without key): Unlimited, 48, 40, 30 (Unlimited stays at 60).
+        // 120 Hz ProMotion iPhone (with or without key): Unlimited, 40, 30 (Unlimited stays at 60).
         for key: Int32 in [0, 1] {
             let iphone120 = sp_thermal_effective_display_hz(120, 1, key)
             XCTAssertEqual(iphone120, 120)
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 0), [0, 48, 40, 30])
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 48), [0, 48, 40, 30])
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 40), [0, 48, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 0), [0, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 40), [0, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 48), [0, 40, 30])
             // Persisted 60 from an iPad backup stays visible on a 120 Hz iPhone.
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 60), [0, 60, 48, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 60), [0, 60, 40, 30])
         }
 
         // 60 Hz iPhone and 60 Hz iPad (with or without key): Unlimited and 30.
@@ -234,9 +238,9 @@ final class QuickControlsTests: XCTestCase {
             }
         }
 
-        // A preset persisted on a 120 Hz display (60, 48, or 40) remains visible on a 60 Hz screen.
+        // A preset persisted on a 120 Hz display (60 or 40; legacy 48 -> 40) remains visible on a 60 Hz screen.
         XCTAssertEqual(capOptions(hz: 60, isPhone: 0, currentCap: 60), [0, 60, 30])
-        XCTAssertEqual(capOptions(hz: 60, isPhone: 1, currentCap: 48), [0, 48, 30])
+        XCTAssertEqual(capOptions(hz: 60, isPhone: 1, currentCap: 48), [0, 40, 30])
         XCTAssertEqual(capOptions(hz: 60, isPhone: 0, currentCap: 40), [0, 40, 30])
 
         // Non-preset, negative, and 64-bit-truncated caps are ignored on 60 Hz screens.
@@ -251,19 +255,19 @@ final class QuickControlsTests: XCTestCase {
         XCTAssertEqual(capOptions(hz: -60, isPhone: 1, currentCap: 0), [0, 30])
 
         // Buffer capacity bounds and NULL output safety.
-        XCTAssertEqual(sp_thermal_cap_options(120, 0, 0, nil, 5), 0)
-        var small = [Int32](repeating: -1, count: 5)
+        XCTAssertEqual(sp_thermal_cap_options(120, 0, 0, nil, 4), 0)
+        var small = [Int32](repeating: -1, count: 4)
         XCTAssertEqual(sp_thermal_cap_options(120, 0, 0, &small, 0), 0)
-        XCTAssertEqual(small, [-1, -1, -1, -1, -1])
+        XCTAssertEqual(small, [-1, -1, -1, -1])
         XCTAssertEqual(sp_thermal_cap_options(120, 0, 0, &small, 2), 2)
-        XCTAssertEqual(small, [0, 60, -1, -1, -1])
+        XCTAssertEqual(small, [0, 60, -1, -1])
     }
 
     func testSettingsAndQuickControlsShowIdenticalChoicesPerDeviceKind() {
         withCleanStandardDefaults {
             let configs: [(hz: Int, isPhone: Bool, key: Bool, expected: [Int32])] = [
-                (120, true, false, [0, 48, 40, 30]),
-                (120, true, true, [0, 48, 40, 30]),
+                (120, true, false, [0, 40, 30]),
+                (120, true, true, [0, 40, 30]),
                 (60, true, false, [0, 30]),
                 (60, true, true, [0, 30]),
                 (120, false, false, [0, 60, 40, 30]),
@@ -294,7 +298,7 @@ final class QuickControlsTests: XCTestCase {
                 if cfg.isPhone && cfg.hz == 120 && cfg.key {
                     XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 60)
                     XCTAssertEqual(
-                        sp_qc_frame_rate_menu_title(0, 60, 0, false, false),
+                        sp_qc_frame_rate_menu_title(0, 60, 0, false, false, false),
                         "Frame Rate: Unlimited"
                     )
                 } else {
@@ -302,11 +306,12 @@ final class QuickControlsTests: XCTestCase {
                 }
             }
 
-            // Cadence fallback shows the active rate in the Display menu, like a thermal cap.
-            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, false), "Frame Rate: 30 fps (Fallback)")
-            XCTAssertEqual(sp_qc_frame_rate_menu_title(48, 40, 0, false, false), "Frame Rate: 40 fps (Fallback)")
-            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, true), "Frame Rate: 30 fps (Fallback, Env)")
-            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 30, false, false), "Frame Rate: 30 fps (Thermal)")
+            // Low Power Mode and cadence fallback show the active rate and reason in the Display menu.
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, true, false, false), "Frame Rate: 30 fps (Low Power Mode)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, true, false, true), "Frame Rate: 30 fps (Low Power Mode, Env)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, false, false), "Frame Rate: 30 fps (Fallback)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, false, true), "Frame Rate: 30 fps (Fallback, Env)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 30, false, false, false), "Frame Rate: 30 fps (Thermal)")
         }
     }
 
@@ -484,15 +489,15 @@ final class QuickControlsTests: XCTestCase {
         XCTAssertEqual(sp_qc_fps_option_title(40), "40 fps")
         XCTAssertEqual(sp_qc_fps_option_title(30), "30 fps")
 
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(0, 0, 0, false, false), "Frame Rate: Unlimited")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(60, 60, 0, false, false), "Frame Rate: 60 fps")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(30, 30, 30, false, false), "Frame Rate: 30 fps")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(0, 30, 30, false, false), "Frame Rate: 30 fps (Thermal)")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(60, 40, 40, false, false), "Frame Rate: 40 fps (Thermal)")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(30, 20, 20, false, false), "Frame Rate: 20 fps (Thermal)")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(45, 45, 0, false, true), "Frame Rate: 45 fps (Env)")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(0, 0, 0, false, true), "Frame Rate: Unlimited (Env)")
-        XCTAssertEqual(sp_qc_frame_rate_menu_title(30, 30, 0, true, false), "Frame Rate (Inactive)")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(0, 0, 0, false, false, false), "Frame Rate: Unlimited")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(60, 60, 0, false, false, false), "Frame Rate: 60 fps")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(30, 30, 30, false, false, false), "Frame Rate: 30 fps")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(0, 30, 30, false, false, false), "Frame Rate: 30 fps (Thermal)")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(60, 40, 40, false, false, false), "Frame Rate: 40 fps (Thermal)")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(30, 20, 20, false, false, false), "Frame Rate: 20 fps (Thermal)")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(45, 45, 0, false, false, true), "Frame Rate: 45 fps (Env)")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(0, 0, 0, false, false, true), "Frame Rate: Unlimited (Env)")
+        XCTAssertEqual(sp_qc_frame_rate_menu_title(30, 30, 0, false, true, false), "Frame Rate (Inactive)")
 
         XCTAssertEqual(sp_qc_thermal_saver_title(true, false, false), "Thermal Saver: On")
         XCTAssertEqual(sp_qc_thermal_saver_title(false, false, false), "Thermal Saver: Off")

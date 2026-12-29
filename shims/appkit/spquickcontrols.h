@@ -13,7 +13,7 @@
 // Capacity for Frame Rate cap options passed to sp_thermal_cap_options. Kept decoupled from
 // spthermal.h because spevent.m includes this header before spthermal.m defines SP_THERMAL_API
 // as static in the libspAppKit.m unity build; spthermal.m enforces parity via _Static_assert.
-#define SP_QC_MAX_CAP_OPTIONS 5
+#define SP_QC_MAX_CAP_OPTIONS 4
 
 typedef struct {
     double x;
@@ -166,11 +166,12 @@ static inline sp_qc_paste_action sp_qc_paste_route(
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Persists a Frame Rate cap preset (30, 40, 48, or 60) or removes the key for Unlimited (0) or
-// invalid values, matching apps/client/spsettings.swift.
+// Persists a Frame Rate cap preset (30, 40, or 60; a legacy 48 becomes 40) or removes the key for
+// Unlimited (0) or invalid values, matching apps/client/spsettings.swift.
 static inline void sp_qc_persist_fps_cap(NSUserDefaults *_Nullable defaults, int64_t raw_cap, NSString *_Nullable key) {
     if (!defaults || !key.length) return;
-    if (raw_cap == 30 || raw_cap == 40 || raw_cap == 48 || raw_cap == 60) [defaults setInteger:(NSInteger)raw_cap forKey:key];
+    if (raw_cap == 48) raw_cap = 40;
+    if (raw_cap == 30 || raw_cap == 40 || raw_cap == 60) [defaults setInteger:(NSInteger)raw_cap forKey:key];
     else [defaults removeObjectForKey:key];
 }
 
@@ -186,13 +187,18 @@ static inline NSString *sp_qc_fps_option_title(int cap) {
 }
 
 // Submenu label for Frame Rate inside the touch menu's Display submenu, surfacing inactive
-// SP_HOVER_OFF dev runs, active Thermal Saver throttling, cadence fallback, and active SP_FPS_CAP
-// env overrides.
+// SP_HOVER_OFF dev runs, active Thermal Saver throttling, Low Power Mode, cadence fallback, and
+// active SP_FPS_CAP env overrides.
 static inline NSString *sp_qc_frame_rate_menu_title(int user_cap, int effective_fps, int thermal_cap,
+                                                    BOOL low_power_capped,
                                                     BOOL inactive, BOOL env_override) {
     if (inactive) return @"Frame Rate (Inactive)";
     if (thermal_cap > 0 && effective_fps > 0 && (user_cap <= 0 || effective_fps < user_cap))
         return [NSString stringWithFormat:@"Frame Rate: %d fps (Thermal)", effective_fps];
+    if (low_power_capped && effective_fps > 0)
+        return env_override
+            ? [NSString stringWithFormat:@"Frame Rate: %d fps (Low Power Mode, Env)", effective_fps]
+            : [NSString stringWithFormat:@"Frame Rate: %d fps (Low Power Mode)", effective_fps];
     if (user_cap > 0 && effective_fps > 0 && effective_fps < user_cap)
         return env_override
             ? [NSString stringWithFormat:@"Frame Rate: %d fps (Fallback, Env)", effective_fps]
