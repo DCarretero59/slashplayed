@@ -176,8 +176,9 @@ static void lower(void) {
     flow = YES;
     pthread_create(&t, NULL, flow_main, NULL);
     frames(80, NO);
+    // The 80th frame may have been the other thread's, and the change not asked for yet when this one is done.
+    CHECK(comes(^BOOL { return all_at(20); }), "two seconds of frames in time: at 20");
     settle();
-    CHECK(all_at(20), "two seconds of frames in time: at 20");
 }
 
 int main(int argc, char **argv) {

@@ -12,14 +12,16 @@ typedef struct {
     const char *name;
     int pool;       // the priority of the client's five "ThreadPool High" threads, 0: theirs
     bool main_low;  // the main thread on the slow cores until a frame runs late (spmainlow.m)
+    bool rest_low;  // and Metal's commit queue (spcommit.m) and the client's other two pools
 } spck_policy;
 
-// Few enough that each comes round five times in ten minutes. docs/internals/shims.md says why these, and what the others
+// Few enough that each comes round three times in ten minutes. docs/internals/shims.md says why these, and what the others
 // that were tried did. 20 is the kernel's priority for the utility class.
 static const spck_policy spck_policies[] = {
-    {"baseline", 0, false},
-    {"pool utility", 20, false},
-    {"main low, pool utility", 20, true},
+    {"baseline", 0, false, false},
+    {"pool utility", 20, false, false},
+    {"main low, pool utility", 20, true, false},
+    {"all but audio low", 20, true, true},
 };
 enum { SPCK_COUNT = sizeof spck_policies / sizeof *spck_policies - 1, SPCK_FRAMES_S = 30, SPCK_FULL_S = 25 };
 

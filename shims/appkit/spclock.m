@@ -26,7 +26,9 @@ typedef struct { sptr_ptcd main[2], pool[2]; BOOL main_ok, pool_ok; uint64_t all
 
 static int spck_on;  // 0: off; otherwise the first policy. Set before the stats thread starts
 static spck_plan spck_state;
-static sppl_pool spck_pool;
+static sppl_pool spck_pool, spck_others[2];
+static const char *const spck_other_names[2] = {"ThreadPool Mid", "ThreadPool Low"};
+static BOOL spck_commits_changed;
 static BOOL spck_main_changed;
 static int spck_undo_left, spck_undo_tries;  // the policy that isn't all undone yet, 0 for none
 static spck_counts spck_before, spck_after;
@@ -92,7 +94,7 @@ static spck_counts spck_read_counts(void) {
     __block spck_counts c = {0};
     __block int threads = 0, read = 0;
     c.main_ok = spck_add_counts(spck_main_tid, c.main);
-    sppl_each(^(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x) {
+    sppl_each(SPPL_NAME, ^(thread_act_t port, uint64_t tid, const thread_extended_info_data_t *x) {
         (void)port, (void)x;
         threads++, read += spck_add_counts(tid, c.pool);
     });
@@ -189,20 +191,45 @@ static BOOL spck_main_back(void) {
     return sppl_info(port, &x) && sppl_has(port, x.pth_policy, spck_main_priority);
 }
 
+// ---- the rest: what still keeps a fast core busy once the main thread and the pool have left them
+
+// libspMetal's, which has its own way to change it and back at once. NO: it can't here.
+static BOOL spck_commits(BOOL low) {
+    static BOOL (*set)(BOOL);
+    if (!set) set = (BOOL (*)(BOOL))dlsym(RTLD_DEFAULT, "sp_metal_commits_low");
+    return set && set(low);
+}
+
+static NSString *spck_rest_low(int priority) {
+    for (int i = 0; i < 2; i++) {
+        NSString *problem = sppl_lower(&spck_others[i], spck_other_names[i], priority);
+        if (!problem || problem == SPPL_NONE) continue;  // the client makes these when it needs them
+        spck_never = spck_others[i].never;
+        return problem;
+    }
+    // The client has made its queue long before the first policy, so this won't change.
+    if (!spck_commits(YES)) return spck_never = YES, @"Metal's commit queue can't be changed";
+    spck_commits_changed = YES;
+    return nil;
+}
+
 // ---- on and off
 
 // Why the policy isn't on, or nil. What it did before it failed is still to be undone.
 static NSString *spck_apply(const spck_policy *p, int fps) {
-    NSString *problem = p->pool ? sppl_lower(&spck_pool, p->pool) : nil;
+    NSString *problem = p->pool ? sppl_lower(&spck_pool, SPPL_NAME, p->pool) : nil;
     spck_never = p->pool && spck_pool.never;
+    if (!problem && p->rest_low) problem = spck_rest_low(p->pool);
     return problem ?: p->main_low ? spck_main_low(fps) : nil;
 }
 
 // Undoes whatever is still changed; YES once the kernel says all of it is as it was. Safe to call again.
 static BOOL spck_undo(void) {
-    if (spck_pool.count) sppl_restore(&spck_pool);
+    if (spck_commits_changed) spck_commits(NO), spck_commits_changed = NO;
+    BOOL pools = sppl_restore(&spck_pool);
+    for (int i = 0; i < 2; i++) if (!sppl_restore(&spck_others[i])) pools = NO;
     if (spck_main_changed && spck_main_back()) spck_main_changed = NO;
-    return !spck_pool.count && !spck_main_changed;
+    return pools && !spck_main_changed;
 }
 
 // ---- the windows, on the stats thread

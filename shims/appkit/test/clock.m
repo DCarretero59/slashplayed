@@ -1,8 +1,8 @@
 // The trial of the client's threads on the slow cores (spclock.m and spmainlow.m, SP_CLOCK_TRIAL) on the Mac, with the real
 // stats path (spstats.m) and spuikit.m, on a toy client of our own: a main thread with a class and five "ThreadPool High"
-// threads with a priority of their own. The shown frames are made up; the classes and priorities are the kernel's.
+// threads with a priority of their own, and a few of the other pools'. The shown frames are made up; the classes and priorities are the kernel's.
 // Built as threads.m is; one case per process:
-//   ./clock <schedule|adapt|off|round|raise|late|client|lent|slipped|gone|classes|noclass|background|stuck|unlimited|lowpower|latebase|capchange|ab|feature|nopool>
+//   ./clock <schedule|adapt|off|round|raise|late|client|lent|slipped|gone|classes|noclass|background|stuck|unlimited|lowpower|latebase|capchange|ab|feature|nopool|nometal>
 #import <UIKit/UIKit.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
@@ -103,6 +103,16 @@ static qos_class_t class_of(pthread_t t) {
     return q;
 }
 static qos_class_t main_was;
+
+// The client's other pools, and libspMetal's switch (spcommit.m has its own test, commit.m).
+enum { OTHERS = 3 };
+static const struct { const char *name; int has; } others[OTHERS] = {{"ThreadPool Mid 0", 39}, {"ThreadPool Low 0", 31}, {"ThreadPool Low 1", 10}};
+static pthread_t other[OTHERS];
+static _Atomic BOOL commits_low, no_commits;
+__attribute__((visibility("default"))) BOOL sp_metal_commits_low(BOOL low) {
+    commits_low = low && !no_commits;
+    return !no_commits;
+}
 static int main_priority_was;
 
 static NSString *wrong(int policy) {
@@ -117,6 +127,12 @@ static NSString *wrong(int policy) {
         if (kernel_priority(pool[i]) != has || stored_priority(pool[i]) != has)
             return [NSString stringWithFormat:@"pool thread %d at %d", i, kernel_priority(pool[i])];
     }
+    for (int i = 0; i < OTHERS && other[i]; i++) {
+        int has = p->rest_low ? MIN(others[i].has, 20) : others[i].has;
+        if (kernel_priority(other[i]) != has || stored_priority(other[i]) != has)
+            return [NSString stringWithFormat:@"%s at %d", others[i].name, kernel_priority(other[i])];
+    }
+    if (commits_low != p->rest_low) return commits_low ? @"commits are low" : @"commits aren't low";
     return nil;
 }
 
@@ -179,6 +195,18 @@ static void *pool_main(void *arg) {
     return NULL;
 }
 
+static void *other_main(void *arg) {
+    int i = (int)(intptr_t)arg, policy;
+    pthread_setname_np(others[i].name);
+    struct sched_param p;
+    pthread_getschedparam(pthread_self(), &policy, &p);
+    p.sched_priority = others[i].has;
+    pthread_setschedparam(pthread_self(), policy, &p);
+    pool_ready++;
+    for (;;) usleep(1000);
+    return NULL;
+}
+
 // Waits for what pool thread 0 holds most of the time, above it.
 static void *waiter_main(void *unused) {
     (void)unused;
@@ -207,7 +235,8 @@ static BOOL until(BOOL (^done)(void)) {
 static BOOL pool_later;
 static void make_pool(void) {
     for (int i = 0; i < POOL; i++) pthread_create(&pool[i], NULL, pool_main, (void *)(intptr_t)i);
-    CHECK(until(^BOOL { return pool_ready == POOL; }), "the pool");
+    for (int i = 0; i < OTHERS; i++) pthread_create(&other[i], NULL, other_main, (void *)(intptr_t)i);
+    CHECK(until(^BOOL { return pool_ready == POOL + OTHERS; }), "the pools");
 }
 
 static void start(const char *trial) {
@@ -275,16 +304,16 @@ int main(int argc, char **argv) {
     held_look(out);
 
     if (!strcmp(mode, "schedule")) {
-        CHECK(!spck_parse(NULL) && !spck_parse("") && !spck_parse("0") && !spck_parse("-1") && !spck_parse("3") && !spck_parse("1x") &&
+        CHECK(!spck_parse(NULL) && !spck_parse("") && !spck_parse("0") && !spck_parse("-1") && !spck_parse("4") && !spck_parse("1x") &&
               !spck_parse("ab"), "off, or not a policy");
-        CHECK(spck_parse("1") == 1 && spck_parse("2") == 2, "the first policy");
-        CHECK(SPCK_COUNT == 2, "two, for five rounds in ten minutes");
+        CHECK(spck_parse("1") == 1 && spck_parse("3") == 3, "the first policy");
+        CHECK(SPCK_COUNT == 3, "three, for three rounds in ten minutes");
         const spck_window good = {.secs = 31, .fps = 40, .late = 3, .shown = 1240, .play = true};
         spck_plan p = {.turn = 1};
-        int want[] = {1, 0, 2, 0, 1, 0, 2, 0};
+        int want[] = {1, 0, 2, 0, 3, 0, 1, 0};
         for (int i = 0; i < 8; i++) CHECK(spck_next(&p, &good) == want[i], "window %d: %d", i + 1, want[i]);
-        p = (spck_plan){.turn = 2};
-        CHECK(spck_next(&p, &good) == 2 && !spck_next(&p, &good) && spck_next(&p, &good) == 1, "from 2, round the end");
+        p = (spck_plan){.turn = 3};
+        CHECK(spck_next(&p, &good) == 3 && !spck_next(&p, &good) && spck_next(&p, &good) == 1, "from 3, round the end");
         // Exactly 5% stays, a frame more goes.
         spck_window w = good;
         w.shown = 1200, w.late = 60;
@@ -295,7 +324,8 @@ int main(int argc, char **argv) {
         p.now = 2;
         CHECK(!spck_next(&p, &w) && p.dropped[2], "twice, and it's dropped");
         CHECK(!spck_leave(60, 40) && spck_leave(61, 40) && !spck_leave(90, 60) && spck_leave(91, 60), "at once past a whole window's 5%%");
-        CHECK(spck_next(&p, &good) == 1 && !spck_next(&p, &good) && spck_next(&p, &good) == 1, "2 isn't used again");
+        CHECK(spck_next(&p, &good) == 1 && !spck_next(&p, &good) && spck_next(&p, &good) == 3, "2 isn't used again");
+        p.now = 1;
         w = good, w.left = true, w.shown = 1300, w.late = 61;
         CHECK(!spck_next(&p, &w) && p.late[1] == 1 && !p.dropped[1], "one that was left counts, whatever the window's share");
         p.now = 1;
@@ -351,13 +381,14 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "round")) {
         start("1");
         CHECK(windows(10), "ten windows");
-        CHECK([order() hasPrefix:@"0 1 0 2 0 1 0 2 0 1"], "A B A C A B: %s", order().UTF8String);
+        CHECK([order() hasPrefix:@"0 1 0 2 0 3 0 1 0 2"], "A B A C A D: %s", order().UTF8String);
         CLEAN();
         for (int i = 1; i <= SPCK_COUNT; i++) CHECK(looks_at[i] > 5, "policy %d looked at %d times", i, looks_at[i]);
         CHECK(!logged(@"can't be used") && !logged(@"NOT all undone") && !logged(@"LEFT"), "all used, all undone");
         NSString *l = lines()[3];
         CHECK([l hasPrefix:@"[sp:AppKit] clock trial: 2 \"main low, pool utility\", "] && [l containsString:@"cap 40 fps, late 0 of 1200 (0.0%) | main "] &&
               [l containsString:@" | main raised in "] && [l hasSuffix:@"| undone | next: 0 \"baseline\""], "the line: %s", l.UTF8String);
+        CHECK([lines()[5] containsString:@"clock trial: 3 \"all but audio low\", "] && [lines()[5] containsString:@" | main raised in "], "and %s", [lines()[5] UTF8String]);
         CHECK(![l containsString:@"main ?"] && ![l containsString:@"pool ?"] && ![l containsString:@"all ?"], "with all counters");
         CHECK(!spml_running && !spml_raised && !spml_hold, "no override is left");
     } else if (!strcmp(mode, "raise")) {
@@ -404,12 +435,12 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "late")) {
         late_in[1] = 61;
         start("1");
-        CHECK(windows(10), "ten windows");
-        CHECK([order() hasPrefix:@"0 1 0 2 0 1 0 2 0 2"], "1 has a second go, and no third: %s", order().UTF8String);
+        CHECK(windows(14), "fourteen windows");
+        CHECK([order() hasPrefix:@"0 1 0 2 0 3 0 1 0 2 0 3 0 2"], "1 has a second go, and no third: %s", order().UTF8String);
         CLEAN();
         CHECK(looks_at[1] == 4, "left at the first look, both times: %d", looks_at[1]);
         CHECK([lines()[1] containsString:@"LEFT: too many late frames, tried once more | undone"], "%s", [lines()[1] UTF8String]);
-        CHECK([lines()[5] containsString:@"LEFT: too many late frames, not used again | undone"], "%s", [lines()[5] UTF8String]);
+        CHECK([lines()[7] containsString:@"LEFT: too many late frames, not used again | undone"], "%s", [lines()[7] UTF8String]);
         CHECK(![lines()[2] containsString:@"too short"], "a whole baseline after it");
     } else if (!strcmp(mode, "client")) {
         // The client sets a priority of its own while a policy is on: it's the client's.
@@ -431,8 +462,8 @@ int main(int argc, char **argv) {
         pthread_t waiter;
         pthread_create(&waiter, NULL, waiter_main, NULL);
         start("1");
-        CHECK(windows(4), "four windows");
-        CHECK([order() hasPrefix:@"0 1 0 2"] && !logged(@"can't be used") && !logged(@"NOT all undone"), "used and undone: %s", order().UTF8String);
+        CHECK(windows(6), "six windows");
+        CHECK([order() hasPrefix:@"0 1 0 2 0 3"] && !logged(@"can't be used") && !logged(@"NOT all undone"), "used and undone: %s", order().UTF8String);
     } else if (!strcmp(mode, "slipped")) {
         start("2");
         CHECK(on(2), "the main thread is low");
@@ -488,7 +519,7 @@ int main(int argc, char **argv) {
         spck_main_wait = 2e9;
         CHECK(comes(^BOOL { return logged(@"undone now"); }), "the undo is read back");
         check_looks = YES;
-        CHECK(on(1), "and the next policy has its turn");
+        CHECK(on(3), "and the next policy has its turn");
         CLEAN();
     } else if (!strcmp(mode, "stuck")) {
         start("2");
@@ -497,7 +528,7 @@ int main(int argc, char **argv) {
         spck_main_wait = 0.04e9;
         go();
         CHECK(until(^BOOL { return logged(@"STOPPED: a policy couldn't be undone"); }), "a main thread that never gets to it ends the trial");
-        CHECK(!looks_at[1], "no other policy was started");
+        CHECK(!looks_at[1] && !looks_at[3], "no other policy was started");
         CHECK(kernel_priority(pthread_self()) == main_priority_was, "and it's held up all the while");
         NSUInteger n = lines().count;
         for (int i = 0; i < 500; i++) pump();
@@ -549,11 +580,20 @@ int main(int argc, char **argv) {
         start("1");
         CHECK(windows(2), "two windows");
         CHECK([order() hasPrefix:@"0 0"] && [lines()[0] containsString:@"1 \"pool utility\" can't be used this time: no pool threads"] &&
-              [lines()[0] containsString:@"2 \"main low, pool utility\" can't be used this time"], "neither yet: %s", [lines()[0] UTF8String]);
+              [lines()[0] containsString:@"2 \"main low, pool utility\" can't be used this time"], "none yet: %s", [lines()[0] UTF8String]);
         make_pool();
         check_looks = YES;
         CHECK(on(1), "one");
         CHECK(on(2), "and the other, later");
+        CLEAN();
+    } else if (!strcmp(mode, "nometal")) {
+        // Metal takes no commit queue of ours: the third policy isn't used, and what it had lowered before it knew is undone.
+        no_commits = YES;
+        start("3");
+        CHECK(windows(6), "six windows");
+        CHECK([order() hasPrefix:@"0 1 0 2 0 1"] && [lines()[0] containsString:@"3 \"all but audio low\" can't be used: Metal's commit queue can't be changed"],
+              "the other two: %s", order().UTF8String);
+        CHECK(!logged(@"NOT all undone"), "all undone");
         CLEAN();
     } else if (!strcmp(mode, "ab")) {
         setenv("SP_CAP_QUEUE", "ab", 1);

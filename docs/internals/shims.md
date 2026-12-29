@@ -1399,13 +1399,14 @@ them took nearly a quarter off the CPU's ([SP_POOL_CORES](#the-worker-pool-on-th
 measures now (`shims/appkit/spclock.m`, its schedule in `spclock.h`).
 
 Each window of the `stats:` line (about 31 s) has one policy or none, A B A C A B …, so each policy has a baseline just before
-and just after it, and the phone getting warmer cancels out. Each comes round five times in ten minutes. `SP_CLOCK_TRIAL=2`
-begins with the second.
+and just after it, and the phone getting warmer cancels out. Each comes round three times in ten minutes. `SP_CLOCK_TRIAL=2`
+begins with the second, `3` with the third.
 
 | | Policy | Why |
 | --- | --- | --- |
 | 1 | pool utility | The five "ThreadPool High" threads at priority 20, the utility class's: slow cores only. |
 | 2 | main low, pool utility | The same, and the main thread starts each frame on the slow cores (`spmainlow.m`). In a crowd it does one instruction a cycle at 3.9 GHz, waiting for memory; a slow core does nearly as many a cycle, for much less energy. |
+| 3 | all but audio low | The second, Metal's commit work (below), and the client's "ThreadPool Mid" and "ThreadPool Low" threads at priority 20. As long as anything keeps a fast core awake, its whole cluster is. |
 
 **The main thread is raised when a frame runs late.** It has the utility class, and a thread of our own raises it with
 `pthread_override_qos_class_start_np` once the frame's work has gone on for a while. Work is what lies between two waits for
@@ -1418,7 +1419,20 @@ slow cores at 60 fps than at 40.
 override holds it up from before the class goes down until the thread that raises it runs, and from before that thread ends
 until the class is back.
 
-**It needs** `SP_MAIN_QOS=1` for the second policy: without it the main thread has no class, and an override changes nothing.
+**Metal's commit work** is what most of the unnamed threads do (`com.Metal.CommandQueueDispatch` in `SP_THREAD_REPORT`): one
+kernel call for every command buffer, always in the user-interactive class, whatever class commits. A command queue takes a
+dispatch queue of ours for it, so with the trial on `shims/metal/spcommit.m` makes each one with a queue in the utility class.
+Retargeting that queue later is undefined, by libdispatch's own header, so it's raised instead: an empty block of the
+user-interactive class goes ahead of each commit, and the queue runs at that class until it's empty. The third policy leaves
+those blocks out. The setter, `setCommitQueue:`, isn't in Metal's headers. Without it Metal's queues stay as they are, the log
+says so once, and the third policy isn't used. With the trial on, `SP_THREAD_REPORT` lists this work as `sp commit`.
+
+On an M4, with a toy of 91 passes in 16 command buffers a frame at 40 fps, everything else low already, and "low" the
+background class, as macOS lets the utility class on the fast cores: with the GPU busy for 22 of 25 ms, this took 28 to 48% off
+the CPU's energy in three runs. With the GPU half busy it saved nothing: the system had put the commits on slow cores by
+itself. A commit reached a free GPU up to 0.7 ms later (95th percentile), and a picture was done 0.8 to 1.1 ms later (median).
+
+**It needs** `SP_MAIN_QOS=1` for the second and third policies: without it the main thread has no class, and an override changes nothing.
 A policy only follows a whole baseline window of play, with the same cap or none all through, out of Low Power Mode, with at
 most 5% of its frames late. One that can't be used for now (no pool yet, or a thread with a waiting one's priority for a
 moment) has its next turn as usual. Pick 40 fps itself, not Automatic, which changes the cap by the scene and ends a window
@@ -1454,11 +1468,11 @@ Without a cap it says `cap 60 fps` and `no cap`. Compare a policy with the mean 
 - **A low thread's timers are late,** by more than a frame at times. The client waits for a drawable, not for a timer, but a
   sleep on the main thread would show as late frames.
 - **The threads that present** are the system's own workers, which nothing outside can lower. `presents from` says their class
-  and `neither` the energy of all but the main thread and the pool, so it shows whether they follow the main thread's class. The
-  other pools do about 3% of the work, less than the trial can tell from noise. The audio threads are never touched.
+  and `neither` the energy of all but the main thread and the pool, which is where the third policy differs from the second.
+  The audio threads are never touched: a dropout is worse than what they use.
 
 `ClockTrialTests` runs it on a toy client on the Mac, with every class and priority read from the kernel: the order, the undo,
-the early exit, the raising, and nothing at all when it's off.
+the early exit, the raising, and nothing at all when it's off. `CommitClassTests` runs `spcommit.m` on the Mac's own Metal.
 
 ## Logs and diagnostics
 

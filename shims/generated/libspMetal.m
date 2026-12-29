@@ -173,6 +173,8 @@ static void spd_install(id<MTLDevice> dev);
 static void spdd_install(id<MTLDevice> dev);
 // SP_COLOR_DRAW: a pass drawn straight into the copy the next one reads (shims/metal/spcolordraw.m, #included below).
 static void spcd_install(id<MTLDevice> dev);
+// SP_CLOCK_TRIAL: the class of Metal's own commit work (shims/metal/spcommit.m, #included below).
+static void spcq_install(id<MTLDevice> dev);
 
 static void sp_add_device_props(id dev) {
     static dispatch_once_t once;
@@ -202,6 +204,7 @@ static void sp_add_device_props(id dev) {
         spd_install(dev);
         spdd_install(dev);  // after the dump: it sees what's encoded, not what was asked for
         spcd_install(dev);
+        spcq_install(dev);
     });
 }
 
@@ -223,3 +226,4 @@ void sp_MTLRemoveDeviceObserver(id observer) {}
 #include "../metal/spgpudump.m"
 #include "../metal/spdepthdraw.m"
 #include "../metal/spcolordraw.m"
+#include "../metal/spcommit.m"
