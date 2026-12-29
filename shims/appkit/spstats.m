@@ -310,9 +310,20 @@ static NSString *sp_stats_scenes(void) {
     return out.length ? out : @"\n    no connected scenes";
 }
 
+// Wait-free coordination so sphitch.m and spthreads.m never suspend the main thread at the same time.
+// Main never touches this flag, so it cannot deadlock even if main is stopped inside a lock.
+static _Atomic BOOL sp_main_sampling;
+
+#include "sphitch.m"
+#include "spthreads.m"
+#include "sppool.m"
+#include "spmainlow.m"
+#include "spclock.m"
+
 static void *sp_stats_watch(void *unused) {
     (void)unused;
-    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+    // A trial's thread has to be on time to leave a policy, with the client's threads at any priority.
+    pthread_set_qos_class_self_np(spck_on ? QOS_CLASS_USER_INITIATED : QOS_CLASS_BACKGROUND, 0);
     uint64_t last = sp_frame_now();
     spf_window w = {0};
     sp_frame_top top[3] = {{0}};
@@ -322,21 +333,22 @@ static void *sp_stats_watch(void *unused) {
         w = (spf_window){0};
         dispatch_async(dispatch_get_main_queue(), ^{ sp_shown_refresh(), sp_power_refresh(); });
         BOOL cut = NO;
+        if (spck_on) spck_window_begin();
         for (int i = 0; i < 6 && !cut; i++) @autoreleasepool {
             sp_look_arm();
-            cut = sp_stats_rest(mode, 1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
+            cut = spck_on ? spck_rest(mode, 1) : sp_stats_rest(mode, 1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
             if (sp_look_take(&w.gpu)) w.looks++;
             if (sp_thermal_auto_wanted()) {
                 sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
                                      (mode & 3) == SP_MODE_ACTIVE);
                 for (int j = 0; j < 4 && !cut; j++) {
-                    cut = sp_stats_rest(mode, 1);
+                    cut = spck_on ? spck_rest(mode, 1) : sp_stats_rest(mode, 1);
                     if (sp_thermal_auto_wanted())
                         sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
                                              (mode & 3) == SP_MODE_ACTIVE);
                 }
             } else {
-                if (!cut) cut = sp_stats_rest(mode, 4);
+                if (!cut) cut = spck_on ? spck_rest(mode, 4) : sp_stats_rest(mode, 4);
             }
             sp_stats_gaps();
         }
@@ -349,22 +361,18 @@ static void *sp_stats_watch(void *unused) {
         double secs = (now - last) / 1e9;
         @autoreleasepool {
             sp_thermal_poll();
+            BOOL playing = (next & 3) == SP_MODE_ACTIVE;
+            spck_window trial = {0};
+            if (spck_on) trial = spck_window_end(secs, playing && mode == next);
             sp_stats_line(secs, &w, mode, next);
             sp_stats_memory(secs, mode, next);
             sp_stats_meter(secs);
+            if (spck_on) spck_turn(&trial, w.frames, playing);
         }
         last = now, mode = next;
     }
     return NULL;
 }
-
-// Wait-free coordination so sphitch.m and spthreads.m never suspend the main thread at the same time.
-// Main never touches this flag, so it cannot deadlock even if main is stopped inside a lock.
-static _Atomic BOOL sp_main_sampling;
-
-#include "sphitch.m"
-#include "spthreads.m"
-#include "sppool.m"
 
 static void sp_stats_start(void) {
     static BOOL started;
@@ -374,12 +382,13 @@ static void sp_stats_start(void) {
     // Apple requires reading thermalState before registering for NSProcessInfoThermalStateDidChangeNotification.
     (void)NSProcessInfo.processInfo.thermalState;
     sp_stats_wake = dispatch_semaphore_create(0);
+    spck_start();
     pthread_t t;
     pthread_create(&t, NULL, sp_stats_watch, NULL);
     pthread_detach(t);
     sphi_start();
     sptr_start();
-    sppl_start();
+    if (!spck_on) sppl_start();  // a trial's baselines have the pool as it was
     NSSet *thermal = [NSSet setWithObjects:NSProcessInfoThermalStateDidChangeNotification,
                                            NSProcessInfoPowerStateDidChangeNotification, nil];
     NSDictionary<NSNotificationName, NSString *> *events = @{

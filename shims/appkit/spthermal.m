@@ -1277,6 +1277,15 @@ static BOOL sp_thermal_take_latency_line(char *out, size_t size) {
     return YES;
 }
 
+// The window's shown frames so far, and how many of them were late, without starting the count again (spclock.m).
+static void sp_thermal_shown_peek(int *late, int *shown) {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    sp_thermal_shown_stats s = sp_thermal_shown;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    *late = s.one_late + s.later;
+    *shown = s.on_time + s.early + *late;
+}
+
 // Called once per stats window from spstats.m (background thread), separate from `cap latency:`.
 // Reports actual shown-frame gap buckets (on time, early, one refresh late, later) while a cap is on.
 static BOOL sp_thermal_take_shown_line(char *out, size_t size) {

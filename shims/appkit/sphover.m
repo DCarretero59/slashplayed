@@ -466,7 +466,7 @@ static _Atomic(void *) sp_present_after_orig_imp;
 static void sp_present(id self, SEL _cmd, id drawable) {
     sp_loading_frame();
     void *client_layer = sp_thermal_match_client_layer(drawable);
-    if (client_layer) sp_stats_frame(self);
+    if (client_layer) sp_stats_frame(self), spck_present(drawable);
     sp_hover_capture(self, drawable, client_layer);
     if (sp_thermal_intercept_present(self, drawable, client_layer, SP_THERMAL_PRESENT_RELATIVE, NO, 0.0)) return;
     sp_present_fn orig = (sp_present_fn)atomic_load_explicit(&sp_present_orig_imp, memory_order_acquire);
@@ -475,7 +475,7 @@ static void sp_present(id self, SEL _cmd, id drawable) {
 static void sp_present_at(id self, SEL _cmd, id drawable, CFTimeInterval t) {
     sp_loading_frame();
     void *client_layer = sp_thermal_match_client_layer(drawable);
-    if (client_layer) sp_stats_frame(self);
+    if (client_layer) sp_stats_frame(self), spck_present(drawable);
     sp_hover_capture(self, drawable, client_layer);
     if (sp_thermal_intercept_present(self, drawable, client_layer, SP_THERMAL_PRESENT_AT_TIME, NO, t)) return;
     sp_present_time_fn orig = (sp_present_time_fn)atomic_load_explicit(&sp_present_at_orig_imp, memory_order_acquire);
@@ -484,7 +484,7 @@ static void sp_present_at(id self, SEL _cmd, id drawable, CFTimeInterval t) {
 static void sp_present_after(id self, SEL _cmd, id drawable, CFTimeInterval t) {
     sp_loading_frame();
     void *client_layer = sp_thermal_match_client_layer(drawable);
-    if (client_layer) sp_stats_frame(self);
+    if (client_layer) sp_stats_frame(self), spck_present(drawable);
     sp_hover_capture(self, drawable, client_layer);
     if (sp_thermal_intercept_present(self, drawable, client_layer, SP_THERMAL_PRESENT_RELATIVE, YES, t)) return;
     sp_present_time_fn orig = (sp_present_time_fn)atomic_load_explicit(&sp_present_after_orig_imp, memory_order_acquire);

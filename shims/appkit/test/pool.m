@@ -50,6 +50,7 @@ static void sp_thermal_poll(void) {}
 static void sp_thermal_on_state_change(void) {}
 static BOOL sp_thermal_take_latency_line(char *out, size_t size) { (void)out; (void)size; return NO; }
 static BOOL sp_thermal_take_shown_line(char *out, size_t size) { (void)out; (void)size; return NO; }
+static void sp_thermal_shown_peek(int *late, int *shown) { *late = *shown = 0; }  // the trial's (spclock.m), off here
 static int sp_thermal_auto_wanted(void) { return 0; }
 static void sp_thermal_note_present_gap(uint64_t gap_ns) { (void)gap_ns; }
 static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) { (void)total_frames; (void)is_active_mode; }
