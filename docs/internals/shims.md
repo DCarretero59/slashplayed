@@ -724,6 +724,38 @@ With `SP_GPU_DUMP`, the dump shows what was encoded: the pass with one draw more
 The companion's `DepthDrawTests` draw the same frames with it on and off, for each kind of call above and hundreds at
 random, and compare the bits of every target.
 
+### A colour copy, drawn (SP_COLOR_DRAW)
+
+Another experiment, off by default, that no player has. The client draws a full-screen pass into one texture, copies all
+of that to a second one, and in the next pass draws on in the first, reading the second. With `SP_COLOR_DRAW=1`,
+`shims/metal/spcolordraw.m` draws the first pass straight into the second texture, leaves the copy out, and starts the
+next pass by drawing the second texture into the first instead of loading it. Both end with the same bits. On an M4
+that's 0.20 to 0.41 ms of GPU time a frame (`research/colordraw`). Off, it's one `getenv`, and nothing is hooked.
+
+**Three steps written down.** Whether the first pass may draw elsewhere is only known when the next one has ended: a
+copy has to follow, and the next pass mustn't read its own target, whose old contents wouldn't be there. So nothing is
+encoded until then. The client gets stand-ins for the two encoders and the blit's, which write its calls down, and the
+command buffer is held as a depth copy's is (above). Any call outside the few these know, on any of the four, first
+has everything encoded just as the client asked for it, and then goes to the real object: a fence, a tile shader, an
+indirect draw, a second copy, another encoder, a commit, or a method added in a later OS.
+
+**Which passes.** Only a first pass into a texture that such a copy was made of before is written down, so other passes
+cost a look at their first target. A texture it was wrong about 20 times in a row is forgotten. The first pass must
+have one target that it doesn't load, and no depth; the next one must load and store that target alone, with depth and
+stencil or without. The copy must be of all of one plain RGBA16F texture to another that's private, tracked, not from a
+heap, and that no shader may write. Neither pass may bind the first texture, nor the first pass the second.
+
+**What turns it off for good**: the client asking for the handle of an RGBA16F target, or putting one in an argument
+buffer, since a shader could then read it with no call that says so; and a GPU on which the draw doesn't give back
+every value a half can have, bit for bit, which is checked at the start.
+
+**Comparing.** As for `SP_DEPTH_DRAW`, with `colordraw:` in the log. Only one of the two can be `ab` at a time. An iPhone lowers
+its GPU's clock when there's less to do, so the GPU time may hardly change even where there's a saving: look at power
+too, or at the passes themselves with `SP_GPU_DUMP`.
+
+The companion's `ColorDrawTests` draw the same frames with it on and off, for each kind of call above and hundreds at
+random, in command buffers that retain what they use and ones that don't, and compare the bits of every target.
+
 ## iPad
 
 iPadOS behaves like visionOS for everything on this page and in [Running the client](loading.md) (TXM and

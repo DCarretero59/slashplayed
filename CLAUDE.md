@@ -89,7 +89,8 @@ the owner asks for it.
 - `scripts/`: `build-idevice.sh` (idevice from source at a pinned commit, Rust pinned: `macos` for the
   companion, `ios`/`xros` for the on-device JIT helper; into `work/idevice/`, with `<platform>/licenses/`),
   `gpudump.py` (reads the frames `SP_GPU_DUMP` has the Metal shim, `shims/metal/spgpudump.m`, write down),
-  `depthdraw.py` (the on and off blocks of the `SP_DEPTH_DRAW=ab` experiment, `shims/metal/spdepthdraw.m`),
+  `depthdraw.py` (the on and off blocks of the `SP_DEPTH_DRAW=ab` and `SP_COLOR_DRAW=ab` experiments,
+  `shims/metal/spdepthdraw.m` and `spcolordraw.m`),
   `fetch-font.sh` (Goodmountain, the start screen's and the site's face, OTF and woff2, and its license, at a
   pinned commit and checked SHA-256, into `work/fonts/`: its license forbids changing the file, so it's never
   committed), `site-preview.sh` (`site/` staged as Pages deploys it, font included, served on 127.0.0.1),
@@ -102,7 +103,7 @@ the owner asks for it.
   (MoP Classic, `_classic_`, not Classic Era), `retail`; `SP_INSTALL`); `recon/` for maintainers
   (`regen.sh`, `bucket.py`, `gen_stubs.py`, `verify_binds.py`, `check_exports.py`, `check-patch.sh`);
   `release/` (`release.sh`, `appcast-merge.sh`, `update-test.sh`).
-- `research/{jittest,loadertest,metaltest,dlopentest,depthdraw,staytest}`: the experiments, each with a README; `docs/research.md`.
+- `research/{jittest,loadertest,metaltest,dlopentest,depthdraw,colordraw,staytest}`: the experiments, each with a README; `docs/research.md`.
   `research/guestloadtest/` is a README only: its loader and toy are `apps/client/spguest.*` and `guesttest/`.
 - `work/`, `build/`: gitignored output. `work/` holds thinned clients and game data: never commit it.
 

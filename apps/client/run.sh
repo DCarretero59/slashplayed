@@ -55,6 +55,8 @@
 # short compute encoder too); scripts/gpudump.py reads them.
 # SP_DEPTH_DRAW=1 has the Metal shim (shims/metal/spdepthdraw.m, an experiment) draw a whole depth copy in the pass that
 # loads it, instead of copying it first; ab: on and off in turn, with both's GPU time in the log (scripts/depthdraw.py).
+# SP_COLOR_DRAW=1 has it (shims/metal/spcolordraw.m, an experiment) draw a pass straight into the copy the next pass
+# reads, instead of copying it there; ab as for SP_DEPTH_DRAW, of which only one at a time.
 # SP_HITCH_STACKS=<ms> has the AppKit shim (shims/appkit/sphitch.m) log what the main thread was doing in each
 # frame longer than that (1: 80 ms, at least 50), as "hitch:" records with stacks in Documents/spconsole.log.
 # SP_MEMORY_TAGS=<seconds> has the AppKit shim (shims/system/spmemtags.h) log once, that long after the game's first
@@ -89,6 +91,7 @@ fi
 [ -n "$SP_HOVER_BLIT" ] && export DEVICECTL_CHILD_SP_HOVER_BLIT=$SP_HOVER_BLIT
 [ -n "$SP_GPU_DUMP" ] && export DEVICECTL_CHILD_SP_GPU_DUMP=$SP_GPU_DUMP
 [ -n "$SP_DEPTH_DRAW" ] && export DEVICECTL_CHILD_SP_DEPTH_DRAW=$SP_DEPTH_DRAW
+[ -n "$SP_COLOR_DRAW" ] && export DEVICECTL_CHILD_SP_COLOR_DRAW=$SP_COLOR_DRAW
 [ -n "$SP_HITCH_STACKS" ] && export DEVICECTL_CHILD_SP_HITCH_STACKS=$SP_HITCH_STACKS
 [ -n "$SP_MEMORY_TAGS" ] && export DEVICECTL_CHILD_SP_MEMORY_TAGS=$SP_MEMORY_TAGS
 [ -n "$SP_STAY_CONNECTED" ] && export DEVICECTL_CHILD_SP_STAY_CONNECTED=$SP_STAY_CONNECTED

@@ -165,7 +165,8 @@ static void spdd_draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> 
 
 // ---- a held copy
 
-@interface SPDDHeld : NSObject { @public id<MTLTexture> from, to; SEL how; BOOL on_buffer; } @end
+// other: what encodes it when another call comes, if it's not this file's (spcolordraw.m holds a whole pass).
+@interface SPDDHeld : NSObject { @public id<MTLTexture> from, to; SEL how; BOOL on_buffer; void (*other)(SPDDHeld *h, SEL cmd); } @end
 @implementation SPDDHeld @end
 
 static id (*spdd_blit_o)(id, SEL);
@@ -210,9 +211,12 @@ static void spdd_encode_on_buffer(SPDDHeld *h, id cb) {
 __attribute__((used)) static IMP spdd_other(id self, SEL cmd) __asm__("_spdd_other");
 static IMP spdd_other(id self, SEL cmd) {
     SPDDHeld *h = spdd_let_go(self);
-    if (h->on_buffer) spdd_encode_on_buffer(h, self);
-    else spdd_encode(h, self);
-    spdd_did(h->on_buffer ? SPDD_BUFFER_CALL : SPDD_BLIT_CALL, sel_getName(cmd));
+    if (h->other) h->other(h, cmd);
+    else {
+        if (h->on_buffer) spdd_encode_on_buffer(h, self);
+        else spdd_encode(h, self);
+        spdd_did(h->on_buffer ? SPDD_BUFFER_CALL : SPDD_BLIT_CALL, sel_getName(cmd));
+    }
     return class_getMethodImplementation(object_getClass(self), cmd);
 }
 // Every argument register, and x8 for a result in memory, is as the caller left it; so is the stack.
@@ -244,14 +248,27 @@ static void spdd_h_dealloc(void *self, SEL _cmd) {
 static void spdd_h_end(id self, SEL _cmd);
 static id spdd_h_render(id self, SEL _cmd, MTLRenderPassDescriptor *d);
 
-// The class an object of class own has while a copy is held for it; Nil if it can't be made.
-static Class spdd_held_class(Class own) {
-    static struct { Class own, held; } made[8];
+static void spdd_methods(Class held, Class own) {
+    class_replaceMethod(held, @selector(setLabel:), (IMP)spdd_h_label, "v@:@");
+    class_replaceMethod(held, @selector(pushDebugGroup:), (IMP)spdd_h_push, "v@:@");
+    class_replaceMethod(held, @selector(popDebugGroup), (IMP)spdd_h_pop, "v@:");
+    if ([own instancesRespondToSelector:@selector(renderCommandEncoderWithDescriptor:)])
+        class_replaceMethod(held, @selector(renderCommandEncoderWithDescriptor:), (IMP)spdd_h_render, "@@:@");
+    else {
+        class_replaceMethod(held, @selector(endEncoding), (IMP)spdd_h_end, "v@:");
+        class_replaceMethod(held, @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:), (IMP)spdd_h_buffer, "v@:@Q@QQ");
+    }
+}
+
+// The class an object of class own has while something is held for it, with the methods that leave it held; Nil if it
+// can't be made.
+static Class spdd_held_class(Class own, void (*methods)(Class held, Class own)) {
+    static struct { Class own, held; void (*methods)(Class, Class); } made[8];
     static int n;
     os_unfair_lock_lock(&spdd_lock);
     Class held = Nil;
-    for (int i = 0; i < n; i++) if (made[i].own == own) held = made[i].held;
-    if (!held && n < 8 && (held = objc_allocateClassPair(own, [NSString stringWithFormat:@"SPDDHeld_%s", class_getName(own)].UTF8String, 0))) {
+    for (int i = 0; i < n; i++) if (made[i].own == own && made[i].methods == methods) held = made[i].held;
+    if (!held && n < 8 && (held = objc_allocateClassPair(own, [NSString stringWithFormat:@"SPDDHeld_%s_%p", class_getName(own), &made[n]].UTF8String, 0))) {
         // What the runtime and ARC call on any object, and what only asks about it.
         static const char *const leave[] = {"retain", "release", "autorelease", "retainCount", "_tryRetain", "_isDeallocating", "allowsWeakReference",
             "retainWeakReference", ".cxx_destruct", ".cxx_construct", "class", "superclass", "self", "hash", "isEqual:", "isKindOfClass:", "isMemberOfClass:",
@@ -268,24 +285,17 @@ static Class spdd_held_class(Class own) {
             free(list);
         }
         class_replaceMethod(held, sel_registerName("dealloc"), (IMP)spdd_h_dealloc, "v@:");
-        class_replaceMethod(held, @selector(setLabel:), (IMP)spdd_h_label, "v@:@");
-        class_replaceMethod(held, @selector(pushDebugGroup:), (IMP)spdd_h_push, "v@:@");
-        class_replaceMethod(held, @selector(popDebugGroup), (IMP)spdd_h_pop, "v@:");
-        if ([own instancesRespondToSelector:@selector(renderCommandEncoderWithDescriptor:)])
-            class_replaceMethod(held, @selector(renderCommandEncoderWithDescriptor:), (IMP)spdd_h_render, "@@:@");
-        else {
-            class_replaceMethod(held, @selector(endEncoding), (IMP)spdd_h_end, "v@:");
-            class_replaceMethod(held, @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:), (IMP)spdd_h_buffer, "v@:@Q@QQ");
-        }
+        methods(held, own);
         objc_registerClassPair(held);
+        made[n].methods = methods;
         made[n].own = own;
         made[n++].held = held;
     }
     os_unfair_lock_unlock(&spdd_lock);
     return held;
 }
-static BOOL spdd_hold(SPDDHeld *h, id object, BOOL on_buffer) {
-    Class held = spdd_held_class(object_getClass(object));
+static BOOL spdd_hold(SPDDHeld *h, id object, BOOL on_buffer, void (*methods)(Class, Class)) {
+    Class held = spdd_held_class(object_getClass(object), methods);
     if (!held) return NO;
     h->on_buffer = on_buffer;
     objc_setAssociatedObject(object, &spdd_held_key, h, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -325,7 +335,7 @@ static BOOL spdd_take(id self, SEL how, id<MTLTexture> a, id<MTLTexture> b, BOOL
     if (!way) {
         SPDDHeld *h = [SPDDHeld new];
         h->from = a, h->to = b, h->how = how;
-        if (spdd_hold(h, self, NO)) return YES;
+        if (spdd_hold(h, self, NO, spdd_methods)) return YES;
         way = SPDD_NO_OBJECT;
     }
     spdd_did(way, why);
@@ -361,10 +371,10 @@ static void spdd_tt_n(id self, SEL _cmd, id<MTLTexture> a, SPDDU as, SPDDU al, i
 static void spdd_h_end(id self, SEL _cmd) {
     SPDDHeld *h = spdd_let_go(self);
     id<MTLCommandBuffer> cb = objc_getAssociatedObject(self, &spdd_cb_key);
-    Class held = spdd_held_class(object_getClass(cb));
+    Class held = spdd_held_class(object_getClass(cb), spdd_methods);
     if (!held) { spdd_encode(h, self); spdd_did(SPDD_NO_OBJECT, NULL); }
     [(id<MTLBlitCommandEncoder>)self endEncoding];
-    if (held) spdd_hold(h, cb, YES);
+    if (held) spdd_hold(h, cb, YES, spdd_methods);
 }
 
 // Whether the pass is the one: 0, with its pipeline, or why not.
@@ -506,6 +516,11 @@ static NSString *spdd_counts(uint32_t *since) {
     return s.length ? s : @"none";
 }
 static uint32_t spdd_logged[SPDD_WAYS];
+static NSString *spdd_since(void) { return spdd_counts(spdd_logged); }
+// What's switched on and off in turn, and says so: this file's draw, or spcolordraw.m's, which also has something to do
+// each frame.
+static struct { _Atomic int *on; NSString *(*counts)(void); void (*say)(NSString *); } spdd_compared = {&spdd_on, spdd_since, spdd_say};
+static void (*spdd_each_frame)(void);
 
 // Once each, and early: that a copy is drawn, or that none is, which makes the session worth nothing.
 enum { SPDD_ENOUGH = 200, SPDD_LOG = 1800, SPDD_SAID_DRAWN = 1, SPDD_SAID_NONE = 2, SPDD_SAID_NO_COPY = 4 };
@@ -551,9 +566,10 @@ static BOOL spdd_measure(CFTypeRef *cbs, int n, double *ms) {
 static void spdd_frame(void) {
     double now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6, wall = spdd_frame_at ? now - spdd_frame_at : 0;
     spdd_frame_at = now;
-    spdd_tell();
+    if (spdd_dev) spdd_tell();
+    if (spdd_each_frame) spdd_each_frame();
     if (!spdd_ab) {
-        if (++spdd_frames % SPDD_LOG == 0) spdd_say([NSString stringWithFormat:@"copies in %d frames: %@", SPDD_LOG, spdd_counts(spdd_logged)]);
+        if (++spdd_frames % SPDD_LOG == 0 && spdd_dev) spdd_say([NSString stringWithFormat:@"copies in %d frames: %@", SPDD_LOG, spdd_counts(spdd_logged)]);
         return;
     }
     CFTypeRef cbs[SPDD_CBS];
@@ -566,7 +582,7 @@ static void spdd_frame(void) {
     wall = old < 0 ? 0 : f->ms;
     if (old >= 0) { memcpy(cbs, f->cb, n * sizeof *cbs); f->n = 0; f->lost = NO; }
     os_unfair_lock_unlock(&spdd_ring_lock);
-    atomic_store_explicit(&spdd_on, spdd_arm(frame), memory_order_relaxed);
+    atomic_store_explicit(spdd_compared.on, spdd_arm(frame), memory_order_relaxed);
     if (old < 0) return;
     double ms;
     if (!spdd_measure(cbs, n, &ms)) ok = NO;
@@ -576,9 +592,9 @@ static void spdd_frame(void) {
     if (block != 3 || old % SPDD_BLOCK != SPDD_BLOCK - 1) return;
     __typeof__(&spdd_block[0]) b = spdd_block;
 #define SPDD_MEAN(i, what) (b[i].n ? b[i].what / b[i].n : 0)
-    spdd_say([NSString stringWithFormat:@"ab %lld: gpu on %.3f %.3f off %.3f %.3f frame on %.2f %.2f off %.2f %.2f ms, frames %d %d %d %d, heat %ld, copies %@", old / (4 * SPDD_BLOCK),
+    spdd_compared.say([NSString stringWithFormat:@"ab %lld: gpu on %.3f %.3f off %.3f %.3f frame on %.2f %.2f off %.2f %.2f ms, frames %d %d %d %d, heat %ld, copies %@", old / (4 * SPDD_BLOCK),
               SPDD_MEAN(0, gpu), SPDD_MEAN(3, gpu), SPDD_MEAN(1, gpu), SPDD_MEAN(2, gpu), SPDD_MEAN(0, wall), SPDD_MEAN(3, wall), SPDD_MEAN(1, wall), SPDD_MEAN(2, wall),
-              b[0].n, b[3].n, b[1].n, b[2].n, (long)NSProcessInfo.processInfo.thermalState, spdd_counts(spdd_logged)]);
+              b[0].n, b[3].n, b[1].n, b[2].n, (long)NSProcessInfo.processInfo.thermalState, spdd_compared.counts()]);
     memset(spdd_block, 0, sizeof spdd_block);
 }
 static id (*spdd_drawable_o)(id, SEL);
