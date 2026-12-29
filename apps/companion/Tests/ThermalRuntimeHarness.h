@@ -81,6 +81,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)resetSleepStats;
 + (nullable NSString *)takeLatencyLine;
 + (nullable NSString *)takeShownLine;
+
+// Automatic 60 <-> 40 fps test hooks
++ (void)setEnergyReadable:(BOOL)readable;
++ (void)setEnergyNanojoules:(uint64_t)nj;
++ (void)addEnergyMillijoules:(double)mj;
++ (void)notePresentGapNs:(uint64_t)gapNs;
++ (void)autoTickWithTotalFrames:(uint64_t)totalFrames activeMode:(BOOL)activeMode;
++ (int)autoWantedFlag;
++ (int)autoCurrentRate;
++ (double)autoReturnWaitSeconds;
 @end
 
 NS_ASSUME_NONNULL_END
