@@ -29,9 +29,9 @@ static int sp_thermal_target_for_level(sp_thermal_level level, int currently_thr
     case SP_THERMAL_SERIOUS: return SP_THERMAL_SERIOUS_FPS;
     case SP_THERMAL_FAIR:
         if (!currently_throttled) return 0;
-        // 40 fps divides 120 Hz evenly (3 refreshes). On <= 60 Hz displays (including iPhone without
-        // CADisableMinimumFrameDurationOnPhone), 40 fps quantizes to 30 fps anyway, so hold 30 fps at
-        // Fair until Nominal rather than reporting a spurious 40 fps step.
+        // 40 fps divides 120 Hz evenly (3 refreshes). On <= 60 Hz displays, 40 fps quantizes to
+        // 30 fps anyway, so hold 30 fps at Fair until Nominal rather than reporting a spurious 40 fps
+        // step. (On 120 Hz displays where 40 fps proves uneven, failed_rates maps 40 -> 30.)
         return display_max_hz >= 120 ? SP_THERMAL_RECOVERY_FPS : SP_THERMAL_SERIOUS_FPS;
     case SP_THERMAL_NOMINAL:
     default: return 0;
@@ -164,7 +164,7 @@ SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_m
     if (!st) return 0;
     int prev_effective = sp_thermal_effective_fps(st);
     int new_hz = display_max_hz > 0 ? display_max_hz : 60;
-    if (new_hz != st->display_max_hz) st->cadence_fallback_fps = 0;
+    if (new_hz != st->display_max_hz) st->failed_rates = 0;
     st->display_max_hz = new_hz;
     if (st->saver_enabled && st->thermal_cap == SP_THERMAL_RECOVERY_FPS && st->display_max_hz < 120) {
         // Moved from a 120 Hz screen to a <= 60 Hz screen while in 40 fps recovery: align cap to 30 fps.
@@ -177,7 +177,7 @@ SP_THERMAL_QUICK_API int sp_thermal_set_user_fps_cap(sp_thermal_state *st, int64
     if (!st) return 0;
     int prev_effective = sp_thermal_effective_fps(st);
     st->user_fps_cap = sp_thermal_normalize_fps_cap(raw_fps_cap);
-    st->cadence_fallback_fps = 0;
+    st->failed_rates = 0;
     return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
 
@@ -195,6 +195,12 @@ SP_THERMAL_QUICK_API int sp_thermal_set_saver_enabled(sp_thermal_state *st, int 
     return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
 
+static int sp_thermal_apply_failed_rates(int fps, unsigned int failed_rates) {
+    if (fps == 48 && (failed_rates & SP_THERMAL_FAILED_48)) fps = 40;
+    if (fps == 40 && (failed_rates & SP_THERMAL_FAILED_40)) fps = 30;
+    return fps;
+}
+
 SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
     if (!st) return 0;
     int u = st->user_fps_cap > 0
@@ -205,9 +211,7 @@ SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
     if (u <= 0) eff = t;
     else if (t <= 0) eff = u;
     else eff = u < t ? u : t;
-    if (eff > 0 && st->cadence_fallback_fps > 0 && st->cadence_fallback_fps < eff)
-        eff = st->cadence_fallback_fps;
-    return eff;
+    return sp_thermal_apply_failed_rates(eff, st->failed_rates);
 }
 
 SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st) {
@@ -414,36 +418,77 @@ SP_THERMAL_API sp_thermal_cap_queue_mode sp_thermal_parse_cap_queue_mode(const c
 SP_THERMAL_API void sp_thermal_pacer_reset(sp_thermal_pacer_state *p, int keep_disabled) {
     if (!p) return;
     int disabled = keep_disabled ? p->disabled : 0;
+    sp_thermal_pacer_disable_reason reason = keep_disabled ? p->disable_reason : SP_PACER_DISABLE_NONE;
     memset(p, 0, sizeof *p);
     p->disabled = disabled;
+    p->disable_reason = reason;
 }
 
-SP_THERMAL_API void sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
-                                                  double presented_s, double gpu_end_s,
-                                                  double input_s, double nd_s,
-                                                  double step_s, int display_max_hz) {
-    if (!p || !isfinite(presented_s) || presented_s <= 0.0) return;
+static int sp_thermal_pacer_trip_disable(sp_thermal_pacer_state *p, sp_thermal_pacer_disable_reason reason) {
+    if (!p || p->disabled) return 0;
+    p->disabled = 1;
+    p->disable_reason = reason;
+    return 1;
+}
+
+SP_THERMAL_API int sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
+                                                 double presented_s, double gpu_end_s,
+                                                 double input_s, double nd_s,
+                                                 double step_s, int display_max_hz,
+                                                 int was_held) {
+    if (!p || !isfinite(presented_s) || presented_s <= 0.0) return 0;
     p->frames_since_present = 0;
 
+    int is_late = 0;
     double tol = sp_thermal_shown_tolerance(display_max_hz);
     if (p->prev_presented_s > 0.0 && presented_s > p->prev_presented_s) {
         double gap = presented_s - p->prev_presented_s;
         if (step_s > 0.0 && gap > step_s + tol) {
+            is_late = 1;
             p->backoff_frames = SP_THERMAL_PACER_BACKOFF_FRAMES;
         }
     }
     if (presented_s > p->prev_presented_s) p->prev_presented_s = presented_s;
 
+    double work = 0.0;
+    int work_valid = 0;
     if (isfinite(gpu_end_s) && gpu_end_s > 0.0 && isfinite(input_s) && input_s > 0.0) {
         double blocked = (isfinite(nd_s) && nd_s > 0.0) ? nd_s : 0.0;
-        double work = gpu_end_s - input_s - blocked;
-        if (work > 0.0 && work < 0.25) {
-            p->work_ring[p->work_idx] = work;
+        double w = gpu_end_s - input_s - blocked;
+        if (w > 0.0 && w < 0.25) {
+            work = w;
+            work_valid = 1;
+            p->work_ring[p->work_idx] = w;
             p->work_idx = (p->work_idx + 1) % SP_THERMAL_PACER_WINDOW;
             if (p->work_count < SP_THERMAL_PACER_WINDOW) p->work_count++;
             if (p->valid_presents < 1000000) p->valid_presents++;
         }
     }
+
+    if (was_held && !p->disabled && step_s > 0.0 && work_valid) {
+        double max_overshoot = 0.0;
+        for (int i = 0; i < p->overshoot_count; i++) {
+            if (p->overshoot_ring[i] > max_overshoot) max_overshoot = p->overshoot_ring[i];
+        }
+        // Only evaluate held frames whose own work + margin + measured overshoot would have fitted
+        // inside step_s; frames too heavy for the step by themselves count neither as good nor bad.
+        if (work + SP_THERMAL_PACER_MARGIN_S + max_overshoot <= step_s) {
+            p->held_window_total++;
+            if (is_late) p->held_window_late++;
+            if (p->held_window_total >= SP_THERMAL_PACER_LATE_WINDOW) {
+                if (p->held_window_late >= SP_THERMAL_PACER_LATE_THRESHOLD) {
+                    p->bad_windows++;
+                } else {
+                    p->bad_windows = 0;
+                }
+                p->held_window_total = 0;
+                p->held_window_late = 0;
+                if (p->bad_windows >= SP_THERMAL_PACER_BAD_WINDOWS_LIMIT)
+                    return sp_thermal_pacer_trip_disable(p, SP_PACER_DISABLE_SUSTAINED_LATE);
+            }
+        }
+    }
+    return 0;
 }
 
 SP_THERMAL_API void sp_thermal_pacer_on_hold(sp_thermal_pacer_state *p, double overshoot_s) {
@@ -455,11 +500,52 @@ SP_THERMAL_API void sp_thermal_pacer_on_hold(sp_thermal_pacer_state *p, double o
     if (p->overshoot_count < SP_THERMAL_PACER_WINDOW) p->overshoot_count++;
 }
 
-SP_THERMAL_API void sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p) {
-    if (!p) return;
+SP_THERMAL_API int sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p) {
+    if (!p) return 0;
     p->backoff_frames = SP_THERMAL_PACER_BACKOFF_FRAMES;
     p->starvation_count++;
-    if (p->starvation_count >= SP_THERMAL_PACER_STARVATION_LIMIT) p->disabled = 1;
+    if (p->starvation_count >= SP_THERMAL_PACER_STARVATION_LIMIT)
+        return sp_thermal_pacer_trip_disable(p, SP_PACER_DISABLE_STARVATION);
+    return 0;
+}
+
+SP_THERMAL_API int sp_thermal_pacer_check_inflight(sp_thermal_pacer_state *p,
+                                                   int inflight_drawables, int max_drawables,
+                                                   double oldest_token_age_s,
+                                                   double now_s, double last_presented_s,
+                                                   double step_s) {
+    if (!p || p->disabled || step_s <= 0.0) return 0;
+    int cap_q = max_drawables > 0 ? max_drawables : 3;
+    // Only evaluate while frames are actively presenting (never during a loading screen or pause).
+    int actively_presenting = isfinite(now_s) && isfinite(last_presented_s) &&
+                              last_presented_s > 0.0 && now_s >= last_presented_s &&
+                              (now_s - last_presented_s) <= step_s * 2.0;
+    if (!actively_presenting) {
+        p->stuck_inflight_frames = 0;
+        return 0;
+    }
+    if (inflight_drawables >= cap_q) {
+        p->stuck_inflight_frames++;
+        if (p->stuck_inflight_frames >= SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT)
+            return sp_thermal_pacer_trip_disable(p, SP_PACER_DISABLE_INFLIGHT_STUCK);
+    } else {
+        p->stuck_inflight_frames = 0;
+    }
+    double stale_limit = step_s * 15.0;
+    if (stale_limit < SP_THERMAL_PACER_STALE_TOKEN_S) stale_limit = SP_THERMAL_PACER_STALE_TOKEN_S;
+    if (isfinite(oldest_token_age_s) && oldest_token_age_s > stale_limit)
+        return sp_thermal_pacer_trip_disable(p, SP_PACER_DISABLE_INFLIGHT_STUCK);
+    return 0;
+}
+
+SP_THERMAL_API const char *sp_thermal_pacer_disable_reason_text(sp_thermal_pacer_disable_reason reason) {
+    switch (reason) {
+    case SP_PACER_DISABLE_STARVATION: return "repeated drawable starvation";
+    case SP_PACER_DISABLE_SUSTAINED_LATE: return "sustained late frames while held";
+    case SP_PACER_DISABLE_INFLIGHT_STUCK: return "in-flight drawable count stuck";
+    case SP_PACER_DISABLE_NONE:
+    default: return "unknown";
+    }
 }
 
 SP_THERMAL_API double sp_thermal_pacer_hold_duration(sp_thermal_pacer_state *p,
@@ -518,6 +604,15 @@ SP_THERMAL_API void sp_thermal_latency_record_hold(sp_thermal_latency_stats *s, 
     } else {
         s->holds_ms[idx % SP_THERMAL_LATENCY_CAP] = (float)hold_ms;
     }
+}
+
+SP_THERMAL_API double sp_thermal_pacer_max_overshoot(const sp_thermal_pacer_state *p) {
+    if (!p) return 0.0;
+    double max_o = 0.0;
+    for (int i = 0; i < p->overshoot_count; i++) {
+        if (p->overshoot_ring[i] > max_o) max_o = p->overshoot_ring[i];
+    }
+    return max_o;
 }
 
 SP_THERMAL_API void sp_thermal_latency_detach(sp_thermal_latency_stats *src,
@@ -612,6 +707,7 @@ SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_ther
 SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_thermal_state *st,
                                               sp_thermal_shown_stats *shown,
                                               double presented_s, double gpu_end_s,
+                                              double margin_s,
                                               int *from_fps_out, int *to_fps_out,
                                               int *on_time_out, int *early_out, int *late_out) {
     if (!g || !st || !isfinite(presented_s) || presented_s <= 0.0) return 0;
@@ -625,7 +721,10 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
     double gap_s = presented_s - prev_pt;
     double step_s = sp_thermal_cadence_step(eff, st->display_max_hz);
     sp_thermal_shown_bucket bucket = sp_thermal_classify_shown_gap(gap_s, step_s, st->display_max_hz);
-    if (bucket == SP_THERMAL_GAP_NONE) return 0;
+    if (bucket == SP_THERMAL_GAP_NONE) {
+        g->prev_game_late = 0;
+        return 0;
+    }
 
     if (shown) {
         shown->target_fps = eff;
@@ -639,18 +738,34 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
     }
 
     int next_fps = sp_thermal_next_lower_even_fps(eff);
-    if (next_fps <= 0) return 0;
+    if (next_fps <= 0) {
+        g->prev_game_late = 0;
+        return 0;
+    }
 
+    // Only blame a late frame on the display if GPU finished with at least `req_margin` to spare
+    // before the target refresh (defaulting to SP_THERMAL_PACER_MARGIN_S = 4.5 ms, plus any measured
+    // pacer overshoot). On iOS, DVFS often lets GPU finish 1-3 ms before refresh (~92% busy);
+    // those frames and missing GPU timestamps must not trigger a display fallback. Likewise, an
+    // early gap immediately after a game-late frame is suppressed.
+    double req_margin = (isfinite(margin_s) && margin_s > SP_THERMAL_PACER_MARGIN_S)
+                            ? margin_s
+                            : SP_THERMAL_PACER_MARGIN_S;
+    int this_game_late = 0;
     if (bucket == SP_THERMAL_GAP_ON_TIME) {
         g->win_on_time++;
     } else if (bucket == SP_THERMAL_GAP_EARLY) {
-        g->win_early++;
+        if (!g->prev_game_late) g->win_early++;
     } else {
-        // Late frame: only blame the display if the GPU finished before the target vsync (or GPU
-        // timestamps are unavailable). GPU-overloaded frames do not count as display cadence failure.
-        int gpu_overloaded = isfinite(gpu_end_s) && gpu_end_s > 0.0 && gpu_end_s > prev_pt + step_s - 0.0005;
-        if (!gpu_overloaded) g->win_late++;
+        int gpu_finished_early =
+            (isfinite(gpu_end_s) && gpu_end_s > 0.0 && gpu_end_s <= prev_pt + step_s - req_margin) ? 1 : 0;
+        if (gpu_finished_early) {
+            g->win_late++;
+        } else {
+            this_game_late = 1;
+        }
     }
+    g->prev_game_late = this_game_late;
 
     int win_total = g->win_on_time + g->win_early + g->win_late;
     if (win_total < SP_THERMAL_CADENCE_WINDOW) return 0;
@@ -665,10 +780,13 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
     if (on_time < SP_THERMAL_CADENCE_WINDOW / 2) {
         g->bad_windows++;
         if (g->bad_windows >= SP_THERMAL_CADENCE_BAD_WINDOWS) {
-            st->cadence_fallback_fps = next_fps;
+            if (eff == 48) st->failed_rates |= SP_THERMAL_FAILED_48;
+            else if (eff == 40) st->failed_rates |= SP_THERMAL_FAILED_40;
+            int resolved = sp_thermal_apply_failed_rates(eff, st->failed_rates);
             g->bad_windows = 0;
+            g->prev_game_late = 0;
             if (from_fps_out) *from_fps_out = eff;
-            if (to_fps_out) *to_fps_out = next_fps;
+            if (to_fps_out) *to_fps_out = resolved;
             if (on_time_out) *on_time_out = on_time;
             if (early_out) *early_out = early;
             if (late_out) *late_out = late;

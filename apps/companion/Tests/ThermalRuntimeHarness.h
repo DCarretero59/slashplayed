@@ -50,6 +50,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (int)interceptActiveFlag;
 + (int)capPacingActiveFlag;
 + (int)capQueueHoldingFlag;
++ (int)pacerDisabledFlag;
++ (sp_thermal_pacer_disable_reason)pacerDisableReason;
 + (int)inflightDrawables;
 + (int)deferredCount;
 + (int)effectiveFps;

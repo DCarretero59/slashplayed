@@ -186,12 +186,17 @@ static inline NSString *sp_qc_fps_option_title(int cap) {
 }
 
 // Submenu label for Frame Rate inside the touch menu's Display submenu, surfacing inactive
-// SP_HOVER_OFF dev runs, active Thermal Saver throttling, and active SP_FPS_CAP env overrides.
+// SP_HOVER_OFF dev runs, active Thermal Saver throttling, cadence fallback, and active SP_FPS_CAP
+// env overrides.
 static inline NSString *sp_qc_frame_rate_menu_title(int user_cap, int effective_fps, int thermal_cap,
                                                     BOOL inactive, BOOL env_override) {
     if (inactive) return @"Frame Rate (Inactive)";
     if (thermal_cap > 0 && effective_fps > 0 && (user_cap <= 0 || effective_fps < user_cap))
         return [NSString stringWithFormat:@"Frame Rate: %d fps (Thermal)", effective_fps];
+    if (user_cap > 0 && effective_fps > 0 && effective_fps < user_cap)
+        return env_override
+            ? [NSString stringWithFormat:@"Frame Rate: %d fps (Fallback, Env)", effective_fps]
+            : [NSString stringWithFormat:@"Frame Rate: %d fps (Fallback)", effective_fps];
     NSString *base = user_cap > 0 ? [NSString stringWithFormat:@"Frame Rate: %d fps", user_cap]
                                   : @"Frame Rate: Unlimited";
     return env_override ? [base stringByAppendingString:@" (Env)"] : base;

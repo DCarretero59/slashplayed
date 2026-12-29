@@ -136,7 +136,10 @@ final class ThermalReliefTests: XCTestCase {
     }
 
     func testUnevenRhythmFallbackAndBurstImmunity() {
-        // 1. 40 fps on a 60 Hz-quantized screen (alternating 16.7 / 33.3 ms) falls back to 30 fps.
+        let margin = SP_THERMAL_PACER_MARGIN_S
+
+        // 1. 40 fps on a 60 Hz-quantized screen (alternating 16.7 / 33.3 ms) with GPU finishing
+        // well before target refresh falls back to 30 fps.
         var st = sp_thermal_state()
         var g = sp_thermal_cadence_guard()
         var shown = sp_thermal_shown_stats()
@@ -146,9 +149,11 @@ final class ThermalReliefTests: XCTestCase {
         var fromFps: Int32 = 0, toFps: Int32 = 0
         var fellBackAt = -1
         for i in 0..<140 {
+            let prev = t
             let gap = (i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)
             t += gap
-            if sp_thermal_cadence_observe(&g, &st, &shown, t, t - 0.015, &fromFps, &toFps, nil, nil, nil) == 1 {
+            let gpuEnd = prev + 0.012  // 13 ms before 25 ms refresh (> 4.5 ms margin)
+            if sp_thermal_cadence_observe(&g, &st, &shown, t, gpuEnd, margin, &fromFps, &toFps, nil, nil, nil) == 1 {
                 fellBackAt = i
                 break
             }
@@ -161,15 +166,17 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertGreaterThan(shown.early, 0)
         XCTAssertGreaterThan(shown.one_late, 0)
 
-        // 2. 48 fps when display holds 40 Hz (25 ms) falls back 48 -> 40, then stays at 40.
+        // 2. 48 fps when display holds 40 Hz (25 ms) with GPU finishing early falls back 48 -> 40, then stays at 40.
         sp_thermal_init(&st, 48, 0, SP_THERMAL_NOMINAL, 120)
         sp_thermal_cadence_reset(&g)
         shown = sp_thermal_shown_stats()
         t = 1.0
         var fallbacks: [(Int32, Int32)] = []
         for _ in 0..<300 {
+            let prev = t
             t += 0.025
-            if sp_thermal_cadence_observe(&g, &st, &shown, t, t - 0.015, &fromFps, &toFps, nil, nil, nil) == 1 {
+            let gpuEnd = prev + 0.012  // > 4.5 ms before 20.83 ms refresh
+            if sp_thermal_cadence_observe(&g, &st, &shown, t, gpuEnd, margin, &fromFps, &toFps, nil, nil, nil) == 1 {
                 fallbacks.append((fromFps, toFps))
             }
         }
@@ -178,31 +185,90 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertEqual(fallbacks.first?.1, 40)
         XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
 
-        // 3. Short disturbance (45 frames of alternating 16.7 / 33.3 ms surrounded by steady 25 ms) must NOT fall back.
-        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
-        sp_thermal_cadence_reset(&g)
-        t = 1.0
-        for i in 0..<240 {
-            let inBurst = (i >= 40 && i < 85)
-            let gap = inBurst ? ((i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)) : 0.025
-            t += gap
-            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, t - 0.012, nil, nil, nil, nil, nil), 0,
-                           "short disturbance at frame \(i) must not trigger fallback")
-        }
-        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
-
-        // 4. GPU-overloaded frames (gpu_end_s > prev_pt + step_s) at 40 fps showing 33.3 ms must NOT trigger fallback.
+        // 3. GPU finishing 1-3 ms before refresh (iOS DVFS ~92% busy) must NOT trigger fallback.
         sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
         sp_thermal_cadence_reset(&g)
         t = 1.0
         for _ in 0..<200 {
             let prev = t
             t += 1.0 / 30.0
-            let gpuEnd = prev + 0.030  // GPU took 30 ms > 25 ms step
-            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, gpuEnd, nil, nil, nil, nil, nil), 0,
-                           "GPU overload must not trigger display cadence fallback")
+            let gpuEnd = prev + 0.023  // 2 ms before 25 ms refresh (< 4.5 ms margin)
+            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, gpuEnd, margin, nil, nil, nil, nil, nil), 0,
+                           "GPU finishing 2 ms before refresh must not trigger display fallback")
         }
         XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        // 4. Missing GPU timestamps (gpu_end_s == 0) must NOT trigger fallback on their own.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        t = 1.0
+        for i in 0..<200 {
+            t += (i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)
+            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, 0.0, margin, nil, nil, nil, nil, nil), 0,
+                           "missing GPU timestamps must not trigger fallback")
+        }
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        // 5. Early gap immediately after a game-late frame must NOT count against display.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        t = 1.0
+        for i in 0..<200 {
+            let prev = t
+            if i % 2 == 0 {
+                // Game-late frame (GPU finished after 25 ms refresh)
+                t += 1.0 / 30.0
+                XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.029, margin, nil, nil, nil, nil, nil), 0)
+            } else {
+                // Following early gap caused by predecessor's lateness
+                t += 1.0 / 60.0
+                XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.010, margin, nil, nil, nil, nil, nil), 0)
+            }
+        }
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        // 6. Short disturbance (45 frames of alternating 16.7 / 33.3 ms surrounded by steady 25 ms) must NOT fall back.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        t = 1.0
+        for i in 0..<240 {
+            let prev = t
+            let inBurst = (i >= 40 && i < 85)
+            let gap = inBurst ? ((i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)) : 0.025
+            t += gap
+            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.012, margin, nil, nil, nil, nil, nil), 0,
+                           "short disturbance at frame \(i) must not trigger fallback")
+        }
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        // 7. Per-rate fallback isolation: iPad, cap 60, Thermal Saver on.
+        // Serious -> 30; Fair -> 40 recovery; 40 proves uneven -> falls back to 30; Nominal -> restores 60 (NOT 30!).
+        sp_thermal_init(&st, 60, 1, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 60)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 10 * Self.sec), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+        t = 1.0
+        var recoveredFallback = false
+        for _ in 0..<140 {
+            let prev = t
+            t += 1.0 / 30.0
+            if sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.012, margin, &fromFps, &toFps, nil, nil, nil) == 1 {
+                recoveredFallback = true
+                break
+            }
+        }
+        XCTAssertTrue(recoveredFallback)
+        XCTAssertEqual(fromFps, 40)
+        XCTAssertEqual(toFps, 30)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+        // Cool to Nominal: Thermal Saver releases, and 60 fps MUST be restored (never replaced by 40's fallback).
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 60, "60 fps must never be replaced when only 40 failed")
     }
 
     func testEnvironmentOverridesBeatSettings() {

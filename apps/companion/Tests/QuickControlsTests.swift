@@ -293,10 +293,20 @@ final class QuickControlsTests: XCTestCase {
                 // Unlimited on 120 Hz iPhone with key must stay capped at 60 fps in runtime too.
                 if cfg.isPhone && cfg.hz == 120 && cfg.key {
                     XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 60)
+                    XCTAssertEqual(
+                        sp_qc_frame_rate_menu_title(0, 60, 0, false, false),
+                        "Frame Rate: Unlimited"
+                    )
                 } else {
                     XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 0)
                 }
             }
+
+            // Cadence fallback shows the active rate in the Display menu, like a thermal cap.
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, false), "Frame Rate: 30 fps (Fallback)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(48, 40, 0, false, false), "Frame Rate: 40 fps (Fallback)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, true), "Frame Rate: 30 fps (Fallback, Env)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 30, false, false), "Frame Rate: 30 fps (Thermal)")
         }
     }
 
