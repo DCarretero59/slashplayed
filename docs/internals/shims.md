@@ -919,12 +919,21 @@ first pump after `nextDrawable` returns a client-layer drawable) and performs at
 peak of measured input-to-GPU-end work (excluding `nextDrawable` waits), a 4.5 ms safety margin, and the
 16-hold worst sleep wake overshoot. Each acquired drawable carries its input timestamp and `nextDrawable`
 wait via an associated token so a separate presenter thread matches the exact frame and in-flight
-drawable counts retire cleanly on presentation, skip, dealloc, layer replace, or backgrounding. It never
-holds longer than one capped interval, skips holding while loading, in the background, or off the main
+drawable counts retire cleanly on presentation, skip, dealloc, layer replace, or backgrounding. It never holds longer than one capped interval, skips holding while loading, in the background, or off the main
 thread, backs off immediately on late frames, and falls back to presentation-only pacing if presented
-callbacks stop, `GPUEndTime` is unavailable, or repeated `nextDrawable` starvation occurs. Whenever a cap
-is active (in every `SP_CAP_QUEUE` mode), `spstats.m` logs one `cap latency:` line per stats window
-(`held` or `not held`, median and p95 from input sample to `MTLDrawable.presentedTime`, and median hold),
+callbacks stop or `GPUEndTime` is unavailable. To prevent a harmful hold from degrading a whole session,
+it latches off for the rest of the session (logging one `thermal: cap pacer disabled for session (…)` line
+and keeping `SP_CAP_QUEUE=ab` windows logged as `not held` afterwards) on any of three guards: sustained
+late held frames (`>= 3` of `60` held frames whose own work plus margin and overshoot fitted the step
+missing vsync in `2` consecutive windows; frames too heavy for the step by themselves count neither as
+good nor as bad, and short slow bursts, loading, backgrounding, thermal steps, and cap changes reset the
+window so they never trip it), a stuck or
+leaked in-flight drawable count (`inflight >= maximumDrawableCount` for `8` consecutive frames or an
+un-retired drawable token older than `max(1 s, 15 * step)` while frames are actively presenting), or
+repeated `nextDrawable` starvation (`3` nil drawables). Whenever a cap
+is active (in every `SP_CAP_QUEUE` mode, including unset), `spstats.m` logs one `cap latency:` line per
+stats window (`held` or `not held`, median and p95 from input sample to `MTLDrawable.presentedTime`,
+median hold, and shown frames late by one refresh and more than one refresh: `late 1r N, >1r M`),
 copying samples out under `sp_thermal_lock` and sorting on the background stats thread outside the lock.
 Because pacing acts only on presentation cadence and start-of-frame timing, backing scale, touch
 coordinate mapping, cursor alignment, and Metal drawable dimensions stay untouched; with both settings at

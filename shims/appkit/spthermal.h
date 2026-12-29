@@ -32,11 +32,16 @@
 // Individual in-flight drawable tracking table size (CAMetalLayer holds 2-3 drawables at once).
 #define SP_THERMAL_PENDING_SLOTS 16
 
-// Start-of-frame cap pacer (Option B): rolling peak work window, late-frame backoff, and
-// per-stats-window input-sample-to-shown latency collector.
+// Start-of-frame cap pacer (Option B): rolling peak work window, late-frame backoff,
+// session-disable guards, and per-stats-window input-sample-to-shown latency collector.
 #define SP_THERMAL_PACER_WINDOW 16
 #define SP_THERMAL_PACER_BACKOFF_FRAMES 4
 #define SP_THERMAL_PACER_STARVATION_LIMIT 3
+#define SP_THERMAL_PACER_LATE_WINDOW 60       // held frames per evaluation window (~2 s at 30 fps)
+#define SP_THERMAL_PACER_LATE_THRESHOLD 3     // >= 5% (3/60) late held frames marks a bad window
+#define SP_THERMAL_PACER_BAD_WINDOWS_LIMIT 2  // 2 consecutive bad windows disable holds for the session
+#define SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT 8  // consecutive frames with inflight >= max_drawables
+#define SP_THERMAL_PACER_STALE_TOKEN_S 1.0    // active token older than max(1 s, 15 steps) while presenting
 #define SP_THERMAL_PACER_MARGIN_S 0.0045
 #define SP_THERMAL_LATENCY_CAP 2048
 
@@ -191,6 +196,13 @@ typedef enum {
     SP_CAP_QUEUE_AB = 2,   // SP_CAP_QUEUE=ab: alternate not-held / held per stats window
 } sp_thermal_cap_queue_mode;
 
+typedef enum {
+    SP_PACER_DISABLE_NONE = 0,
+    SP_PACER_DISABLE_STARVATION = 1,      // repeated nil nextDrawable while capped
+    SP_PACER_DISABLE_SUSTAINED_LATE = 2,  // sustained missed vsyncs on held frames
+    SP_PACER_DISABLE_INFLIGHT_STUCK = 3,  // leaked token or inflight count stuck >= max_drawables
+} sp_thermal_pacer_disable_reason;
+
 typedef struct {
     double work_ring[SP_THERMAL_PACER_WINDOW];       // recent input-to-GPU-end times minus nextDrawable wait (s)
     int work_count;
@@ -203,7 +215,12 @@ typedef struct {
     int valid_presents;         // count of valid presented+GPUEndTime samples seen since reset
     int frames_since_present;   // frames started since the last valid presented callback
     int starvation_count;       // nil-drawable events while capped & active
-    int disabled;               // 1 after repeated starvation (session fallback to today's behavior)
+    int held_window_total;      // held frames presented in current evaluation window
+    int held_window_late;       // late held frames in current evaluation window
+    int bad_windows;            // consecutive bad held-frame evaluation windows
+    int stuck_inflight_frames;  // consecutive held-mode frame starts with inflight >= max_drawables
+    int disabled;               // 1 after a session-disable guard trips (sticky for the session)
+    sp_thermal_pacer_disable_reason disable_reason;
 } sp_thermal_pacer_state;
 
 typedef struct {
@@ -214,6 +231,9 @@ typedef struct {
     int hold_count;
     int hold_total_seen;
     int was_held;    // 1 if start-of-frame holds were enabled for this window, else 0
+    double prev_shown_s;  // previous presentedTime for shown-frame lateness (preserved across windows)
+    int late_one;    // shown frames late by 1 display refresh (step + 0.5..1.5 vsync)
+    int late_more;   // shown frames late by >1 display refresh (> step + 1.5 vsync)
 } sp_thermal_latency_stats;
 
 // Parses SP_CAP_QUEUE: off by default (SP_CAP_QUEUE_OFF when unset, "0", or unrecognized);
@@ -225,20 +245,38 @@ SP_THERMAL_API sp_thermal_cap_queue_mode sp_thermal_parse_cap_queue_mode(const c
 SP_THERMAL_API void sp_thermal_pacer_reset(sp_thermal_pacer_state *p, int keep_disabled);
 
 // Records one presented frame's hardware timestamps (from MTLDrawable.addPresentedHandler:).
-// Detects late frames (gap > step + 0.5 vsync) for immediate backoff and updates the rolling-max
-// frame work window (gpu_end_s - input_s - nd_s).
-SP_THERMAL_API void sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
-                                                  double presented_s, double gpu_end_s,
-                                                  double input_s, double nd_s,
-                                                  double step_s, int display_max_hz);
+// `was_held` is nonzero if the pacer actually slept before this frame's input sample. Detects late
+// frames (gap > step + 0.5 vsync) for immediate backoff, updates the rolling-max frame work window,
+// and trips SP_PACER_DISABLE_SUSTAINED_LATE if held frames keep missing vsync across consecutive
+// windows. Returns 1 if this call newly disabled the pacer for the session, else 0.
+SP_THERMAL_API int sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
+                                                 double presented_s, double gpu_end_s,
+                                                 double input_s, double nd_s,
+                                                 double step_s, int display_max_hz,
+                                                 int was_held);
 
 // Records sleep wake overshoot (max(0, actual_s - asked_s)) from a start-of-frame hold so future
 // holds subtract the worst overshoot of the last SP_THERMAL_PACER_WINDOW holds.
 SP_THERMAL_API void sp_thermal_pacer_on_hold(sp_thermal_pacer_state *p, double overshoot_s);
 
 // Records drawable starvation (nil nextDrawable while capped and active): backs off immediately,
-// and latches `disabled = 1` after SP_THERMAL_PACER_STARVATION_LIMIT occurrences.
-SP_THERMAL_API void sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p);
+// and latches `disabled = 1` after SP_THERMAL_PACER_STARVATION_LIMIT occurrences. Returns 1 if this
+// call newly disabled the pacer for the session, else 0.
+SP_THERMAL_API int sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p);
+
+// Checks in-flight drawable count health while holding is active: trips
+// SP_PACER_DISABLE_INFLIGHT_STUCK if `inflight_drawables >= max_drawables` for
+// SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT consecutive frames, or if the oldest un-retired drawable
+// token has aged past max(SP_THERMAL_PACER_STALE_TOKEN_S, 15 * step_s) while frames are actively
+// presenting. Returns 1 if this call newly disabled the pacer for the session, else 0.
+SP_THERMAL_API int sp_thermal_pacer_check_inflight(sp_thermal_pacer_state *p,
+                                                   int inflight_drawables, int max_drawables,
+                                                   double oldest_token_age_s,
+                                                   double now_s, double last_presented_s,
+                                                   double step_s);
+
+// Plain-English description of why the pacer disabled itself for the session.
+SP_THERMAL_API const char *sp_thermal_pacer_disable_reason_text(sp_thermal_pacer_disable_reason reason);
 
 // Computes how long (seconds) to hold before sampling input for the next frame so it finishes just
 // in time for its target vsync with a short queue. `inflight_drawables` is the count of drawables
@@ -255,6 +293,13 @@ SP_THERMAL_API void sp_thermal_latency_record(sp_thermal_latency_stats *s, doubl
 
 // Records one frame's actual hold duration (milliseconds, including 0.0 when no hold occurred).
 SP_THERMAL_API void sp_thermal_latency_record_hold(sp_thermal_latency_stats *s, double hold_ms);
+
+// Records one presented frame's hardware presentedTime to count shown frames that arrived late by
+// 1 display refresh (`late_one`) or more than 1 refresh (`late_more`), identically in held,
+// not-held, and SP_CAP_QUEUE-unset capped windows.
+SP_THERMAL_API void sp_thermal_latency_record_shown(sp_thermal_latency_stats *s,
+                                                    double presented_s, double step_s,
+                                                    int display_max_hz);
 
 // Copies out `src` into `out` and resets `src` for the next window (with `next_was_held`).
 // Intended to run under sp_thermal_lock with O(count) memcpy and zero sorting.
