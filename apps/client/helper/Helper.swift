@@ -26,6 +26,9 @@
 //            app's process "pid" has exited on its own (Device.swift's relaunch says why not the service's
 //            terminate-existing): how a game's Exit Game gets back to the start screen (spjit.m's
 //            sp_relaunch). The app doesn't wait for the reply; the helper outlives it.
+//   "power"  reads the battery's gauge through the diagnostics relay every "meterEvery" seconds and sends the
+//            numbers to the app over loopback ("meterPort", "meterToken"), until the app closes that connection
+//            (Power.swift). Only with SP_POWER_METER set.
 //   "pair"   the headset only: pair-setup with visionOS's manual pairing service at "endpoints", the code
 //            from the app over loopback ("pinPort", "pinToken"); the new record is the reply's "pairing",
 //            proved with a tunnel through "tunnelEndpoints" (Pair.swift).
@@ -122,6 +125,13 @@ final class SPHelper: NSObject, NSExtensionRequestHandling {
         case "relaunch":
             return try relaunch(tunnel, bundle: request["bundle"] as? String ?? "",
                                 pid: Int32(request["pid"] as? Int ?? 0), log: log)
+        case "power":
+            // Nothing waits for a reading, so none needs a fast core.
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)
+            return try powerMeter(port: UInt16(truncatingIfNeeded: request["meterPort"] as? Int ?? 0),
+                                  token: request["meterToken"] as? String ?? "",
+                                  every: request["meterEvery"] as? Double ?? 10, log: log,
+                                  relay: { try DiagnosticsRelay(tunnel).ask })
         default:
             throw HelperError("unknown op \(op)")
         }

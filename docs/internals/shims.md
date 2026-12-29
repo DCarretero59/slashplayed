@@ -1098,6 +1098,44 @@ time between two of them: each has its own `battery: was battery 81% unplugged, 
 window (30 s) after the step. Take the first step to the last, unplugged throughout and at one brightness. The first step
 only starts the clock, since the level it left was already partly used.
 
+### The whole device's power (SP_POWER_METER)
+
+`cpu energy` in `frames:` is only the app's CPU: the GPU's energy, the screen's, and the radios' aren't given to an app.
+`SP_POWER_METER=<seconds>` (off by default; `1` is 10 s, clamped to 5–60 s) logs what the whole device draws, once a stats
+window (made-up figures). Not yet run on a device:
+
+```
+[sp:AppKit] power: 4.62 W (system, 31 samples) | battery -1103 mA at 4.210 V, 4.64 W, 2913 of 4870 mAh, 33.1 C | unplugged | 3 readings in 31 s, 1 new, the last 14 s old | helper 6 ms cpu, 11 MB, 104 left
+```
+
+- **Where it comes from.** The on-device helper asks the device's diagnostics relay for the battery's registry entry every
+  few seconds ([`power`](loading.md#the-on-device-jit-helper)), and the launcher (`apps/client/sppower.m`) makes the line. It
+  needs what the helper needs, the loopback VPN on and the device on Wi-Fi, for as long as the game runs.
+- **`system`** is the average over all the time between this window's last reading and the one before's: the gauge keeps a
+  running total of the system's load in mW and of how many samples went into it (`PowerTelemetryData`), so nothing between
+  two readings is missed. When the device has no such total the line starts with the battery's figure, and says so.
+- **`battery`** is current times voltage at each reading, averaged. Unplugged the two should agree; if they don't, trust
+  neither until it's known why (a device with two packs may give one's current). The mAh are a third check: over ten
+  minutes or more, the charge used times the voltage is the same energy.
+- **`CHARGING` or `PLUGGED IN`**: the battery's watts aren't what the device uses. Leave those windows out of a comparison.
+- **`new`** counts readings with a later gauge time than the one before. How often the gauge updates isn't documented; a
+  window with none repeats the last figures, and `the last N s old` says from when.
+- **`helper`** is what asking cost in the helper's own process: its CPU time in the window, its footprint, and what's left of
+  its memory limit. The relay's own work isn't in it. Between readings nothing runs: the launcher's thread sleeps in a read, the helper's in
+  a poll, and the open tunnel sends nothing.
+- **`no reading (…)`** says why. The helper is started again one window later, then after 2, 4, and 8, and not after the
+  fifth failure in a row or once the device refuses the pairing record.
+
+Why the app can't read it itself, from iOS 27.3.1's own sandbox profile for apps and extensions (`container`, decompiled
+from its kernelcache): of the battery's registry entry (`IOPMPowerSource`) an app gets `BatteryInstalled` and
+`ExternalConnected`, and with an entitlement of Apple's `BatteryData`; not the current, the voltage, the charge, or
+`PowerTelemetryData`. powerd's exact figures (`IOPSCopyPowerSourcesInfoPrecise`) need `com.apple.private.iokit.batterydataprecise`
+(seen in the Mac's powerd), and `IOPSGetPercentRemaining` refuses any bundle ID that isn't `com.apple.`. `UIDevice`'s level
+moves in steps of 5%. MetricKit in the 27.3 SDK has CPU and GPU time but no energy or battery, and reports by the day.
+
+`apps/client/run.sh` passes the switch on. The companion's `PowerMeterTests` run the launcher's side and the helper's loop
+over their real connection against a made-up relay.
+
 ### What the footprint is made of
 
 The `memory parts:` line has the kernel's own accounts of the app (`task_info`; `shims/system/spmemory.h`), in MB:
