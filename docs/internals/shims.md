@@ -1405,12 +1405,11 @@ slow cores at 60 fps than at 40.
 override holds it up from before the class goes down until the thread that raises it runs, and from before that thread ends
 until the class is back.
 
-**It needs** `SP_MAIN_QOS=1` for the second policy: without it the main thread has no class, and an override changes nothing. A
-policy only follows a whole baseline window of play, with the same cap or none all through, out of Low Power Mode, with at
+**It needs** `SP_MAIN_QOS=1` for the second policy: without it the main thread has no class, and an override changes nothing.
+A policy only follows a whole baseline window of play, with the same cap or none all through, out of Low Power Mode, with at
 most 5% of its frames late. One that can't be used for now (no pool yet, or a thread with a waiting one's priority for a
-moment) has its next turn as usual. Pick 40 fps itself, not
-Automatic, which changes the cap by the scene and ends a window with it. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes the same windows, and `SP_POOL_CORES`
-stands aside for it.
+moment) has its next turn as usual. Pick 40 fps itself, not Automatic, which changes the cap by the scene and ends a window
+with it. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes the same windows, and `SP_POOL_CORES` stands aside for it.
 
 **Without a cap** a frame is late when it's shown more than one and a half refreshes at 60 Hz after the one before, by the
 drawable's own `presentedTime`. The trial listens for that in every window, baselines too, and presents nothing differently.
@@ -1418,10 +1417,9 @@ Where the phone can't hold 60 fps by itself, the baselines are late and no polic
 
 **It leaves a policy** as soon as more than 5% of a window's frames are late, and doesn't use it again after the second time.
 Once can be iOS, which takes a 40 fps cap's screen rate away for a few seconds now and then: `asked the screen for` and
-`display not following` lines near it say so. It also ends one when the cap changes, Low Power Mode comes on, or the app leaves
-the foreground. What it changed is undone before the
-window's lines are written, then read back from the kernel. Until all of it reads as before, no policy starts, and after five
-windows of play the trial stops and says to start the app again.
+`display not following` lines near it say so. It also ends one when the cap changes, Low Power Mode comes on, or the app
+leaves the foreground. What it changed is undone before the window's lines are written, then read back from the kernel. Until
+all of it reads as before, no policy starts, and after five windows of play the trial stops and says to start the app again.
 
 The line comes after the window's others (made-up figures):
 
