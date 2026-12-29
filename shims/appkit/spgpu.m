@@ -39,6 +39,7 @@ typedef id (*sp_gpu_drawable_fn)(id, SEL);
 
 static void sp_stats_record_commit(id<MTLCommandBuffer> cb);  // spframe.m
 static void sp_stats_drawable(uint64_t ns);  // spframe.m
+static void spml_waits(BOOL begins);  // spmainlow.m
 static void sp_aside_attach(id<MTLDevice> dev);  // spaside.m, and the next
 static BOOL sp_aside_bring_back(void);
 
@@ -270,9 +271,11 @@ static id sp_gpu_next_drawable(id self, SEL _cmd) {
     }
     sp_gpu_drawable_fn orig = (sp_gpu_drawable_fn)atomic_load_explicit(&sp_gpu_next_drawable_orig_imp, memory_order_acquire);
     if (!orig) return nil;
+    spml_waits(YES);
     uint64_t t = sp_gpu_now_ns();
     id d = orig(self, _cmd);
     uint64_t nd_ns = sp_gpu_now_ns() - t;
+    spml_waits(NO);
     sp_stats_drawable(nd_ns);
 #if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
     if (d) sp_thermal_on_next_drawable(self, d, nd_ns);

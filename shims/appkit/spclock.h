@@ -8,26 +8,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { SPCK_MAIN_KEEP, SPCK_MAIN_DEFAULT };
-
 typedef struct {
     const char *name;
-    int main;  // the main thread's class
-    int pool;  // the priority of the client's five "ThreadPool High" threads, 0: theirs
-    int tier;  // the app's throughput tier, 0: none
+    int pool;       // the priority of the client's five "ThreadPool High" threads, 0: theirs
+    bool main_low;  // the main thread on the slow cores until a frame runs late (spmainlow.m)
 } spck_policy;
 
-// In the order they're tried: the likeliest to lower the clock without a late frame first. docs/internals/shims.md says
-// why each is here, and why others aren't. The priorities are the kernel's own for a class: 31 default, 20 utility,
-// 4 background.
+// Few enough that each comes round five times in ten minutes. docs/internals/shims.md says why these, and what the others
+// that were tried did. 20 is the kernel's priority for the utility class.
 static const spck_policy spck_policies[] = {
-    {"baseline", SPCK_MAIN_KEEP, 0, 0},
-    {"main default, pool utility", SPCK_MAIN_DEFAULT, 20, 0},
-    {"pool utility", SPCK_MAIN_KEEP, 20, 0},
-    {"main default, pool default", SPCK_MAIN_DEFAULT, 31, 0},
-    {"main default", SPCK_MAIN_DEFAULT, 0, 0},
-    {"pool background", SPCK_MAIN_KEEP, 4, 0},
-    {"throughput tier 5", SPCK_MAIN_KEEP, 0, 5},
+    {"baseline", 0, false},
+    {"pool utility", 20, false},
+    {"main low, pool utility", 20, true},
 };
 enum { SPCK_COUNT = sizeof spck_policies / sizeof *spck_policies - 1, SPCK_FRAMES_S = 30, SPCK_FULL_S = 25 };
 
@@ -52,8 +44,8 @@ static bool spck_leave(int late, int fps) { return spck_too_late(late, fps * (do
 
 typedef struct {
     double secs;
-    int fps;          // the frame rate cap, the same all through; 0 for none or a change of it
-    int late, shown;  // frames shown under it, and how many of them a refresh or more late
+    int fps;          // the frame rate cap, or 60 without one, the same all through; 0 for a change of it
+    int late, shown;  // the frames shown, and how many of them a refresh or more late
     bool left;        // its policy was left at once, for late frames or because it didn't hold
     bool play;        // active from start to end, and not in Low Power Mode, which sets the clocks itself
 } spck_window;
@@ -61,11 +53,16 @@ typedef struct {
 // Why a policy can't be compared with this baseline, or NULL when one can follow it.
 static const char *spck_unfit(const spck_window *w) {
     if (!w->play) return "not play all through, or Low Power Mode";
-    if (!w->fps) return "no frame rate cap, or it changed";
+    if (!w->fps) return "the frame rate cap changed";
     if (w->secs < SPCK_FULL_S || w->shown < w->fps * SPCK_FULL_S / 2) return "too short, or too few frames shown";
     if (spck_too_late(w->late, w->shown)) return "late frames without a policy";
     return NULL;
 }
+
+// Without a cap: whether a frame shown gap seconds after the one before missed a refresh at 60 Hz, where an iPhone's screen
+// runs then. A gap of half a second or more is no frame's, as in sp_thermal_classify_shown_gap.
+enum { SPCK_NO_FRAME, SPCK_IN_TIME, SPCK_LATE };
+static int spck_gap_at_60(double gap) { return gap <= 0 || gap > 0.5 ? SPCK_NO_FRAME : gap > 1.5 / 60 ? SPCK_LATE : SPCK_IN_TIME; }
 
 static void spck_drop(spck_plan *p, int policy) {
     if (policy > 0 && policy <= SPCK_COUNT) p->dropped[policy] = true;

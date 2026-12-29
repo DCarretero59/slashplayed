@@ -65,6 +65,10 @@ static double sp_test_last_sleep_s;
 static double sp_test_total_sleep_s;
 static double sp_test_sleep_overshoot_s;
 static int sp_test_phone_high_refresh;
+static _Atomic int sp_test_low_power_mode;
+static _Atomic int sp_test_screen_rate;
+
+static void sp_screen_rate_want(int fps) { atomic_store(&sp_test_screen_rate, fps); }
 
 static BOOL sp_gpu_is_paused(void) {
     return atomic_load_explicit(&sp_test_gpu_paused, memory_order_acquire) != 0;
@@ -95,6 +99,9 @@ static void sp_thermal_sleep_seconds(double s) {
 // first inclusion of spthermal.h (matching libspAppKit.m's unity build).
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
+// sppool.m's: what it's told about each shown frame.
+static int sp_test_pool_frames, sp_test_pool_late, sp_test_pool_fps;
+static void sp_pool_shown(BOOL late, int fps) { sp_test_pool_frames++, sp_test_pool_late += late, sp_test_pool_fps = fps; }
 #include "../../../shims/appkit/spthermal.m"
 #pragma clang diagnostic pop
 
@@ -202,6 +209,7 @@ static void sp_thermal_sleep_seconds(double s) {
     memset(&sp_thermal_latency, 0, sizeof sp_thermal_latency);
     sp_thermal_cadence_reset(&sp_thermal_cadence);
     memset(&sp_thermal_shown, 0, sizeof sp_thermal_shown);
+    sp_test_pool_frames = sp_test_pool_late = sp_test_pool_fps = 0;
     sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;
     sp_thermal_started = NO;
     sp_thermal_timing_gen = 0;
@@ -243,6 +251,8 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_test_total_sleep_s = 0.0;
     sp_test_sleep_overshoot_s = 0.0;
     sp_test_phone_high_refresh = phoneHighRefresh ? 1 : 0;
+    atomic_store_explicit(&sp_test_low_power_mode, 0, memory_order_release);
+    atomic_store(&sp_test_screen_rate, 0);
     SPTestUIDevice.currentDevice.userInterfaceIdiom = isPhone ? SPTestUserInterfaceIdiomPhone : SPTestUserInterfaceIdiomPad;
 
     SPTestScreen *screen = [SPTestScreen new];
@@ -252,6 +262,22 @@ static void sp_thermal_sleep_seconds(double s) {
     SPTestWindow *win = [SPTestWindow new];
     win.windowScene = scene;
     sp_window = win;
+}
+
++ (int)screenRateWanted {
+    return atomic_load(&sp_test_screen_rate);
+}
+
++ (void)setLowPowerMode:(BOOL)enabled {
+    atomic_store_explicit(&sp_test_low_power_mode, enabled ? 1 : 0, memory_order_release);
+    sp_thermal_on_state_change();
+}
+
++ (int)lowPowerCapped {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    int capped = sp_thermal_is_low_power_capped(&sp_thermal_st);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return capped;
 }
 
 + (void)attachLayer:(id)layer {
@@ -289,7 +315,7 @@ static void sp_thermal_sleep_seconds(double s) {
                        options:(int *)optionsOut
                       capacity:(int)optionsCapacity
                    optionCount:(int *)optionCountOut {
-    sp_thermal_quick_status(userCapOut, saverOnOut, effectiveFpsOut, thermalCapOut,
+    sp_thermal_quick_status(userCapOut, saverOnOut, effectiveFpsOut, thermalCapOut, NULL,
                             inactiveOut, capEnvOut, saverEnvOut,
                             optionsOut, optionsCapacity, optionCountOut);
 }
@@ -424,6 +450,10 @@ static void sp_thermal_sleep_seconds(double s) {
     char buf[128];
     if (!sp_thermal_take_latency_line(buf, sizeof buf)) return nil;
     return [NSString stringWithUTF8String:buf];
+}
+
++ (NSString *)poolFrames {
+    return [NSString stringWithFormat:@"%d frames, %d late, %d fps", sp_test_pool_frames, sp_test_pool_late, sp_test_pool_fps];
 }
 
 + (nullable NSString *)takeShownLine {

@@ -872,9 +872,9 @@ figures here and in [research.md](../research.md) are from builds that added the
 
 **Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
 **Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz iPhones
-and iPads; Unlimited, 48, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to
+and iPads; Unlimited, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to
 60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or 30 fps on 120 Hz
-ProMotion iPads, which do not support 48 Hz; default Unlimited) and an opt-in **Thermal
+ProMotion iPads; default Unlimited) and an opt-in **Thermal
 Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
 `SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
 defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
@@ -896,15 +896,24 @@ clears the cadence (clamping fast requests to `presentAfterMinimumDuration:` and
 enqueueing cannot bypass the cap and a discarded predecessor cannot advance a later target early).
 Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
 leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
-(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 48, 40, and 30 fps
-hit native ProMotion and 60 Hz/90 Hz intervals cleanly (48 fps uses its native 1/48 s ProMotion step
-on 120 Hz screens). Because Apple's ProMotion documentation does not specify whether `CAMetalLayer`
-presentation on an iPhone without `CADisableMinimumFrameDurationOnPhone` switches to 48 Hz or 40 Hz
-or quantizes to 60 Hz, `spthermal.m` watches actual hardware `presentedTime` gaps in
+(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps
+hit native ProMotion and 60 Hz/90 Hz intervals cleanly. An iPhone's ProMotion
+screen stays on 60 Hz steps for a `CAMetalLayer`'s presents alone, which shows a 40 fps cap's
+frames for 33.3 ms (measured on an iPhone with an A20 Pro, with and without
+`CADisableMinimumFrameDurationOnPhone`; 48 fps was granted 60 Hz and is not offered). So while a
+40 fps cap is in effect on a ProMotion iPhone,
+`spscreenrate.m` runs a `CADisplayLink` that draws nothing, on a thread of its own, with 40 as its
+`preferredFrameRateRange`, and logs once what iOS granted (`asked the screen for 40 fps, got 40.0`).
+While Low Power Mode is enabled (`NSProcessInfo.lowPowerModeEnabled`), iOS pins ProMotion screens to
+60 Hz, so a 40 fps cap on a ProMotion iPhone runs at 30 fps without marking 40 failed (shown in the
+in-game Display menu as `(Low Power Mode)`); when Low Power Mode turns off
+(`NSProcessInfoPowerStateDidChangeNotification`), the cap returns to 40 fps and the cadence guard
+ignores the first 5 s while the screen switches back. iOS
+can still refuse, so `spthermal.m` watches actual hardware `presentedTime` gaps in
 `addPresentedHandler:`: a late frame counts against the display only when `GPUEndTime` finished at
 least `SP_THERMAL_PACER_MARGIN_S` (4.5 ms) plus measured sleep overshoot before the target refresh
 (missing GPU timestamps and early gaps after a game-late frame do not count). If two consecutive
-60-frame windows fail to land on time, it logs once, marks only that rate failed (`48 -> 40 -> 30`,
+60-frame windows fail to land on time, it logs once, marks 40 failed (`40 -> 30`,
 leaving 60, 30, and 20 untouched), and surfaces the active rate in the in-game Display menu as
 `(Fallback)`. While a cap is active, holding only presentation
 lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
@@ -1028,6 +1037,28 @@ A frame that misses 16.7 ms on a 60 Hz display is shown for 33.3, so a steady 34
 half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
+
+### The worker pool on the slow cores (SP_POOL_CORES)
+
+`SP_POOL_CORES=1`, off by default (`shims/appkit/sppool.m`, its rules in `sppool.h`). The client's five "ThreadPool High"
+threads do a part of every frame, at a priority just under the main thread's, so iOS runs about a third of their time on
+the fast cores. Under a frame rate cap that part has time to spare. So while a cap holds, they run at priority 20, the
+utility class's, which keeps them on the slow cores.
+
+On an iPhone in a crowded place at a 40 fps cap, that took the CPU from about 1,265 mW to 961 (one 30 s window against its two
+neighbours, 1,201 and 1,284), with 2 late frames of 1,194: the pool's energy fell from 12.0 to 3.6 mJ a frame, though it took
+28.7 ms instead of 17.5 on more cores at once. That window had them at priority 4; one at 20, cut short, kept them off the fast
+cores just the same, and 20 leaves them ahead of the background's work.
+
+They're lowered after two seconds of frames in a row on time, by `cap shown:`'s count, and have their own priority back
+
+- after three late frames in 40, for 10 s, then 20, 40, up to 5 minutes; a minute without trouble starts that over,
+- a quarter of a second after the last frame: a loading screen or a hitch, where their work is what's waited for,
+- without a cap, in Low Power Mode, and when the app isn't in front.
+
+Each change is read back from the kernel and logged (`pool: …`). The client set these threads' priority with
+`pthread_setschedparam`, which leaves them without a class, so setting it again takes nothing from them; if one ever has a
+class, none is touched, and the log says so. A priority the client sets meanwhile stays.
 
 ### The main thread's class (SP_MAIN_QOS)
 
@@ -1278,61 +1309,74 @@ figures and names):
   active. Hard caps stop further main sampling for the rest of a report if any sample exceeds 500 us or cumulative
   stopped time reaches 5,000 us (5 ms).
 
-### What lowers the fast cores' clock (SP_CLOCK_TRIAL)
+### What the slow cores save (SP_CLOCK_TRIAL)
 
-A measuring tool, off by default; no setting comes of it yet. In a crowded place at a 40 fps cap, an iPhone's fast cores
-run at about 4 GHz though most of what they do is wait for memory, for about twice the power that the same work takes
-at under 2 GHz. An app can't set a clock. iOS's performance controller picks it, from how long at least one of
-the app's threads runs, and from what each thread's class and priority say about it. `SP_CLOCK_TRIAL=1` tries what an app
-can say, with public calls (`shims/appkit/spclock.m`, its schedule in `spclock.h`).
+A measuring tool, off by default. In a crowded place at a 40 fps cap, an iPhone's fast cores run at about 4 GHz though most
+of what they do is wait for memory. The trial began by looking for something an app can say about its threads that lowers that
+clock, with public calls. On a phone nothing did: the main thread in the default class, alone or with the pool, and a
+throughput tier for the whole app left it at 3.8 to 3.9 GHz. What saved power was to use those cores less: the worker pool off
+them took a quarter off the CPU's ([SP_POOL_CORES](#the-worker-pool-on-the-slow-cores-sp_pool_cores)). So that's what it
+measures now (`shims/appkit/spclock.m`, its schedule in `spclock.h`).
 
-Each window of the `stats:` line (about 31 s) has one policy or none, A B A C A D …, so each policy has a baseline just
-before and just after it, and the phone getting warmer cancels out. `SP_CLOCK_TRIAL=2` to `6` begins with that policy
-instead, for a session that starts cool: a whole round takes a little over 6 minutes. In the order they're tried:
+Each window of the `stats:` line (about 31 s) has one policy or none, A B A C A B …, so each policy has a baseline just before
+and just after it, and the phone getting warmer cancels out. Each comes round five times in ten minutes. `SP_CLOCK_TRIAL=2`
+begins with the second.
 
 | | Policy | Why |
 | --- | --- | --- |
-| 1 | main thread in the default class, pool at priority 20 | Both at once: nothing the app runs asks for speed as the user-interactive class does, and the pool's work may go to the slow cores. |
-| 2 | pool at priority 20 (the utility class's) | The client's five "ThreadPool High" threads do the part of a frame that can wait a little; the main thread is left alone. |
-| 3 | main thread in the default class, pool at that class's priority (31) | What a game on another engine [reported](https://forums.unrealengine.com/t/overheating-on-ios-devices-caused-by-high-cpu-power-impact/2735149): the same 60 fps on less battery, where the utility class halved the frame rate. |
-| 4 | main thread in the default class | 3's half, to tell which of the two did it. |
-| 5 | pool at priority 4 (background) | Keeps the pool off the fast cores altogether. The largest saving on a Mac, and the likeliest to make frames late. |
-| 6 | throughput tier 5 for the whole app | The one hint that says "slower is fine" and nothing else. A Mac ignores it. |
+| 1 | pool utility | The five "ThreadPool High" threads at priority 20, the utility class's: slow cores only. |
+| 2 | main low, pool utility | The same, and the main thread starts each frame on the slow cores (`spmainlow.m`). In a crowd it does one instruction a cycle at 3.9 GHz, waiting for memory; a slow core does nearly as many a cycle, for much less energy. |
 
-**It needs** a frame rate cap, since a frame is only late against one, and `SP_MAIN_QOS=1`, without which the main thread
-has no class to give back and 1, 3, and 4 are skipped. A policy only follows a whole baseline window of play, under one
-cap, out of Low Power Mode, with at most 5% of its frames late. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes
-the same windows.
+**The main thread is raised when a frame runs late.** It has the utility class, and a thread of our own raises it with
+`pthread_override_qos_class_start_np` once the frame's work has gone on for a while. Work is what lies between two waits for
+a drawable, so the main thread ends that itself at the next wait, and a loading screen, a hitch, or a lock held for long has it
+raised within a frame's time, for as long as it takes. How soon follows the frames: at 60% of the frame's time at first, a
+tenth of it sooner after a frame that used over 85%, a hundredth later after one that used under 70%. So it asks less of the
+slow cores at 60 fps than at 40.
 
-**It leaves a policy** as soon as more than 5% of a window's frames are late (`cap shown:`'s count, a refresh or more),
-and doesn't use it again in that run. It also ends one when the cap changes, Low Power Mode comes on, or the app leaves
-the foreground. What it changed is undone before the window's lines are written, then read back from the kernel. Until all of it
-reads as before, no policy starts, and after five windows of play the trial stops and says to start the app again.
+**It can't be left low.** Only the main thread can change its class, and in the background it may not run. So another
+override holds it up from before the class goes down until the thread that raises it runs, and from before that thread ends
+until the class is back.
+
+**It needs** `SP_MAIN_QOS=1` for the second policy: without it the main thread has no class, and an override changes nothing. A
+policy only follows a whole baseline window of play, with the same cap or none all through, out of Low Power Mode, with at
+most 5% of its frames late. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes the same windows, and `SP_POOL_CORES`
+stands aside for it.
+
+**Without a cap** a frame is late when it's shown more than one and a half refreshes at 60 Hz after the one before, by the
+drawable's own `presentedTime`. The trial listens for that in every window, baselines too, and presents nothing differently.
+Where the phone can't hold 60 fps by itself, the baselines are late and no policy starts.
+
+**It leaves a policy** as soon as more than 5% of a window's frames are late, and doesn't use it again in that run. It also ends
+one when the cap changes, Low Power Mode comes on, or the app leaves the foreground. What it changed is undone before the
+window's lines are written, then read back from the kernel. Until all of it reads as before, no policy starts, and after five
+windows of play the trial stops and says to start the app again.
 
 The line comes after the window's others (made-up figures):
 
 ```
-clock trial: 2 "pool utility", 31.0 s, cap 40 fps, late 3 of 1238 (0.2%) | main 15.1 ms/frame, 86% fast at 3.10 GHz, 1.3 per cycle, 14.2 mJ/frame | pool 27.3 ms/frame, 12% fast at 2.90 GHz, 1.1 per cycle, 9.8 mJ/frame | undone | next: 0 "baseline"
+clock trial: 2 "main low, pool utility", 31.0 s, cap 40 fps, late 3 of 1238 (0.2%) | main 18.1 ms/frame, 16% fast at 3.10 GHz, 1.3 per cycle, 5.2 mJ/frame | pool 27.3 ms/frame, 0% fast at ? GHz, ? per cycle, 3.8 mJ/frame | all 14.5 mJ/frame, 5.5 of it neither | presents from 0x11 | main raised in 610 of 1238 frames, now after 14.2 ms | undone | next: 0 "baseline"
 ```
 
-Compare a policy with the mean of the two baselines around it, and read `stats:` for the power of the whole phone. Leave
-out a policy whose two baselines differ, and any window with a loading screen in it.
+Without a cap it says `cap 60 fps` and `no cap`. Compare a policy with the mean of the two baselines around it, and read
+`stats:` for the power of the whole phone. Leave out a policy whose two baselines differ, and any window with a loading screen.
 
 - **The undo decided what's here.** In [XNU](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/thread_policy.c),
-  any thread policy but the class itself, the latency and throughput tiers included, takes a thread out of its class for
-  good. So the main thread only changes class, the tier is the app's, and a pool thread that has a class is left alone.
-- **The main thread changes its own class** (only it can), in a run loop block. From a main queue block it doesn't
-  last: libdispatch gives the thread its old class back afterwards. It's looked at every second.
-- **A priority is read back more than once.** The kernel lends a thread that holds a lock the priority of one that waits
-  for it. One that the client has set meanwhile is the client's, and stays.
-- **Left out:** the latency tier (it makes every timer in the app coarser, the audio's and the frame pacer's too),
-  the main thread in the utility class, realtime threads and audio work intervals (the clock went up, or frames came late),
-  and splitting the main thread's work with waits (nothing saved once the pool fills them).
-- **On a Mac none of it lowers the clock** (an M4, a toy with the crowd's load); there it moves work to the slow cores.
-  Whether an iPhone's controller does more with it is what the trial is for.
+  any thread policy but the class itself takes a thread out of its class for good. So the main thread only changes class, and a
+  pool thread that has a class is left alone.
+- **The main thread changes its class in a run loop block.** From a main queue block it doesn't last: libdispatch gives the
+  thread its old class back afterwards. It's looked at every second.
+- **A priority is read back more than once.** The kernel lends a thread that holds a lock the priority of one that waits for it.
+- **An override isn't always at once.** On an M4 a raised thread was on a fast core within 0.1 ms in an app with other work
+  going on. One that never waits, alone in its app, mostly stayed for the rest of its turn, about 7 ms.
+- **A low thread's timers are late,** by more than a frame at times. The client waits for a drawable, not for a timer, but a
+  sleep on the main thread would show as late frames.
+- **The threads that present** are the system's own workers, which nothing outside can lower. `presents from` says their class
+  and `neither` the energy of all but the main thread and the pool, so it shows whether they follow the main thread's class. The
+  other pools do about 3% of the work, less than the trial can tell from noise. The audio threads are never touched.
 
-`ClockTrialTests` runs it on a toy client on the Mac, with every class, priority, and tier read from the kernel: the order,
-the undo, the early exit, and nothing at all when it's off.
+`ClockTrialTests` runs it on a toy client on the Mac, with every class and priority read from the kernel: the order, the undo,
+the early exit, the raising, and nothing at all when it's off.
 
 ## Logs and diagnostics
 

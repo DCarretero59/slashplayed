@@ -1,8 +1,8 @@
-// The trial of what the fast cores' clock follows (spclock.m, SP_CLOCK_TRIAL) on the Mac, with the real stats path
-// (spstats.m) and spuikit.m, on a toy client of our own: a main thread with a class and five "ThreadPool High" threads
-// with a priority of their own. The shown frames are made up; the classes, the priorities, and the tier are the kernel's.
+// The trial of the client's threads on the slow cores (spclock.m and spmainlow.m, SP_CLOCK_TRIAL) on the Mac, with the real
+// stats path (spstats.m) and spuikit.m, on a toy client of our own: a main thread with a class and five "ThreadPool High"
+// threads with a priority of their own. The shown frames are made up; the classes and priorities are the kernel's.
 // Built as threads.m is; one case per process:
-//   ./clock <schedule|off|round|late|client|lent|slipped|gone|classes|noclass|background|stuck|nocap|capchange|lowpower|latebase|ab>
+//   ./clock <schedule|adapt|off|round|raise|late|client|lent|slipped|gone|classes|noclass|background|stuck|unlimited|lowpower|latebase|capchange|ab|feature>
 #import <UIKit/UIKit.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
@@ -95,35 +95,21 @@ static qos_class_t class_of(pthread_t t) {
     pthread_get_qos_class_np(t, &q, NULL);
     return q;
 }
-static struct task_qos_policy tiers(void) {
-    struct task_qos_policy q = {0};
-    mach_msg_type_number_t n = TASK_QOS_POLICY_COUNT;
-    boolean_t standard = FALSE;
-    task_policy_get(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&q, &n, &standard);
-    return q;
-}
-
 static qos_class_t main_was;
 static int main_priority_was;
-static struct task_qos_policy tiers_was;
 
 static NSString *wrong(int policy) {
     const spck_policy *p = &spck_policies[policy];
-    qos_class_t want = p->main == SPCK_MAIN_DEFAULT ? QOS_CLASS_DEFAULT : main_was;
-    if (class_of(sp_frame_main) != want) return [NSString stringWithFormat:@"main's class 0x%x", class_of(sp_frame_main)];
-    // The kernel's own priority, and only where a boost can't be on it: the baseline's.
-    if (!policy && kernel_priority(sp_frame_main) != main_priority_was)
-        return [NSString stringWithFormat:@"main's priority %d, was %d", kernel_priority(sp_frame_main), main_priority_was];
+    int now = kernel_priority(sp_frame_main);
+    if (class_of(sp_frame_main) != (p->main_low ? QOS_CLASS_UTILITY : main_was))
+        return [NSString stringWithFormat:@"main's class 0x%x", class_of(sp_frame_main)];
+    if (now != main_priority_was && !(p->main_low && now == 20)) return [NSString stringWithFormat:@"main's priority %d, was %d", now, main_priority_was];
     for (int i = 0; i < POOL && !pool_classes; i++) {
         if (pool_end[i]) continue;
         int has = p->pool ?: 46;
         if (kernel_priority(pool[i]) != has || stored_priority(pool[i]) != has)
             return [NSString stringWithFormat:@"pool thread %d at %d", i, kernel_priority(pool[i])];
     }
-    struct task_qos_policy q = tiers();
-    if (q.task_latency_qos_tier != tiers_was.task_latency_qos_tier) return @"the latency tier";
-    if (q.task_throughput_qos_tier != (p->tier ? THROUGHPUT_QOS_TIER_0 + p->tier : tiers_was.task_throughput_qos_tier))
-        return [NSString stringWithFormat:@"the throughput tier 0x%x", q.task_throughput_qos_tier];
     return nil;
 }
 
@@ -196,18 +182,22 @@ static void start(const char *trial) {
     usleep(50000);
     Method m = class_getInstanceMethod(object_getClass(NSProcessInfo.processInfo), @selector(isLowPowerModeEnabled));
     method_setImplementation(m, (IMP)is_low_power);
-    main_was = class_of(pthread_self()), main_priority_was = kernel_priority(pthread_self()), tiers_was = tiers();
+    main_was = class_of(pthread_self()), main_priority_was = kernel_priority(pthread_self());
     sp_NSApp = [NSObject new];
     sp_stats_second = 0.02e9;  // a window's 30 s pass in 0.6
     sp_uikit_start();
     sp_stats_set_mode(SP_MODE_ACTIVE);
 }
 
+static double shown_at = 1, shown_gap = 1. / 60;  // without a cap, the frames' own times
 static void pump(void) {
     // Work on the main queue at every pump, as UIKit has: a class set from there wouldn't stay.
     dispatch_async(dispatch_get_main_queue(), ^{ (void)sp_frame_now(); });
     sp_uikit_pump(NO);
+    spml_waits(YES);  // for a drawable
     usleep(2000);
+    spml_waits(NO);
+    for (int i = 0; i < 4 && !cap; i++) spck_shown(shown_at += shown_gap);
     sp_stats_frame(nil);
 }
 static BOOL pump_until(double seconds, BOOL (^done)(void)) {
@@ -229,6 +219,15 @@ static NSString *order(void) {
 static BOOL windows(NSUInteger n) { return pump_until(n * 0.9 + 3, ^BOOL { return lines().count >= n; }); }
 static BOOL on(int policy) { return pump_until(15, ^BOOL { return looks_at[policy] > 0; }); }
 
+@interface ToyDrawable : NSObject {
+@public
+    int handlers;
+}
+@end
+@implementation ToyDrawable
+- (void)addPresentedHandler:(id)handler { (void)handler, handlers++; }
+@end
+
 #define CLEAN() CHECK(!bad, "every look as the kernel has it %s", bad ? bad_look : "")
 
 int main(int argc, char **argv) {
@@ -237,38 +236,58 @@ int main(int argc, char **argv) {
     setvbuf(out, NULL, _IONBF, 0);
 
     if (!strcmp(mode, "schedule")) {
-        CHECK(!spck_parse(NULL) && !spck_parse("") && !spck_parse("0") && !spck_parse("-1") && !spck_parse("7") && !spck_parse("1x") &&
+        CHECK(!spck_parse(NULL) && !spck_parse("") && !spck_parse("0") && !spck_parse("-1") && !spck_parse("3") && !spck_parse("1x") &&
               !spck_parse("ab"), "off, or not a policy");
-        CHECK(spck_parse("1") == 1 && spck_parse("6") == 6, "the first policy");
-        CHECK(SPCK_COUNT == 6, "at most six");
+        CHECK(spck_parse("1") == 1 && spck_parse("2") == 2, "the first policy");
+        CHECK(SPCK_COUNT == 2, "two, for five rounds in ten minutes");
         const spck_window good = {.secs = 31, .fps = 40, .late = 3, .shown = 1240, .play = true};
         spck_plan p = {.turn = 1};
-        int want[] = {1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 1, 0};
-        for (int i = 0; i < 14; i++) CHECK(spck_next(&p, &good) == want[i], "window %d: %d", i + 1, want[i]);
-        p = (spck_plan){.turn = 5};
-        CHECK(spck_next(&p, &good) == 5 && !spck_next(&p, &good) && spck_next(&p, &good) == 6 && !spck_next(&p, &good) &&
-              spck_next(&p, &good) == 1, "from 5, round the end");
+        int want[] = {1, 0, 2, 0, 1, 0, 2, 0};
+        for (int i = 0; i < 8; i++) CHECK(spck_next(&p, &good) == want[i], "window %d: %d", i + 1, want[i]);
+        p = (spck_plan){.turn = 2};
+        CHECK(spck_next(&p, &good) == 2 && !spck_next(&p, &good) && spck_next(&p, &good) == 1, "from 2, round the end");
         // Exactly 5% stays, a frame more goes.
         spck_window w = good;
         w.shown = 1200, w.late = 60;
-        p = (spck_plan){.now = 2, .turn = 3};
+        p = (spck_plan){.now = 2, .turn = 1};
         CHECK(!spck_next(&p, &w) && !p.dropped[2], "5%% late stays");
         w.late = 61, p.now = 2;
         CHECK(!spck_next(&p, &w) && p.dropped[2], "61 of 1200 is dropped");
-        CHECK(!spck_leave(60, 40) && spck_leave(61, 40) && !spck_leave(45, 30) && spck_leave(46, 30), "at once past a whole window's 5%%");
-        w = good, w.left = true, w.shown = 1300, w.late = 61, p.now = 3;
-        CHECK(!spck_next(&p, &w) && p.dropped[3], "one that was left is dropped, whatever the window's share");
-        p.turn = 1;
-        CHECK(spck_next(&p, &good) == 1 && !spck_next(&p, &good) && spck_next(&p, &good) == 4, "2 and 3 aren't used again");
+        CHECK(!spck_leave(60, 40) && spck_leave(61, 40) && !spck_leave(90, 60) && spck_leave(91, 60), "at once past a whole window's 5%%");
+        CHECK(spck_next(&p, &good) == 1 && !spck_next(&p, &good) && spck_next(&p, &good) == 1, "2 isn't used again");
+        w = good, w.left = true, w.shown = 1300, w.late = 61;
+        CHECK(!spck_next(&p, &w) && p.dropped[1], "one that was left is dropped, whatever the window's share");
+        CHECK(spck_gap_at_60(1. / 60) == SPCK_IN_TIME && spck_gap_at_60(1. / 120) == SPCK_IN_TIME && spck_gap_at_60(2. / 60) == SPCK_LATE &&
+              spck_gap_at_60(3. / 120) == SPCK_IN_TIME && spck_gap_at_60(0.6) == SPCK_NO_FRAME && spck_gap_at_60(-1) == SPCK_NO_FRAME, "gaps without a cap");
         // A baseline that won't do keeps the turn.
         spck_window no[] = {good, good, good, good, good};
         no[0].play = false, no[1].fps = 0, no[2].secs = 12, no[3].shown = 100, no[4].late = 100;
-        p = (spck_plan){.turn = 4};
-        for (int i = 0; i < 5; i++) CHECK(spck_unfit(&no[i]) && !spck_next(&p, &no[i]) && p.turn == 4, "%s", spck_unfit(&no[i]));
-        CHECK(spck_next(&p, &good) == 4, "then the turn it had");
+        p = (spck_plan){.turn = 2};
+        for (int i = 0; i < 5; i++) CHECK(spck_unfit(&no[i]) && !spck_next(&p, &no[i]) && p.turn == 2, "%s", spck_unfit(&no[i]));
+        CHECK(spck_next(&p, &good) == 2, "then the turn it had");
         for (int i = 1; i <= SPCK_COUNT; i++) spck_drop(&p, i);
         p.now = 0;
         CHECK(!spck_next(&p, &good) && !spck_next(&p, &good), "none left, only baselines");
+        return 0;
+    }
+
+    if (!strcmp(mode, "adapt")) {
+        double p = 25, a = 15;
+        for (int i = 0; i < 200; i++) a = spml_adapt(a, p, 15);
+        CHECK(a == 15, "frames with time to spare: at 60%% of it, never later");
+        CHECK(spml_adapt(15, p, 19) == 15, "76%% of the time used: as it is");
+        CHECK(spml_adapt(15, p, 22) == 12.5 && spml_adapt(15, p, 30) == 12.5, "88%% and more: sooner");
+        CHECK(spml_adapt(1, p, 30) == 0, "at the frame's start at the soonest");
+        CHECK(spml_adapt(15, p, 5000) == 15, "a loading screen says nothing");
+        // A frame's work is 12 ms on a fast core and 1.6 times that on a slow one: at 60 fps it's soon raised in time.
+        p = 1000. / 60, a = 0.6 * p;
+        double work = 0, worst = 0;
+        for (int i = 0; i < 1000; i++) {
+            work = a * 1.6 >= 0 && 12 * 1.6 > a ? a + 12 - a / 1.6 : 12 * 1.6;
+            if (i > 10 && work > worst) worst = work;
+            a = spml_adapt(a, p, work);
+        }
+        CHECK(worst < 0.9 * p && a > 0.15 * p, "60 fps: %.1f of %.1f ms at worst, raised after %.1f", worst, p, a);
         return 0;
     }
 
@@ -286,28 +305,53 @@ int main(int argc, char **argv) {
         CHECK(!wrong(0), "nothing changed");
     } else if (!strcmp(mode, "round")) {
         start("1");
-        CHECK(windows(14), "fourteen windows");
-        CHECK([order() hasPrefix:@"0 1 0 2 0 3 0 4 0 5 0 6 0 1"], "A B A C A D: %s", order().UTF8String);
+        CHECK(windows(10), "ten windows");
+        CHECK([order() hasPrefix:@"0 1 0 2 0 1 0 2 0 1"], "A B A C A B: %s", order().UTF8String);
         CLEAN();
         for (int i = 1; i <= SPCK_COUNT; i++) CHECK(looks_at[i] > 5, "policy %d looked at %d times", i, looks_at[i]);
         CHECK(!logged(@"can't be used") && !logged(@"NOT all undone") && !logged(@"LEFT"), "all used, all undone");
-        CHECK([lines()[1] containsString:@"1 \"main default, pool utility\""] && [lines()[1] containsString:@"late 0 of 1200 (0.0%)"] &&
-              [lines()[1] containsString:@"| undone | next: 0 \"baseline\""] && [lines()[0] containsString:@"next: 1 \"main default, pool utility\""],
-              "the line: %s", [lines()[1] UTF8String]);
-        CHECK(![lines()[1] containsString:@"main ?"] && ![lines()[1] containsString:@"pool ?"], "with both counters");
-    } else if (!strcmp(mode, "late")) {
-        late_in[1] = 61, late_in[3] = 300;
-        start("1");
-        CHECK(windows(14), "fourteen windows");
-        CHECK([order() hasPrefix:@"0 1 0 2 0 3 0 4 0 5 0 6 0 2"], "1 isn't used again: %s", order().UTF8String);
+        NSString *l = lines()[3];
+        CHECK([l hasPrefix:@"[sp:AppKit] clock trial: 2 \"main low, pool utility\", "] && [l containsString:@"cap 40 fps, late 0 of 1200 (0.0%) | main "] &&
+              [l containsString:@" | main raised in "] && [l hasSuffix:@"| undone | next: 0 \"baseline\""], "the line: %s", l.UTF8String);
+        CHECK(![l containsString:@"main ?"] && ![l containsString:@"pool ?"] && ![l containsString:@"all ?"], "with all counters");
+        CHECK(!spml_running && !spml_raised && !spml_hold, "no override is left");
+    } else if (!strcmp(mode, "raise")) {
+        start("2");
+        CHECK(on(2) && spml_running, "the main thread is low");
+        check_looks = NO;
+        // A frame that's done in time is never raised.
+        spml_waits(YES), usleep(30000);
+        uint32_t before = spml_raises;
+        spml_waits(NO);  // no sleep: a thread this low oversleeps by more than a frame's time
+        for (uint64_t t = sp_frame_now(); sp_frame_now() - t < 3000000;) {}
+        CHECK(kernel_priority(pthread_self()) == 20, "a frame begins at 20");
+        spml_waits(YES), usleep(30000);
+        CHECK(kernel_priority(pthread_self()) == 20 && spml_raises == before, "and waits there");
+        // One that isn't is, after about 15 ms of 25, and only until it waits again.
+        spml_waits(NO);
+        uint64_t from = sp_frame_now(), at = 0;
+        while (sp_frame_now() - from < 200000000 && !at) if (kernel_priority(pthread_self()) == main_priority_was) at = sp_frame_now();
+        CHECK(at && at - from > 10000000 && at - from < 60000000, "raised after %.1f ms", (at - from) / 1e6);
+        usleep(100000);  // a hitch, a loading screen, a lock it holds
+        CHECK(kernel_priority(pthread_self()) == main_priority_was, "and stays so for as long as it takes");
+        spml_waits(YES);
+        CHECK(kernel_priority(pthread_self()) == 20, "low again once it waits");
+        check_looks = YES;
+        CHECK(windows(4), "two more windows");
         CLEAN();
-        CHECK(looks_at[1] == 2 && looks_at[3] == 2, "left at the first look, 1: %d, 3: %d", looks_at[1], looks_at[3]);
+    } else if (!strcmp(mode, "late")) {
+        late_in[1] = 61;
+        start("1");
+        CHECK(windows(8), "eight windows");
+        CHECK([order() hasPrefix:@"0 1 0 2 0 2 0 2"], "1 isn't used again: %s", order().UTF8String);
+        CLEAN();
+        CHECK(looks_at[1] == 2, "left at the first look: %d", looks_at[1]);
         CHECK([lines()[1] containsString:@"LEFT: too many late frames, not used again | undone"], "%s", [lines()[1] UTF8String]);
         CHECK(![lines()[2] containsString:@"too short"], "a whole baseline after it");
     } else if (!strcmp(mode, "client")) {
         // The client sets a priority of its own while a policy is on: it's the client's.
-        start("2");
-        CHECK(on(2), "pool utility is on");
+        start("1");
+        CHECK(on(1), "pool utility is on");
         check_looks = NO;
         struct sched_param p;
         int policy;
@@ -322,23 +366,23 @@ int main(int argc, char **argv) {
         pool_locks = YES;
         pthread_t waiter;
         pthread_create(&waiter, NULL, waiter_main, NULL);
-        start("2");
+        start("1");
         CHECK(windows(4), "four windows");
-        CHECK([order() hasPrefix:@"0 2 0 3"] && !logged(@"can't be used") && !logged(@"NOT all undone"), "used and undone: %s", order().UTF8String);
+        CHECK([order() hasPrefix:@"0 1 0 2"] && !logged(@"can't be used") && !logged(@"NOT all undone"), "used and undone: %s", order().UTF8String);
     } else if (!strcmp(mode, "slipped")) {
-        start("4");
-        CHECK(on(4), "main default is on");
+        start("2");
+        CHECK(on(2), "the main thread is low");
         check_looks = NO;
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         CHECK(windows(4), "the policy's end");
         CHECK([lines()[1] containsString:@"LEFT: the main thread's class changed, not used again"], "%s", [lines()[1] UTF8String]);
         CHECK(class_of(pthread_self()) == main_was, "its own class again");
     } else if (!strcmp(mode, "gone")) {
-        start("2");
-        CHECK(on(2), "pool utility is on");
+        start("1");
+        CHECK(on(1), "pool utility is on");
         pool_end[3] = YES;
         CHECK(windows(5), "the policy after it");
-        CHECK([order() hasPrefix:@"0 2 0 3 0"] && !logged(@"NOT all undone") && !logged(@"can't be used"), "four threads do: %s", order().UTF8String);
+        CHECK([order() hasPrefix:@"0 1 0 2 0"] && !logged(@"NOT all undone") && !logged(@"can't be used"), "four threads do: %s", order().UTF8String);
         CLEAN();
     } else if (!strcmp(mode, "classes")) {
         // Setting a priority would take these threads' class for good.
@@ -346,7 +390,7 @@ int main(int argc, char **argv) {
         start("1");
         CHECK(windows(5), "five windows");
         for (int i = 0; i < POOL; i++) CHECK(class_of(pool[i]) == QOS_CLASS_UTILITY, "pool thread %d keeps its class", i);
-        CHECK([order() hasPrefix:@"0 4 0 6 0"] && logged(@"a pool thread has a class"), "only 4 and 6 are used: %s", order().UTF8String);
+        CHECK([order() hasPrefix:@"0 0 0 0 0"] && logged(@"a pool thread has a class") && logged(@"none is left"), "neither is used: %s", order().UTF8String);
         CLEAN();
     } else if (!strcmp(mode, "noclass")) {
         // Without SP_MAIN_QOS=1 the client's own call has taken the main thread's class.
@@ -357,41 +401,68 @@ int main(int argc, char **argv) {
         pthread_setschedparam(pthread_self(), policy, &p);
         start("1");
         CHECK(main_was == QOS_CLASS_UNSPECIFIED, "no class");
-        CHECK(windows(7), "seven windows");
-        CHECK([order() hasPrefix:@"0 2 0 5 0 6 0"] && logged(@"SP_MAIN_QOS=1"), "only 2, 5 and 6 are used: %s", order().UTF8String);
+        CHECK(windows(5), "five windows");
+        CHECK([order() hasPrefix:@"0 1 0 1 0"] && logged(@"SP_MAIN_QOS=1"), "only 1 is used: %s", order().UTF8String);
         CLEAN();
     } else if (!strcmp(mode, "background")) {
-        start("1");
-        CHECK(on(1), "the first policy is on");
+        start("2");
+        CHECK(on(2), "the policy is on");
         check_looks = NO;
         sp_stats_set_mode(SP_MODE_BACKGROUND);
         usleep(400000);  // the main thread doesn't run there
         CHECK(kernel_priority(pool[0]) == 46, "the pool is undone all the same");
         CHECK(logged(@"NOT all undone yet"), "the main thread can't be yet");
+        CHECK(kernel_priority(pthread_self()) == main_priority_was, "but it's held up until then");
         sp_stats_set_mode(SP_MODE_ACTIVE);
         for (int i = 0; i < 10; i++) pump();
         CHECK(class_of(pthread_self()) == main_was, "its first pump gives the class back");
         check_looks = YES;
-        CHECK(pump_until(10, ^BOOL { return looks_at[2] > 0; }), "and the next policy has its turn");
+        CHECK(pump_until(10, ^BOOL { return looks_at[1] > 0; }), "and the next policy has its turn");
         CLEAN();
         CHECK(logged(@"undone now"), "after the undo was read back");
     } else if (!strcmp(mode, "stuck")) {
-        start("1");
-        CHECK(on(1), "the first policy is on");
+        start("2");
+        CHECK(on(2), "the policy is on");
         check_looks = NO;
         for (int i = 0; i < 100 && !logged(@"STOPPED"); i++) usleep(100000);
         CHECK(logged(@"STOPPED: a policy couldn't be undone"), "a main thread that never gets to it ends the trial");
-        CHECK(!looks_at[2], "no other policy was started");
+        CHECK(!looks_at[1], "no other policy was started");
+        CHECK(kernel_priority(pthread_self()) == main_priority_was, "and it's held up all the while");
         NSUInteger n = lines().count;
         for (int i = 0; i < 500; i++) pump();
         CHECK(lines().count == n && !wrong(0), "no more lines, and the late undo still comes");
-    } else if (!strcmp(mode, "nocap") || !strcmp(mode, "lowpower") || !strcmp(mode, "latebase")) {
-        cap = !strcmp(mode, "nocap") ? 0 : 40, low_power = !strcmp(mode, "lowpower"), late_in[0] = !strcmp(mode, "latebase") ? 61 : 0;
+    } else if (!strcmp(mode, "unlimited")) {
+        // Without a cap the trial counts the frames itself, against 60 Hz.
+        cap = 0;
+        start("1");
+        CHECK(windows(5), "five windows");
+        CHECK([order() hasPrefix:@"0 1 0 2 0"], "%s", order().UTF8String);
+        CHECK([lines()[1] containsString:@"cap 60 fps, late 0 of "] && [lines()[1] containsString:@"%), no cap |"], "%s", [lines()[1] UTF8String]);
+        CHECK(pump_until(5, ^BOOL { return spck_state.now == 1; }), "the first again");
+        NSUInteger n = lines().count;
+        shown_gap = 1. / 30;
+        CHECK(pump_until(0.5, ^BOOL { return lines().count > n; }) && [lines().lastObject containsString:@"LEFT: too many late frames"],
+              "every other refresh missed: left, %s", lines().lastObject.UTF8String);
+        CHECK(windows(n + 3) && [lines().lastObject containsString:@"no policy next: late frames without a policy"], "and none starts on that");
+        // It only listens, and only without a cap.
+        ToyDrawable *d = [ToyDrawable new];
+        spck_present((id)d);
+        CHECK(d->handlers == 1, "a handler without a cap");
+        cap = 40;
+        CHECK(pump_until(3, ^BOOL { return !spck_unlimited; }), "a cap");
+        spck_present((id)d);
+        CHECK(d->handlers == 1, "none with one");
+    } else if (!strcmp(mode, "feature")) {
+        setenv("SP_POOL_CORES", "1", 1);
+        start("1");
+        CHECK(!sppl_on && !logged(@"SP_POOL_CORES"), "a trial's baselines have the pool as it was");
+    } else if (!strcmp(mode, "lowpower") || !strcmp(mode, "latebase")) {
+        low_power = !strcmp(mode, "lowpower"), late_in[0] = !strcmp(mode, "latebase") ? 61 : 0;
         start("1");
         CHECK(windows(3), "three windows");
         CHECK([order() hasPrefix:@"0 0 0"] && logged(@"no policy next: "), "baselines only: %s", [lines()[0] UTF8String]);
         CLEAN();
-        cap = 40, low_power = NO, late_in[0] = 0;
+        low_power = NO, late_in[0] = 0;
         CHECK(on(1), "then it begins");
     } else if (!strcmp(mode, "capchange")) {
         start("1");

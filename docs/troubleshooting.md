@@ -680,7 +680,7 @@ uncapped by default, and long sessions get hot. Retail on an M2 iPad reaches
 `serious` within minutes and gets a memory warning, though the system doesn't stop it. What helps:
 
 - On an iPhone or iPad, set **Frame Rate** (Unlimited or 30 fps on 60 Hz iPhones and iPads;
-  Unlimited, 48, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to 60 fps;
+  Unlimited, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to 60 fps;
   Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads) or turn on **Thermal Saver** in
   Slashplayed's Settings (the start screen's
   gear, Display) or live mid-session from the two-finger touch menu's **Display** submenu. Capping

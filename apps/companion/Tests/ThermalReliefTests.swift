@@ -26,7 +26,7 @@ final class ThermalReliefTests: XCTestCase {
         let defaults = try scratchDefaults()
 
         var source: UnsafePointer<CChar>?
-        for valid in [60, 48, 40, 30] {
+        for valid in [60, 40, 30] {
             let normalized = Int(sp_thermal_normalize_fps_cap(Int64(valid)))
             XCTAssertEqual(normalized, valid)
             defaults.set(normalized, forKey: SP_FPS_CAP_KEY)
@@ -34,6 +34,12 @@ final class ThermalReliefTests: XCTestCase {
             XCTAssertEqual(resolved, Int32(valid))
             XCTAssertEqual(source.map(String.init(cString:)), "Settings")
         }
+
+        // Legacy saved 48 migrates to 40 (not Unlimited).
+        XCTAssertEqual(sp_thermal_normalize_fps_cap(48), 40)
+        defaults.set(48, forKey: SP_FPS_CAP_KEY)
+        XCTAssertEqual(sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: SP_FPS_CAP_KEY)), &source), 40)
+        XCTAssertEqual(source.map(String.init(cString:)), "Settings")
 
         defaults.removeObject(forKey: SP_FPS_CAP_KEY)
         XCTAssertEqual(sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: SP_FPS_CAP_KEY)), &source), 0)
@@ -86,8 +92,8 @@ final class ThermalReliefTests: XCTestCase {
         sp_thermal_init(&st, 0, 0, SP_THERMAL_NOMINAL, 120)
         XCTAssertEqual(sp_thermal_set_device_caps(&st, 1, 1), 1)
         XCTAssertEqual(sp_thermal_effective_fps(&st), 60, "Unlimited on 120 Hz iPhone with key must stay at 60 fps")
-        XCTAssertEqual(sp_thermal_set_user_fps_cap(&st, 48), 1)
-        XCTAssertEqual(sp_thermal_effective_fps(&st), 48)
+        XCTAssertEqual(sp_thermal_set_user_fps_cap(&st, 40), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
         XCTAssertEqual(sp_thermal_set_user_fps_cap(&st, 0), 1)
         XCTAssertEqual(sp_thermal_effective_fps(&st), 60)
 
@@ -98,41 +104,75 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertFalse(plist?.contains("CADisableMinimumFrameDurationOnPhone") ?? true)
     }
 
-    func testCadenceAndThermalSaverFor48And40Fps() {
-        // 48 fps on 120 Hz ProMotion uses its native 1/48 s interval (20.833 ms), NOT 3/120 (25 ms).
-        let step48 = sp_thermal_cadence_step(48, 120)
-        XCTAssertEqual(step48, 1.0 / 48.0, accuracy: 1e-6)
-        let dur48 = sp_thermal_present_duration(48, 120)
-        XCTAssertEqual(dur48, (1.0 / 48.0) - (0.25 / 120.0), accuracy: 1e-6)
-        XCTAssertGreaterThan(dur48, 1.0 / 60.0, "48 fps min duration must exceed 60 Hz frame time")
-        XCTAssertLessThan(dur48, step48)
-
+    func testCadenceAndLowPowerModeFor40Fps() {
         // 40 fps on 120 Hz ProMotion uses 3/120 s (25.0 ms).
         let step40 = sp_thermal_cadence_step(40, 120)
         XCTAssertEqual(step40, 3.0 / 120.0, accuracy: 1e-6)
         let dur40 = sp_thermal_present_duration(40, 120)
         XCTAssertEqual(dur40, (3.0 / 120.0) - (0.25 / 120.0), accuracy: 1e-6)
-        XCTAssertGreaterThan(dur40, step48, "40 fps min duration must exceed 48 Hz frame time")
+        XCTAssertLessThan(dur40, step40)
 
-        // SP_FPS_CAP accepts 48 and 40.
+        // SP_FPS_CAP accepts 40.
         var source: UnsafePointer<CChar>?
-        XCTAssertEqual(sp_thermal_resolve_fps_cap("48", 0, &source), 48)
-        XCTAssertEqual(source.map(String.init(cString:)), "SP_FPS_CAP")
         XCTAssertEqual(sp_thermal_resolve_fps_cap("40", 0, &source), 40)
         XCTAssertEqual(source.map(String.init(cString:)), "SP_FPS_CAP")
 
-        // Thermal Saver with 48 fps user cap on 120 Hz iPhone: Serious -> 30, Fair recovery -> 40, Nominal -> 48.
+        // Low Power Mode on a 120 Hz ProMotion iPhone steps a 40 fps cap to 30 without marking 40 failed,
+        // stops asking the screen for 40 Hz, and restores 40 fps when Low Power Mode turns off.
         var st = sp_thermal_state()
-        sp_thermal_init(&st, 48, 1, SP_THERMAL_NOMINAL, 120)
-        XCTAssertEqual(sp_thermal_effective_fps(&st), 48)
-        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 10 * Self.sec), 1)
-        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
-        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec), 0)
-        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec + Self.cooldown), 1)
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 0)
         XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
-        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec), 0)
-        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec + Self.cooldown), 1)
-        XCTAssertEqual(sp_thermal_effective_fps(&st), 48)
+        XCTAssertEqual(sp_thermal_screen_rate(&st), 40)
+        XCTAssertEqual(sp_thermal_is_low_power_capped(&st), 0)
+
+        XCTAssertEqual(sp_thermal_set_low_power_mode(&st, 1), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+        XCTAssertEqual(sp_thermal_is_low_power_capped(&st), 1)
+        XCTAssertEqual(st.failed_rates, 0, "Low Power Mode must not mark 40 fps as failed")
+        XCTAssertEqual(sp_thermal_screen_rate(&st), 0)
+
+        XCTAssertEqual(sp_thermal_set_low_power_mode(&st, 0), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+        XCTAssertEqual(sp_thermal_is_low_power_capped(&st), 0)
+        XCTAssertEqual(sp_thermal_screen_rate(&st), 40)
+
+        // Cadence guard ignores the first 5 s after Low Power Mode turns off, then evaluates normally.
+        var g = sp_thermal_cadence_guard()
+        sp_thermal_cadence_reset(&g)
+        sp_thermal_cadence_ignore_for(&g, 10.0, SP_THERMAL_LOW_POWER_GRACE_S)
+        var t = 10.0
+        for _ in 0..<145 {  // ~4.8 s of 60 Hz steps (33.3 ms) inside the 5 s grace window
+            let prev = t
+            t += 1.0 / 30.0
+            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.012, SP_THERMAL_PACER_MARGIN_S, nil, nil, nil, nil, nil), 0)
+        }
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40, "60 Hz steps during 5 s grace must not mark 40 failed")
+
+        // After the 5 s grace expires, sustained 60 Hz steps DO trigger fallback to 30.
+        var fellBack = false
+        for _ in 0..<140 {
+            let prev = t
+            t += 1.0 / 30.0
+            if sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.012, SP_THERMAL_PACER_MARGIN_S, nil, nil, nil, nil, nil) == 1 {
+                fellBack = true
+                break
+            }
+        }
+        XCTAssertTrue(fellBack)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+
+        // Low Power Mode leaves 30 fps, Unlimited, 60 Hz phones, and iPads unchanged.
+        sp_thermal_init(&st, 30, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 0)
+        XCTAssertEqual(sp_thermal_set_low_power_mode(&st, 1), 0)
+        XCTAssertEqual(sp_thermal_is_low_power_capped(&st), 0)
+
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 0, 0)  // iPad
+        XCTAssertEqual(sp_thermal_set_low_power_mode(&st, 1), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+        XCTAssertEqual(sp_thermal_is_low_power_capped(&st), 0)
     }
 
     func testUnevenRhythmFallbackAndBurstImmunity() {
@@ -166,26 +206,7 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertGreaterThan(shown.early, 0)
         XCTAssertGreaterThan(shown.one_late, 0)
 
-        // 2. 48 fps when display holds 40 Hz (25 ms) with GPU finishing early falls back 48 -> 40, then stays at 40.
-        sp_thermal_init(&st, 48, 0, SP_THERMAL_NOMINAL, 120)
-        sp_thermal_cadence_reset(&g)
-        shown = sp_thermal_shown_stats()
-        t = 1.0
-        var fallbacks: [(Int32, Int32)] = []
-        for _ in 0..<300 {
-            let prev = t
-            t += 0.025
-            let gpuEnd = prev + 0.012  // > 4.5 ms before 20.83 ms refresh
-            if sp_thermal_cadence_observe(&g, &st, &shown, t, gpuEnd, margin, &fromFps, &toFps, nil, nil, nil) == 1 {
-                fallbacks.append((fromFps, toFps))
-            }
-        }
-        XCTAssertEqual(fallbacks.count, 1)
-        XCTAssertEqual(fallbacks.first?.0, 48)
-        XCTAssertEqual(fallbacks.first?.1, 40)
-        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
-
-        // 3. GPU finishing 1-3 ms before refresh (iOS DVFS ~92% busy) must NOT trigger fallback.
+        // 2. GPU finishing 1-3 ms before refresh (iOS DVFS ~92% busy) must NOT trigger fallback.
         sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
         sp_thermal_cadence_reset(&g)
         t = 1.0

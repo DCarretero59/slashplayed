@@ -1,8 +1,9 @@
 import XCTest
 
-/// The trial of what the fast cores' clock follows (shims/appkit/spclock.m, SP_CLOCK_TRIAL) on a toy client of our own,
-/// through the shims' own stats path (shims/appkit/test/clock.m): the order of its windows, every class, priority, and
-/// tier back as it was after each policy, a policy left for late frames and not used again, and nothing at all when off.
+/// The trial of the client's threads on the slow cores (shims/appkit/spclock.m and spmainlow.m, SP_CLOCK_TRIAL) on a toy
+/// client of our own, through the shims' own stats path (shims/appkit/test/clock.m): the order of its windows, every class
+/// and priority back as it was after each policy, a main thread that's raised in time and never left low, a policy left
+/// for late frames and not used again, and nothing at all when off.
 final class ClockTrialTests: XCTestCase {
     private static let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-clock-\(getpid())")
     private static let tool = Result {
@@ -40,7 +41,10 @@ final class ClockTrialTests: XCTestCase {
     func testAMainThreadWithNoClassIsLeftAlone() throws { try check("noclass") }
     func testTheBackgroundUndoesAPolicy() throws { try check("background") }
     func testAnUndoThatNeverComesStopsTheTrial() throws { try check("stuck") }
-    func testNoPolicyWithoutACap() throws { try check("nocap") }
+    func testWithoutACapFramesAreCountedAt60() throws { try check("unlimited") }
+    func testALateFrameRaisesTheMainThread() throws { try check("raise") }
+    func testWhenItsRaisedFollowsTheFrames() throws { try check("adapt") }
+    func testThePoolFeatureStandsAside() throws { try check("feature") }
     func testNoPolicyInLowPowerMode() throws { try check("lowpower") }
     func testNoPolicyWhenTheBaselineIsLate() throws { try check("latebase") }
     func testACapChangeEndsAPolicy() throws { try check("capchange") }
