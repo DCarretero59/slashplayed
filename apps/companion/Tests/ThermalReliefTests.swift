@@ -292,6 +292,71 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertEqual(sp_thermal_effective_fps(&st), 60, "60 fps must never be replaced when only 40 failed")
     }
 
+    /// iOS took 40 Hz away for a moment on a cool phone: 40 comes back by itself, after a longer wait each time the
+    /// screen still doesn't follow, and after a short one again once it has held.
+    func testAFailedRateIsTriedAgain() {
+        var st = sp_thermal_state()
+        var g = sp_thermal_cadence_guard()
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 0)
+        sp_thermal_cadence_reset(&g)
+        var t = 100.0
+        /// Frames on 60 Hz steps until 40 is given up; when that was.
+        func fail() -> Double {
+            for _ in 0..<130 {
+                let prev = t
+                t += 1.0 / 30.0
+                if sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.012, SP_THERMAL_PACER_MARGIN_S,
+                                              nil, nil, nil, nil, nil) == 1 { return t }
+            }
+            XCTFail("40 fps wasn't given up")
+            return t
+        }
+        XCTAssertEqual(sp_thermal_retry_failed_rate(&st, t), 0, "nothing has failed")
+        for wait in [5.0, 10, 20, 40, 80, 160, 300, 300] {
+            let failed = fail()
+            XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+            XCTAssertEqual(sp_thermal_screen_rate(&st), 0)
+            XCTAssertEqual(st.retry_wait_s, wait)
+            XCTAssertEqual(sp_thermal_retry_failed_rate(&st, failed + wait - 0.1), 0, "too early after \(wait) s")
+            XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+            t = failed + wait
+            XCTAssertEqual(sp_thermal_retry_failed_rate(&st, t), 1)
+            XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+            XCTAssertEqual(sp_thermal_screen_rate(&st), 40)
+            sp_thermal_cadence_reset(&g)
+        }
+
+        // It holds for a minute: the next failure is a new one.
+        for _ in 0..<Int(60 * 40) {
+            let prev = t
+            t += 0.025
+            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.012, SP_THERMAL_PACER_MARGIN_S,
+                                                      nil, nil, nil, nil, nil), 0)
+        }
+        _ = fail()
+        XCTAssertEqual(st.retry_wait_s, 5)
+
+        // A new pick in the menu has 40 at once, and the first wait again.
+        t += 5
+        XCTAssertEqual(sp_thermal_retry_failed_rate(&st, t), 1)
+        sp_thermal_cadence_reset(&g)
+        _ = fail()
+        XCTAssertEqual(st.retry_wait_s, 10)
+        XCTAssertEqual(sp_thermal_set_user_fps_cap(&st, 40), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+        sp_thermal_cadence_reset(&g)
+        _ = fail()
+        XCTAssertEqual(st.retry_wait_s, 5)
+
+        // In Low Power Mode the wait ends without a change of rate; 40 is back once that mode is off.
+        XCTAssertEqual(sp_thermal_set_low_power_mode(&st, 1), 0)
+        XCTAssertEqual(sp_thermal_retry_failed_rate(&st, t + 5), 0)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+        XCTAssertEqual(sp_thermal_set_low_power_mode(&st, 0), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+    }
+
     func testEnvironmentOverridesBeatSettings() {
         var source: UnsafePointer<CChar>?
 
