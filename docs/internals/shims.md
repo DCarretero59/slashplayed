@@ -206,23 +206,26 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
 - **Metal keeps memory wired for about a second** after the GPU last used it (1.1 s on an M4), and the footprint
   falls only then. The background task gives it that second. After 3 s the log says what it came to, and if the
   footprint didn't fall, nothing is set aside again in that run.
-- **Coming back** waits for room: memory returns only as it fits under the limit of the moment, so the gate can
-  stay closed until the higher limit is back, 5 s at most. UIKit keeps the main thread meanwhile, so the client's
-  loop, and with it input, key repeats, and resizes, is held (`shims/appkit/test/wait.m held`). What the client
-  put on the main run loop itself (timers, main-queue blocks) isn't, there or in the background: a commit from
-  one of those is dropped, and the resume line counts it as "main-thread skipped".
+- **Coming back** waits for room: memory returns only as it fits under the limit of the moment, with the 32 MB
+  staging buffer a refill needs and 64 MB more to spare, so the gate can stay closed until the higher limit is
+  back, 5 s at most. UIKit keeps the main thread meanwhile, so the client's loop, and with it input, key
+  repeats, and resizes, is held (`shims/appkit/test/wait.m held`). What the client put on the main run loop
+  itself (timers, main-queue blocks) isn't, there or in the background: a commit from one of those is dropped,
+  and the resume line counts it as "main-thread skipped".
 - **A refill that fails** (iOS refuses GPU work until the scene is in front) is tried again every 100 ms, from
   where it stopped and with the same staging buffer, until those 5 s are up. The log has the first failure and
   the result: "refilled at try N", or "COULDN'T BE REFILLED". After the latter the game goes on, and what was in
   that memory (textures, mostly) looks wrong until the client loads it again.
 - **Leaving again** during that wait marks it all volatile again. The copies are still right, and what was
   taken but not yet refilled stays marked so.
-- **On any failure** while leaving (no disk space, a GPU error) nothing is marked. Copying stops at about 1.5 s:
-  what was copied by then still goes.
+- **On any failure** while leaving (no disk space, a GPU error) nothing is marked. No copy is begun that looks like
+  ending past 1.5 s, and one still under way at 3 s is given up, since one heap can be all that's wanted and
+  storage can be slow: what was copied whole by then still goes.
 
 Measured on an M4 Mac, about 1,950 textures (2.7 GB) under a made-up limit, 48 MB over it: 320 MB set aside in
-0.1 to 0.4 s, 260 to 290 MB under 1.6 s later; back in 0.03 to 0.13 s, with or without all of it taken. Not yet run on a
-device. `BackgroundMemoryTests` in the companion's tests runs the real source on the Mac's GPU.
+0.1 to 0.4 s, 260 to 290 MB under 1.6 s later; back in 0.03 to 0.13 s, with or without all of it taken. On an iPhone
+Duo, 87 MB over the limit: 343 MB set aside in 0.57 s; iOS took all of it, and it was refilled in 0.31 s.
+`BackgroundMemoryTests` in the companion's tests runs the real source on the Mac's GPU.
 
 The peak while loading (7.3 GB for a few seconds on the same iPhone) isn't the shims': four threads uploading
 1 GB of textures peak within 10 MB of each other with the hooks and without. The gate's ring of the last 64

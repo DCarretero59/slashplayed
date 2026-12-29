@@ -29,7 +29,9 @@
 #define SP_ASIDE_STAGING (32u << 20)          // the buffer copies go through, a chunk at a time
 #define SP_ASIDE_SMALLEST SP_ASIDE_MB         // a resource outside a heap below this isn't worth listing
 #define SP_ASIDE_DISK_LEFT (1024 * SP_ASIDE_MB)
-static uint64_t sp_aside_save_ms = 1500;      // iOS gives a scene a few seconds to go to the background
+// iOS gives a scene a few seconds to go to the background. No copy is begun that looks like ending past the first,
+// and past the second one that's under way is given up: a single heap can be all that's wanted, or the storage slow.
+static uint64_t sp_aside_save_ms = 1500, sp_aside_give_up_ms = 3000;
 static uint64_t sp_aside_room_wait_ms = 5000;  // for the foreground's limit to come back
 
 static void sp_aside_say(NSString *s) {
@@ -409,6 +411,8 @@ static NSArray<SPAside *> *sp_aside_candidates(NSUInteger *unknown) {
 @interface SPAsideCopy : NSObject {
 @public
     BOOL saving, stuck;  // stuck: the GPU may still be reading the staging buffer
+    BOOL late;           // given up for the time it took, with all before it in the file
+    uint64_t began;
     id<MTLCommandQueue> queue;
     id<MTLBuffer> staging;
     id<MTLCommandBuffer> cb;
@@ -426,6 +430,7 @@ static SPAsideCopy *sp_aside_copy(BOOL saving, uint64_t at) {
     SPAsideCopy *c = [SPAsideCopy new];
     c->saving = saving;
     c->at = at;
+    c->began = sp_gpu_now_ns();
     c->queue = [sp_aside_device newCommandQueue];
     c->staging = [sp_aside_device newBufferWithLength:SP_ASIDE_STAGING options:MTLResourceStorageModeShared];
     return c->queue && c->staging ? c : nil;
@@ -468,7 +473,14 @@ static BOOL sp_aside_flush(SPAsideCopy *c) {
 // Space for n bytes in the staging buffer (when bringing back, already read from the file), or NO.
 static BOOL sp_aside_piece(SPAsideCopy *c, uint64_t n, uint64_t *offset) {
     uint64_t padded = (n + 15) & ~15ULL;  // the largest block is 16 bytes, and offsets are multiples of it
-    if (c->used + padded > SP_ASIDE_STAGING && !sp_aside_flush(c)) return NO;
+    if (c->used + padded > SP_ASIDE_STAGING) {
+        if (!sp_aside_flush(c)) return NO;
+        c->late = c->saving && sp_gpu_now_ns() - c->began > sp_aside_give_up_ms * 1000000ULL;
+        if (c->late) {
+            sp_aside_complain(@"a copy took too long");
+            return NO;
+        }
+    }
     if (!c->saving && !sp_aside_io(NO, (uint8_t *)c->staging.contents + c->used, n, c->at + c->used)) {
         sp_aside_complain([NSString stringWithFormat:@"a copy couldn't be read back (errno %d)", errno]);
         return NO;
@@ -607,7 +619,7 @@ static void sp_aside_leave(void) {
             if (marked && (double)(sp_gpu_now_ns() - t0) * (marked + sizes[i]) / marked > sp_aside_save_ms * 1e6) break;
             all[i]->start = copy->at + copy->used;
             if (!sp_aside_copy_item(copy, all[i])) {
-                copy = nil;
+                if (!copy->late) copy = nil;
                 break;
             }
             [items addObject:all[i]];
@@ -675,7 +687,8 @@ static BOOL sp_aside_bring_back(void) {
         if ([a->owner setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile) continue;
         // By what's left now and by our own sum, should what's left lag behind.
         uint64_t left = MIN(sp_aside_available(), first - MIN(first, given));
-        if (!late && left < a->bytes + SP_ASIDE_ROOM) {
+        // And the buffer it's refilled through, if it was taken.
+        if (!late && left < a->bytes + SP_ASIDE_STAGING + SP_ASIDE_ROOM) {
             all_back = NO;
             continue;
         }

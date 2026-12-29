@@ -13,8 +13,11 @@ static void sp_stats_drawable(uint64_t ns) { (void)ns; }
 
 // A disk that fills up after so many bytes.
 static uint64_t test_disk = UINT64_MAX;
+static off_t test_slow_from = INT64_MAX;  // from here on in the file a write takes all the time there is
+static void test_time_is_up(void);
 static ssize_t test_pwrite(int fd, const void *p, size_t n, off_t at) {
     if (test_disk < n) { errno = ENOSPC; return -1; }
+    if (at + (off_t)n > test_slow_from) test_time_is_up();
     test_disk -= n;
     return pwrite(fd, p, n, at);
 }
@@ -65,6 +68,8 @@ static uint64_t sp_aside_footprint(void) { return test_footprint; }
 #undef calloc
 #undef dispatch_semaphore_wait
 #pragma clang diagnostic pop
+
+static void test_time_is_up(void) { sp_aside_give_up_ms = 0; }
 
 #define MB SP_ASIDE_MB
 #define LOWER (6143 * MB)
@@ -120,7 +125,8 @@ static void limits(uint64_t footprint, uint64_t limit) {
     test_reads = INT_MAX;
     sp_aside_useless = NO;
     sp_aside_room_wait_ms = 5000;
-    sp_aside_save_ms = 60000;  // however busy this Mac is
+    sp_aside_save_ms = sp_aside_give_up_ms = 60000;  // however busy this Mac is
+    test_slow_from = INT64_MAX;
     limits(6191 * MB, HIGHER);
 }
 
@@ -404,6 +410,34 @@ static NSString *said(void (^run)(void)) {
     [self check:all are:before];
 }
 
+// One allocation can be most of what's wanted, and a phone's storage slow: iOS ends an app that takes too long to leave.
+- (void)testGivesUpInTheMiddleOfOneThatTakesTooLong {
+    NSArray *all = @[ [dev newBufferWithLength:320 << 20 options:MTLResourceStorageModePrivate] ];
+    NSArray *before = [self filled:all];
+    test_slow_from = 0;
+    [self leave];
+    XCTAssertNil(sp_aside_items);
+    XCTAssertEqual(sp_aside_file, -1);
+    XCTAssertTrue(sp_gpu_is_paused());
+    XCTAssertEqual([all[0] setPurgeableState:MTLPurgeableStateKeepCurrent], MTLPurgeableStateNonVolatile);
+    [self comeBack];
+    [self check:all are:before];
+}
+
+- (void)testGivingUpKeepsWhatWasCopied {
+    NSArray *all = @[ [dev newBufferWithLength:200 << 20 options:MTLResourceStorageModePrivate],
+                      [dev newBufferWithLength:150 << 20 options:MTLResourceStorageModePrivate] ];
+    NSArray *before = [self filled:all];
+    test_slow_from = 201 * MB;  // the first is whole by then, the second isn't
+    [self leave];
+    XCTAssertEqual(sp_aside_items.count, 1u);
+    XCTAssertEqual(sp_aside_items.firstObject->owner, all[0]);
+    XCTAssertEqual([all[1] setPurgeableState:MTLPurgeableStateKeepCurrent], MTLPurgeableStateNonVolatile);
+    XCTAssertEqual(purge(1), 1u);
+    [self comeBack];
+    [self check:all are:before];
+}
+
 - (void)testWhatCantBeCopiedStays {
     id<MTLHeap> shared = heap(8 << 20), ms = heap(32 << 20);
     MTLTextureDescriptor *d = descriptor(MTLPixelFormatRGBA8Unorm, 1024, 1024, NO);
@@ -563,8 +597,8 @@ static BOOL aside(id<MTLHeap> h) {
     NSUInteger n = sp_aside_items.count;
     XCTAssertGreaterThan(n, 3u);
     XCTAssertEqual(purge(1), n);
-    test_footprint = 6143 * MB - 97 * MB;
-    test_available = 97 * MB;  // room for one, and the 64 MB kept free
+    test_footprint = 6143 * MB - 129 * MB;
+    test_available = 129 * MB;  // room for one, the buffer it's refilled through, and the 64 MB kept free
     sp_gpu_enter_foreground();
     XCTAssertTrue(sp_gpu_is_paused());
     NSUInteger back = 0;
@@ -576,7 +610,7 @@ static BOOL aside(id<MTLHeap> h) {
     NSUInteger empty = 0;
     for (SPAside *a in sp_aside_items) empty += a->refill;
     XCTAssertEqual(empty, 1u);  // still known to be without its contents
-    test_available = 80 * MB;
+    test_available = 112 * MB;
     sp_gpu_enter_foreground();
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
     XCTAssertTrue(sp_gpu_is_paused());
@@ -585,6 +619,21 @@ static BOOL aside(id<MTLHeap> h) {
     test_available = 2000 * MB;
     [self pump:^{ return (BOOL)!sp_gpu_is_paused(); }];  // by itself, without another event
     XCTAssertNil(sp_aside_items);
+    [self check:all are:before];
+}
+
+// What was taken comes back through a buffer that counts too. On an iPhone Duo it didn't: 343 MB back left 28 MB, not 64.
+- (void)testRoomIsLeftForTheRefillsBuffer {
+    NSArray *all = @[ [dev newBufferWithLength:320 << 20 options:MTLResourceStorageModePrivate] ];
+    NSArray *before = [self filled:all];
+    [self leave];
+    XCTAssertEqual(purge(1), 1u);
+    test_available = (320 + 32 + 64 - 1) * MB;
+    sp_gpu_enter_foreground();
+    XCTAssertTrue(sp_gpu_is_paused());
+    XCTAssertNil(sp_aside_refiller);
+    test_available = (320 + 32 + 64) * MB;
+    [self comeBack];
     [self check:all are:before];
 }
 
