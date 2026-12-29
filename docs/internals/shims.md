@@ -163,8 +163,8 @@ instead. `shims/appkit/test/wait.m` tests it on the Mac (`LauncherWaitTests` in 
 
 When the window closes (or the headset comes off, or another app is in front), the scene delegate
 starts a background task, so the client keeps running and answering the server until the system
-suspends it (~26 s seen). Nothing public gets a game more: after a longer stretch away the server
-connection can drop (README's known issues). `terminate:` follows AppKit's
+suspends it (~26 s seen). After a longer stretch away the server connection can drop (README's known
+issues); [Staying connected](#staying-connected-sp_stay_connected) is an experiment with more. `terminate:` follows AppKit's
 sequence (`applicationShouldTerminate:`, `applicationWillTerminate:`), and the client shuts down on
 its own: it answers Cancel and returns from its `main`, and the app opens again on its start screen
 (the JIT helper's [relaunch](loading.md#the-on-device-jit-helper)).
@@ -227,6 +227,66 @@ device. `BackgroundMemoryTests` in the companion's tests runs the real source on
 The peak while loading (7.3 GB for a few seconds on the same iPhone) isn't the shims': four threads uploading
 1 GB of textures peak within 10 MB of each other with the hooks and without. The gate's ring of the last 64
 command buffers holds about 15 MB of finished ones, however much is loaded, and lets them go on leaving.
+
+### Staying connected (SP_STAY_CONNECTED)
+
+An experiment, off by default, iPhone and iPad only. A suspended game answers nobody, so two minutes in another
+app can end in a logout. iOS doesn't suspend an app that plays audio, so with `SP_STAY_CONNECTED=awake`
+`shims/appkit/spstay.m` has the AudioToolbox shim play silence (`sp_audio_silence`, a RemoteIO unit of its own
+that renders zeros) while the player is away. The decisions are in `spstay.h`, plain C on numbers it's
+handed, tested on a made-up clock (`StayConnectedTests`). To try it, quit the companion, open it with
+`open --env DEVICECTL_CHILD_SP_STAY_CONNECTED=awake -a "Slashplayed Companion"`, and use its Play. A game started any
+other way, also from the home screen, has it off.
+
+- **It starts in front**, when the scene resigns active, because iOS may refuse to start audio in the background. If
+  the player doesn't leave after all (Control Center, a notification), it stops when the scene is active again.
+- **It ends after 5 minutes at most**, and then iOS suspends the game as it always did. It ends sooner on a
+  critical thermal state, a memory warning, less than 128 MB left under the background's memory limit (from 5 s in, once
+  the footprint has settled), Low Power Mode, an audio interruption (a call), another app that starts audio
+  of its own, more than 20 s of CPU time in 60 s (iOS ends an app at 48), or no server connection left.
+  With no server connection on leaving (the start screen, the login screen), it doesn't start.
+- **Nothing is heard, and no other app's audio changes.** The session is the game's own, which mixes. The app's
+  Info.plist has `UIBackgroundModes: audio` for this, so a unit of the client's that started in the background would now
+  play there: the shim notes such a start and does it on the way back. Music that was already playing on leaving doesn't
+  end it. iOS tells only apps in front when another app's audio starts, so `secondaryAudioShouldBeSilencedHint`
+  is asked once a second.
+- **After it ends, the game is as it is in the background without this**: its audio session is active, nothing
+  plays, and iOS suspends it. The background task is ended with it if its 30 s would be over by then.
+
+**Only the process stays awake.** The GPU gate is closed as always, the client's render threads are parked at
+it, and the main thread stays in UIKit. So the client's own loop doesn't run, and whether its network threads
+answer the server without it is what the experiment is to find out. Running the loop slowly too (a `loop` mode) was
+left out, because two things aren't shown:
+
+- *That it draws nothing.* The client listens for AppKit's miniaturize, resign-active, and sleep notifications, but
+  not for `NSApplicationDidHideNotification` or a change of occlusion, so telling it it's minimized is the way to try.
+  That it then submits no GPU work at all, uploads included, has to be measured in front first, with the gate open.
+- *That it can't hang.* If any worker does submit, it's parked at the gate, and the main thread may wait for it.
+  UIKit then can't receive the way back, nothing public tells another thread that the app is in front, and the
+  watchdog ends the game. It needs proof that the loop never waits on such a worker, or a way out for it.
+
+`BGContinuedProcessingTask` isn't an alternative: it's for a finite job that the player starts each time by hand and
+that reports progress, with a Live Activity on the screen.
+
+The log answers for each trip, in lines that start with "away:". They're made not to match what the companion's log
+summary and `pull-logs.sh` count, and hold no address, host, or port:
+
+- *left*: whether it's kept running, or why not, and how many server connections are open.
+- *still running*: every 30 s, so there's something to go by if iOS ends the game. The `stats:` lines go on beside
+  it, as [windows](#a-window-with-an-interruption) of `background` with 0 fps, which the summaries leave out of theirs: they have the
+  footprint, the memory left, and the battery.
+- *server connection #1 closed 62 s after leaving, by the server or the network*: who, from its TCP state just
+  before the client closed its socket.
+- *no longer kept running after 300 s*: with the reason.
+- *back after 126 s, kept running for 126 s*: with CPU time, battery and footprint before and after, and what
+  each connection sent and received meanwhile. "suspended 28 s after leaving DESPITE THE SILENCE" means that
+  iOS didn't go along, and "NOT SUSPENDED in the 90 s since" that it let the game run on after the end, which it
+  mustn't.
+- *15 s after coming back*: the connections again, since one that the server gave up on while the game was suspended
+  shows only then.
+
+[`research/staytest`](../../research/staytest/README.md) runs the shims' own code in a toy game in the Simulator, and
+says what was seen there and what only a phone can show.
 
 ## Window, screen and scene tracking
 
@@ -448,7 +508,7 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
 - **Interruptions and backgrounding.** When the app goes to the background, the shim stops started
   RemoteIO units so audio mixing does not burn CPU during background grace tasks; when an interruption
   ends or the app becomes active again, the shim reactivates the session and restarts the units the
-  client had started.
+  client had started. A unit the client starts in the background waits for that too (iPhone and iPad).
 - **Overrunning callbacks.** With diagnostics enabled, the shim wraps the client's render callback. It logs the callbacks' rate, CPU
   time, and slowest one about every 30 s, and a watcher thread logs the audio thread's stack, up to six
   times, when a callback runs past 12 ms, which is how the sample-rate bug showed. The watcher has to poll:
@@ -596,15 +656,19 @@ scripts/gpudump.py <spconsole.log> [--dump N] [--trace <folder of an Instruments
 ```
 
 It prints GPU ms by pass, load and store traffic, and suspects: targets stored and never read, passes split in two,
-loads of what's drawn over, usage flags that can turn compression off, copies whose source could be read
-in place. Then the costliest compute pass and the render pass before it in full (or `--pass F2B3E14`), and which
-passes after it need nothing it made. Last, over every dump in the log: each dispatch's cost, the split frames less the
-control ones of the same dump, and each pass by thermal state, the ones that grew most first. A suspect is a place to look, not a proof: the dump doesn't see blending, draws inside indirect command
-buffers, or a texture reached through a heap or an argument buffer with no `useResource`; its last line counts those.
-Metal is never called with the dump's lock held: it may ask the device a question inside, and those are hooked.
-The companion's `GpuDumpTests` draw the same frames with and without it, through every kind of pass, and
-compare the pixels; the same of split encoders with every kind of binding, and by the timestamps that the ordered ones
-do wait.
+loads of what's drawn over, usage flags that can turn compression off, copies whose source could be read in place. Then
+the costliest compute pass and the render pass before it in full (or `--pass F2B3E14`), and which passes after it need
+nothing it made. Last, over every dump in the log: each dispatch's cost, the split frames less the control ones of the
+same dump, and each pass by thermal state, the ones that grew most first. Whole frames are compared only if no other
+frame ran beside them: after a late one, two or more overlap, and each looks longer than it is. The report names the
+ones it left out (it can't see the frame before a dump's first). iOS also changes the GPU's clock, so a frame's ms
+don't measure its work: beside each frame's time is that of the single triangles that every frame has and that ran
+alone, and only the quotient compares two frames. A suspect is a place to look, not a proof: the dump doesn't see
+blending, draws inside indirect command buffers, or a texture reached through a heap or an argument buffer with no
+`useResource`; its last line counts those. Metal is never called with the dump's lock held: it may ask the device a
+question inside, and those are hooked. The companion's `GpuDumpTests` draw the same frames with and without it, through
+every kind of pass, and compare the pixels; the same of split encoders with every kind of binding, and by the
+timestamps that the ordered ones do wait.
 
 ### A depth copy, drawn (SP_DEPTH_DRAW)
 
@@ -782,11 +846,11 @@ presents aren't hooked, so FPS displays `-- fps` while memory and thermal state 
 
 ## What limits a frame
 
-`spstats.m` writes three lines every 30 s, always, and one for each gap over 150 ms between presents
+`spstats.m` writes three lines every 30 s, always ([sooner](#a-window-with-an-interruption) when the app is interrupted), and one for each gap over 150 ms between presents
 (`spframe.h` has the arithmetic, `spframe.m` the collecting). The figures here are made up:
 
 ```
-[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal
+[sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | 30.1 s active, 5210 pages decompressed, battery 81% unplugged, brightness 59%
 [sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | gaps: gpu busy 9, main busy 44, main waiting 7
 [sp:AppKit] memory parts: footprint 6207 MB | graphics 2411 (compressed 3), internal 3650, compressed 140, purgeable in use 12 | not in it: external 260, reusable 9
 [sp:AppKit] gap: 237 ms, main busy | gpu 12, main cpu 221, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
@@ -832,6 +896,32 @@ half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
 
+### A window with an interruption
+
+A stats window ends when the app goes inactive (Control Center, a call, the app switcher), to the background, or comes
+back, so none mixes play with an interruption. It ends with its length and mode: `active`, `inactive`, `background`, or
+`mixed`, when the app changed more than once before the stats thread, which has the lowest priority, got to run. `(ended
+0.8 s late)` is how much of the next mode is in it, when that's half a second or more. Under a second there's no rate to
+give, only a `short window:` line with the counts. What the system or another app draws shares the GPU, so an
+`inactive` window's GPU time may not be all the game's: compare the `active` ones before and after. The summaries
+(`DeviceLogs.swift`, `pull-logs.sh`) take their fps from `active` windows of 15 s or more.
+
+The rest is what could make the same frame cost more afterwards:
+
+- **`capture`** is the scene's `sceneCaptureState` (recorded or mirrored), **`window`** its size in points, and **`drawable`** the
+  client's, in pixels. They're read at each lifecycle event and window, on the main thread and never in a frame. A change has a
+  `lifecycle: display changed, was …` line.
+- **`pages decompressed`** is the gross count over the window (the first window's is since the app's start). `compressed` in
+  `memory parts:` is only the net.
+
+### What a session costs the battery
+
+A `stats:` line ends with the battery's level, whether it's charging, and the screen's brightness, read on the main thread
+as that window started. What the system doesn't give is left out. The level moves in steps, so percent an hour comes from the
+time between two of them: each has its own `battery: was battery 81% unplugged, now battery 80% unplugged, …` line, up to a
+window (30 s) after the step. Take the first step to the last, unplugged throughout and at one brightness. The first step
+only starts the clock, since the level it left was already partly used.
+
 ### What the footprint is made of
 
 The `memory parts:` line has the kernel's own accounts of the app (`task_info`; `shims/system/spmemory.h`), in MB:
@@ -843,13 +933,20 @@ The `memory parts:` line has the kernel's own accounts of the app (`task_info`; 
   `graphics` (measured on an M4). So don't add them up: the footprint less `graphics` is what isn't Metal's.
 - **`external`** (pages backed by files) and `reusable` (freed, but still there) aren't in the footprint.
 
-libspSystem writes the same line twice at a game's start: `memory parts, client loaded (52 MB of code)` and
-`memory parts, client's code rewritten`. The client writes its code through an alias
-([Executable memory](loading.md#executable-memory-under-txm)), so two mappings share each page. On an M4 the kernel
-charges both to the footprint once a debugger has written the pages first, as the helper does: the test goes from 53 to 105 MB
-over the rewrite. If the second line's `internal` is higher than the first's by about the code's size, it does so on that device
-too. If it's higher by a few MB, compare the first line with what the start screen's line said: both mappings may be counted by then. That's
-accounting, not memory: the pages are there once.
+libspSystem writes the same line at a game's start: `memory parts, client loaded (52 MB of code)`, `memory parts, client's
+code rewritten`, and `memory parts, code's alias released` (with the figures from just before it), for what the next
+paragraph is about.
+
+**The client's code counted twice.** It's written through an alias ([Executable memory](loading.md#executable-memory-under-txm)),
+so two mappings share each page, and once a debugger has written the pages first, as the helper does, the kernel charges
+both to the footprint. In the test on an M4, 52 MB of code takes it from 53 to 105 MB; on the iPhone Duo it went from 129 to 182
+over the rewrite, which fits. So once the client has rewritten its code and written nothing for half a second, `spa_release`
+(`shims/system/spalias.h`) takes all access from the alias and gives read-write straight back. That drops its page table entries, and on the
+M4 the footprint is back at 53. The alias is still there: a later write goes through as before and counts only the pages
+it touches. A lock keeps a write and the release apart. It takes about 5 ms, once, off the main thread; another thread's
+page fault waited 0.05 to 0.13 ms on it. If the last line's footprint isn't lower than the one just before by about the code's size, the
+device didn't count the code twice. This is the app's memory limit only, about 1% of what Forever uses: the pages were there
+once all along, so it frees no RAM.
 
 **No malloc figures.** `malloc_zone_statistics` would tell memory in use from memory malloc only holds on to, but it keeps
 malloc's locks while it counts. On a busy M4 with a fragmented heap (1.9 of 3.2 GB in use), a call took 7 to 11 ms, and threads

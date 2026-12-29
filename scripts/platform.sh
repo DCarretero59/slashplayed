@@ -44,7 +44,10 @@ case $SP_PLATFORM in
     # and a game controller's extended profile, which is what lets Settings remap a controller for this app
     # (the client reads controllers itself, through GCController). ClientAssembly.swift has the same keys.
     _keys="$_keys<key>LSApplicationCategoryType</key><string>public.app-category.games</string><key>LSSupportsGameMode</key><true/>"
-    _keys="$_keys<key>GCSupportsControllerUserInteraction</key><true/><key>GCSupportedGameControllers</key><array><dict><key>ProfileName</key><string>ExtendedGamepad</string></dict></array>" ;;
+    _keys="$_keys<key>GCSupportsControllerUserInteraction</key><true/><key>GCSupportedGameControllers</key><array><dict><key>ProfileName</key><string>ExtendedGamepad</string></dict></array>"
+    # May play audio in the background, which SP_STAY_CONNECTED does (shims/appkit/spstay.m), and nothing else: the
+    # AudioToolbox shim stops the game's sound there. ClientAssembly.swift has the same key.
+    _keys="$_keys<key>UIBackgroundModes</key><array><string>audio</string></array>" ;;
   *) echo "unknown SP_PLATFORM $SP_PLATFORM (xros, ios)" >&2; exit 1 ;;
 esac
 _root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || git rev-parse --show-toplevel)

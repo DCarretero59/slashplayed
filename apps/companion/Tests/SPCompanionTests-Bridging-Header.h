@@ -16,6 +16,8 @@
 #import "../../../shims/appkit/spkeyboardpaste.h"
 // In-game touch menu Quick Controls math, paste routing, menu titles, and persistence helpers (shims/appkit/spquickcontrols.h).
 #import "../../../shims/appkit/spquickcontrols.h"
+// SP_STAY_CONNECTED's decisions and log text (shims/appkit/spstay.h).
+#import "../../../shims/appkit/spstay.h"
 // Direct macOS test harness compiling production shims/appkit/spthermal.m for live uncap/drain verification.
 #import "ThermalRuntimeHarness.h"
 // Direct macOS test harness compiling production shims/appkit/spgpu.m for background GPU pause/drain tests.
