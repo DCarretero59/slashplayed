@@ -34,8 +34,9 @@ private struct VPNView: View {
     let localDevVPN: Bool
     let hasTunnel: Bool
     let turnOn: () -> Void  // mode any: LocalDevVPN's; mode own: Slashplayed's (Allow again after Don't Allow)
-    let useOwn: () -> Void
+    let useOwn: (Bool) -> Void
     let keepMine: () -> Void
+    @State private var dontAskAgain = false
 
     // What Slashplayed's VPN carries: only 10.7.0.1, which it sends back to this device, so any of the device's own
     // listeners is reachable there, as through LocalDevVPN; nothing else is routed into it.
@@ -54,9 +55,24 @@ private struct VPNView: View {
                                + "turns yours off until you turn it on again. Or keep yours, if it's a loopback VPN, and "
                                + "Slashplayed waits for it.") {
                 VStack(spacing: 20) {
-                    Button("Use Slashplayed's VPN", action: useOwn)
+                    Button("Use Slashplayed's VPN") { useOwn(dontAskAgain) }
                         .buttonStyle(GameButtonStyle(height: 56))
                         .frame(maxWidth: 380)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Don't ask again", isOn: $dontAskAgain)
+                            .foregroundStyle(gold)
+                            .tint(gold)
+                        Text("Turns off your other VPN at every game start, and it stays off afterwards.")
+                            .font(.footnote)
+                            .foregroundStyle(gold.opacity(0.75))
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: 380)
+                    .background(Octagon(cut: 6).fill(well))
+                    .overlay(Octagon(cut: 6).strokeBorder(gold.opacity(0.4), lineWidth: 1))
                     Button("Keep Mine", action: keepMine).foregroundStyle(gold)
                 }
             }
@@ -111,7 +127,7 @@ private struct VPNView: View {
 
     // In a paid team's app whose person chose another VPN: the way back.
     @ViewBuilder private var backToOwn: some View {
-        if hasTunnel { Button("Use Slashplayed's VPN Instead", action: useOwn).foregroundStyle(gold) }
+        if hasTunnel { Button("Use Slashplayed's VPN Instead") { useOwn(false) }.foregroundStyle(gold) }
     }
 
     private func share() {
@@ -157,7 +173,7 @@ private struct VPNView: View {
 
 @_cdecl("sp_vpn_screen")
 public func vpnScreen(_ noun: NSString, _ localDevVPN: Bool, _ hasTunnel: Bool,
-                      _ turnOn: @escaping @convention(block) () -> Void, _ useOwn: @escaping @convention(block) () -> Void,
+                      _ turnOn: @escaping @convention(block) () -> Void, _ useOwn: @escaping @convention(block) (Bool) -> Void,
                       _ keepMine: @escaping @convention(block) () -> Void) -> UIViewController {
     let screen = ScreenModel(), model = VPNModel()
     let host = LauncherHost(model: screen, view: VPNView(screen: screen, model: model, noun: noun as String,

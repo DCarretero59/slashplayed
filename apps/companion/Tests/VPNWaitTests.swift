@@ -51,7 +51,7 @@ final class VPNWaitTests: XCTestCase {
 
     struct Run {
         let log: String
-        let end: String, seconds: Double, starts: Int, turnedOff: Int, used: Bool
+        let end: String, seconds: Double, starts: Int, turnedOff: Int, used: Bool, always: Bool
         /// The screen, in order, with no times.
         let shown: [String]
         /// When the screen went up.
@@ -63,8 +63,8 @@ final class VPNWaitTests: XCTestCase {
             self.log = log
             let lines = log.split(separator: "\n").map(String.init)
             let last = try XCTUnwrap(lines.last?.split(separator: " ").map(String.init), "no output")
-            guard last.count == 6, last[0] == "END" else { throw Failure("the wait didn't end: \(log)") }
-            (end, seconds, starts, turnedOff, used) = (last[1], Double(last[2])!, Int(last[3])!, Int(last[4])!, last[5] == "1")
+            guard last.count == 7, last[0] == "END" else { throw Failure("the wait didn't end: \(log)") }
+            (end, seconds, starts, turnedOff, used, always) = (last[1], Double(last[2])!, Int(last[3])!, Int(last[4])!, last[5] == "1", last[6] == "1")
             let after = lines.map { $0.split(separator: " ", maxSplits: 1).last.map(String.init) ?? "" }
             shown = after.filter { $0.hasPrefix("SHOW") || $0.hasPrefix("SCREEN") || $0.hasPrefix("OPEN") }
             screen = lines.first { $0.hasSuffix(" SCREEN") }.flatMap { Double($0.split(separator: " ")[0]) }
@@ -222,5 +222,124 @@ final class VPNWaitTests: XCTestCase {
         let r = try Self.run(["own=on", "own=off enabled=0 other=loop sp_vpn_used_own=1", "own=off sp_vpn_mine=1 sp_vpn_used_own=1 max=5",
                               "free=1 other=loop"])
         XCTAssertEqual(r.map(\.used), [true, false, true, false])
+    }
+
+    // ---- "Don't ask again" (sp_vpn_always)
+
+    /// Unticked (the default): choosing Slashplayed's VPN does not set sp_vpn_always, and the next start still asks.
+    func testAlwaysUntickedStaysAsToday() throws {
+        let first = try Self.run(["own=off enabled=0 other=vpn tap=own tap_at=0.5 max=16 sp_vpn_used_own=1"])[0]
+        XCTAssertEqual(first.end, "own", first.log)
+        XCTAssertFalse(first.always, first.log)
+        XCTAssertNotNil(first.screen, first.log)
+        XCTAssertTrue(first.used, first.log)
+
+        let next = try Self.run(["own=off enabled=0 other=vpn max=4 sp_vpn_used_own=1"])[0]
+        XCTAssertEqual(next.end, "waiting", next.log)
+        XCTAssertNotNil(next.screen, next.log)
+        XCTAssertTrue(next.shown.contains("SHOW mode 2"), next.log)
+        XCTAssertEqual(next.starts, 0, next.log)
+        XCTAssertEqual(next.turnedOff, 0, next.log)
+    }
+
+    /// Ticked: sets sp_vpn_always, and the next start with another VPN on asks nothing, logs why, and connects at once.
+    func testAlwaysTickedSkipsQuestionAndConnects() throws {
+        let first = try Self.run(["own=off enabled=0 other=vpn tap=own tap_always=1 tap_at=0.5 max=16 sp_vpn_used_own=1"])[0]
+        XCTAssertEqual(first.end, "own", first.log)
+        XCTAssertTrue(first.always, first.log)
+        XCTAssertTrue(first.used, first.log)
+        XCTAssertNotNil(first.screen, first.log)
+
+        let next = try Self.run(["own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 max=16"])[0]
+        XCTAssertEqual(next.end, "own", next.log)
+        XCTAssertNil(next.screen, next.log)
+        XCTAssertEqual(next.starts, 1, next.log)
+        XCTAssertEqual(next.turnedOff, 1, next.log)
+        XCTAssertTrue(next.always, next.log)
+        XCTAssertTrue(next.used, next.log)
+        XCTAssertLessThan(next.seconds, 1.5, next.log)
+        XCTAssertTrue(next.log.contains("the person chose to always use Slashplayed's VPN"), next.log)
+    }
+
+    /// Ticked, but ours fails to connect in time or iOS refuses: the question and today's wait come back.
+    func testAlwaysFailsToStartBringsBackQuestion() throws {
+        let r = try Self.run([
+            "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 failing=9 max=16",
+            "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 save_fail=1 max=16",
+            "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 refused=9 max=16",
+        ])
+        let timedOut = r[0], saveFailed = r[1], startRefused = r[2]
+
+        XCTAssertEqual(timedOut.end, "waiting", timedOut.log)
+        XCTAssertNotNil(timedOut.screen, timedOut.log)
+        XCTAssertTrue(timedOut.shown.contains("SHOW mode 2"), timedOut.log)
+        XCTAssertEqual(timedOut.starts, 1, timedOut.log)
+        XCTAssertTrue(timedOut.log.contains("the person chose to always use Slashplayed's VPN"), timedOut.log)
+
+        XCTAssertEqual(saveFailed.end, "waiting", saveFailed.log)
+        XCTAssertGreaterThan(try XCTUnwrap(saveFailed.screen), 10.5, saveFailed.log)
+        XCTAssertTrue(saveFailed.shown.contains("SHOW mode 2"), saveFailed.log)
+        XCTAssertEqual(saveFailed.turnedOff, 0, saveFailed.log)
+
+        XCTAssertEqual(startRefused.end, "waiting", startRefused.log)
+        XCTAssertGreaterThan(try XCTUnwrap(startRefused.screen), 2.5, startRefused.log)
+        XCTAssertTrue(startRefused.shown.contains("SHOW mode 2"), startRefused.log)
+    }
+
+    /// Ticked and no other VPN on: starts Slashplayed's normally with no screen and turns nothing else off.
+    func testAlwaysWithNoOtherVPN() throws {
+        let r = try Self.run([
+            "own=off sp_vpn_always=1 sp_vpn_used_own=1",
+            "own=off enabled=0 sp_vpn_always=1 sp_vpn_used_own=1",
+        ])
+        for run in r {
+            XCTAssertEqual(run.end, "own", run.log)
+            XCTAssertNil(run.screen, run.log)
+            XCTAssertEqual(run.starts, 1, run.log)
+            XCTAssertEqual(run.turnedOff, 0, run.log)
+            XCTAssertTrue(run.always, run.log)
+            XCTAssertFalse(run.log.contains("the person chose to always use Slashplayed's VPN"), run.log)
+        }
+        XCTAssertLessThan(r[0].seconds, 1.5, r[0].log)
+    }
+
+    /// Choosing Keep Mine clears sp_vpn_always.
+    func testKeepMineClearsAlways() throws {
+        let r = try Self.run([
+            "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 save_fail=1 tap=mine tap_at=0.4 max=16",
+            "own=none other=vpn sp_vpn_always=1 tap=mine tap_at=0.4 max=16",
+        ])
+        for run in r {
+            XCTAssertFalse(run.always, run.log)
+            XCTAssertTrue(run.shown.contains("SHOW mode 0"), run.log)
+        }
+    }
+
+    /// The Settings row (sp_vpn_clear_always) clears sp_vpn_always, so the next start asks again.
+    func testSettingsRowClearsAlways() throws {
+        let r = try Self.run(["own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 clear_always=1 max=4"])[0]
+        XCTAssertEqual(r.end, "waiting", r.log)
+        XCTAssertFalse(r.always, r.log)
+        XCTAssertNotNil(r.screen, r.log)
+        XCTAssertTrue(r.shown.contains("SHOW mode 2"), r.log)
+        XCTAssertEqual(r.starts, 0, r.log)
+        XCTAssertEqual(r.turnedOff, 0, r.log)
+        XCTAssertTrue(r.log.contains("cleared always use Slashplayed's VPN"), r.log)
+    }
+
+    /// A wait resumed after the app was suspended in the background still connects with no screen.
+    func testAlwaysResumedAfterBackground() throws {
+        let r = try Self.run([
+            "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 load=0.5 suspend=0.4 suspended=4 max=16",
+            "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 start=1 suspend=0.6 suspended=5 max=16",
+        ])
+        for run in r {
+            XCTAssertEqual(run.end, "own", run.log)
+            XCTAssertNil(run.screen, run.log)
+            XCTAssertEqual(run.starts, 1, run.log)
+            XCTAssertEqual(run.turnedOff, 1, run.log)
+            XCTAssertTrue(run.always, run.log)
+            XCTAssertTrue(run.log.contains("the person chose to always use Slashplayed's VPN"), run.log)
+        }
     }
 }

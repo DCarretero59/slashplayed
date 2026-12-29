@@ -118,7 +118,8 @@ static CFDictionaryRef fake_proxies(void) { return CFBridgingRetain(@{}); }
 }
 - (void)saveToPreferencesWithCompletionHandler:(void (^)(NSError *))then {
     in(ownSet ? 0.03 : 0.5, ^{  // iOS asks the person the first time
-        if (!ownSet && num(@"dont_allow", 0)) return then([NSError errorWithDomain:NEVPNErrorDomain code:NEVPNErrorConfigurationReadWriteFailed userInfo:nil]);
+        if ((!ownSet && num(@"dont_allow", 0)) || num(@"save_fail", 0))
+            return then([NSError errorWithDomain:NEVPNErrorDomain code:NEVPNErrorConfigurationReadWriteFailed userInfo:nil]);
         if (!ownSet) own = NEVPNStatusDisconnected;
         if (!ownEnabled) turn_other_off();
         ownSet = ownEnabled = YES;
@@ -142,7 +143,7 @@ static void line(NSString *s) { printf("%.2f %s\n", at(), s.UTF8String); }
 - (void)removeObjectForKey:(NSString *)k { [keys removeObjectForKey:k]; }
 @end
 
-static void (^screenUseOwn)(void), (^screenKeepMine)(void);
+static void (^screenUseOwn)(BOOL), (^screenKeepMine)(void);
 
 @interface FakeController : NSObject
 @property UIView *view;
@@ -153,7 +154,7 @@ static void (^screenUseOwn)(void), (^screenKeepMine)(void);
     NSString *tap = word(@"tap", @"");
     if (tap.length) {
         in(num(@"tap_at", 0.5), ^{
-            if ([tap isEqual:@"own"] && screenUseOwn) screenUseOwn();
+            if ([tap isEqual:@"own"] && screenUseOwn) screenUseOwn(num(@"tap_always", 0) != 0);
             else if ([tap isEqual:@"mine"] && screenKeepMine) screenKeepMine();
         });
     }
@@ -226,7 +227,7 @@ void sp_wg_ensure(void) {}
 BOOL sp_wg_seen(void) { return NO; }
 BOOL sp_wg_configured(void) { return NO; }
 void sp_vpn_wireguard(UIViewController *screen, BOOL on) {}
-UIViewController *sp_vpn_screen(NSString *noun, BOOL localDevVPN, BOOL hasTunnel, void (^turnOn)(void), void (^useOwn)(void),
+UIViewController *sp_vpn_screen(NSString *noun, BOOL localDevVPN, BOOL hasTunnel, void (^turnOn)(void), void (^useOwn)(BOOL always),
                                 void (^keepMine)(void)) {
     screenUseOwn = useOwn;
     screenKeepMine = keepMine;
@@ -247,7 +248,7 @@ static int listener(struct sockaddr_in *a, int queue) {
 }
 
 static void end(NSString *how) {
-    printf("END %s %.2f %d %d %d\n", how.UTF8String, at(), starts, turnedOff, num(used_key, 0) != 0);
+    printf("END %s %.2f %d %d %d %d\n", how.UTF8String, at(), starts, turnedOff, num(used_key, 0) != 0, num(always_key, 0) != 0);
     fflush(stdout);
     _exit(0);
 }
@@ -300,6 +301,7 @@ int main(int argc, char **argv) {
         if (num(@"disabled_at", 0)) in(num(@"disabled_at", 0), ^{ ownEnabled = NO; });
         if (num(@"other_off_at", 0)) in(num(@"other_off_at", 0), ^{ otherGone = YES; });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, num(@"max", 28) * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ end(@"waiting"); });
+        if (num(@"clear_always", 0)) sp_vpn_clear_always();
         void (^pump)(double) = ^(double seconds) { pump_loop(seconds); };
         NSString *problem = sp_vpn_wait(&pump, @"iPhone");
         end(problem ? @"problem" : own == NEVPNStatusConnected ? @"own" : @"other");

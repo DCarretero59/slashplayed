@@ -24,7 +24,7 @@ typedef NS_ENUM(NSInteger, SPMeanwhile) {
 // SPMeanwhileDone.
 int sp_connect_meanwhile(struct sockaddr_in a, double alone, void (^pump)(double), SPMeanwhile (^meanwhile)(void));
 
-// What's known of the device's VPNs, for sp_vpn_may_start.
+// What's known of the device's VPNs, for sp_vpn_may_start, sp_vpn_may_replace, and sp_vpn_may_ask.
 typedef struct {
     BOOL off;       // Slashplayed's own is set up, and disconnected
     BOOL chosen;    // it's the one chosen in Settings > VPN (its configuration is enabled)
@@ -32,13 +32,19 @@ typedef struct {
     BOOL others;    // another VPN is on
     BOOL mine;      // the person chose their own (Keep Mine, Use Another VPN)
     BOOL declined;  // they didn't allow Slashplayed's
+    BOOL always;    // the person chose to always switch to Slashplayed's over another VPN
 } SPVPNs;
 
 // Whether Slashplayed's own VPN may be started before the first connect has failed.
 BOOL sp_vpn_may_start(SPVPNs v);
 
+// Whether Slashplayed's own VPN may replace another VPN before the first connect has failed: another VPN is on,
+// Slashplayed's own is set up and disconnected, and the person chose to always switch to it (and hasn't said no).
+BOOL sp_vpn_may_replace(SPVPNs v);
+
 // Whether to ask the person to switch to Slashplayed's own VPN before the first connect has failed: another VPN
-// is on, Slashplayed's own is set up and disconnected, it was used last, and the person hasn't said no.
+// is on, Slashplayed's own is set up and disconnected, it was used last, and the person hasn't said no (or
+// chosen to always switch).
 BOOL sp_vpn_may_ask(SPVPNs v);
 
 typedef NS_ENUM(NSInteger, SPHeard) {

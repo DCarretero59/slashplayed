@@ -171,17 +171,22 @@ beside the pending connect (`first_connect`). All of these have to hold (`sp_vpn
 
 This start never enables or adds the configuration, so it can't turn another off that way or bring up iOS's prompt.
 A connect that goes through meanwhile wins, and stops Slashplayed's when it wasn't through it. When another VPN is
-on instead, and Slashplayed's own is set up and disconnected, was used last, and the person hasn't chosen their own
-or declined (`sp_vpn_may_ask`), the other VPN is unlikely to be a loopback still starting, so the launcher skips the
-rest of the first connect and the 8 s wait below and shows the choice screen right away (`asking now`) while the
-connect tries keep going behind it. If a connect goes through meanwhile, it wins and dismisses the screen by itself.
+on instead and the person previously ticked **Don't ask again** on the choice screen (`sp_vpn_always` in the app's
+defaults, off by default), `sp_vpn_may_replace` lets the launcher enable and start Slashplayed's own right away
+(`starting it now (the person chose to always use Slashplayed's VPN)`) with no screen and no connect time-out first.
+If ours fails to connect in time or iOS refuses, the choice screen and today's wait come back. When `sp_vpn_always`
+is off and another VPN is on while Slashplayed's own is set up and disconnected, was used last, and the person
+hasn't chosen their own or declined (`sp_vpn_may_ask`), the other VPN is unlikely to be a loopback still starting,
+so the launcher skips the rest of the first connect and the 8 s wait below and shows the choice screen right away
+(`asking now`) while the connect tries keep going behind it. If a connect goes through meanwhile, it wins and
+dismisses the screen by itself.
 In any other state, or when an early start fails, the connect still has its 3 s and the rest goes as below, on what's
 on by then. The log
 has one line of what was found, `no answer after 0.29 s; Slashplayed's VPN is disconnected, enabled, used last; other
 VPNs on: none: starting it now`, and `Slashplayed's VPN is on, after 0.56 s` once it's through (the times are the
 Mac's, with a made-up tunnel that connects in 0.2 s). `VPNWaitTests` runs the whole wait against a made-up device
-(`apps/client/vpntest/wait.m`) in every state it can find the VPNs in, with the early start and early ask and
-without: both have to come out the same.
+(`apps/client/vpntest/wait.m`) in every state it can find the VPNs in, with the early start, early replace, and
+early ask and without: both have to come out the same.
 
 It never replaces another VPN by itself. When the connect fails, `spvpn.m` first reads its own
 configuration's status and which VPNs are connected (`sp_vpn_others`, since an app can't list another app's VPN
@@ -198,7 +203,9 @@ more before it asks anything. Which way the wait goes:
 - **Slashplayed's own on, or no other VPN on**: the launcher turns its own on (below), with no screen unless it
   has to ask or the start fails.
 - **Another VPN on**: a screen says so and offers **Use Slashplayed's VPN** (iOS runs one VPN at a time, so it
-  turns that one off) or **Keep Mine**.
+  turns that one off), an unticked **Don't ask again** toggle explaining that it turns off the other VPN at every
+  game start and leaves it off afterwards (`sp_vpn_always`, cleared by **Settings > VPN > Ask Before Switching VPN**
+  or by choosing **Keep Mine**), or **Keep Mine**.
 - **Keep Mine** (or **Use Another VPN** on the own VPN's screen) is remembered (`sp_vpn_mine` in the app's
   defaults): from then on the wait is the any-loopback one above, LocalDevVPN's auto-open, WireGuard, and their
   screens, with **Use Slashplayed's VPN Instead** to go back, which clears it.

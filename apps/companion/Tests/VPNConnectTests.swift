@@ -129,26 +129,31 @@ final class VPNConnectTests: XCTestCase {
 
     // ---- the first connect, and Slashplayed's own VPN started beside it
 
-    /// Of every state the VPNs can be in, one lets Slashplayed's start before the connect has failed: set up, off,
-    /// the one chosen in Settings and used last, no other on, and nothing the person said against it.
+    /// Of every state the VPNs can be in, only two let Slashplayed's start before the connect has failed without
+    /// replacing another VPN: set up, off, the one chosen in Settings and used last, no other on, and nothing the
+    /// person said against it (whether `always` is on or off).
     func testOnlyOneStateStartsIt() {
-        for bits in 0..<64 {
-            let b = (0..<6).map { ObjCBool(bits >> $0 & 1 == 1) }
-            let v = SPVPNs(off: b[0], chosen: b[1], used: b[2], others: b[3], mine: b[4], declined: b[5])
-            XCTAssertEqual(sp_vpn_may_start(v), bits == 0b000111, "\(v)")
+        for bits in 0..<128 {
+            let b = (0..<7).map { ObjCBool(bits >> $0 & 1 == 1) }
+            let v = SPVPNs(off: b[0], chosen: b[1], used: b[2], others: b[3], mine: b[4], declined: b[5], always: b[6])
+            XCTAssertEqual(sp_vpn_may_start(v), (bits & 0b0111111) == 0b000111, "\(v)")
         }
     }
 
     /// Of every state the VPNs can be in, only two ask early: Slashplayed's own set up and off, used last, another
-    /// VPN on, and nothing the person said against it (whether Slashplayed's is enabled or not). Never overlaps
-    /// with starting early.
+    /// VPN on, and nothing the person said against it (whether Slashplayed's is enabled or not), with `always` off.
+    /// And only four replace another VPN early: set up, off, another VPN on, `always` on, and nothing said against
+    /// it. The three predicates never overlap.
     func testOnlyTwoStatesAskEarly() {
-        for bits in 0..<64 {
-            let b = (0..<6).map { ObjCBool(bits >> $0 & 1 == 1) }
-            let v = SPVPNs(off: b[0], chosen: b[1], used: b[2], others: b[3], mine: b[4], declined: b[5])
+        for bits in 0..<128 {
+            let b = (0..<7).map { ObjCBool(bits >> $0 & 1 == 1) }
+            let v = SPVPNs(off: b[0], chosen: b[1], used: b[2], others: b[3], mine: b[4], declined: b[5], always: b[6])
+            let start = sp_vpn_may_start(v)
+            let replace = sp_vpn_may_replace(v)
             let ask = sp_vpn_may_ask(v)
-            XCTAssertEqual(ask, bits == 0b001101 || bits == 0b001111, "\(v)")
-            XCTAssertFalse(ask && sp_vpn_may_start(v), "\(v)")
+            XCTAssertEqual(ask, bits == 0b0001101 || bits == 0b0001111, "\(v)")
+            XCTAssertEqual(replace, (bits & 0b1111001) == 0b1001001, "\(v)")
+            XCTAssertLessThanOrEqual((start ? 1 : 0) + (replace ? 1 : 0) + (ask ? 1 : 0), 1, "\(v)")
         }
     }
 

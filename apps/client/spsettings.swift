@@ -177,6 +177,7 @@ struct Snapshot {
         certificateLimitsExpiry: false
     )
     var certificateGone = false
+    var vpnAlways = false
     var scale = 0
     #if !os(visionOS)
     var fpsCap = 0
@@ -251,6 +252,7 @@ final class Settings: ObservableObject {
         let needsSignIn = sp_profiles_need_signin()
         let renewFailed = sp_profiles_renew_failed()
         s.certificateGone = sp_profiles_certificate_gone()
+        s.vpnAlways = sp_vpn_always()
         let nowDate = Date()
         cachedSigning = (expiry: signedUntil, tokenExpiry: tokenExpiry, needsSignIn: needsSignIn,
                          renewFailed: renewFailed, certLimits: certLimits.boolValue || s.certificateGone)
@@ -451,6 +453,11 @@ final class Settings: ObservableObject {
         host?.present(sp_apple_signin { [weak self] _ in self?.reload() }, animated: true)
     }
 
+    func clearVPNAlways() {
+        sp_vpn_clear_always()
+        reload()
+    }
+
     func confirm(_ c: Confirmation) {
         switch c {
         case .forgetSignIn:
@@ -525,14 +532,14 @@ final class Settings: ObservableObject {
     // The VPN wait without LocalDevVPN, whatever this device has: before WireGuard's tunnel was handed over or
     // after, and refused, through WireGuard or another VPN. Its share button is a real share, as a tap's is.
     private func ownDrill(_ mode: Int, refused: Bool) {
-        let screen = vpnScreen(sp_device_noun() as NSString, false, true, {}, {}, {})
+        let screen = vpnScreen(sp_device_noun() as NSString, false, true, {}, { _ in }, {})
         vpnMode(screen, mode)
         vpnRefused(screen, refused)
         presentDrill(screen)
     }
 
     private func vpnDrill(setUp: Bool, on: Bool, refused: Bool) {
-        let screen = vpnScreen(sp_device_noun() as NSString, false, false, {}, {}, {})
+        let screen = vpnScreen(sp_device_noun() as NSString, false, false, {}, { _ in }, {})
         (screen as? LauncherHost)?.vpn?.wireguardSetUp = setUp
         vpnWireGuard(screen, on)
         vpnRefused(screen, refused)
@@ -558,7 +565,7 @@ final class Settings: ObservableObject {
             "about": { self.scrollTo?("about") },
             "sign-in": { self.signIn() },
             "sign-in-launch": { self.presentDrill(signInScreen(sp_device_noun() as NSString, { _, _ in "A drill: nothing was saved." }, nil)) },
-            "vpn": { self.presentDrill(vpnScreen(sp_device_noun() as NSString, true, false, {}, {}, {})) },
+            "vpn": { self.presentDrill(vpnScreen(sp_device_noun() as NSString, true, false, {}, { _ in }, {})) },
             // Slashplayed's own VPN (a paid team's app): off, refused, and the choice with another VPN on, whose
             // drill also logs the VPNs it sees on now (sp_vpn_others), to try that check. Buttons do nothing here.
             "vpn-own": { self.ownDrill(1, refused: false) },
@@ -681,6 +688,7 @@ struct SettingsView: View {
                 List {
                     battleNet
                     signing
+                    vpn
                     display
                     #if !os(visionOS)
                     touch
@@ -788,6 +796,19 @@ struct SettingsView: View {
             Text(settings.now.certificateGone
                  ? "Slashplayed’s signing certificate is no longer on your Apple team (another computer or sideloading tool may have replaced it), so renewing can’t keep it opening. Run Slashplayed Companion again to sign it again."
                  : settings.now.signing.footerText)
+        }
+    }
+
+    @ViewBuilder private var vpn: some View {
+        if settings.now.vpnAlways {
+            Section {
+                Button("Ask Before Switching VPN") { settings.clearVPNAlways() }
+                    .id("vpn")
+            } header: {
+                Text("VPN")
+            } footer: {
+                Text("Slashplayed turns off your other VPN at every game start to use its own, and leaves it off afterwards. Tap above to be asked again.")
+            }
         }
     }
 
