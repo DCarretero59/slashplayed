@@ -943,6 +943,37 @@ half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
 
+### The main thread's class (SP_MAIN_QOS)
+
+An experiment, off by default, that no player has. `main priority` above says `qos 0x0` in every session so far: iOS starts
+an app's main thread as user-interactive, and the client then sets its priority with `pthread_setschedparam`, which takes a
+thread out of the QoS system for good (`pthread_set_qos_class_self_np` answers `EPERM` from then on, and a QoS override changes
+nothing). With `SP_MAIN_QOS=1`, `apps/client/spmainqos.h` gives the client's imports of `pthread_setschedparam` and
+`pthread_getschedparam` its own: for the main thread it applies nothing and answers what the client asked for. Other threads'
+calls are applied as asked. The log says which mode a session had (`guest: qos: main thread …`), then what the client asked
+for and that it wasn't applied, and `frames:` says `qos 0x21`.
+
+**Why try it.** In the iPhone Duo's CPU-bound windows (14 of them, about 37 fps, all warm) the main thread needed 25 ms a frame
+and was on slow cores 66% of the time, while the fast ones did 0.3 cores' worth of work out of 2, all of it the main thread's.
+By the clocks and instructions per cycle, all of that work on fast cores would take about 5 ms less, if they kept their clock.
+So lowering the class of the client's workers has nothing to free there.
+
+**What's known, and what isn't.** Which cluster a thread prefers is set per thread group and priority band by Apple's performance
+controller, which is closed ([the Edge scheduler](https://github.com/apple-oss-distributions/xnu/blob/main/doc/scheduler/sched_clutch_edge.md)).
+A timeshare thread at priority 50 is in the same band as a user-interactive one, and a fixed one is above it
+(`sched_clutch_thread_bucket_map`), so the class isn't needed to be preferred. What it does change is what the controller is told:
+throughput and latency tiers that a thread without a class has only from its app (`thread_get_urgency`). Whether that matters
+on a phone, nobody outside Apple can say from the source. The same main thread with no class is also on fast cores nearly all
+the time in other windows, so the missing class alone isn't the reason.
+
+**On an M4 it gains nothing, and can lose.** A made-up 60 Hz frame loop with 8 workers, as a foreground app, 7 rounds of each: a user-interactive
+main thread and one at priority 50 took the same 10 ms, on fast cores, with workers at priority 31. With workers at a fixed 47,
+user-interactive was worse: its slowest 5% of frames took 0.7 ms more main-thread time, and 2.8 ms more with ten busy threads
+beside it, because its priority falls as it runs and theirs doesn't. When those ten had the fixed 47 too, some frames took over
+200 ms. An M4 Mac has four fast cores, a fan, and a far larger body, and never kept this thread on slow ones by choice, so it can't say what an iPhone
+does. Compare whole sessions (`main`, `on cores`, `waiting for a core`), in the same place and at the same heat: the class can't be put back once it's
+gone, so there's no `ab`.
+
 ### A window with an interruption
 
 A stats window ends when the app goes inactive (Control Center, a call, the app switcher), to the background, or comes
