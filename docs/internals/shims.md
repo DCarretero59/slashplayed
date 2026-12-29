@@ -20,7 +20,7 @@ The hand-written families:
 
 | Directory | Library | What it does |
 |---|---|---|
-| `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi↔cellular handoff recovery (`spnet_tune.h`). Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
+| `shims/system/` | libSystem | The JIT prepare and alias ([Running the client](loading.md#executable-memory-under-txm)). Sandbox fixes: path redirection, shared memory, `SIGPIPE`. Fast `_setjmp`/`_longjmp`-backed `setjmp`/`longjmp` with signal-handler mask and `SS_ONSTACK` recovery. Cellular TCP QoS, receive-side LEDBAT bulk throttling, and Wi-Fi↔cellular handoff recovery (`spnet_tune.h`). Tracing (`SP_SYSTEM_TRACE=1`). The device console log. |
 | `shims/appkit/` | AppKit | `spuikit.m` (the event loop coroutine), `spwindow.m` (screen, window, and view geometry), `spevent.m` (input and touch quick controls, with pure-C/Foundation policy in `spquickcontrols.h`), `spimage.m` (bitmaps, images, and cursors), `spthermal.m` (frame-rate pacing and Thermal Saver, with pure-C policy in `spthermal_policy.c`), `spgpu.m` (the background's GPU gate), `spaside.m` (memory set aside in the background, with pure-C policy in `spaside_policy.h`), `spstats.m` (play-session stats; what limits a frame is `spframe.m`, with pure-C arithmetic in `spframe.h`), `sploading.m` (the loading screen until the client's first frame), `sphud.m` (opt-in iOS/iPadOS performance and thermal HUD overlay, with pure-C formatting in `sphud_format.c`), `sphover.m` (look highlights), `spclipboard.m` (the clipboard), `sptouchpad.m` (touchpad swipes), and `spkeyboard.m` (`spkeyboardpaste.h`/`.m`, the on-screen keyboard). `spnotice.m`, built into the CoreFoundation shim: the client's data setup dialog (below). |
 | `shims/coregraphics/` | CoreGraphics | `spdisplay.m`: one display matching NSScreen; cursor association and warping for mouselook. |
 | `shims/audio/` | CoreAudio, AudioToolbox | A fake HAL device, the macOS HAL output unit mapped to RemoteIO, and no microphone. |
@@ -62,6 +62,27 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   at its page.
 - **`SIGPIPE`.** visionOS tears down a backgrounded app's sockets; the client's TLS close a few
   seconds later raised `SIGPIPE` and killed it. It's ignored.
+- **Fast `setjmp`/`longjmp` (`spsystem.c`).** Darwin's `setjmp` makes two kernel calls on every call
+  (`sigprocmask` and `sigaltstack`) to save the thread's signal mask and alternate-stack state, while
+  `_setjmp` saves only callee-saved registers. In crowded scenes on iPhone, `setjmp` accounted for
+  about 20% of main-thread samples in long frames. `libspSystem` exports its own `setjmp` as a bare
+  arm64 assembly tail branch (`b __setjmp`, adding no stack frame since `setjmp` returns twice) and
+  pairs it with a `longjmp` that checks a single thread-specific slot on the rare jump path before
+  going to `_longjmp`. Every custom handler the client installs through `sigaction` or `signal` runs
+  inside `sp_signal_trampoline`, which links a record on its own stack into that slot (no heap
+  allocation): the interrupted code's signal mask, `SS_ONSTACK` state, and stack pointer. A `longjmp`
+  that leaves a handler goes through Darwin's real `longjmp` on a copy holding the outermost left
+  handler's mask and flag, so neither stays stuck; one that stays inside a handler leaves both alone.
+  Which it is goes by the buffer's address, against each handler's own stretch of stack (its record
+  down to where the next signal interrupted it), so handlers on different stacks work too; a static or
+  heap buffer set inside a handler counts as outside. `_longjmp` and `siglongjmp` behave as the
+  system's but take the handlers they leave out of the slot, or a dead one would hand its old mask to
+  the next `longjmp`. `_setjmp` and `sigsetjmp` are the system's, and only the client's imports bind to
+  `libspSystem` (our own code and system libraries keep using the system's `setjmp`). Measured on an
+  M4 Mac through the built shim (9 interleaved pairs): raw `setjmp` drops from 165.0 to 1.92 ns on
+  fast cores (86x) and from 535.9 to 5.53 ns on slow cores (97x); a protected-call loop with 1 in
+  1,000 `longjmp`s drops from 175.6 to 3.30 ns on fast cores and from 621.1 to 7.02 ns on slow cores.
+  `shims/system/test/setjmp.c` (`MemoryPartsTests.testFastSetjmp`) tests this on the Mac.
 - **Root certificates.** The client builds its trust store from a keychain query for certificates. A
   device app sees only its own keychain, so the query found nothing and every TLS connection to
   Battle.net failed. The companion exports the Mac's system root certificates into the app
