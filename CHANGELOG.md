@@ -84,6 +84,11 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- **Device > Sync Addons & Profiles…** in the Mac companion now sends `Interface/AddOns/` files in
+  verified folder batches instead of one by one, cutting a large first-time addon sync from tens of
+  thousands of transfers to dozens while keeping `SavedVariables`, `EllesmereUI.lua` scale preservation,
+  and Slashplayed's built-in addons safe. Any file that doesn't arrive as expected is sent by itself,
+  and an interrupted sync resumes without skipping half-copied files.
 - The Mac companion checks game files faster when you press **Play** with lots of addons on your device.
 - When another VPN is on and you last played using Slashplayed's own VPN, Slashplayed now asks whether
   to switch to its VPN right away instead of waiting about 11 seconds first. If your other VPN is a

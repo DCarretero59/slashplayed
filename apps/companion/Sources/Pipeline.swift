@@ -744,8 +744,10 @@ final class Pipeline {
                 transferGeneration += 1
             }
 
+            let addonJournal = AddonSync.AddonJournal.Store(udid: targetDevice.udid)
             outcome = try await AddonSync.runPushWorkflow(
                 targetDeviceName: targetDevice.name,
+                journalStore: addonJournal,
                 listTargetFiles: {
                     self.set(.files, .active, title: "Checking addons and profiles…",
                              detail: "Comparing this Mac's \(request.flavor.name) files with the \(targetDevice.noun)'s.")
@@ -759,14 +761,16 @@ final class Pipeline {
                     }
                 },
                 makePlan: { deviceFiles in
-                    try await Self.runCancellableDetached {
+                    let dirty = addonJournal.load().dirty
+                    return try await Self.runCancellableDetached {
                         try AddonSync.planMacToDevice(
                             flavor: request.flavor,
                             sourceRoot: sourceFolder,
                             includeAddons: request.includeAddons,
                             includeSavedVariables: request.includeSavedVariables,
                             keepDestinationUIScale: request.keepDestinationUIScale,
-                            deviceFiles: deviceFiles)
+                            deviceFiles: deviceFiles,
+                            dirtyDestinations: dirty)
                     }
                 },
                 onPlanned: { plan, replanned in
@@ -809,6 +813,15 @@ final class Pipeline {
                                  detail: progress.detailLine(slowCableLine: slowLine()),
                                  progress: progress.fractionCompleted)
                     }
+                },
+                copyFolder: { localDirectory, deviceDest, onDrop in
+                    try await targetDevice.copy(localDirectory, to: deviceDest, onDrop: onDrop, retryAction: retryAction)
+                },
+                listFolder: { deviceSubdir, onDrop in
+                    try await targetDevice.files(in: deviceSubdir, recursive: true, onDrop: { event in
+                        Device.notifyDrop(event)
+                        onDrop(event)
+                    }, retryAction: retryAction)
                 },
                 fetchFile: { devicePath, localDest, onDrop in
                     try await Device.retrying {

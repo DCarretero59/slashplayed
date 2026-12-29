@@ -487,6 +487,28 @@ app's data container):
   field separators, skips uploading if the merged bytes already match the destination, and stamps the staged
   file at least 1 s newer than the destination's modification time (failing loudly if timestamping fails) so
   `devicectl` always writes same-length edits.
+- **Folder-batched addon uploads:** because a real addon set can hold tens of thousands of small files
+  and each `devicectl` call carries ~0.2–2 s of fixed overhead, `AddonSync.executePush` sends
+  `Interface/AddOns/` files in bounded folder batches (modeled on `GameFiles.sendIndexes`), while
+  `SavedVariables/*.lua` and the `EllesmereUI.lua` merge still go one by one in today's order. One addon
+  file goes singly first to guarantee `Documents/<flavor>/Interface/AddOns` exists on the device, then a
+  small 8-file probe batch, then batches of up to 1,024 files and 32 MB (`addonBatchFiles`,
+  `addonBatchBytes`, `addonBatchLeast`), keeping each addon together where possible, avoiding
+  case-only collisions within a batch, sending oversized files singly, and bounding temporary disk use on
+  the Mac to one batch (`0700` staging trees of `0600` descriptor-copied files deleted immediately after
+  each batch; dead-PID leftovers are cleaned up on the next push). Each batch targets
+  `Interface/AddOns/<Addon>` when all its files belong to one addon already on the device and
+  `Interface/AddOns` otherwise, never passing `--remove-existing-content`. After every batch, the
+  touched device folder is listed recursively (once more if anything is missing from the answer): only
+  files listed with their expected size (and date when replacing a same-size file or re-checking an
+  interrupted batch) count as sent, while any others fall back to single-file copies; if nothing arrives
+  or a non-drop error occurs (including Mac staging `ENOSPC`), the rest of the run goes one by one; and
+  if any file that was already on the device before the batch disappears, folder batching stops
+  immediately, logs without account names, and fails cleanly naming what happened. An `AddonJournal`
+  tracks in-flight dirty destinations and repeat batch drops per device so a batch that keeps dropping
+  falls back to single files, and a next sync after any interruption never takes a half-sent file for
+  sent even if its size and date match (sending an empty file first to defeat `devicectl`'s
+  same-size-and-date skip).
 - **Safety and privacy:** local directory walks, upload staging, and backup writes traverse from verified
   directory descriptors via `openat(..., O_NOFOLLOW)`, refusing symbolic links (including in ancestors)
   and special files; each uploaded file is streamed from its verified descriptor into a private `0600`

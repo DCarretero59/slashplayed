@@ -787,10 +787,54 @@ struct Device: Identifiable, Hashable, Sendable {
                   let meta = f["metadata"] as? [String: Any],
                   let size = (meta["size"] as? NSNumber)?.int64Value,
                   let dateString = meta["lastModDate"] as? String,
-                  let date = isoFraction.date(from: dateString) ?? iso.date(from: dateString) else { continue }
+                  let date = Self.parseISO8601UTC(dateString) ?? isoFraction.date(from: dateString) ?? iso.date(from: dateString) else { continue }
             files[path] = (size, date)
         }
         return files
+    }
+
+    /// Fast parser for standard `devicectl` UTC timestamps (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`), avoiding
+    /// `ISO8601DateFormatter` overhead on 28,000-file addon listings; returns `nil` for any other format
+    /// so callers fall back to `ISO8601DateFormatter`.
+    private static func parseISO8601UTC(_ s: String) -> Date? {
+        let b = Array(s.utf8)
+        let n = b.count
+        guard n >= 20, b[n - 1] == 0x5A, // 'Z'
+              b[4] == 0x2D, b[7] == 0x2D, b[10] == 0x54, b[13] == 0x3A, b[16] == 0x3A else { return nil }
+        func digits(_ start: Int, _ count: Int) -> Int? {
+            var v = 0
+            for i in start..<(start + count) {
+                let c = b[i]
+                guard c >= 0x30 && c <= 0x39 else { return nil }
+                v = v * 10 + Int(c - 0x30)
+            }
+            return v
+        }
+        guard let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2),
+              let hour = digits(11, 2), let minute = digits(14, 2), let second = digits(17, 2),
+              (1...12).contains(month), (1...31).contains(day),
+              (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else { return nil }
+        var frac = 0.0
+        if n > 20 {
+            guard b[19] == 0x2E, n > 21 else { return nil }
+            var scale = 0.1
+            for i in 20..<(n - 1) {
+                let c = b[i]
+                guard c >= 0x30 && c <= 0x39 else { return nil }
+                frac += Double(c - 0x30) * scale
+                scale *= 0.1
+            }
+        }
+        // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm, exact for Gregorian calendar).
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let m = month + (month > 2 ? -3 : 9)
+        let doy = (153 * m + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        let secs = Double(days) * 86_400.0 + Double(hour * 3600 + minute * 60 + second) + frac
+        return Date(timeIntervalSince1970: secs)
     }
 
     /// The files in Library, listed now, and whether that's all of them for sure. devicectl can leave part of an
