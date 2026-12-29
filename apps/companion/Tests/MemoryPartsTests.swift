@@ -38,4 +38,28 @@ final class MemoryPartsTests: XCTestCase {
                             mergingStderr: true)
         try TestShell.check(tool, [])
     }
+
+    /// libspSystem's stat() fast path and Interface/ negative directory cache (shims/system/spstatcache.h, test/stat.c).
+    func testStatFastPathAndCache() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-stat-\(getpid())")
+        let appBin = scratch.appending(path: "app/bin")
+        let root = scratch.appending(path: "root")
+        let priv = scratch.appending(path: "priv")
+        try FileManager.default.createDirectory(at: appBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appending(path: "Interface"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: priv, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        FileManager.default.createFile(atPath: priv.appending(path: "login.txt").path, contents: Data())
+        let system = ClientAssemblyTests.repo.appending(path: "shims/system")
+        try TestShell.check("/bin/sh", [system.appending(path: "build.sh").path, "macos", appBin.path, "@executable_path/"],
+                            mergingStderr: true)
+        let tool = appBin.appending(path: "stat").path
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1", system.appending(path: "test/stat.c").path,
+                             appBin.appending(path: "libspSystem.dylib").path, appBin.appending(path: "libspdl.dylib").path, "-o", tool],
+                            mergingStderr: true)
+        try TestShell.check("/usr/bin/env",
+                            ["SP_SYSTEM_ROOT=\(root.path)", "SP_LOGIN_FILE=\(priv.appending(path: "login.txt").path)", tool, root.path],
+                            mergingStderr: true)
+    }
 }

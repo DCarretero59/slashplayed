@@ -53,7 +53,20 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
   writes there (`WTF/`, `Logs/`, `Cache/`). That's inside the read-only app bundle on the device. The
   libSystem shim redirects every path under it, except the bundle itself, to
   `Documents/_<flavor>_/` (the game's own folder; `Data/` sits next to it), including `chdir`, so
-  relative paths follow. Only libSystem calls are redirected.
+  relative paths follow. Only libSystem calls are redirected. Redirection avoids `snprintf` and
+  redundant prefix/basename scans so path checks (`stat`, `access`, `open`, `fopen`) add minimal
+  overhead.
+- **`Interface/` negative `stat` cache (`spstatcache.h`).** At startup and during interface reloads,
+  the client checks `Interface/` for thousands of loose override and addon paths that do not exist on
+  disk. `libspSystem` caches directory entry listings strictly under `<install root>/Interface/` (up
+  to 64 directories, bounded by `RLIMIT_NOFILE / 8` and 512 KB total) to answer `ENOENT` in user
+  space without a kernel `stat` call. Existing files always fall through to the kernel so live sizes,
+  timestamps, and modes are never stale; symlinks, non-directory intermediates, `.`/`..`/`//`, and
+  non-ASCII names on case-insensitive volumes also fall through. In-process mutating calls (`open` /
+  `openat` with `O_CREAT`, `fopen` write modes, `mkdir`, `rename`, `unlink`, `rmdir`) invalidate
+  synchronously, and each cached directory holds an `O_EVTONLY` descriptor registered on a `kqueue`
+  (`EVFILT_VNODE`) before `readdir` so external changes (Files app, addon sync, or `chmod`) invalidate
+  automatically. Set `SP_STAT_CACHE=0` to disable.
 - **Shared memory.** The sandbox refuses `shm_open` (`EPERM`). The client only shares these regions
   with itself, so the shim backs them with files in the app's `tmp/`.
 - **`msync`.** The client syncs its game data index in 4 KB ranges, which a 16 KB-page system refuses
