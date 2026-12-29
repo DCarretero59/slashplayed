@@ -211,6 +211,8 @@ def copy(source, to):
         os.truncate(to, s.st_size // 2)
     if strange(to) == "gives its own date":
         os.utime(to)
+    if strange(to) == "gives an old date":
+        os.utime(to, (1000000000, 1000000000))
 
 
 def domain_root():

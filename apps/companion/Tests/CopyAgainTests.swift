@@ -190,29 +190,145 @@ final class CopyAgainTests: PlayHarness {
         XCTAssertEqual(try data(), good)
     }
 
-    /// devicectl doing something else than what the copy counts on, and saying it worked: it isn't done, no game starts,
-    /// and a Play finishes it once that's over.
+    private func strange(_ what: String?) throws {
+        let file = home.appending(path: "strange")
+        if let what { try Data(what.utf8).write(to: file) } else { try FileManager.default.removeItem(at: file) }
+    }
+
+    /// devicectl cutting every file short, and saying it worked: it isn't done, and no game starts. It says so, the
+    /// second time with a way out, and a Play finishes it once that's over.
     func testWhatDevicectlOnlySaysItDidIsntDone() async throws {
         try damageAll()
+        try strange("stops halfway")
+        for (n, played) in [try await again(), try await play()].enumerated() {
+            XCTAssertFalse(played.launched)
+            XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying)
+            XCTAssertNotNil(journal.again)
+            XCTAssertEqual(played.failure?.contains("Press Play: it copies"), true, played.failure ?? "it worked")
+            XCTAssertEqual(played.failure?.contains("delete Slashplayed from the iPhone"), n == 1, played.failure ?? "")
+        }
+        try strange(nil)
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertTrue(next.launched)
+        XCTAssertEqual(try data(), good)
+        XCTAssertEqual(journal, .init(leftovers: journal.leftovers))
+    }
+
+    /// A devicectl that goes by the size alone, or lists dates it wasn't given, for good: one more Play at most, and
+    /// every file is replaced. Without the empty files it would never be done, and no game would start again.
+    func testADevicectlWithOtherDatesStillFinishes() async throws {
+        try await damagedIndexes()
+        for (what, plays) in [("gives its own date", 1), ("skips the same size", 2), ("gives an old date", 2)] {
+            try damagedAgain()
+            try strange(what)
+            let first = try await again()
+            XCTAssertEqual(first.failure == nil, plays == 1, "\(what): \(first.failure ?? "it worked")")
+            if plays == 2 {
+                XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying, what)
+                // Only what's looked at by its date goes again: the store's files were seen empty before they went.
+                XCTAssertFalse(journal.notShown.isEmpty, what)
+                XCTAssertFalse(journal.notShown.contains { GameFiles.isStore($0) }, "\(what): \(journal.notShown)")
+                // It's in the settings too: the companion may be opened again before that Play.
+                try await openCompanion()
+                let second = try await play()
+                XCTAssertNil(second.failure, what)
+                XCTAssertTrue(second.launched, what)
+                XCTAssertEqual(second.calls.filter { $0.hasPrefix("copy to Documents/Data/data/data.") }, [], what)
+            }
+            try assertGood(what)
+            try strange(nil)
+        }
+    }
+
+    /// The store's files listed with other dates though they weren't emptied (theirs differed): the same.
+    func testStoreFilesOfAnotherDateStillFinish() async throws {
+        for path in good.keys where GameFiles.isStore(path) {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_100_000_000)], ofItemAtPath: device(path).path)
+        }
+        try strange("gives an old date")
+        let first = try await again()
+        XCTAssertNotNil(first.failure)
+        XCTAssertTrue(journal.notShown.contains(archive))
+        let second = try await play()
+        XCTAssertNil(second.failure)
+        XCTAssertTrue(second.launched)
+        try assertGood("second")
+    }
+
+    /// A devicectl that leaves a file alone when an empty one is sent to it: found out at the store's first file, before
+    /// any was replaced, so it's called off, and the games start with the store they had.
+    func testADevicectlThatKeepsFilesIsCalledOff() async throws {
+        try damageAll()
+        try gameWrites()
+        let old = try data()
         try keepPhone()
-        let strange = home.appending(path: "strange")
-        for what in ["keeps a file an empty one is sent to", "skips the same size", "stops halfway", "gives its own date"] {
+        try strange("keeps a file an empty one is sent to")
+        // And with the word that it's called off not arriving at first: the next Play calls it off.
+        let calls = try await again().calls
+        for lost in [false, true] {
             try putPhoneBack()
             GameFiles.CopyJournal.Store(udid: Self.phone).save(.init())
-            try Data(what.utf8).write(to: strange)
-            for played in [try await again(), try await play()] {
-                XCTAssertNotNil(played.failure, what)
-                XCTAssertFalse(played.launched, what)
-                XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying, what)
-                XCTAssertNotNil(journal.again, what)
+            if lost { try fail(calls.count...(calls.count + 500), "Something else went wrong") }
+            var played = try await again()
+            if lost {
+                XCTAssertNotNil(journal.again)
+                XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying)
+                try await openCompanion()
+                played = try await play()
             }
-            try FileManager.default.removeItem(at: strange)
+            XCTAssertEqual(played.failure?.contains("its games start as before"), true, played.failure ?? "it worked")
+            XCTAssertEqual(played.failure?.contains("delete Slashplayed from the iPhone"), true)
+            XCTAssertNil(journal.again)
+            XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerDone)
+            let store = { (files: [String: String]) in files.filter { GameFiles.isStore($0.key) } }
+            XCTAssertEqual(store(try data()), store(old))
             let next = try await play()
-            XCTAssertNil(next.failure, what)
-            XCTAssertTrue(next.launched, what)
-            XCTAssertEqual(try data(), good, what)
-            XCTAssertNil(journal.again, what)
+            XCTAssertNil(next.failure)
+            XCTAssertTrue(next.launched)
+            XCTAssertEqual(store(try data()), store(old), "what the game wrote stays")
         }
+    }
+
+    /// Called off only while the store is what it was.
+    func testWhenItCanBeCalledOff() {
+        let sent = GameFiles.Transfer.Stamp(size: 5, date: Date()), other = "Documents/Data/data/data.000", index = "Documents/Data/indices/ab.index"
+        func can(_ journal: GameFiles.CopyJournal, _ error: Error) -> Bool { journal.canCallOff(error) }
+        let kept = GameFiles.NotEmptied(destination: archive, shown: 5)
+        XCTAssertTrue(can(.init(copiedStamps: [index: sent], dirty: [archive, index], again: Date(), untouched: true), kept))
+        XCTAssertFalse(can(.init(copiedStamps: [other: sent], again: Date(), untouched: true), kept))
+        XCTAssertFalse(can(.init(dirty: [other], again: Date(), untouched: true), kept))
+        XCTAssertFalse(can(.init(again: Date()), kept), "a store another copy left unfinished")
+        XCTAssertFalse(can(.init(untouched: true), kept))
+        for shown in [nil, 0] as [Int64?] { XCTAssertFalse(can(.init(again: Date(), untouched: true), GameFiles.NotEmptied(destination: archive, shown: shown))) }
+        XCTAssertFalse(can(.init(again: Date(), untouched: true), Failure("Something else")))
+    }
+
+    /// The store's folder listed without its archives: they're looked for as the plan found them. When that lacks them too, a
+    /// file is never left empty for it, and the next Play goes on.
+    func testAnEmptyFileThatIsntListed() async throws {
+        try damageAll()
+        try keepPhone()
+        let calls = try await again().calls, folder = "info files Documents/Data/data"
+        let first = try XCTUnwrap(calls.firstIndex(of: folder)) + 1
+        try damagedAgain()
+        try short(1...9999, "data.0")
+        let played = try await again()
+        XCTAssertNil(played.failure)
+        try assertGood("the folder's list")
+        XCTAssertEqual(played.count("info files Documents -r"), calls.filter { $0 == "info files Documents -r" }.count + 2)
+
+        try damagedAgain()
+        try before(call: first, "mv '\(device("Documents/Data/data").path)' away; mkdir '\(device("Documents/Data/data").path)'")
+        try before(call: first + 4, "rmdir '\(device("Documents/Data/data").path)'; mv away '\(device("Documents/Data/data").path)'")
+        let stopped = try await again()
+        XCTAssertNotNil(stopped.failure)
+        XCTAssertFalse(try data().contains { GameFiles.isStore($0.key) && $0.value == "" }, "\(stopped.calls)")
+        XCTAssertNotNil(journal.again)
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        XCTAssertTrue(next.launched)
+        try assertGood("not listed at all")
     }
 
     // MARK: The CDN indexes, in folders
@@ -494,6 +610,10 @@ final class CopyAgainTests: PlayHarness {
         XCTAssertEqual(missing([archive: (4, old), index: (4, asked)], [archive, index]), [archive, index])
         XCTAssertEqual(missing([archive: (5, asked), index: (5, old)], [archive, index]), [archive, index])
         XCTAssertEqual(missing([:], [archive, index]), [archive, index])
+        var emptied = journal
+        emptied.emptied = [archive]
+        XCTAssertEqual(GameFiles.notReplaced([archive, index], emptied, onDevice: [archive: (5, asked), index: (5, asked)]), [])
+        XCTAssertEqual(GameFiles.notReplaced([archive, index], emptied, onDevice: [archive: (4, old), index: (5, old)]), [archive, index])
         // Sent, and dropped by a patch on the Mac since: the launcher may have deleted it.
         XCTAssertEqual(missing([index: (5, asked)], [index]), [])
     }

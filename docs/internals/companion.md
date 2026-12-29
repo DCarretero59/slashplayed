@@ -299,6 +299,17 @@ packing again changes nothing about that by itself. The request is therefore kep
   their date, the others one from since the request (`GameFiles.notReplaced`). So whatever `devicectl` skipped or
   cut short while saying it worked, the copy counts as not finished, no game starts, and the next Play sends those
   files again. A listing that leaves files out is asked for twice.
+- That rests on two things no phone has shown yet: that `devicectl` replaces a file with an empty one, and that
+  it lists the dates it was given. Neither may leave a device where no copy finishes and no game starts:
+  - A file seen empty just before it went (`CopyJournal.emptied`) needs only its size before `done`. One
+    not shown as it was sent goes after an empty one at the next Play, configs and CDN indexes too
+    (`CopyJournal.notShown`). So with other dates it's done after one more Play at most.
+  - A device that keeps the file is found out at the store's first one. If the store was whole and nothing of it has
+    been replaced (`CopyJournal.canCallOff`), the copy is called off: `done` is written, the request is dropped, and
+    the games start as before. Otherwise the message gives the last way out, deleting Slashplayed from the device
+    and pressing Play, as it does when files are wrong a second time.
+  - An empty file the folder's listing lacks is looked for in the listing the plan used. If that lacks it too, the
+    whole file is sent before the copy stops, so none is left empty.
 - What else is in the device's store is deleted: the game's own indexes and archives, which would outrank or
   outlive the new ones. That's also why an index the game wrote doesn't stop this copy. The delete list goes
   after the last file and before `done`, and only for these files is it looked for: it has to be in `Library/`
