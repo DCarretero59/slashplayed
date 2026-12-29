@@ -1040,6 +1040,32 @@ beside it, because its priority falls as it runs and theirs doesn't. When those 
 does. Compare whole sessions (`main`, `on cores`, `waiting for a core`), in the same place and at the same heat: the class can't be put back once it's
 gone, so there's no `ab`.
 
+### The core count the client sees (SP_CPU_COUNT)
+
+An experiment, off by default. On an iPhone with 2 fast and 4 slow cores, crowded scenes have 1.0 to 2.7 cores' worth of
+runnable threads waiting for a core while the main thread runs on the slow ones. If the client sizes its worker pool from
+the core count it reads at launch, reporting fewer cores may leave the main thread a fast core, or it may make frames
+slower if the main thread waits longer for jobs. No gain has been shown on a phone.
+
+With `SP_CPU_COUNT=<n>` (an integer from 2 up to the real count; anything else is ignored with a `cpu count:` log line),
+`shims/system/spcpucount.h`, `shims/system/spsystem.c`, and `shims/ident/spfoundation.m` answer the client's own core-count
+queries with `n`:
+
+- `sysctlbyname`: `hw.ncpu`, `hw.activecpu`, `hw.logicalcpu*`, `hw.physicalcpu*`, `machdep.cpu.core_count`,
+  `machdep.cpu.thread_count`, and `machdep.cpu.cores_per_package`, plus `hw.nperflevels` and
+  `hw.perflevel{0,1}.{logicalcpu,physicalcpu}{,_max}` split by keeping fast cores first (`perflevel0 = min(n, real_p0)`,
+  `perflevel1 = n - perflevel0`, and `nperflevels = 1` when `perflevel1 == 0`, else `2`).
+- `sysctl`: `{CTL_HW, HW_NCPU}`, `{CTL_HW, HW_AVAILCPU}`, and any dynamic MIB that resolves to one of the names above.
+- `sysconf`: `_SC_NPROCESSORS_CONF` and `_SC_NPROCESSORS_ONLN`.
+- `NSProcessInfo`: `processorCount` and `activeProcessorCount`.
+
+Only calls whose return address is inside the client's `__TEXT` (`sp_in_client`) are overridden; Apple's frameworks, the
+launcher, and our own shims always receive the real hardware counts. When set, each overridden query logs once what was
+asked and what was answered. When unset, `sysctl`, `sysctlbyname`, and `sysconf` execute a single branch on a static int
+and change nothing (same values, `errno`, and buffer-length behaviour), and `spfoundation.m` does not swizzle
+`NSProcessInfo` unless `SP_SYSTEM_TRACE` is set. `shims/system/test/cpucount.c` and `shims/ident/test/cpucount.m`
+(`MemoryPartsTests.testCpuCountSystem` and `testCpuCountFoundation`) test all paths on the Mac.
+
 ### A window with an interruption
 
 A stats window ends when the app goes inactive (Control Center, a call, the app switcher), to the background, or comes

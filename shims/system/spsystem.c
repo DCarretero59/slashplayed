@@ -55,6 +55,7 @@
 #include "spnet_tune.h"
 #include "spmemory.h"
 #include "spalias.h"
+#include "spcpucount.h"
 
 #define PAGE 0x4000
 
@@ -90,8 +91,9 @@ static void find_text(const struct mach_header *h, intptr_t slide) {
     }
 }
 
-// For the other shims' caller offsets.
+// For the other shims' caller offsets and client-caller checks.
 __attribute__((visibility("default"))) uintptr_t sp_client_text(void) { return text; }
+__attribute__((visibility("default"))) int sp_in_client(uintptr_t addr) { return in_text(addr, 1); }
 
 static void ensure_redirect(void);
 
@@ -1790,10 +1792,104 @@ static void mib_name(const int *mib, u_int n, char *out, size_t outlen) {
     for (u_int i = 0; i < n && o < outlen; i++) o += snprintf(out + o, outlen - o, "%s%d", i ? "." : "", mib[i]);
 }
 
+// Opt-in core-count override (SP_CPU_COUNT=N, off by default; spcpucount.h). Applies only to the
+// client's own calls (FROM_CLIENT), never to Apple frameworks or our own code. When unset, the
+// hot paths check one static int and change nothing.
+static sp_cpu_config sp_cpu_cfg;
+static _Atomic uint32_t sp_cpu_logged_mask;
+
+static void sp_cpu_init_once(void *unused) {
+    (void)unused;
+    const char *env = getenv("SP_CPU_COUNT");
+    if (!env) return;
+    int (*real_sbn)(const char *, void *, size_t *, void *, size_t) = real("sysctlbyname");
+    int real_total = 0, real_npl = 0, real_p0 = 0, real_p1 = 0;
+    size_t sz = sizeof(int);
+    if (real_sbn("hw.ncpu", &real_total, &sz, NULL, 0) != 0) real_total = 0;
+    sz = sizeof(int);
+    if (real_sbn("hw.nperflevels", &real_npl, &sz, NULL, 0) != 0) real_npl = 0;
+    if (real_npl >= 1) {
+        sz = sizeof(int);
+        if (real_sbn("hw.perflevel0.logicalcpu", &real_p0, &sz, NULL, 0) != 0) real_p0 = 0;
+    }
+    if (real_npl >= 2) {
+        sz = sizeof(int);
+        if (real_sbn("hw.perflevel1.logicalcpu", &real_p1, &sz, NULL, 0) != 0) real_p1 = 0;
+    }
+    int st = sp_cpu_parse(env, real_total, real_npl, real_p0, real_p1, &sp_cpu_cfg);
+    if (st < 0) {
+        vlog("cpu count: ignoring SP_CPU_COUNT=\"%s\" (expected 2..%d)\n", env, real_total);
+    } else if (st > 0) {
+        if (sp_cpu_cfg.real_nperflevels >= 2) {
+            vlog("cpu count: SP_CPU_COUNT=%d (real %d; perflevel0=%d, perflevel1=%d, nperflevels=%d)\n",
+                 sp_cpu_cfg.override, sp_cpu_cfg.real_total, sp_cpu_cfg.p0, sp_cpu_cfg.p1, sp_cpu_cfg.nperflevels);
+        } else {
+            vlog("cpu count: SP_CPU_COUNT=%d (real %d)\n", sp_cpu_cfg.override, sp_cpu_cfg.real_total);
+        }
+    }
+}
+
+static void sp_cpu_init(void) {
+    static dispatch_once_t once;
+    dispatch_once_f(&once, NULL, sp_cpu_init_once);
+}
+
+__attribute__((visibility("default"))) int sp_cpu_count_override(void) {
+    sp_cpu_init();
+    return sp_cpu_cfg.override;
+}
+
+static void sp_cpu_log_once(int slot, const char *asked, long long real_val, int answered) {
+    uint32_t bit = 1u << (unsigned)slot;
+    if (!(atomic_load_explicit(&sp_cpu_logged_mask, memory_order_relaxed) & bit) &&
+        !(atomic_fetch_or_explicit(&sp_cpu_logged_mask, bit, memory_order_relaxed) & bit)) {
+        int e = errno;
+        vlog("cpu count: %s -> %d (real %lld)\n", asked, answered, real_val);
+        errno = e;
+    }
+}
+
+// Patches an integer sysctl output buffer in place after the real kernel call succeeded, preserving
+// the kernel's exact length, error, and partial-buffer behaviour.
+static void sp_cpu_patch_buf(void *old, const size_t *oldlen, int val, int slot, const char *asked) {
+    if (*oldlen == 4) {
+        int32_t real_v;
+        memcpy(&real_v, old, sizeof real_v);
+        int32_t ov = (int32_t)val;
+        memcpy(old, &ov, sizeof ov);
+        sp_cpu_log_once(slot, asked, (long long)real_v, val);
+    } else if (*oldlen == 8) {
+        int64_t real_v;
+        memcpy(&real_v, old, sizeof real_v);
+        int64_t ov = (int64_t)val;
+        memcpy(old, &ov, sizeof ov);
+        sp_cpu_log_once(slot, asked, (long long)real_v, val);
+    }
+}
+
 int sp_sysctl(int *mib, u_int n, void *old, size_t *oldlen, void *new, size_t newlen) __asm__("_sysctl");
 int sp_sysctl(int *mib, u_int n, void *old, size_t *oldlen, void *new, size_t newlen) {
     REAL(int (*)(int *, u_int, void *, size_t *, void *, size_t), "sysctl");
     int r = fn(mib, n, old, oldlen, new, newlen);
+    if (__builtin_expect(sp_cpu_cfg.override > 0, 0) && !r && !new && !newlen && old && oldlen &&
+        (*oldlen == 4 || *oldlen == 8) && mib && FROM_CLIENT) {
+        if (n == 2 && mib[0] == CTL_HW && mib[1] == HW_NCPU) {
+            sp_cpu_patch_buf(old, oldlen, sp_cpu_cfg.override, SP_CPU_SLOT_MIB_NCPU, "sysctl({CTL_HW, HW_NCPU})");
+        } else if (n == 2 && mib[0] == CTL_HW && mib[1] == HW_AVAILCPU) {
+            sp_cpu_patch_buf(old, oldlen, sp_cpu_cfg.override, SP_CPU_SLOT_MIB_AVAILCPU, "sysctl({CTL_HW, HW_AVAILCPU})");
+        } else {
+            int e = errno;
+            char name[128];
+            mib_name(mib, n, name, sizeof name);
+            errno = e;
+            int val = 0, slot = 0;
+            if (sp_cpu_lookup_sysctl(&sp_cpu_cfg, name, &val, &slot)) {
+                char asked[160];
+                snprintf(asked, sizeof asked, "sysctl(%s)", name);
+                sp_cpu_patch_buf(old, oldlen, val, slot, asked);
+            }
+        }
+    }
     if (tracing && FROM_CLIENT) {
         int e = errno;
         char name[128], v[160] = "";
@@ -1809,12 +1905,34 @@ int sp_sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, size
 int sp_sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, size_t newlen) {
     REAL(int (*)(const char *, void *, size_t *, void *, size_t), "sysctlbyname");
     int r = fn(name, old, oldlen, new, newlen);
+    if (__builtin_expect(sp_cpu_cfg.override > 0, 0) && !r && !new && !newlen && old && oldlen &&
+        (*oldlen == 4 || *oldlen == 8) && name && FROM_CLIENT) {
+        int val = 0, slot = 0;
+        if (sp_cpu_lookup_sysctl(&sp_cpu_cfg, name, &val, &slot)) {
+            sp_cpu_patch_buf(old, oldlen, val, slot, name);
+        }
+    }
     if (tracing && FROM_CLIENT) {
         int e = errno;
         char v[160] = "";
         if (!r && oldlen) sysctl_value(v, sizeof v, name, old, *oldlen);
         TRACE("ident: sysctlbyname(\"%s\") = %d %s %s", name, r, ERR(r < 0), v);
         errno = e;
+    }
+    return r;
+}
+
+long sp_sysconf(int name) __asm__("_sysconf");
+long sp_sysconf(int name) {
+    REAL(long (*)(int), "sysconf");
+    long r = fn(name);
+    if (__builtin_expect(sp_cpu_cfg.override > 0, 0) && r > 0 &&
+        (name == _SC_NPROCESSORS_CONF || name == _SC_NPROCESSORS_ONLN) && FROM_CLIENT) {
+        int slot = (name == _SC_NPROCESSORS_CONF) ? SP_CPU_SLOT_SC_CONF : SP_CPU_SLOT_SC_ONLN;
+        const char *asked = (name == _SC_NPROCESSORS_CONF) ? "sysconf(_SC_NPROCESSORS_CONF)"
+                                                           : "sysconf(_SC_NPROCESSORS_ONLN)";
+        sp_cpu_log_once(slot, asked, (long long)r, sp_cpu_cfg.override);
+        return sp_cpu_cfg.override;
     }
     return r;
 }
@@ -2233,6 +2351,7 @@ __attribute__((constructor)) static void sp_init(void) {
     const void *offsets = dispatch ? sp_real_dlsym(dispatch, "dispatch_queue_offsets") : NULL;
     if (offsets) memcpy(dispatch_queue_offsets, offsets, sizeof dispatch_queue_offsets);
     tracing = getenv("SP_SYSTEM_TRACE") != NULL;
+    sp_cpu_init();
     vlog("loaded, traced=%d\n", traced());
     if (tracing) {
         void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOLOAD | RTLD_LAZY);

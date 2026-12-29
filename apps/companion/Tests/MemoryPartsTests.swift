@@ -55,4 +55,60 @@ final class MemoryPartsTests: XCTestCase {
                             mergingStderr: true)
         try TestShell.check(tool, [])
     }
+
+    /// SP_CPU_COUNT in libspSystem: sysctlbyname, numeric/dynamic MIB sysctl, and sysconf with
+    /// and without the switch, edge cases, non-client callers, bad values, and once-per-name logs.
+    func testCpuCountSystem() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-cpucount-\(getpid())")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let system = ClientAssemblyTests.repo.appending(path: "shims/system")
+        try TestShell.check("/bin/sh", [system.appending(path: "build.sh").path, "macos", scratch.path, "@executable_path/"],
+                            mergingStderr: true)
+        let ext = scratch.appending(path: "libcpucount_ext.dylib").path
+        let tool = scratch.appending(path: "cpucount").path
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1", "-dynamiclib",
+                             "-DSP_CPU_EXT_HELPER", system.appending(path: "test/cpucount.c").path,
+                             scratch.appending(path: "libspSystem.dylib").path, scratch.appending(path: "libspdl.dylib").path,
+                             "-o", ext, "-install_name", "@executable_path/libcpucount_ext.dylib"],
+                            mergingStderr: true)
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1",
+                             system.appending(path: "test/cpucount.c").path,
+                             scratch.appending(path: "libspSystem.dylib").path, scratch.appending(path: "libspdl.dylib").path,
+                             ext, "-o", tool],
+                            mergingStderr: true)
+        try TestShell.check(tool, [])
+    }
+
+    /// SP_CPU_COUNT in libspFoundation: NSProcessInfo processorCount and activeProcessorCount
+    /// consistent with libspSystem for client callers only.
+    func testCpuCountFoundation() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-cpucount-ident-\(getpid())")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let system = ClientAssemblyTests.repo.appending(path: "shims/system")
+        let ident = ClientAssemblyTests.repo.appending(path: "shims/ident")
+        try TestShell.check("/bin/sh", [system.appending(path: "build.sh").path, "macos", scratch.path, "@executable_path/"],
+                            mergingStderr: true)
+        try TestShell.check("/bin/sh", [ident.appending(path: "build-mac.sh").path, scratch.path],
+                            mergingStderr: true)
+        let ext = scratch.appending(path: "libident_ext.dylib").path
+        let tool = scratch.appending(path: "cpucount_ident").path
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1", "-fobjc-arc", "-dynamiclib",
+                             "-DSP_IDENT_EXT_HELPER", ident.appending(path: "test/cpucount.m").path,
+                             "-framework", "Foundation",
+                             "-o", ext, "-install_name", "@executable_path/libident_ext.dylib"],
+                            mergingStderr: true)
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1", "-fobjc-arc",
+                             ident.appending(path: "test/cpucount.m").path,
+                             scratch.appending(path: "libspSystem.dylib").path, scratch.appending(path: "libspdl.dylib").path,
+                             scratch.appending(path: "libspFoundation.dylib").path, ext,
+                             "-framework", "Foundation", "-o", tool],
+                            mergingStderr: true)
+        try TestShell.check(tool, [])
+    }
 }

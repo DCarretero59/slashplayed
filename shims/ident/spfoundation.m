@@ -12,7 +12,9 @@
 #import <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <sys/sysctl.h>
 #include "spident.h"
+#include "../system/spcpucount.h"
 
 static int sp_fn_tracing(void) {
     static int t = -1;
@@ -35,6 +37,76 @@ static int sp_fn_from_client(uintptr_t ret) {
         }
     }
     return ret >= lo && ret < hi;
+}
+
+// Prefers libspSystem's sp_in_client (accurate before and after sp_set_client; never caches the launcher).
+static int sp_fn_is_client(uintptr_t ret) {
+    static int (*in_client_fn)(uintptr_t);
+    static int looked;
+    if (!looked) {
+        in_client_fn = (int (*)(uintptr_t))dlsym(RTLD_DEFAULT, "sp_in_client");
+        looked = 1;
+    }
+    return in_client_fn ? in_client_fn(ret) : sp_fn_from_client(ret);
+}
+
+static int sp_fn_cpu_override;
+static NSUInteger (*sp_orig_processorCount)(id, SEL);
+static NSUInteger (*sp_orig_activeProcessorCount)(id, SEL);
+
+static int sp_fn_resolve_cpu_override(void) {
+    const char *env = getenv("SP_CPU_COUNT");
+    if (!env) return 0;
+    int (*sys_override)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "sp_cpu_count_override");
+    if (sys_override) return sys_override();
+    // Standalone build without libspSystem (e.g. build-mac.sh): parse directly.
+    int real_total = 0;
+    size_t sz = sizeof real_total;
+    if (sysctlbyname("hw.ncpu", &real_total, &sz, NULL, 0) != 0) real_total = 0;
+    sp_cpu_config cfg;
+    return sp_cpu_parse(env, real_total, 0, 0, 0, &cfg) > 0 ? cfg.override : 0;
+}
+
+static NSUInteger sp_pi_processorCount(id self_, SEL _cmd) {
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    NSUInteger real_r = sp_orig_processorCount(self_, _cmd);
+    NSUInteger r = real_r;
+    if (sp_fn_cpu_override > 0 && sp_fn_is_client(caller)) {
+        r = (NSUInteger)sp_fn_cpu_override;
+        static atomic_int logged;
+        if (!atomic_load_explicit(&logged, memory_order_relaxed) &&
+            !atomic_exchange_explicit(&logged, 1, memory_order_relaxed)) {
+            char buf[160];
+            snprintf(buf, sizeof buf, "cpu count: -[NSProcessInfo processorCount] -> %lu (real %lu)",
+                     (unsigned long)r, (unsigned long)real_r);
+            sp_stub_log(buf);
+        }
+    }
+    if (sp_fn_tracing() && sp_fn_is_client(caller))
+        SP_ID_LOG(40, "fn: -[%s processorCount] = %lld from +0x%lx", object_getClassName(self_), (long long)r,
+                  (unsigned long)(caller - sp_client_base()));
+    return r;
+}
+
+static NSUInteger sp_pi_activeProcessorCount(id self_, SEL _cmd) {
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    NSUInteger real_r = sp_orig_activeProcessorCount(self_, _cmd);
+    NSUInteger r = real_r;
+    if (sp_fn_cpu_override > 0 && sp_fn_is_client(caller)) {
+        r = (NSUInteger)sp_fn_cpu_override;
+        static atomic_int logged;
+        if (!atomic_load_explicit(&logged, memory_order_relaxed) &&
+            !atomic_exchange_explicit(&logged, 1, memory_order_relaxed)) {
+            char buf[160];
+            snprintf(buf, sizeof buf, "cpu count: -[NSProcessInfo activeProcessorCount] -> %lu (real %lu)",
+                     (unsigned long)r, (unsigned long)real_r);
+            sp_stub_log(buf);
+        }
+    }
+    if (sp_fn_tracing() && sp_fn_is_client(caller))
+        SP_ID_LOG(40, "fn: -[%s activeProcessorCount] = %lld from +0x%lx", object_getClassName(self_), (long long)r,
+                  (unsigned long)(caller - sp_client_base()));
+    return r;
 }
 
 #define SP_FN_LOG(limit, ...) do { \
@@ -134,9 +206,16 @@ static IMP sp_swap(Class cls, BOOL meta, const char *selname, id block) {
 } while (0)
 
 __attribute__((constructor)) static void sp_fn_trace_init(void) {
-    if (!sp_fn_tracing()) return;
+    int trace = sp_fn_tracing();
+    sp_fn_cpu_override = sp_fn_resolve_cpu_override();
+    if (!trace && sp_fn_cpu_override <= 0) return;
     @autoreleasepool {
         Class pi = [[NSProcessInfo processInfo] class];
+        Method m_pc = class_getInstanceMethod(pi, @selector(processorCount));
+        if (m_pc) sp_orig_processorCount = (NSUInteger (*)(id, SEL))method_setImplementation(m_pc, (IMP)sp_pi_processorCount);
+        Method m_apc = class_getInstanceMethod(pi, @selector(activeProcessorCount));
+        if (m_apc) sp_orig_activeProcessorCount = (NSUInteger (*)(id, SEL))method_setImplementation(m_apc, (IMP)sp_pi_activeProcessorCount);
+        if (!trace) return;
         {
             static NSOperatingSystemVersion (*orig)(id, SEL);
             orig = (NSOperatingSystemVersion (*)(id, SEL))sp_swap(pi, NO, "operatingSystemVersion",
@@ -152,8 +231,6 @@ __attribute__((constructor)) static void sp_fn_trace_init(void) {
         SP_WRAP_OBJ(pi, NO, "hostName", NO);
         SP_WRAP_OBJ(pi, NO, "globallyUniqueString", NO);
         SP_WRAP_INT(pi, "physicalMemory", unsigned long long);
-        SP_WRAP_INT(pi, "processorCount", NSUInteger);
-        SP_WRAP_INT(pi, "activeProcessorCount", NSUInteger);
 
         Class host = objc_getClass("NSHost");  // private on visionOS (no header)
         if (host) {
