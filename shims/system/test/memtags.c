@@ -33,14 +33,18 @@ static void *churn(void *unused) {
     return unused;
 }
 
+static bool always(void) { return true; }
+static int looks_left;  // the app leaves after that many
+static bool leaving(void) { return looks_left-- > 0; }
+
 int main(void) {
     alarm(50);
     // Off: the regular line and nothing else.
     unsetenv("SP_MEMORY_TAGS");
     pid_t child = fork();
     if (!child) {
-        spm_window(1, say);
-        spm_window(2, say);
+        spm_window(1, true, always, say);
+        spm_window(2, true, always, say);
         _exit(count("memory parts: ") == 2 && !count("memory tags"));
     }
     int status;
@@ -48,7 +52,7 @@ int main(void) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status), "off by default");
 
     static spt_look before, after;
-    spt_take(&before, 20);
+    spt_take(&before, 20, always);
     volatile char *half = map(200, 240, PROT_READ | PROT_WRITE);
     touch(half, 120);                       // 120 MB of 200 written
     map(300, 241, PROT_NONE);               // reserved only
@@ -56,7 +60,7 @@ int main(void) {
     touch(block, 64);
     volatile char *plain = map(32, 0, PROT_READ | PROT_WRITE);  // as the client's own mmap: no tag
     touch(plain, 32);
-    spt_take(&after, 20);
+    spt_take(&after, 20, always);
 #define GREW(t, field) ((long long)(after.tag[t].field - before.tag[t].field))
     CHECK(spt_mb(after.tag[240].dirty) == 120 && after.tag[240].mapped == 200 * MB, "a tag: %llu MB dirty of 200", spt_mb(after.tag[240].dirty));
     CHECK(after.tag[241].mapped == 300 * MB && !after.tag[241].resident, "reserved, and nothing in it");
@@ -67,33 +71,45 @@ int main(void) {
     CHECK(llabs(untagged - 32) <= 2, "untagged: %lld MB", untagged);
     CHECK(!after.cut, "the whole of it");
     CHECK(!madvise((void *)half, 40 * MB, MADV_FREE_REUSABLE), "madvise");
-    spt_take(&after, 20);
+    spt_take(&after, 20, always);
     CHECK(spt_mb(after.tag[240].dirty) == 80, "less what's freed: %llu MB", spt_mb(after.tag[240].dirty));
-    spt_take(&after, 0);
+    spt_take(&after, 0, always);
     CHECK(after.cut, "stopped when it takes too long");
 
-    // Once, that long after the first frame, with another thread mapping and unmapping meanwhile.
+    // Once, that long after the first frame and in play, with another thread mapping and unmapping meanwhile.
     pthread_t t;
     pthread_create(&t, NULL, churn, NULL);
     setenv("SP_MEMORY_TAGS", "2,malloc", 1);
-    spm_window(0, say);
+    spm_window(0, true, always, say);
     sleep(3);
-    spm_window(0, say);
+    spm_window(0, true, always, say);
     CHECK(!count("memory tags"), "not before a frame");
-    spm_window(1, say);
+    int lines = count("\n");
+    spm_window(1, false, NULL, say);  // the first frame, in a short window: its time counts from here
+    CHECK(count("\n") == lines, "a short window has no line");
+    spm_window(1, true, always, say);
     CHECK(!count("memory tags"), "nor at the first");
     sleep(2);
+    spm_window(50, false, NULL, say);
+    spm_window(60, true, NULL, say);
+    CHECK(!count("memory tags"), "due, but not in play");
+    for (looks_left = 0; looks_left < 40; ) {  // leaving at its start, and further on
+        int n = looks_left;
+        spm_window(70, true, leaving, say);
+        CHECK(!count("memory tags"), "the app left after %d rests", n);
+        looks_left = n + 20;
+    }
     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);  // as the stats' thread is
-    spm_window(100, say);
+    spm_window(100, true, always, say);
     CHECK(qos_class_self() == QOS_CLASS_BACKGROUND, "in the background again");
     CHECK(count("s after the first frame, all: ") == 1 && count("memory tags: tag 240: dirty ") == 1 && count(", mapped 200 MB, ") == 1,
           "then the tags");
     CHECK(count("memory tags: malloc has ") == 1, "and malloc's");
-    int lines = count("\n");
-    spm_window(200, say);
+    lines = count("\n");
+    spm_window(200, true, always, say);
     stop = true;
     pthread_join(t, NULL);
-    CHECK(count("\n") == lines + 1 && count("memory parts: ") == count("| decompressions "), "once");
+    CHECK(count("\n") == lines + 1, "once");
     fputs(said, stdout);
     CHECK(!count("0x") && !count("/") && !count("stats: ") && !count("lifecycle: ") && !count("peak"),
           "no address or path, and nothing the summaries look for");

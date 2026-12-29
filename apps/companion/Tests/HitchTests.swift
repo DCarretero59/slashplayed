@@ -38,5 +38,7 @@ final class HitchTests: XCTestCase {
     func testTheStallReportStillNamesTheMainThread() throws { try check("stall") }
     func testOffThereIsNoWatcher() throws { try check("off") }
     func testWhatTheFootprintIsMadeOfIsSaidOffTheMainThread() throws { try check("memory") }
+    func testAnInterruptionHasItsOwnStatsWindow() throws { try check("windows") }
+    func testTheMemoryLookWaitsForPlay() throws { try check("tags") }
     func testTheThreshold() throws { try check("parse") }
 }

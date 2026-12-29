@@ -51,9 +51,6 @@ static void sp_thermal_on_state_change(void) {}
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
-// "memory" has the stats' 30 s pass in 1.5.
-static double sleep_scale = 1;
-#define sleep(s) usleep((useconds_t)((s) * 1e6 * sleep_scale))
 #include "../spstats.m"
 #undef sleep
 
@@ -322,7 +319,9 @@ static void memory(void) {
         if (k == 1) gate_closed = YES, note(UISceneDidEnterBackgroundNotification);
         if (k == 2) note(UISceneWillEnterForegroundNotification), gate_closed = NO;
         NSUInteger from = log_text().length;
-        usleep(3500000);  // not a pump, so the main thread logs nothing itself
+        // Not a pump, so the main thread logs nothing itself. Longer than two windows on a busy Mac: the stats' thread comes last.
+        usleep(3500000);
+        for (int i = 0; i < 100 && ![[log_text() substringFromIndex:from] containsString:@"] memory parts: "]; i++) usleep(100000);
         NSArray<NSString *> *lines = [[log_text() substringFromIndex:from] componentsSeparatedByString:@"\n"];
         int parts = 0, stats = 0;
         for (NSString *l in lines) {
@@ -340,6 +339,120 @@ static void memory(void) {
     uint64_t t = sp_frame_now();
     for (int i = 0; i < N; i++) spm_read(&vm), spm_text(&vm, "", line, sizeof line);
     fprintf(out, "one look: %.1f us\n", (sp_frame_now() - t) / 1e3 / N);
+}
+
+// The stats' lines (both kinds) from there on.
+static NSArray<NSString *> *window_lines(NSUInteger from) {
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSString *l in [[log_text() substringFromIndex:from] componentsSeparatedByString:@"\n"])
+        if ([l hasPrefix:@"[sp:AppKit] stats: "] || [l hasPrefix:@"[sp:AppKit] short window: "]) [found addObject:l];
+    return found;
+}
+
+// Up to 10 s for that many: the stats' thread has the lowest priority, so it may take a while to run.
+static NSArray<NSString *> *wait_lines(NSUInteger from, NSUInteger n) {
+    for (int i = 0; i < 1000 && window_lines(from).count < n; i++) usleep(10000);
+    return window_lines(from);
+}
+
+// SP_MEMORY_TAGS' look: due while the app is inactive, it waits for a window that was active all through, and comes once.
+static void tags(void) {
+    note(UIApplicationWillResignActiveNotification);
+    usleep(2500000);  // due by now
+    NSUInteger from = log_text().length;
+    CHECK([wait_lines(from, 2).lastObject containsString:@" s inactive"], "inactive windows");
+    CHECK(![log_text() containsString:@"memory tags: "], "none while inactive");
+    from = log_text().length;
+    note(UIApplicationDidBecomeActiveNotification);
+    NSString *(^since)(void) = ^{ return [log_text() substringFromIndex:from]; };
+    for (int i = 0; i < 1500 && ![since() containsString:@"memory tags: "]; i++) usleep(10000);
+    NSRange look = [since() rangeOfString:@"memory tags: "], active = [since() rangeOfString:@" s active"];
+    CHECK(look.length && active.length && active.location < look.location, "after an active window");
+    NSUInteger after = log_text().length;
+    wait_lines(after, 2);
+    int looks = 0;  // by the line's start: under Xcode os_log's copy is in there too
+    for (NSString *l in [log_text() componentsSeparatedByString:@"\n"])
+        looks += [l hasPrefix:@"[sp:AppKit] memory tags: "] && [l containsString:@"after the first frame, all: "];
+    CHECK(looks == 1, "%d look", looks);
+    for (NSString *l in window_lines(after)) CHECK([l containsString:@" s active"] && ![l containsString:@" late)"], "%s", l.UTF8String);
+}
+
+// A stats window ends when the app goes inactive and when it's back, and says which it was.
+static void windows(void) {
+    frames(80);
+    NSUInteger from = log_text().length;
+    note(UIApplicationWillResignActiveNotification);
+    NSString *l = wait_lines(from, 1).firstObject;
+    CHECK([l containsString:@" s active"] && [l containsString:@"stats: "], "%s", l.UTF8String);
+    frames(80);  // it still draws under Control Center
+    from = log_text().length;
+    note(UIApplicationDidBecomeActiveNotification);
+    l = wait_lines(from, 1).firstObject;
+    CHECK([l containsString:@" s inactive"] && ![l containsString:@"stats: 0.0 fps"], "%s", l.UTF8String);
+
+    // The background, with nothing drawn: a rate of 0, and no "frames:" line to divide by it.
+    frames(80);
+    from = log_text().length;
+    note(UIApplicationDidEnterBackgroundNotification);
+    wait_lines(from, 1);
+    usleep(1300000);
+    from = log_text().length;
+    note(UIApplicationDidBecomeActiveNotification);
+    l = wait_lines(from, 1).firstObject;
+    CHECK([l containsString:@"stats: 0.0 fps"] && [l containsString:@" s background"], "%s", l.UTF8String);
+    CHECK(![[log_text() substringFromIndex:from] containsString:@"] frames: "], "no frames line");
+
+    // In and out quickly: no rate from a sliver of time, every frame in one window, and no mode claimed for a mix.
+    uint64_t before = sp_stats_read_total_frames();
+    from = log_text().length;
+    for (int k = 0; k < 40; k++) {
+        note(k & 1 ? UIApplicationDidBecomeActiveNotification : UIApplicationWillResignActiveNotification);
+        if (k % 4 == 0) present();
+        if (k % 8 == 0) usleep(20000);
+    }
+    usleep(500000);
+    from = log_text().length;
+    note(UIApplicationDidBecomeActiveNotification);  // already: not a change
+    usleep(500000);
+    CHECK(window_lines(from).count == 0, "the same mode again ends nothing");
+    frames(80);
+    note(UIApplicationWillResignActiveNotification);
+    wait_lines(from, 1);
+    CHECK(sp_stats_read_total_frames() == before + 90, "the toy's frames");
+    int shorts = 0;
+    for (NSString *s in window_lines(0)) {
+        CHECK(![s containsString:@"inf"] && ![s containsString:@"nan"], "%s", s.UTF8String);
+        if ([s containsString:@"short window: "]) shorts++;
+        else {
+            NSRange r = [s rangeOfString:@"stats: "];
+            CHECK([s substringFromIndex:NSMaxRange(r)].doubleValue < 120, "%s", s.UTF8String);
+        }
+    }
+    CHECK(shorts >= 1, "short windows are said without a rate");
+
+    // The display's side: said when it changes, not when it's first known or the same.
+    from = log_text().length;
+    sp_shown_set(0, sp_shown_size(CGSizeMake(951, 669)), sp_shown_size(CGSizeMake(1902, 1338)));
+    sp_shown_set(0, sp_shown_size(CGSizeMake(951, 669)), sp_shown_size(CGSizeMake(1902, 1338)));
+    CHECK(![[log_text() substringFromIndex:from] containsString:@"display changed"], "nothing changed");
+    sp_shown_set(1, sp_shown_size(CGSizeMake(951, 669)), sp_shown_size(CGSizeMake(1902, 1338)));
+    CHECK([[log_text() substringFromIndex:from] containsString:@"lifecycle: display changed, was capture off, window 951x669, drawable 1902x1338 | "],
+          "%s", [log_text() substringFromIndex:from].UTF8String);
+    CHECK([sp_shown() isEqual:@"capture on, window 951x669, drawable 1902x1338"] && !sp_shown_size(CGSizeMake(NAN, 5)), "%s", sp_shown().UTF8String);
+
+    // The battery: a line for each step, none for the first reading or for brightness, and nothing said of what isn't given.
+    sp_power_set(-1, 0, -1);
+    CHECK(sp_power().length == 0, "nothing given");
+    from = log_text().length;
+    sp_power_set(810, 1, 59);
+    sp_power_set(810, 1, 40);
+    CHECK([sp_power() isEqual:@", battery 81% unplugged, brightness 40%"], "%s", sp_power().UTF8String);
+    CHECK(![[log_text() substringFromIndex:from] containsString:@"battery: "], "no step yet");
+    sp_power_set(800, 1, 40);
+    CHECK([[log_text() substringFromIndex:from] containsString:@"battery: was battery 81% unplugged, now battery 80% unplugged, brightness 40%\n"],
+          "%s", [log_text() substringFromIndex:from].UTF8String);
+    sp_power_set(-1, 0, 40);
+    CHECK([sp_power() isEqual:@", brightness 40%"], "%s", sp_power().UTF8String);
 }
 
 static uint64_t instructions(void) {
@@ -390,13 +503,14 @@ int main(int argc, char **argv) {
     int fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0600);
     if (fd < 0 || dup2(fd, 2) < 0) { perror("log"); return 2; }
     NSDictionary *modes = @{@"burn": @1, @"wait": @1, @"malloc": @1, @"normal": @1, @"away": @1, @"caps": @1, @"samples": @1, @"stall": @1, @"off": @0,
-                            @"parse": @0, @"memory": @0, @"cost": @2};
+                            @"parse": @0, @"memory": @0, @"windows": @0, @"tags": @0, @"cost": @2};
     NSNumber *kind = modes[mode];
     if (!kind) { fprintf(out, "usage: %s <%s>\n", argv[0], [modes.allKeys componentsJoinedByString:@"|"].UTF8String); return 2; }
     if (kind.intValue == 1) setenv("SP_HITCH_STACKS", "1", 1);
     if (kind.intValue == 0) unsetenv("SP_HITCH_STACKS");
     if ([mode isEqual:@"caps"]) sphi_per_minute = 3, sphi_per_session = 5, sphi_minute_ns = 6000000000;
-    if ([mode isEqual:@"memory"]) sleep_scale = 0.05;
+    if ([mode isEqual:@"memory"] || [mode isEqual:@"tags"]) sp_stats_second = 0.05e9;  // the stats' 30 s pass in 1.5
+    if ([mode isEqual:@"tags"]) setenv("SP_MEMORY_TAGS", "2", 1), alarm(120);  // several windows, on that thread
     @autoreleasepool {
         sp_uikit_start();
         // A hitch before NSApp is there: not one.
@@ -419,6 +533,8 @@ int main(int argc, char **argv) {
         else if ([mode isEqual:@"off"]) off();
         else if ([mode isEqual:@"parse"]) parse();
         else if ([mode isEqual:@"memory"]) memory();
+        else if ([mode isEqual:@"windows"]) windows();
+        else if ([mode isEqual:@"tags"]) tags();
         else cost();
     }
     unlink(log_path);

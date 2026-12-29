@@ -1,6 +1,6 @@
-// The stats' memory lines, one call every 30 s (spm_window): "memory parts:" (spmemory.h) always, and with
-// SP_MEMORY_TAGS=<seconds> (1: 240), off by default, "memory tags:": once, that long after the game's first frame, what kinds of memory
-// the app has mapped, by the kernel's VM tags. For the part of the footprint that isn't Metal's, which the kernel's
+// The stats' memory lines, called after each of their windows (spm_window): "memory parts:" (spmemory.h) always, and with
+// SP_MEMORY_TAGS=<seconds> (1: 240), off by default, "memory tags:": once, that long after the game's first frame and in play, what
+// kinds of memory the app has mapped, by the kernel's VM tags. For the part of the footprint that isn't Metal's, which the kernel's
 // accounts (spmemory.h) don't take apart: malloc's kinds, memory the client maps itself (untagged), stacks. Tags and totals
 // only: no address or path. SP_MEMORY_TAGS=<seconds>,malloc adds how much of malloc's memory is in use, which stops every thread that
 // allocates while it counts. How to read it: docs/internals/shims.md.
@@ -29,7 +29,8 @@ typedef struct {
     spt_sum tag[256];
     uint64_t longest_ns, calls_ns, all_ns;
     unsigned calls;
-    bool cut;  // it ran out of time
+    bool cut;   // it ran out of time
+    bool left;  // the app left play meanwhile
 } spt_look;
 
 static inline void spt_count(spt_sum *s, const int *disposition, uint64_t n) {
@@ -43,7 +44,8 @@ static inline void spt_count(spt_sum *s, const int *disposition, uint64_t n) {
     }
 }
 
-static inline void spt_take(spt_look *l, double most_s) {
+// Stops soon after in_play, asked at every rest, says no.
+static inline void spt_take(spt_look *l, double most_s, bool (*in_play)(void)) {
     int disposition[SPT_PAGES];
     memset(l, 0, sizeof *l);
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), page = vm_kernel_page_size;
@@ -55,7 +57,10 @@ static inline void spt_take(spt_look *l, double most_s) {
         t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t; \
         l->calls_ns += t; \
         if (t > l->longest_ns) l->longest_ns = t; \
-        if (++l->calls % SPT_CALLS == 0) usleep(SPT_REST_US); \
+        if (++l->calls % SPT_CALLS == 0) { \
+            usleep(SPT_REST_US); \
+            if (!in_play()) { l->left = true; goto done; } \
+        } \
     } while (0)
     for (;;) {
         vm_size_t size = 0;
@@ -142,45 +147,48 @@ static inline void spt_say(const spt_look *l, uint64_t play_s, void (*say)(const
     }
 }
 
-// On the stats' thread, once a window. `frames`: how many the client has presented so far.
-static inline void spm_window(uint64_t frames, void (*say)(const char *)) {
+// On the stats' thread, after each window. `frames`: how many the client has presented so far. `line_too`: the window was long
+// enough for its line. `in_play`: whether the app has been in play since that window ended, or NULL when it wasn't all
+// through it: the look waits for a window that was, and starts over at a later one if the app leaves meanwhile. So it
+// neither measures an interruption nor runs into the next window, which a change of mode ends at once.
+static inline void spm_window(uint64_t frames, bool line_too, bool (*in_play)(void), void (*say)(const char *)) {
     static int after = -1;
     static bool with_malloc;
-    static uint64_t first;       // when the first frame was seen
-    static int32_t decompressed;  // the kernel's count at the window before
+    static uint64_t first;  // when the first frame was seen, at the end of a window of any length
+    char line[320];
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!first && frames) first = now;
+    if (!line_too) return;
     task_vm_info_data_t vm;
-    char line[448];
-    if (!spm_read(&vm)) return;
-    spm_text(&vm, "", line, sizeof line);
-    size_t n = strlen(line);
-    snprintf(line + n, sizeof line - n, " | decompressions %u", (unsigned)vm.decompressions - (unsigned)decompressed);
-    decompressed = vm.decompressions;
-    say(line);
+    if (spm_read(&vm)) {
+        spm_text(&vm, "", line, sizeof line);
+        say(line);
+    }
     if (after < 0) {
         const char *e = getenv("SP_MEMORY_TAGS");
         after = e && atoi(e) > 0 ? (atoi(e) == 1 ? 240 : atoi(e)) : 0;
         with_malloc = e && strstr(e, ",malloc");
     }
-    if (!after || !frames) return;
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!first) first = now;
-    if ((now - first) / 1000000000 < (uint64_t)after) return;
-    after = 0;
+    if (!after || !first || !in_play || (now - first) / 1000000000 < (uint64_t)after) return;
     spt_look *l = malloc(sizeof *l);
     if (!l) return;
     // The stats' thread is a background one: there the same look took 32 s, and it could be set aside holding a lock the
     // game waits for. So it's raised for this, and put back.
     qos_class_t was = qos_class_self();
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-    spt_take(l, SPT_MOST_S);
-    spt_say(l, (now - first) / 1000000000, say);
+    spt_take(l, SPT_MOST_S, in_play);
+    bool whole = !l->left && in_play();
+    if (whole) {
+        after = 0;
+        spt_say(l, (now - first) / 1000000000, say);
+    }
     free(l);
     malloc_statistics_t m = {0};
     now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (with_malloc) malloc_zone_statistics(NULL, &m);
+    if (whole && with_malloc) malloc_zone_statistics(NULL, &m);
     uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - now;
     if (was != QOS_CLASS_UNSPECIFIED) pthread_set_qos_class_self_np(was, 0);
-    if (!with_malloc) return;
+    if (!whole || !with_malloc) return;
     snprintf(line, sizeof line, "memory tags: malloc has %llu MB in use of %llu MB it holds (%u blocks; counted in %.1f ms)", (unsigned long long)m.size_in_use >> 20,
              (unsigned long long)m.size_allocated >> 20, m.blocks_in_use, took / 1e6);
     say(line);
