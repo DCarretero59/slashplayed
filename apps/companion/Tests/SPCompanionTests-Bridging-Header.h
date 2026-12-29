@@ -6,6 +6,7 @@
 #import "../../client/spcdn.h"
 #import "../../client/spconfig.h"
 #import "../../client/spconnect.h"
+#import "../../client/spindexes.h"
 // The start screen's logo paths (spstartscreen.swift draws them), which StartScreenLogoTests checks against the app icon.
 #import "../../client/splogo.h"
 // Frame-rate cap and Thermal Saver policy (shims/appkit/spthermal_policy.c), shared by the AppKit shim and launcher Settings.

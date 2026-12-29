@@ -59,7 +59,7 @@ nil path, so the app carries an empty `wow.icns` (`build.sh` and `ClientAssembly
 - **`msync`.** The client syncs its game data index in 4 KB ranges, which a 16 KB-page system refuses
   unless the range starts on a page. A device streaming into an empty store syncs constantly, and with
   every sync failing, Retail on the iPhone sat at its download bar for good. The shim starts each range
-  at its page.
+  at its page. The longer range isn't what sets the client's pace: a synchronous one took 19 µs on an M4.
 - **`SIGPIPE`.** visionOS tears down a backgrounded app's sockets; the client's TLS close a few
   seconds later raised `SIGPIPE` and killed it. It's ignored.
 - **Fast `setjmp`/`longjmp` (`spsystem.c`).** Darwin's `setjmp` makes two kernel calls on every call

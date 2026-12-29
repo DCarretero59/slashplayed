@@ -162,6 +162,7 @@ targets:
       - ../client/spaddons.m
       - ../client/spbind.m
       - ../client/spcdn.m
+      - ../client/spindexes.m
       - ../client/spconnect.m
       - ../client/spconfig.m
       # The on-screen keyboard's paste sanitization and key queue (Foundation only), tested in KeyboardPasteTests.

@@ -28,7 +28,8 @@ client](loading.md#loading-the-client-spguest)), and the app's main executable i
    device](companion.md#game-data-on-the-device)), or over an old index that was to be deleted and couldn't be
    ([What the delete list may name](companion.md#what-the-delete-list-may-name));
 6. puts up the loading screen (below), tells the libSystem shim which game folder is the install root,
-   and loads the client with spguest, which calls its `main`.
+   and loads the client with spguest, which calls its `main`. Meanwhile, since step 5, it fetches the CDN indexes
+   the game data lacks ([below](#the-cdn-indexes-before-the-client-starts)).
 
 **`Config.wtf`.** The launcher writes only settings that are missing or that it owns, so none of this
 holds up the launch:
@@ -347,6 +348,32 @@ What the device holds for it, all in the app's container:
 | The Mac's region for a game | `Library/spmacregion-<flavor>` | the companion, at a Play that finds the device's is another | the next such Play's replaces it |
 | The locales a build ships | `Library/spgames/spshipped-<flavor>` | an install or Update | the next install or Update's replaces it |
 | The build's row and configs | `Documents/.build.info`, `Documents/Data/config/` | Update's configs, and the launcher's row before a load whose row isn't the client's build | a later build's are written |
+
+### The CDN indexes, before the client starts
+
+From an empty store the client fetches every index the build's CDN config names (about 1,500, 158 MB) before
+any content, and after a patch the new ones. The launcher fetches the missing ones first
+(`apps/client/spindexes.m`), sixteen at a time, over one HTTP/2 connection ([how much that
+saves](../research.md#fetching-the-cdn-indexes-2026-12-29)).
+
+- **When.** It starts once the build is settled and the game data is known to be whole, and runs while the person
+  signs in and the helper attaches. Once the helper has detached, and before any of the client's code runs, the
+  launcher waits for the rest: 10 s at most, or until 3 s pass with nothing new. Then it stops for good. Nothing
+  is put in the store after that, so it never touches a file the client may have open.
+- **What.** The indexes of the config's `archives`, `file-index`, `patch-archives`, and `patch-file-index` that
+  `Documents/Data/indices/` has no file for. The two group indexes aren't on the CDN: the client makes them. The
+  config is the game data's own, or one fetched for this and dropped. With nothing missing it asks for nothing.
+- **Checked.** An index's name is the MD5 of its footer, which has the hash of its table of contents, which has
+  each block's (`sp_index_whole`). Each is checked in memory, written to `Library/spindexes/`, flushed, and renamed
+  into place, never over a file that's there. A killed start leaves whole indexes, which the next one doesn't
+  fetch again, and `.part` files, which it deletes.
+- **When it gives up**, the client fetches what's missing, as it does without this: on cellular, a hotspot, or in
+  Low Data Mode (the requests refuse them), with less than 2 GB free outright, when the disk refuses a write, when
+  another copy of the app is at it (a lock on `Library/spindexes/lock`), or after sixteen indexes failed twice.
+
+The log's `indexes:` lines say how many were missing, how many came and how fast, how long the start waited, and
+why it gave up. `SP_FETCH_INDEXES=0` leaves them all to the client. The companion's `IndexFetchTests` cover each
+of these against a made-up CDN.
 
 ### Installing a game on the device
 

@@ -61,6 +61,7 @@ none of them ever reaches a player. Its header says what each does in full.
 | `SP_REGION_COUNTRY`, `SP_REGION_LANGUAGES` | Stand in for the device's region and preferred languages, which decide an installed game's region. |
 | `SP_RENEW=now\|off` | Renews the app's profiles at once, or never. |
 | `SP_PROFILES_DRILL=1` | Installs `Documents/spprofiles/*.mobileprovision` through the JIT helper, or lists the app's profiles. |
+| `SP_FETCH_INDEXES=0` | Leaves the CDN indexes to the game instead of fetching them before it starts, to time a start without that. |
 | `SP_SKIP_INTRO=1` | Skips the intro movie and Retail's Screen Narrator question, in the device's `Config.wtf`. |
 | `SP_SCALE=1\|2` | Overrides Settings > Display's scale. |
 | `SP_FPS_CAP=0\|15..240` | Overrides Settings > Display's Frame Rate cap (`0` for Unlimited; inactive with `SP_HOVER_OFF=1`). |

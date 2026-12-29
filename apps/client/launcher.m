@@ -49,6 +49,7 @@
 #import <Security/Security.h>
 #import "spaddons.h"  // sp_addons_background, sp_addons_hold
 #import "spcdn.h"  // sp_table_row, sp_build_info_for_image, sp_flavor_info, sp_slice_retire, sp_delete_listed
+#import "spindexes.h"  // the CDN indexes the client would fetch first
 #import "spconfig.h"  // per-game Gamepad Mode and Graphics Preset (Settings)
 
 static void say(NSString *s) {
@@ -514,6 +515,31 @@ static void build_info_for_image(NSString *flavor, NSString *image, NSDictionary
             ? [NSString stringWithFormat:@"update: .build.info's %@ row is %@ now%@", product, stamp[@"Version"],
                                          region ? [@" in " stringByAppendingString:region[@"Branch"]] : @""]
             : @"update: couldn't write .build.info");
+}
+
+// Starts fetching the CDN indexes the client's build names and the game data lacks (spindexes.m), from the row the
+// client will read: the one kept beside it, else the game data's own when it's that build's. nil, and the client
+// fetches them all itself, with $SP_FETCH_INDEXES=0 (run.sh, to time a start without it) or no row for the build.
+static SPIndexFetch *fetch_indexes(NSString *flavor, NSDictionary<NSString *, NSString *> *stamp) {
+    if ([NSProcessInfo.processInfo.environment[@"SP_FETCH_INDEXES"] isEqual:@"0"]) {
+        say(@"indexes: left to the game (SP_FETCH_INDEXES=0)");
+        return nil;
+    }
+    NSDictionary<NSString *, NSString *> *row = build_info_row(games_path(@"spbuildinfo-", flavor), flavor_entry(flavor)[@"product"]);
+    if (![row[@"Build Key"] isEqual:stamp[@"Build Key"]]) row = data_build(flavor);
+    if (!stamp || ![row[@"Build Key"] isEqual:stamp[@"Build Key"]] || !row[@"CDN Key"].length) {
+        say(@"indexes: left to the game (no .build.info row for its build)");
+        return nil;
+    }
+    NSArray<NSURL *> *servers = sp_cdn_servers(@{@"Path": row[@"CDN Path"] ?: @"", @"Hosts": row[@"CDN Hosts"] ?: @"",
+                                                 @"Servers": row[@"CDN Servers"] ?: @""});
+    void (^cancel)(void) = nil;
+    SPFetch fetch = sp_index_session(&cancel);
+    SPIndexFetch *f = [[SPIndexFetch alloc] initWithData:home_path(@"Documents/Data") scratch:home_path(@"Library/spindexes")
+                                                 servers:servers cdnConfig:row[@"CDN Key"] fetch:fetch cancel:cancel
+                                                     log:^(NSString *line) { say(line); }];
+    [f start];
+    return f;
 }
 
 // A newer build's slice the patch check kept (Library/spslice/, sppatch.m) once the client has caught up
@@ -1154,6 +1180,9 @@ int main(int argc, char **argv) {
     // visionOS) and the client isn't loaded: its prepare would fail.
     NSString *problem = sp_guest_preflight(library);
     if (!problem) problem = copy_unfinished();
+    // The indexes the client would fetch first, meanwhile: a sign-in and the helper's attach take longer than they do.
+    // Only over game data that's whole, and stopped before any of the client's code runs (sp_guest_main's block).
+    SPIndexFetch *indexes = problem ? nil : fetch_indexes(flavor, stamp);
     NSMutableData *login = problem ? nil : sp_login_prepare(token, &pump, &problem);
     if (!problem && NSProcessInfo.processInfo.environment[@"SP_PROFILES_DRILL"].length) problem = profiles_drill(pump);
     // The app's own profiles, renewed from Apple when they're near their end (spapple.m): after the sign-in and
@@ -1202,6 +1231,9 @@ int main(int argc, char **argv) {
     __block BOOL wroteLogin = NO;
     int status = sp_guest_main(library, argc, argv, ^{
         sp_net_wait(pump, region);
+        // The client would fetch the rest itself before anything else, so a wait that still brings some isn't lost,
+        // and one that brings none ends in 3 s. Before login.txt, so a start given up on here leaves none.
+        [indexes finishWithin:10 stall:3 pump:pump];
         apply_fast_loading_mode(flavor);
         if (login) wroteLogin = sp_login_write(flavor, login);
     }, &problem);
