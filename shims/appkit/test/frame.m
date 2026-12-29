@@ -346,7 +346,11 @@ static void test_window(void) {
     CHECK(w.fast_ms <= w.cpu_ms * 1.001 && w.runnable_ms >= w.cpu_ms * 0.9, "fast %g, runnable %g", w.fast_ms, w.runnable_ms);
     CHECK(!strcmp(top[0].name, "main") && top[0].share > 5, "%s %g", top[0].name, top[0].share);
     CHECK(!w.instructions || w.instructions / w.cycles < 12, "%g", w.instructions / w.cycles);
-    CHECK(w.energy.valid && w.energy.mw > 0 && w.energy.mj_frame > 0, "energy %g mW, %g mJ/frame", w.energy.mw, w.energy.mj_frame);
+    // A virtual Mac (GitHub's) has no energy counters, as it has no instruction counters: then the line leaves energy out.
+    struct rusage_info_v6 now = {0};
+    CHECK(proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&now) == 0, "");
+    CHECK(w.energy.valid == (now.ri_energy_nj > 0), "energy valid %d, %llu nJ so far", w.energy.valid, now.ri_energy_nj);
+    CHECK(!w.energy.valid || (w.energy.mw > 0 && w.energy.mj_frame > 0), "energy %g mW, %g mJ/frame", w.energy.mw, w.energy.mj_frame);
     CHECK(!w.energy.fast_valid || w.energy.fast_mw <= w.energy.mw * 1.05, "fast %g mW vs total %g mW", w.energy.fast_mw, w.energy.mw);
     usleep(200000);
     w = (spf_window){0};
