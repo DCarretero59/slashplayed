@@ -487,7 +487,7 @@ final class GameStoreStableTests: XCTestCase {
             free = 1_000
             throw CocoaError(.fileWriteOutOfSpace)
         }
-        XCTAssertThrowsError(try build(margin: 5_000_000, disk: disk))
+        XCTAssertThrowsError(try build(margin: 5_000_000, disk: disk)) { XCTAssertTrue($0 is Compactor.NoMacSpace, "\($0)") }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [name])
         XCTAssertEqual(try stamps(cache.appending(path: "\(name)/data")), try stamps(before.appending(path: "\(name)/data")))
         XCTAssertGreaterThan(try build().keptArchives, 0)

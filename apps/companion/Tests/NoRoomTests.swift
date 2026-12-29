@@ -16,9 +16,11 @@ final class NoRoomTests: PlayHarness {
         try await super.setUp()
         copying(true)
         let savings = GameStoreCompactor.defaultMinSavingsBytes
+        let disk = GameStoreCompactor.defaultDisk
         GameStoreCompactor.defaultMinSavingsBytes = 0  // The indexes alone outweigh what so small a store saves.
         addTeardownBlock { @MainActor in
             GameStoreCompactor.defaultMinSavingsBytes = savings
+            GameStoreCompactor.defaultDisk = disk
             Pairing.space = { 900_000_000_000 }
         }
         // Each game's blocks in archives of its own, so unticking one frees some.
@@ -345,4 +347,204 @@ final class NoRoomTests: PlayHarness {
     func testOpeningSlashplayedDuringACopyOverAnEarlierList1() async throws { try await opens(0) }
     func testOpeningSlashplayedDuringACopyOverAnEarlierList2() async throws { try await opens(1) }
     func testOpeningSlashplayedDuringACopyOverAnEarlierList3() async throws { try await opens(2) }
+
+    // MARK: Not enough free space on this Mac to compact
+
+    /// Short of space on this Mac on a first copy: stops before copying anything, then packs and finishes once space is freed.
+    func testMacShortOfSpaceOnFirstCopyStopsAndThenRecovers() async throws {
+        try mixed()
+        try await use([era, tbc], ticked: [era])
+        var disk = GameStoreCompactor.Disk()
+        disk.freeBytes = { _ in 1_000 }
+        GameStoreCompactor.defaultDisk = disk
+
+        let stopped = try await play()
+        XCTAssertFalse(stopped.launched)
+        let failure = try XCTUnwrap(stopped.failure)
+        XCTAssertTrue(failure.contains("Not enough free space on this Mac"), failure)
+        XCTAssertTrue(failure.contains("free on this Mac"), failure)
+        XCTAssertTrue(failure.contains("Free space on this Mac and press Play again"), failure)
+        XCTAssertTrue(failure.contains("Copy Game Files from This Mac"), failure)
+        XCTAssertTrue(failure.contains("Compact Shared Game Files"), failure)
+        XCTAssertFalse(stopped.calls.contains { $0.hasPrefix("copy to Documents/Data/data/") }, "\(stopped.calls)")
+        XCTAssertNil(text(GameFiles.copyMarker))
+
+        // Space freed on this Mac: Play packs and finishes.
+        GameStoreCompactor.defaultDisk = GameStoreCompactor.Disk()
+        try await firstCopy()
+        XCTAssertTrue(pipeline.log.contains { $0.contains("compacted store for") })
+        XCTAssertEqual(try lost(made.wanted()), 0)
+    }
+
+    /// Device already has the raw archives: packing fails for lack of Mac space, but only the patch's changes go, so Play goes on.
+    func testMacShortOfSpaceWithRawArchivesAlreadyOnDeviceGoesOn() async throws {
+        try mixed()
+        phone.setCompactsGameFiles(false)
+        try await use([era, tbc], ticked: [era])
+        try await firstCopy()
+
+        phone.setCompactsGameFiles(true)
+        try made.patch(bytes: 20_000)
+        try await use([era, tbc], ticked: [era], build: 2)
+        var disk = GameStoreCompactor.Disk()
+        disk.freeBytes = { _ in 1_000 }
+        GameStoreCompactor.defaultDisk = disk
+
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+        XCTAssertTrue(pipeline.log.contains { $0.contains("falling back to uncompacted Mac archives") })
+        XCTAssertEqual(try lost(made.wanted()), 0)
+    }
+
+    /// A copy that stopped partway finishes in both cases: raw archives mostly there (goes on despite low Mac space),
+    /// compacted cache still intact (reuses cache with no new space), and cache gone with most raw archives missing
+    /// (stops with the Mac-space message until space is freed, then packs and finishes).
+    func testMacShortOfSpaceFinishingStoppedCopy() async throws {
+        try mixed()
+        // Case 1: raw copy stopped near the end (most raw archives already on the phone).
+        phone.setCompactsGameFiles(false)
+        try await use([era, tbc], ticked: [era])
+        try await firstCopy()
+        phone.setCompactsGameFiles(true)
+        try made.patch(bytes: 20_000)
+        try await use([era, tbc], ticked: [era], build: 2)
+        try write(device(GameFiles.copyMarker), data: Data(GameFiles.copyMarkerCopying.utf8))
+        var full = GameStoreCompactor.Disk()
+        full.freeBytes = { _ in 1_000 }
+        GameStoreCompactor.defaultDisk = full
+
+        let rawResumed = try await play()
+        XCTAssertNil(rawResumed.failure)
+        XCTAssertTrue(rawResumed.launched)
+        XCTAssertEqual(try lost(made.wanted()), 0)
+
+        // Case 2: compacted copy stopped partway while the cache is still intact -> reuses cache even with Mac full.
+        GameStoreCompactor.defaultDisk = GameStoreCompactor.Disk()
+        try await firstCopy()
+        try write(device(GameFiles.copyMarker), data: Data(GameFiles.copyMarkerCopying.utf8))
+        GameStoreCompactor.defaultDisk = full
+        let cacheResumed = try await play()
+        XCTAssertNil(cacheResumed.failure)
+        XCTAssertTrue(cacheResumed.launched)
+        XCTAssertEqual(try lost(made.wanted()), 0)
+
+        // Case 3: compacted copy stopped partway, cache is gone -> stops until space is freed, then packs and finishes.
+        try? FileManager.default.removeItem(at: Paths.compactedStore)
+        try? FileManager.default.removeItem(at: store)
+        try write(device(GameFiles.copyMarker), data: Data(GameFiles.copyMarkerCopying.utf8))
+        let blocked = try await play()
+        XCTAssertFalse(blocked.launched)
+        let failure = try XCTUnwrap(blocked.failure)
+        XCTAssertTrue(failure.contains("Not enough free space on this Mac"), failure)
+        XCTAssertTrue(failure.contains("stopped before it finished"), failure)
+        XCTAssertTrue(failure.contains("Compact Shared Game Files"), failure)
+        XCTAssertEqual(text(GameFiles.copyMarker), GameFiles.copyMarkerCopying)
+
+        GameStoreCompactor.defaultDisk = GameStoreCompactor.Disk()
+        try await firstCopy()
+        XCTAssertEqual(try lost(made.wanted()), 0)
+    }
+
+    /// Packing that runs out of space midway (ENOSPC during write) counts as short of space on this Mac.
+    func testMacRunsOutOfSpaceMidwayPackingStops() async throws {
+        try mixed()
+        try await use([era, tbc], ticked: [era])
+        let writes = Locked(0)
+        var disk = GameStoreCompactor.Disk()
+        disk.write = { handle, bytes in
+            let n = writes.withLock { $0 += 1; return $0 }
+            if n >= 2 { throw POSIXError(.ENOSPC) }
+            try handle.write(contentsOf: bytes)
+        }
+        GameStoreCompactor.defaultDisk = disk
+
+        let stopped = try await play()
+        XCTAssertFalse(stopped.launched)
+        XCTAssertEqual(stopped.failure?.contains("Not enough free space on this Mac"), true, stopped.failure ?? "it ran")
+        XCTAssertFalse(stopped.calls.contains { $0.hasPrefix("copy to Documents/Data/data/") }, "\(stopped.calls)")
+        XCTAssertNil(text(GameFiles.copyMarker))
+    }
+
+    /// Other compaction errors (not out of space) keep today's fallback to the uncompacted Mac archives.
+    func testOtherCompactionErrorStillFallsBack() async throws {
+        try mixed()
+        try await use([era, tbc], ticked: [era])
+        var disk = GameStoreCompactor.Disk()
+        disk.write = { _, _ in throw POSIXError(.EIO) }
+        GameStoreCompactor.defaultDisk = disk
+
+        let played = try await play()
+        XCTAssertNil(played.failure)
+        XCTAssertTrue(played.launched)
+        XCTAssertTrue(pipeline.log.contains { $0.contains("falling back to uncompacted Mac archives") })
+        XCTAssertEqual(try lost(made.wanted()), 0)
+    }
+
+    /// Copy Everything Again and BuiltOnStore.wholeSince both stop cleanly when this Mac is short of space,
+    /// leaving the device untouched and finishing once space is freed.
+    func testCopyAgainAndWholeSinceWhenMacShortOfSpace() async throws {
+        try mixed()
+        try await use([era, tbc], ticked: [era])
+        try await firstCopy()
+        var full = GameStoreCompactor.Disk()
+        full.freeBytes = { _ in 1_000 }
+
+        // Copy Everything Again: stops without touching the device, keeps journal.again, finishes once space is freed.
+        GameStoreCompactor.defaultDisk = full
+        let device = try XCTUnwrap(pipeline.devices.first { $0.udid == Self.phone })
+        let againBlocked = try await play { $0.copyEverythingAgain(on: device) }
+        XCTAssertFalse(againBlocked.launched)
+        XCTAssertEqual(againBlocked.failure?.contains("Not enough free space on this Mac"), true, againBlocked.failure ?? "")
+        XCTAssertNil(text(GameFiles.copyMarker))
+        XCTAssertTrue(pipeline.copyingAgain(device))
+
+        GameStoreCompactor.defaultDisk = GameStoreCompactor.Disk()
+        try await firstCopy()
+        XCTAssertFalse(pipeline.copyingAgain(device))
+        XCTAssertEqual(try lost(made.wanted()), 0)
+
+        // BuiltOnStore.wholeSince: forces a fresh whole pack; stops when Mac is short of space, finishes once freed.
+        try made.patch(bytes: 20_000)
+        try await use([era, tbc], ticked: [era], build: 2)
+        let builtOn = BuiltOnStore(udid: Self.phone)
+        builtOn.sent(builtOn: true)
+        XCTAssertEqual(builtOn.gameSaysDamaged(), .sendsWhole)
+        GameStoreCompactor.defaultDisk = full
+        let wholeBlocked = try await play()
+        XCTAssertFalse(wholeBlocked.launched)
+        XCTAssertEqual(wholeBlocked.failure?.contains("Not enough free space on this Mac"), true, wholeBlocked.failure ?? "")
+        XCTAssertNil(text(GameFiles.copyMarker))
+        XCTAssertNotNil(builtOn.wholeSince)
+
+        GameStoreCompactor.defaultDisk = GameStoreCompactor.Disk()
+        try await firstCopy()
+        XCTAssertFalse(builtOn.isThere)
+        XCTAssertEqual(try lost(made.wanted()), 0)
+    }
+
+    /// Short of space on this Mac while finishing a stopped copy: turning off Compact Shared Game Files lets Play
+    /// finish with the uncompacted Mac archives and nothing lost.
+    func testMacShortOfSpaceTurningOffCompactFinishes() async throws {
+        try mixed()
+        try await use([era, tbc], ticked: [era])
+        try write(device(GameFiles.copyMarker), data: Data(GameFiles.copyMarkerCopying.utf8))
+        var full = GameStoreCompactor.Disk()
+        full.freeBytes = { _ in 1_000 }
+        GameStoreCompactor.defaultDisk = full
+
+        let blocked = try await play()
+        XCTAssertFalse(blocked.launched)
+        let failure = try XCTUnwrap(blocked.failure)
+        XCTAssertTrue(failure.contains("Not enough free space on this Mac"), failure)
+        XCTAssertTrue(failure.contains("Compact Shared Game Files"), failure)
+
+        let device = try XCTUnwrap(pipeline.devices.first { $0.udid == Self.phone })
+        pipeline.setCompactsGameFiles(false, for: device)
+        let finished = try await play()
+        XCTAssertNil(finished.failure)
+        XCTAssertTrue(finished.launched)
+        XCTAssertNil(text(GameFiles.copyMarker))
+        XCTAssertEqual(try lost(made.wanted()), 0)
+    }
 }
