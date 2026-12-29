@@ -715,7 +715,8 @@ shared, or untracked, or a copy in a blit with counters. And a texture whose val
 may not survive being drawn: -0, or outside 0 to 1. Those only come from a clear or a copy, so every clear, load, and
 copy of a depth texture is followed from the first. Metal 4's queues and the file loading ones aren't, and turn it off
 for good. So does a GPU that doesn't give the right bits, which a small draw at the start finds out; until then, and until the
-pass's pipeline is made on another thread, copies are real.
+pass's pipeline is made on another thread, copies are real. A GPU error in a command buffer with a drawn copy
+turns it off for good too, unless it's only that the game was in the background.
 
 **Comparing.** `SP_DEPTH_DRAW=ab` turns it on, off, off, and on, for 60 frames each, and logs a line for each four:
 GPU time a frame (the time its command buffers kept the GPU busy, the first 15 frames of a block left out), time from
