@@ -940,7 +940,7 @@ presents aren't hooked, so FPS displays `-- fps` while memory and thermal state 
 
 ```
 [sp:AppKit] stats: 36.1 fps, worst 237 ms, 60 over 50 ms | gpu busy 71% (19.1 ms/frame, 22792 buffers) | cpu 221% (56 threads: main 91%, ThreadPool High 0 18%, ThreadPool High 4 17%) | footprint 6207 MB (peak 7305), 1984 MB left | thermal nominal | capture off, window 951x669, drawable 1902x1338 | 30.1 s active, 5210 pages decompressed, battery 81% unplugged, brightness 59%
-[sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | gaps: gpu busy 9, main busy 44, main waiting 7
+[sp:AppKit] frames: <=17 ms 120, <=25 340, <=34 340, <=50 223, over 60 | gpu span 41.0 ms, overlap 4.6x (6 looks) | nextDrawable 1.2 ms/frame (main 1.2), longest 48 | cpu ms/frame: main 25.2, presenter = main, all 61.2, waiting for a core 3.4 | 151.0 M instructions/frame, 22% of cpu time on fast cores (3.90 GHz, 2.9 per cycle), slow 2.10 GHz, 1.6 | main priority 47, qos 0x21, on cores 0:24% 1:25% 2:21% 3:20% 4:6% 5:4% | cpu energy 1850 mW (51.2 mJ/frame), fast 1120 mW (31.0 mJ/frame) | gaps: gpu busy 9, main busy 44, main waiting 7
 [sp:AppKit] memory parts: footprint 6207 MB | graphics 2411 (compressed 3), internal 3650, compressed 140, purgeable in use 12 | not in it: external 260, reusable 9
 [sp:AppKit] gap: 237 ms, main busy | gpu 12, main cpu 221, presenter cpu 0, nextDrawable 1 ms | read 3.1 MB, footprint +18 MB | 2.1 s ago
 ```
@@ -965,6 +965,10 @@ presents aren't hooked, so FPS displays `-- fps` while memory and thermal state 
   numbers (0-3 of 6 on the iPhone Duo, 0-3 of 8 on an M1).
 - **`main priority`** and `qos` are what the main thread has at the window's end (0x21 is user-interactive, 0x0
   a thread that left the QoS system).
+- **`cpu energy`** is the process's CPU energy over the window from the same `RUSAGE_INFO_V6` call (`ri_energy_nj` and,
+  for fast cores, `ri_penergy_nj`), as average milliwatts and mJ per frame. A field is omitted when the OS reports zero
+  (or the call fails or the counter goes backwards). This is CPU energy only; `TASK_POWER_INFO_V2`'s GPU energy fields
+  return zero under Metal load on Apple Silicon, so GPU power is not included.
 - **The buckets** are gaps between presents, as the client submits them, not as the display shows them.
 - **`gaps`** is a guess per gap over 50 ms, from what filled over half of it: the app being away or a memory warning, then
   the longest of the GPU's work on the frame before, the main thread's CPU, and the presenter's, then

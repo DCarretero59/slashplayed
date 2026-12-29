@@ -241,6 +241,11 @@ static unsigned sp_frame_window(double secs, spf_window *w, sp_frame_top top[3])
     memset(&r, 0, sizeof r);
     w->secs = secs;
     w->cpu_known = proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&r) == 0;
+    // CPU energy rides on the same RUSAGE_INFO_V6 call (no extra syscall, timer, or wakeup).
+    // TASK_POWER_INFO_V2's gpu_energy fields stay 0 under Metal load on Apple Silicon, and its
+    // task_energy duplicates ri_energy_nj, so we don't query it.
+    w->energy = spf_compute_energy(w->cpu_known, r0.ri_energy_nj, r.ri_energy_nj,
+                                   r0.ri_penergy_nj, r.ri_penergy_nj, secs, w->frames);
     if (w->cpu_known) {
         mach_timebase_info_data_t tb;
         mach_timebase_info(&tb);

@@ -100,11 +100,56 @@ static void test_causes(void) {
         CHECK(spf_why(&t[i].g) == t[i].why, "%zu: %s, not %s", i, spf_cause_names[spf_why(&t[i].g)], spf_cause_names[t[i].why]);
 }
 
+static void test_energy(void) {
+    // Normal window: 30 s, 1800 frames, 60 J total (2000 mW, 33.33 mJ/frame), 45 J fast (1500 mW, 25.0 mJ/frame).
+    spf_energy e = spf_compute_energy(true, 10000000000ull, 70000000000ull,
+                                      5000000000ull, 50000000000ull, 30.0, 1800);
+    CHECK(e.valid && e.fast_valid, "both valid");
+    NEAR(e.mw, 2000.0);
+    NEAR(e.mj_frame, 60000.0 / 1800.0);
+    NEAR(e.fast_mw, 1500.0);
+    NEAR(e.fast_mj_frame, 25.0);
+
+    // Counter goes backwards: must not underflow, reported as invalid.
+    e = spf_compute_energy(true, 70000000000ull, 10000000000ull, 50000000000ull, 5000000000ull, 30.0, 1800);
+    CHECK(!e.valid && !e.fast_valid && e.mw == 0 && e.mj_frame == 0 && e.fast_mw == 0 && e.fast_mj_frame == 0,
+          "backwards counters stay 0");
+
+    // Only fast counter goes backwards while total advances.
+    e = spf_compute_energy(true, 10000000000ull, 40000000000ull, 50000000000ull, 5000000000ull, 30.0, 1000);
+    CHECK(e.valid && !e.fast_valid, "total valid, fast backwards");
+    NEAR(e.mw, 1000.0);
+    NEAR(e.mj_frame, 30.0);
+
+    // Zero-length or negative window: invalid, no division by zero.
+    e = spf_compute_energy(true, 0, 60000000000ull, 0, 45000000000ull, 0.0, 1800);
+    CHECK(!e.valid && !e.fast_valid && e.mw == 0 && e.fast_mw == 0, "zero-length window");
+    e = spf_compute_energy(true, 0, 60000000000ull, 0, 45000000000ull, -1.0, 1800);
+    CHECK(!e.valid && !e.fast_valid, "negative window");
+
+    // Failed proc_pid_rusage call: invalid.
+    e = spf_compute_energy(false, 0, 60000000000ull, 0, 45000000000ull, 30.0, 1800);
+    CHECK(!e.valid && !e.fast_valid, "failed call");
+
+    // Unchanged counters (zero delta): omitted.
+    e = spf_compute_energy(true, 5000000000ull, 5000000000ull, 2000000000ull, 2000000000ull, 30.0, 1800);
+    CHECK(!e.valid && !e.fast_valid, "zero delta");
+
+    // Zero frames: mW is valid, mJ/frame stays 0 without NaN/inf.
+    e = spf_compute_energy(true, 0, 30000000000ull, 0, 15000000000ull, 30.0, 0);
+    CHECK(e.valid && e.fast_valid, "zero frames still has mW");
+    NEAR(e.mw, 1000.0);
+    NEAR(e.mj_frame, 0.0);
+    NEAR(e.fast_mw, 500.0);
+    NEAR(e.fast_mj_frame, 0.0);
+}
+
 static void test_text(void) {
     char s[1024];
     spf_window w = {.secs = 30, .frames = 1000, .bucket = {1, 2, 3, 4, 5}, .looks = 6, .drawable_ms = 1500, .drawable_main_ms = 500,
                     .drawable_worst_ms = 48, .cpu_known = true, .cpu_ms = 60000, .fast_ms = 45000, .runnable_ms = 63000, .main_ms = 26000,
                     .presenter_ms = 9000, .instructions = 180e9, .cycles = 162e9, .fast_instructions = 162e9, .fast_cycles = 135e9,
+                    .energy = spf_compute_energy(true, 0, 60000000000ull, 0, 45000000000ull, 30.0, 1000),
                     .main_priority = 47, .main_qos = 0x21, .main_core = {25, [5] = 75}};
     w.gpu = (spf_gpu){.window = 2, .busy = 1.5, .sum = 6, .span = 3, .frames = 100};
     w.causes[SPF_MAIN] = 4, w.causes[SPF_GPU] = 1;
@@ -114,7 +159,13 @@ static void test_text(void) {
     HAS(s, "frames: <=17 ms 1, <=25 2, <=34 3, <=50 4, over 5 | gpu span 30.0 ms, overlap 4.0x (6 looks) | ");
     HAS(s, "| nextDrawable 1.5 ms/frame (main 0.5), longest 48 | cpu ms/frame: main 26.0, presenter 9.0, all 60.0, waiting for a core 3.0 | ");
     HAS(s, "| 180.0 M instructions/frame, 75% of cpu time on fast cores (3.00 GHz, 1.2 per cycle), slow 1.80 GHz, 0.7 | ");
-    HAS(s, "| main priority 47, qos 0x21, on cores 0:25% 5:75% | gaps: gpu busy 1, main busy 4");
+    HAS(s, "| main priority 47, qos 0x21, on cores 0:25% 5:75% | cpu energy 2000 mW (60.0 mJ/frame), fast 1500 mW (45.0 mJ/frame) | gaps: gpu busy 1, main busy 4");
+    // Only total energy nonzero: fast omitted.
+    spf_window total_only = w;
+    total_only.energy = spf_compute_energy(true, 0, 60000000000ull, 0, 0, 30.0, 1000);
+    spf_frames_text(&total_only, s, sizeof s);
+    HAS(s, "| cpu energy 2000 mW (60.0 mJ/frame) | gaps:");
+    CHECK(!strstr(s, ", fast "), "%s", s);
     // What a device doesn't give is "?", not 0; and no division by it.
     spf_window none = {.secs = 30};
     spf_gpu_text(&none, 0, s, sizeof s);
@@ -122,7 +173,12 @@ static void test_text(void) {
     spf_frames_text(&none, s, sizeof s);
     HAS(s, "main ?, presenter ?, all ?, waiting for a core ? | ? M instructions/frame, ?% of cpu time on fast cores (? GHz, ? per cycle), slow ? GHz, ?");
     HAS(s, "on cores ?");
-    CHECK(!strstr(s, "nan") && !strstr(s, "inf") && !strstr(s, "gaps"), "%s", s);
+    CHECK(!strstr(s, "nan") && !strstr(s, "inf") && !strstr(s, "gaps") && !strstr(s, "cpu energy"), "%s", s);
+    // Zero frames with nonzero energy: mW shown, mJ/frame is "?".
+    spf_window no_frames = {.secs = 30, .energy = spf_compute_energy(true, 0, 30000000000ull, 0, 0, 30.0, 0)};
+    spf_frames_text(&no_frames, s, sizeof s);
+    HAS(s, "| cpu energy 1000 mW (? mJ/frame)");
+    CHECK(!strstr(s, "nan") && !strstr(s, "inf"), "%s", s);
     // The widest figures still fit the buffer spstats.m gives them.
     w.presenter_is_main = true;
     for (int i = 0; i < SPF_CAUSES; i++) w.causes[i] = 100000;
@@ -283,13 +339,15 @@ static void test_window(void) {
     uint64_t t = sp_frame_now(), c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     while (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c < 300000000) {}
     double secs = (sp_frame_now() - t) / 1e9;
-    memset(top, 0, sizeof top), w = (spf_window){0};
+    memset(top, 0, sizeof top), w = (spf_window){.frames = 18};
     CHECK(sp_frame_window(secs, &w, top) >= 1, "");
     CHECK(w.main_ms > 290 && w.main_ms < 330, "main %g ms", w.main_ms);
     CHECK(w.cpu_ms >= w.main_ms * 0.95 && w.cpu_ms < 400, "all %g ms", w.cpu_ms);
     CHECK(w.fast_ms <= w.cpu_ms * 1.001 && w.runnable_ms >= w.cpu_ms * 0.9, "fast %g, runnable %g", w.fast_ms, w.runnable_ms);
     CHECK(!strcmp(top[0].name, "main") && top[0].share > 5, "%s %g", top[0].name, top[0].share);
     CHECK(!w.instructions || w.instructions / w.cycles < 12, "%g", w.instructions / w.cycles);
+    CHECK(w.energy.valid && w.energy.mw > 0 && w.energy.mj_frame > 0, "energy %g mW, %g mJ/frame", w.energy.mw, w.energy.mj_frame);
+    CHECK(!w.energy.fast_valid || w.energy.fast_mw <= w.energy.mw * 1.05, "fast %g mW vs total %g mW", w.energy.fast_mw, w.energy.mw);
     usleep(200000);
     w = (spf_window){0};
     sp_frame_window(0.2, &w, top);
@@ -299,7 +357,7 @@ static void test_window(void) {
 int main(void) {
     sp_frame_main = pthread_self();
     @autoreleasepool {
-        test_union(); test_buckets(); test_causes(); test_text(); test_look(); test_look_races(); test_gaps(); test_window(); test_threads();
+        test_union(); test_buckets(); test_causes(); test_energy(); test_text(); test_look(); test_look_races(); test_gaps(); test_window(); test_threads();
     }
     if (!failed) puts("ok");
     return failed != 0;
