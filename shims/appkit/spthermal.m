@@ -13,7 +13,9 @@
 // tracking via addPresentedHandler: and a FIFO deferred queue for future atTime: deadlines), leaving
 // backing scale, coordinates, cursor alignment, and Metal drawable dimensions untouched.
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -85,6 +87,12 @@ static void sp_thermal_say(NSString *s) {
     os_log(OS_LOG_DEFAULT, "[sp:AppKit] thermal: %{public}s", s.UTF8String);
     fprintf(stderr, "[sp:AppKit] thermal: %s\n", s.UTF8String);
 }
+
+#if TARGET_OS_VISION
+static void sp_screen_rate_want(int fps) { (void)fps; }
+#elif !defined(SP_THERMAL_TEST_HOOKS)
+#include "spscreenrate.m"
+#endif
 
 #ifndef SP_THERMAL_TEST_HOOKS
 static uint64_t sp_thermal_now_ns(void) {
@@ -544,6 +552,7 @@ static BOOL sp_thermal_publish_locked(void) {
         sp_thermal_cadence_reset(&sp_thermal_cadence);
     }
     sp_thermal_last_published_fps = fps;
+    sp_screen_rate_want(sp_thermal_started ? sp_thermal_screen_rate(&sp_thermal_st) : 0);
     atomic_store_explicit(&sp_thermal_cap_pacing_active, (sp_thermal_started && fps > 0) ? 1 : 0, memory_order_release);
     atomic_store_explicit(&sp_thermal_cached_fps, fps, memory_order_relaxed);
     uint32_t packed_fps = fps > 0 ? (uint32_t)(fps > 0xFFFF ? 0xFFFF : fps) : 0u;

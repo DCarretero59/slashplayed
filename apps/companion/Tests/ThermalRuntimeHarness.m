@@ -65,6 +65,9 @@ static double sp_test_last_sleep_s;
 static double sp_test_total_sleep_s;
 static double sp_test_sleep_overshoot_s;
 static int sp_test_phone_high_refresh;
+static _Atomic int sp_test_screen_rate;
+
+static void sp_screen_rate_want(int fps) { atomic_store(&sp_test_screen_rate, fps); }
 
 static BOOL sp_gpu_is_paused(void) {
     return atomic_load_explicit(&sp_test_gpu_paused, memory_order_acquire) != 0;
@@ -243,6 +246,7 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_test_total_sleep_s = 0.0;
     sp_test_sleep_overshoot_s = 0.0;
     sp_test_phone_high_refresh = phoneHighRefresh ? 1 : 0;
+    atomic_store(&sp_test_screen_rate, 0);
     SPTestUIDevice.currentDevice.userInterfaceIdiom = isPhone ? SPTestUserInterfaceIdiomPhone : SPTestUserInterfaceIdiomPad;
 
     SPTestScreen *screen = [SPTestScreen new];
@@ -252,6 +256,10 @@ static void sp_thermal_sleep_seconds(double s) {
     SPTestWindow *win = [SPTestWindow new];
     win.windowScene = scene;
     sp_window = win;
+}
+
++ (int)screenRateWanted {
+    return atomic_load(&sp_test_screen_rate);
 }
 
 + (void)attachLayer:(id)layer {

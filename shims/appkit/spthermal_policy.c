@@ -214,6 +214,12 @@ SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
     return sp_thermal_apply_failed_rates(eff, st->failed_rates);
 }
 
+SP_THERMAL_API int sp_thermal_screen_rate(const sp_thermal_state *st) {
+    if (!st || !st->is_phone || st->display_max_hz <= 60) return 0;
+    int fps = sp_thermal_effective_fps(st);
+    return (fps == 48 || fps == 40) ? fps : 0;
+}
+
 SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st) {
     if (!st || !st->saver_enabled || st->thermal_cap <= 0) return 0;
     return st->user_fps_cap <= 0 || st->thermal_cap < st->user_fps_cap;

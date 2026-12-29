@@ -898,9 +898,13 @@ Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
 leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
 (at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 48, 40, and 30 fps
 hit native ProMotion and 60 Hz/90 Hz intervals cleanly (48 fps uses its native 1/48 s ProMotion step
-on 120 Hz screens). Because Apple's ProMotion documentation does not specify whether `CAMetalLayer`
-presentation on an iPhone without `CADisableMinimumFrameDurationOnPhone` switches to 48 Hz or 40 Hz
-or quantizes to 60 Hz, `spthermal.m` watches actual hardware `presentedTime` gaps in
+on 120 Hz screens). An iPhone's ProMotion
+screen stays on 60 Hz steps for a `CAMetalLayer`'s presents alone, which shows a 40 or 48 fps cap's
+frames for 33.3 ms (measured on an iPhone with an A20 Pro, with and without
+`CADisableMinimumFrameDurationOnPhone`). So while either cap is in effect on a ProMotion iPhone,
+`spscreenrate.m` runs a `CADisplayLink` that draws nothing, on a thread of its own, with the cap as its
+`preferredFrameRateRange`, and logs once what iOS granted (`asked the screen for 40 fps, got 40.0`). iOS
+can still refuse, so `spthermal.m` watches actual hardware `presentedTime` gaps in
 `addPresentedHandler:`: a late frame counts against the display only when `GPUEndTime` finished at
 least `SP_THERMAL_PACER_MARGIN_S` (4.5 ms) plus measured sleep overshoot before the target refresh
 (missing GPU timestamps and early gaps after a game-late frame do not count). If two consecutive

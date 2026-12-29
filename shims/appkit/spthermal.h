@@ -121,6 +121,10 @@ SP_THERMAL_API int sp_thermal_effective_display_hz(int screen_max_hz, int is_pho
 // on a phone), else 0 (without the key, Core Animation already holds iPhone to 60 Hz).
 SP_THERMAL_API int sp_thermal_unlimited_cap(int display_max_hz, int is_phone, int phone_high_refresh_enabled);
 
+// The rate to ask an iPhone's screen for (spscreenrate.m): 48 or 40 while that cap is in effect on a
+// > 60 Hz iPhone, else 0. Without the wish the screen stays on 60 Hz steps, which fit neither.
+SP_THERMAL_API int sp_thermal_screen_rate(const sp_thermal_state *st);
+
 // Updates device idiom and CADisableMinimumFrameDurationOnPhone state on `st`. Returns 1 if the
 // effective FPS cap changed, else 0.
 SP_THERMAL_API int sp_thermal_set_device_caps(sp_thermal_state *st, int is_phone, int phone_high_refresh_enabled);

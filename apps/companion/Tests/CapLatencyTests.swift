@@ -429,6 +429,7 @@ final class CapLatencyTests: XCTestCase {
             SPThermalRuntimeHarness.flushPresentQueue()
         }
         XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 30, "uneven 40 fps must fall back to 30 fps")
+        XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0, "a rate given up isn't asked for any more")
         let shownLine = try XCTUnwrap(SPThermalRuntimeHarness.takeShownLine())
         XCTAssertTrue(shownLine.hasPrefix("cap shown: "), "got: \(shownLine)")
         XCTAssertTrue(shownLine.contains("on time "), "got: \(shownLine)")
@@ -436,6 +437,33 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertTrue(shownLine.contains("1 late "), "got: \(shownLine)")
         XCTAssertTrue(shownLine.contains("later "), "got: \(shownLine)")
         XCTAssertNil(SPThermalRuntimeHarness.takeShownLine(), "second take in same empty window must be nil")
+    }
+
+    /// A 40 or 48 fps cap on a ProMotion iPhone asks the screen for that rate, and nothing else does.
+    func testScreenIsAskedForTheCapsRateOnlyForIPhones48And40() {
+        func wanted(hz: Int, isPhone: Bool, key: Bool, cap: Int32) -> Int32 {
+            SPThermalRuntimeHarness.reset(withDisplayHz: hz, isPhone: isPhone, phoneHighRefresh: key)
+            SPThermalRuntimeHarness.applyUserFpsCap(cap)
+            XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0, "asked before the game has a layer")
+            SPThermalRuntimeHarness.attachLayer(NSObject())
+            return SPThermalRuntimeHarness.screenRateWanted()
+        }
+        for key in [false, true] {
+            XCTAssertEqual(wanted(hz: 120, isPhone: true, key: key, cap: 40), 40)
+            XCTAssertEqual(wanted(hz: 120, isPhone: true, key: key, cap: 48), 48)
+            for cap: Int32 in [0, 30, 60] { XCTAssertEqual(wanted(hz: 120, isPhone: true, key: key, cap: cap), 0) }
+        }
+        for cap: Int32 in [0, 30, 40, 48, 60] {
+            XCTAssertEqual(wanted(hz: 60, isPhone: true, key: false, cap: cap), 0)
+            XCTAssertEqual(wanted(hz: 120, isPhone: false, key: false, cap: cap), 0)
+        }
+
+        // A change in the game follows at once, and lifting the cap ends the wish.
+        XCTAssertEqual(wanted(hz: 120, isPhone: true, key: false, cap: 48), 48)
+        for (cap, rate): (Int32, Int32) in [(40, 40), (30, 0), (40, 40), (0, 0)] {
+            SPThermalRuntimeHarness.applyUserFpsCap(cap)
+            XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), rate, "cap \(cap)")
+        }
     }
 
     func testDrawableBoundTimestampsAndNoInflightCountLeak() {
