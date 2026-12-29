@@ -39,6 +39,7 @@ typedef struct {
     uint8_t shutdown_sent;
     uint8_t local_addr[16];
     uint64_t missing_since_ns;
+    uint32_t id;         // sp_net_links': a number no other connection of the run gets
 } sp_net_sock_entry;
 
 static inline bool sp_net_sockaddr_bytes(const struct sockaddr *sa,

@@ -105,6 +105,8 @@ final class ClientAssemblyTests: XCTestCase {
             XCTAssertEqual(plist["LSSupportsGameMode"] as? Bool, platform == .ios ? true : nil)
             XCTAssertEqual((plist["GCSupportedGameControllers"] as? [[String: String]])?.first?["ProfileName"],
                            platform == .ios ? "ExtendedGamepad" : nil)
+            // SP_STAY_CONNECTED's silence (shims/appkit/spstay.m), which a Vision Pro doesn't have.
+            XCTAssertEqual(plist["UIBackgroundModes"] as? [String], platform == .ios ? ["audio"] : nil)
         }
         let ents = ClientAssembly.entitlements(template: try String(contentsOf: client.appending(path: "entitlements.plist"), encoding: .utf8),
                                                team: "ABCDE12345", bundleID: "ABCDE12345.slashplayed")

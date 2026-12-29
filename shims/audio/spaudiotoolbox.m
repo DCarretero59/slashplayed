@@ -28,6 +28,20 @@ static int sp_frame_dladdr(const void *pc, Dl_info *info) {
 static void sp_audio_resume(const char *why);
 static void sp_audio_pause(const char *why);
 
+// Whether the app is in the background. The iPhone and iPad app may play audio there (UIBackgroundModes, for
+// sp_audio_silence below), so a unit of the client's that started or went on there would be heard over whatever
+// the player left for, and keep the game from being suspended. None does: a start waits for the way back.
+static atomic_bool sp_audio_away;
+#if !TARGET_OS_VISION && !TARGET_OS_OSX
+__attribute__((constructor)) static void sp_audio_watch_app(void) {
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil
+                usingBlock:^(NSNotification *note) { sp_audio_away = true; }];
+    [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification" object:nil queue:nil
+                usingBlock:^(NSNotification *note) { sp_audio_away = false; }];
+}
+#endif
+
 // ---- no microphone. Voice chat can't work on the device: on the Mac the client runs it in a separate
 // helper app it launches, and the device can't launch one. So the app has no
 // NSMicrophoneUsageDescription, and without it TCC kills the process (__abort_with_payload) the moment
@@ -155,7 +169,10 @@ static void sp_audio_session(void) {
                     usingBlock:^(NSNotification *note) { sp_audio_pause("app entered background"); }];
         // An interruption doesn't always report its end; becoming active again is the other cue.
         [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification" object:nil queue:nil
-                    usingBlock:^(NSNotification *note) { sp_audio_resume("app became active"); }];
+                    usingBlock:^(NSNotification *note) {
+            sp_audio_away = false;  // whichever observer comes first
+            sp_audio_resume("app became active");
+        }];
     });
 }
 
@@ -244,8 +261,15 @@ static void sp_rio_set_started(void *unit, bool started) {
 SPStatus sp_AudioOutputUnitStart(void *unit) __asm__("_AudioOutputUnitStart");
 SPStatus sp_AudioOutputUnitStart(void *unit) {
     SP_REAL(SPUnitFn, AudioOutputUnitStart);
+    if (sp_audio_away && sp_is_rio_unit(unit)) {
+        sp_rio_set_started(unit, true);
+        SP_LOGF(50, "AudioOutputUnitStart(%p): in the background, so on the way back", unit);
+        return 0;
+    }
     SPStatus st = real ? real(unit) : -1;
     if (st == 0) sp_rio_set_started(unit, true);
+    // The app left meanwhile, and sp_audio_pause may have looked before this one counted as started.
+    if (st == 0 && sp_audio_away) sp_audio_pause("started while leaving");
     SP_LOGF(50, "AudioOutputUnitStart(%p) = %d", unit, st);
     return st;
 }
@@ -281,6 +305,7 @@ static void sp_audio_pause(const char *why) {
 // Reactivates the session and starts again the units the client had running (starting a running
 // unit does nothing).
 static void sp_audio_resume(const char *why) {
+    if (sp_audio_away) return;  // an interruption that ended in the background: becoming active resumes
     SP_REAL(SPUnitFn, AudioOutputUnitStart);
     id session = ((id (*)(Class, SEL))objc_msgSend)(NSClassFromString(@"AVAudioSession"), sel_getUid("sharedInstance"));
     NSError *err = nil;
@@ -294,6 +319,62 @@ static void sp_audio_resume(const char *why) {
     }
     sp_stub_log(msg.UTF8String);
 }
+
+#if !TARGET_OS_VISION && !TARGET_OS_OSX
+// ---- silence, for spstay.m in the AppKit shim: iOS keeps an app running in the background while it plays, also
+// when what it plays is zeros. A unit of its own, made and disposed of each time, so that nothing of the client's
+// runs and one that died with the media services isn't used again. The session is the game's: it mixes, so this
+// never stops, ducks, or interrupts another app.
+static SPStatus sp_silence_render(void *ref, uint32_t *flags, const void *ts, uint32_t bus, uint32_t frames, void *buffers) {
+    struct { uint32_t n, pad; struct { uint32_t channels, bytes; void *data; } at[]; } *list = buffers;
+    for (uint32_t i = 0; i < list->n; i++)
+        if (list->at[i].data) memset(list->at[i].data, 0, list->at[i].bytes);
+    return 0;
+}
+
+static void *sp_silence_unit;  // main thread only
+
+static void sp_silence_stop(void) {
+    SPUnitFn stop = (SPUnitFn)sp_real(SP_AT, "AudioOutputUnitStop");
+    SPUnitFn dispose = (SPUnitFn)sp_real(SP_AT, "AudioComponentInstanceDispose");
+    if (stop) stop(sp_silence_unit);
+    if (dispose) dispose(sp_silence_unit);
+    sp_silence_unit = NULL;
+}
+
+static SPStatus sp_silence_start(void) {
+    SPFindNext find = (SPFindNext)sp_real(SP_AT, "AudioComponentFindNext");
+    SPInstNew make = (SPInstNew)sp_real(SP_AT, "AudioComponentInstanceNew");
+    SPUnitSet set = (SPUnitSet)sp_real(SP_AT, "AudioUnitSetProperty");
+    SPUnitFn init = (SPUnitFn)sp_real(SP_AT, "AudioUnitInitialize"), start = (SPUnitFn)sp_real(SP_AT, "AudioOutputUnitStart");
+    SPComponentDesc rio = {'auou', 'rioc', 'appl', 0, 0};
+    void *component = find && make && set && init && start ? find(NULL, &rio) : NULL;
+    if (!component) return -1;
+    sp_audio_session();
+    id session = ((id (*)(Class, SEL))objc_msgSend)(NSClassFromString(@"AVAudioSession"), sel_getUid("sharedInstance"));
+    ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(session, sel_getUid("setActive:error:"), YES, NULL);
+    SPStatus st = make(component, &sp_silence_unit);
+    if (st) return st;
+    uint32_t most = 4096;  // iOS asks for that much at once with the screen locked, and a unit that takes less fails
+    SPRenderCallback render = {sp_silence_render, NULL};
+    st = set(sp_silence_unit, 14 /* kAudioUnitProperty_MaximumFramesPerSlice */, 0, 0, &most, sizeof most);
+    if (!st) st = set(sp_silence_unit, 23 /* kAudioUnitProperty_SetRenderCallback */, 1 /* input */, 0, &render, sizeof render);
+    if (!st) st = init(sp_silence_unit);
+    return st ?: start(sp_silence_unit);
+}
+
+// Main thread. YES when it plays, or, turned off, no longer does. It has to begin before the app is in the
+// background, where iOS may refuse to start any. Off leaves the session as it is without this in the background:
+// active, with nothing playing.
+__attribute__((visibility("default"))) BOOL sp_audio_silence(BOOL on) {
+    if (on == (sp_silence_unit != NULL)) return YES;
+    SPStatus st = on ? sp_silence_start() : 0;
+    if (on && !st) return YES;
+    if (on) SP_LOGF(10, "audio: the silence didn't start (%d)", st);
+    if (sp_silence_unit) sp_silence_stop();
+    return !on;
+}
+#endif
 
 SPStatus sp_AudioComponentInstanceDispose(void *unit) __asm__("_AudioComponentInstanceDispose");
 SPStatus sp_AudioComponentInstanceDispose(void *unit) {
