@@ -175,7 +175,9 @@ nothing. It asks first, with the size and an estimate of the time (Forever: abou
 Your settings, addons, and sign-in stay; data a game downloaded itself goes, and it downloads that again if it
 needs it. No game can start on the device while the files are being replaced. If the copy stops, or you cancel
 it, the next Play finishes it. To call it off before any file was replaced, turn off **Copy Game Files from
-This Mac** for the device; it waits there until you turn that on again.
+This Mac** for the device; it waits there until you turn that on again. If the companion says the device kept
+its old files, or the copy still can't finish at the second Play, delete Slashplayed from the device and press Play
+with copying on: everything is copied to a new, empty app. That deletes its game settings, addons, and sign-ins there too.
 
 **The cable sets the speed** of a copy to an iPad or iPhone. The cable that comes in the box is USB 2,
 about 32 MB/s: Classic Era (33 GB) took 17 minutes on an iPhone 16 Pro. An iPhone 15 Pro or later Pro

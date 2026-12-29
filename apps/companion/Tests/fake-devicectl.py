@@ -7,7 +7,8 @@ shell script run before the nth call since calls.log was emptied (something chan
 meanwhile). `short` is "<call> <last call> <what>": those listings succeed with files missing, `what` being
 "none" (no list at all), "empty", or how the paths left out begin. `fault` is "<first> <last> <text>": those calls fail with that text. `strange` is
  what's wrong with the files copied to Documents/Data/, by themselves or in a folder, which succeed all the same, or that
-"loses the delete list" sent, or its "lines" (an empty one arrives). `latency` is the least
+"loses the delete list" sent, or its "lines" (an empty one arrives), or that a listing "doesn't list empty files" (several of
+these: with ", " between them). `latency` is the least
 seconds a call takes. `folder` is what goes wrong with a folder copied to a device: "nested" (it lands in the
 destination under its own name), "lose <prefix>" and "cut <prefix>" (files so named don't arrive, or arrive a byte
 short, with no error), "stop <n> <text>" (once: the copy fails with that text after n files, the next cut short), or
@@ -115,8 +116,8 @@ def result(value):
     sys.stdout.write(value if isinstance(value, str) else text({"result": value}))
 
 
-def strange(to):
-    return read("strange").strip() if to.startswith(os.path.join(data, "Documents/Data/")) else ""
+def strange(to, what):
+    return what in read("strange").strip().split(", ") and to.startswith(os.path.join(data, "Documents/Data/"))
 
 
 def same(source, to):
@@ -124,9 +125,9 @@ def same(source, to):
     if not os.path.exists(to):
         return False
     s, t = os.stat(source), os.stat(to)
-    if strange(to) == "keeps a file an empty one is sent to" and s.st_size == 0:
+    if strange(to, "keeps a file an empty one is sent to") and s.st_size == 0:
         return True
-    if strange(to) == "skips the same size" and s.st_size == t.st_size:
+    if strange(to, "skips the same size") and s.st_size == t.st_size:
         return True
     return (t.st_size, int(t.st_mtime)) == (s.st_size, int(s.st_mtime))
 
@@ -207,10 +208,12 @@ def copy(source, to):
         f.write(bytes_)
     s = os.stat(source)
     os.utime(to, ns=(s.st_atime_ns, s.st_mtime_ns))
-    if strange(to) == "stops halfway":
+    if strange(to, "stops halfway"):
         os.truncate(to, s.st_size // 2)
-    if strange(to) == "gives its own date":
+    if strange(to, "gives its own date"):
         os.utime(to)
+    if strange(to, "gives an old date"):
+        os.utime(to, (1000000000, 1000000000))
 
 
 def domain_root():
@@ -272,6 +275,8 @@ elif verb == "device info files":
                           "metadata": {"size": s.st_size, "lastModDate": date}})
         if "--recurse" not in options:
             break
+    if "doesn't list empty files" in read("strange"):
+        files = [f for f in files if f["metadata"]["size"]]
     short = read("short").split(" ", 2)
     if len(short) == 3 and int(short[0]) <= n <= int(short[1]):
         files = [] if short[2] == "empty" else [f for f in files if not f["relativePath"].startswith(short[2])]

@@ -1914,10 +1914,14 @@ final class Pipeline {
                 wrong = GameFiles.notReplaced(plan.wanted, journal, onDevice: there.reduce(into: Device.Files()) { $0["Documents/" + $1.key] = $1.value })
                 if wrong.isEmpty { return }
             }
+            let before = !journal.notShown.isDisjoint(with: wrong)
             journal.invalidate(wrong)
+            // Each goes after an empty one next time, so that its size alone settles it.
+            journal.emptied.subtract(wrong)
+            journal.notShown.formUnion(wrong)
             journalStore.save(journal)
             appendLog("[companion] not on the \(device.noun) as sent: \(wrong.prefix(5).joined(separator: " "))\(wrong.count > 5 ? ", and \(wrong.count - 5) more" : "")")
-            throw StepFailure(.files, "\(SetupStatus.count(wrong.count, "file")) didn't arrive on the \(device.noun) as \(wrong.count == 1 ? "it was" : "they were") sent. Press Play: it copies \(wrong.count == 1 ? "it" : "them") again and finishes.", title: "Couldn't copy everything again")
+            throw StepFailure(.files, "\(SetupStatus.count(wrong.count, "file")) didn't arrive on the \(device.noun) as \(wrong.count == 1 ? "it was" : "they were") sent. Press Play: it copies \(wrong.count == 1 ? "it" : "them") again and finishes.\(before ? " " + Self.startFromNothing(device.noun) : "")", title: "Couldn't copy everything again")
         }
         // Revalidates the store snapshot off the main actor before EVERY attempt (including retries
         // after drop backoff) so a Battle.net change during backoff replans instead of writing `done`.
@@ -1983,6 +1987,14 @@ final class Pipeline {
         for line in GameFiles.storeSummary(copies) { appendLog("[companion] \(line)") }
         let copying = copy
         let transferDevice = device
+        let destinations = Set(copies.map(\.destination)), emptied = Locked<Set<String>>([])
+        if plan.again {
+            var journal = journalStore.load()
+            // With the marker among the copies, the device's said nothing was under way. Only asked at the request's first.
+            if journal.untouched == nil { journal.untouched = destinations.contains(GameFiles.copyMarker) }
+            journal.emptied.subtract(destinations)
+            journalStore.save(journal)
+        }
         // Progress within a file is estimated at the rate so far (until there's enough to go on, 27 MB/s
         // over Wi-Fi, 34 MB/s over USB).
         let initialRate: Double = (transferDevice.kind == .headset || usbLinks[transferDevice.udid] == nil) ? 27e6 : 34e6
@@ -1993,7 +2005,15 @@ final class Pipeline {
             lastProgressSequence = 0
             let gen = transferGeneration
             lastCopyUSBRefresh = Date()
-            defer { isCopyingFiles = false }
+            defer {
+                isCopyingFiles = false
+                // Once `run` is done with the journal, however it ended.
+                if !emptied.value.isEmpty {
+                    var journal = journalStore.load()
+                    journal.emptied.formUnion(emptied.value)
+                    journalStore.save(journal)
+                }
+            }
             let epoch = usbLinkEpoch
             result = try await GameFiles.Transfer.run(
                 copies,
@@ -2025,8 +2045,12 @@ final class Pipeline {
                 copyFile: { file, onDrop, onCommandStart in
                     try await GameFiles.send(file, sizeThere: !plan.again ? nil : {
                         let folder = (file.destination as NSString).deletingLastPathComponent
-                        return try await transferDevice.files(in: folder, recursive: false)[(file.destination as NSString).lastPathComponent]?.size
-                    }) {
+                        if let there = try await transferDevice.files(in: folder, recursive: false)[(file.destination as NSString).lastPathComponent] {
+                            return there.size
+                        }
+                        // As the plan was listed, which is known to show the store's files.
+                        return try await GameFiles.gameDocuments(on: transferDevice)[String(file.destination.dropFirst("Documents/".count))]?.size
+                    }, onEmptied: { emptied.withLock { _ = $0.insert(file.destination) } }) {
                         try await transferDevice.copy($0, to: file.destination, onDrop: onDrop, onCommandStart: onCommandStart)
                     }
                 })
@@ -2037,6 +2061,23 @@ final class Pipeline {
             if combined.underlying is Device.AppMissing { setAppMissing(true, on: transferDevice) }
             if combined.hasRealProgress {
                 appendLog("[companion] copy stopped on \(combined.destination) after \(combined.completedFiles) of \(SetupStatus.count(combined.totalFiles, "file")) (\(Self.bytes(combined.completedBytes)) of \(Self.bytes(combined.totalBytes))): \(combined.underlying.localizedDescription)")
+            }
+            if combined.underlying is GameFiles.NotEmptied, plan.again {
+                var why = GameFiles.Transfer.failureMessage(combined)
+                if let done = plan.markDone, journalStore.load().canCallOff(combined.underlying) {
+                    // The store there is still the old one, whole: its games start again, and no later Play stops here.
+                    do {
+                        try await transferDevice.copy(done.source, to: done.destination)
+                    } catch let e as CancellationError {
+                        throw e
+                    } catch {
+                        throw fail(.files, error)
+                    }
+                    journalStore.save(GameFiles.CopyJournal(leftovers: journalStore.load().leftovers))
+                    appendLog("[companion] called off: the \(device.noun) keeps files that are replaced, and its game data is as it was")
+                    why = "The \(device.noun) kept a file that was to be replaced, so its game data was left as it was, and its games start as before."
+                }
+                throw StepFailure(.files, why + " " + Self.startFromNothing(device.noun), title: "Couldn't copy everything again")
             }
             throw StepFailure(.files, GameFiles.Transfer.failureMessage(combined),
                               title: GameFiles.Transfer.failureTitle(combined), progress: combined.confirmedFraction,
@@ -2059,6 +2100,11 @@ final class Pipeline {
             detail: "\(SetupStatus.count(finalized.count, "file")) in \(Self.duration(totalDuration)) (\(Self.bytes(Int64(rate)))/s)" +
                 (deletingDetail.map { "\n" + $0 } ?? ""))
         await refreshFreeSpace()
+    }
+
+    /// The way out when a device won't have its files replaced: an app with nothing in it, which the next Play fills.
+    private static func startFromNothing(_ noun: String) -> String {
+        "If the copy can't finish, or a game there still can't read its data, delete Slashplayed from the \(noun), then press Play with Copy Game Files on: everything is copied to a new, empty app. That deletes its game settings, addons, and sign-ins there too."
     }
 
     private static let stillChanging = "Battle.net kept changing the game files during the copy. Wait for it to finish updating, then press Play again."

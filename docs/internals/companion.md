@@ -299,6 +299,20 @@ packing again changes nothing about that by itself. The request is therefore kep
   their date, the others one from since the request (`GameFiles.notReplaced`). So whatever `devicectl` skipped or
   cut short while saying it worked, the copy counts as not finished, no game starts, and the next Play sends those
   files again. A listing that leaves files out is asked for twice.
+- That rests on three things no phone has shown yet: that `devicectl` replaces a file with an empty one, that it
+  lists empty files, and that it lists the dates it was given. None may leave a device where no copy finishes and no game starts:
+  - A file seen empty just before it went (`CopyJournal.emptied`) needs only its size before `done`. One
+    not shown as it was sent goes after an empty one at the next Play, configs and CDN indexes too
+    (`CopyJournal.notShown`). So with other dates it's done after one more Play at most.
+  - A device that keeps the file is found out at the store's first one. If the store was whole and nothing of it has
+    been replaced (`CopyJournal.canCallOff`), the copy is called off: `done` is written, the request is dropped, and
+    the games start as before. The first file of the store that goes, or may have, ends that for the request
+    (`CopyJournal.untouched`), whatever is found out about that file later. Otherwise the message gives the last way out, deleting Slashplayed from the device
+    and pressing Play, as it does when files are wrong a second time.
+  - An empty file the folder's listing lacks is looked for in the listing the plan used, and both once more. If none
+    shows it, the copy goes on with the whole file. When the plan's listing had it, that it's gone right after an
+    empty one was sent says it was replaced, so it counts as seen empty. When that lacked it too, its size and date
+    decide before `done`, as for a file that went without an empty one.
 - What else is in the device's store is deleted: the game's own indexes and archives, which would outrank or
   outlive the new ones. That's also why an index the game wrote doesn't stop this copy. The delete list goes
   after the last file and before `done`, and only for these files is it looked for: it has to be in `Library/`
