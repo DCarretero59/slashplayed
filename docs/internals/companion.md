@@ -277,6 +277,15 @@ archives gets the set started over too (`startOver`). If that doesn't fit either
 deletion (`Plan.freeable`): its indexes need the added archives until others have replaced them. A Play with nothing new only compares names, sizes, and dates
 (`hasWhole`), and asks the device nothing more. Some games ticked with compacting off, or where it saves under
 4 GB, still get the archives those games use, whole.
+The Mac reads every built store back, but whether the game on a device reads one with kept or added archives
+only the game can say, and no phone has shown it yet. If it can't, it quits with "installation is damaged", and
+every patch would do that again. So the companion looks for that dialog in the console
+(`ClientStop.saysDamaged`; the text is only known in English) and remembers what each device was last sent
+(`BuiltOnStore`). When the store was built on another, the device gets only stores packed whole from the next Play on, or the
+Mac's own files if it has every game: the older way, one full copy, and more to send at each patch. If it says so
+of a store packed whole too, building on another wasn't why: that's taken back, and the message points to Copy
+Everything Again. None of this asks the device anything more.
+
 **Copy Everything Again** (Settings > Games, `Pipeline.copyEverythingAgain`) is the way back when a game
 can't read a store that was copied. A sync can't see a damaged file whose size and date are right, and
 `devicectl` skips copying over one while reporting success. The same bytes always get the same date, so

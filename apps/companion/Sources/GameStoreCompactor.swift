@@ -160,6 +160,9 @@ enum GameStoreCompactor {
         var damagedBlocks = 0
         /// Archives of the whole store's set that aren't the Mac's.
         var addedArchives = 0
+        /// Made on the last build, not packed whole: it has archives and indexes no game wrote or packed alone, which a
+        /// game on a device has to read (BuiltOnStore).
+        var builtOn = false
     }
 
     /// The disk a build is written to: replaced in tests, to fill it, or to stop or look at any step.
@@ -932,7 +935,8 @@ enum GameStoreCompactor {
                 keptArchives: base?.indexes == nil ? (base?.archives.count ?? 0) - (base?.renewed.count ?? 0) : 0,
                 unusedBytes: manifest.unusedBytes,
                 damagedBlocks: damaged.count,
-                addedArchives: manifest.own?.count ?? 0
+                addedArchives: manifest.own?.count ?? 0,
+                builtOn: manifest.packed == nil
             )
         }
 
@@ -1958,7 +1962,8 @@ enum GameStoreCompactor {
             cacheKey: cacheKey,
             unusedBytes: manifest.unusedBytes,
             damagedBlocks: manifest.damaged.count,
-            addedArchives: manifest.own?.count ?? 0
+            addedArchives: manifest.own?.count ?? 0,
+            builtOn: manifest.packed == nil
         )
     }
 

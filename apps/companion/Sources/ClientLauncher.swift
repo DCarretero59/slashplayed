@@ -66,6 +66,9 @@ final class ClientLauncher {
     /// The message of the last alert the client asked for: the client shows its error that way before it
     /// quits, and with no alert server on the device nobody saw it (ERROR #137, the rc9 run).
     var lastAlert: String? { alert.value }
+    private let damaged = Locked(false)
+    /// The client said it can't read its game data (ClientStop.saysDamaged).
+    var saidDamaged: Bool { damaged.value }
 
     /// Launches the client and returns once the helper has prepared it and detached.
     func launch(_ flavor: Flavor, on device: Device, arguments: [String]) async throws {
@@ -98,9 +101,10 @@ final class ClientLauncher {
             let problem = Locked<String?>(nil), lastError = Locked<String?>(nil)
             // devicectl's own failure, from its first ERROR: line on (the client's lines come before it).
             let errorText = Locked("")
-            let exit = self.exit, alert = self.alert
+            let exit = self.exit, alert = self.alert, damaged = self.damaged
             exit.value = nil
             alert.value = nil
+            damaged.value = false
             let console = StreamingCommand(
                 Device.xcrun,
                 ["devicectl", "device", "process", "launch", "--device", device.udid, "--terminate-existing",
@@ -124,6 +128,7 @@ final class ClientLauncher {
                 if line.contains("ERROR:") || !errorText.value.isEmpty { errorText.value += line + "\n" }
                 if let m = line.firstMatch(of: try! Regex("terminated with the exit code (-?[0-9]+)", as: (Substring, Substring).self)) { exit.value = Int(m.1) }
                 if line.contains(Marker.alert), let message = ClientStop.alert(in: line) { alert.value = message }
+                if ClientStop.saysDamaged(line) { damaged.value = true }
                 DispatchQueue.main.async { self?.onLog(line) }
             }
             self.console = console

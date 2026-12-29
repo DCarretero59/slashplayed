@@ -87,6 +87,73 @@ final class WholeStorePlayTests: PlayHarness {
         }
     }
 
+    /// The game can't read a set built on the last one: it's sent the Mac's own files at the next Play, and after every
+    /// later patch, by a companion opened again too.
+    func testAGameThatCantReadTheAddedArchive() async throws {
+        try made.patch(bytes: 20_000)
+        try putOnMac()
+        try says(Self.damaged)
+        let new = "Documents/Data/data/" + added
+        let failed = try await play()
+        XCTAssertTrue(failed.launched)
+        XCTAssertEqual(failed.failure?.contains("Press Play with Copy Game Files on"), true, failed.failure ?? "it worked")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: device(new).path))
+        try says(nil)
+        try await openCompanion()
+        let macs = { try FileManager.default.contentsOfDirectory(atPath: self.mac.appending(path: "Data/data").path).filter { $0.hasPrefix("data.") }.sorted() }
+        for patch in 0..<3 {
+            if patch > 0 {
+                try made.patch(bytes: 20_000)
+                try putOnMac()
+            }
+            let played = try await play()
+            XCTAssertNil(played.failure)
+            XCTAssertTrue(played.launched)
+            XCTAssertEqual(try unreadable(), 0)
+            try openOnPhone()
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: device("Documents/Data/data").path).filter { $0.hasPrefix("data.") }.sorted(), try macs(), "patch \(patch)")
+            XCTAssertEqual(try unreadable(), 0)
+            let nothing = try await play()
+            XCTAssertEqual(nothing.calls, PlayTests.nothingToDo)
+        }
+    }
+
+    /// Damaged with the Mac's own files too: building on them wasn't why, so a patch goes as its blocks again. The way out
+    /// is Copy Everything Again.
+    func testAGameThatCantReadTheMacsFilesEither() async throws {
+        let store = BuiltOnStore(udid: Self.phone)
+        try says(Self.damaged)
+        let first = try await play()
+        XCTAssertEqual(first.failure?.contains("Copy Everything Again…"), true, first.failure ?? "it worked")
+        XCTAssertNil(store.wholeSince)
+        try made.patch(bytes: 20_000)
+        try putOnMac()
+        for (n, whole) in [true, false].enumerated() {
+            let played = try await play()
+            XCTAssertEqual(played.failure?.contains("Copy Everything Again…"), !whole, played.failure ?? "it worked")
+            XCTAssertEqual(store.wholeSince != nil, whole, "\(n)")
+        }
+        try says(nil)
+        try made.patch(bytes: 20_000)
+        try putOnMac()
+        let next = try await play()
+        XCTAssertNil(next.failure)
+        let went = try archives(next)
+        XCTAssertTrue(went.contains(added), "\(went)")
+        XCTAssertEqual(try unreadable(), 0)
+    }
+
+    /// Another way of quitting says nothing about the store.
+    func testAnotherAlertChangesNothing() async throws {
+        try made.patch(bytes: 20_000)
+        try putOnMac()
+        try says(#"CFUserNotificationCreate: "World of Warcraft" / "ERROR #137 (0x85100089) File I/O error." (no alert server here: shown to nobody, never answered)"#)
+        let played = try await play()
+        XCTAssertEqual(played.failure?.contains("Press Play to try again."), true, played.failure ?? "it worked")
+        XCTAssertNil(BuiltOnStore(udid: Self.phone).wholeSince)
+        XCTAssertTrue(BuiltOnStore(udid: Self.phone).isThere)
+    }
+
     /// Another device gets the same set, not one of its own.
     func testTwoDevices() async throws {
         try made.patch(bytes: 20_000)
