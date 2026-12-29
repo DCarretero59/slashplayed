@@ -42,6 +42,7 @@ static void sp_stats_frame(id<MTLCommandBuffer> cb) {
     sp_frame_present(cb, now, last);
     if (!last) return;
     uint64_t gap = now - last;
+    sp_thermal_note_present_gap(gap);
     if (gap > 50000000) sp_stats_slow++;
     uint64_t worst = sp_stats_worst_ns;
     while (gap > worst && !atomic_compare_exchange_weak(&sp_stats_worst_ns, &worst, gap)) {}
@@ -323,11 +324,25 @@ static void *sp_stats_watch(void *unused) {
             sp_look_arm();
             cut = sp_stats_rest(mode, 1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
             if (sp_look_take(&w.gpu)) w.looks++;
-            if (!cut) cut = sp_stats_rest(mode, 4);
+            if (sp_thermal_auto_wanted()) {
+                sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                     (mode & 3) == SP_MODE_ACTIVE);
+                for (int j = 0; j < 4 && !cut; j++) {
+                    cut = sp_stats_rest(mode, 1);
+                    if (sp_thermal_auto_wanted())
+                        sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                             (mode & 3) == SP_MODE_ACTIVE);
+                }
+            } else {
+                if (!cut) cut = sp_stats_rest(mode, 4);
+            }
             sp_stats_gaps();
         }
         // Before the figures: a change after this ends the next window at once.
         uint32_t next = atomic_load_explicit(&sp_stats_mode, memory_order_acquire);
+        if (cut && sp_thermal_auto_wanted())
+            sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                 (next & 3) == SP_MODE_ACTIVE);
         uint64_t now = sp_frame_now();
         double secs = (now - last) / 1e9;
         @autoreleasepool {

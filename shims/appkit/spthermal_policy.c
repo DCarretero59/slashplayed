@@ -47,6 +47,7 @@ static double sp_thermal_present_margin(double step_s, int display_max_hz) {
 }
 
 SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw) {
+    if (raw == SP_FPS_CAP_AUTO) return SP_FPS_CAP_AUTO;
     if (raw == 48) return 40;
     return (raw == 30 || raw == 40 || raw == 60) ? (int)raw : 0;
 }
@@ -59,10 +60,15 @@ SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int is_phone
     int phone = is_phone ? 1 : 0;
     int n = 0;
     if (n < out_capacity) out_caps[n++] = 0;
+    if (high_refresh && phone && n < out_capacity) out_caps[n++] = SP_FPS_CAP_AUTO;
     if (((high_refresh && !phone) || norm_current == 60) && n < out_capacity) out_caps[n++] = 60;
     if ((high_refresh || norm_current == 40) && n < out_capacity) out_caps[n++] = 40;
     if (n < out_capacity) out_caps[n++] = 30;
     return n;
+}
+
+SP_THERMAL_API int sp_thermal_is_automatic_active(const sp_thermal_state *st) {
+    return (st && st->user_fps_cap == SP_FPS_CAP_AUTO && st->is_phone && st->display_max_hz >= 120) ? 1 : 0;
 }
 
 SP_THERMAL_API int sp_thermal_effective_display_hz(int screen_max_hz, int is_phone, int phone_high_refresh_enabled) {
@@ -91,8 +97,19 @@ SP_THERMAL_API int sp_thermal_set_low_power_mode(sp_thermal_state *st, int low_p
     return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
 
+static int sp_thermal_streq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 SP_THERMAL_API int sp_thermal_parse_env_fps_cap(const char *env) {
     if (!env || !*env) return -1;
+    if (sp_thermal_streq_ci(env, "auto") || sp_thermal_streq_ci(env, "automatic"))
+        return SP_FPS_CAP_AUTO;
     // Reject leading whitespace or signs so only clean non-negative decimals match.
     if (!isdigit((unsigned char)env[0])) return -1;
     errno = 0;
@@ -102,15 +119,6 @@ SP_THERMAL_API int sp_thermal_parse_env_fps_cap(const char *env) {
     if (v == 0) return 0;
     if (v >= 15 && v <= 240) return (int)v;
     return -1;
-}
-
-static int sp_thermal_streq_ci(const char *a, const char *b) {
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
-        a++;
-        b++;
-    }
-    return *a == '\0' && *b == '\0';
 }
 
 SP_THERMAL_API int sp_thermal_parse_env_bool(const char *env) {
@@ -126,12 +134,12 @@ SP_THERMAL_API int sp_thermal_parse_env_bool(const char *env) {
 
 SP_THERMAL_API int sp_thermal_resolve_fps_cap(const char *env, int64_t defaults_cap, const char **source_out) {
     int env_cap = sp_thermal_parse_env_fps_cap(env);
-    if (env_cap >= 0) {
+    if (env_cap != -1) {
         if (source_out) *source_out = "SP_FPS_CAP";
         return env_cap;
     }
     int saved = sp_thermal_normalize_fps_cap(defaults_cap);
-    if (saved > 0) {
+    if (saved != 0) {
         if (source_out) *source_out = "Settings";
         return saved;
     }
@@ -157,7 +165,8 @@ SP_THERMAL_API void sp_thermal_init(sp_thermal_state *st, int user_fps_cap, int 
                                     sp_thermal_level initial_level, int display_max_hz) {
     if (!st) return;
     memset(st, 0, sizeof *st);
-    st->user_fps_cap = user_fps_cap > 0 ? user_fps_cap : 0;
+    st->user_fps_cap = (user_fps_cap > 0 || user_fps_cap == SP_FPS_CAP_AUTO) ? user_fps_cap : 0;
+    st->auto_rate = 60;
     st->saver_enabled = saver_enabled ? 1 : 0;
     st->display_max_hz = display_max_hz > 0 ? display_max_hz : 60;
     st->level = sp_thermal_clamp_level(initial_level);
@@ -190,7 +199,9 @@ SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_m
 SP_THERMAL_QUICK_API int sp_thermal_set_user_fps_cap(sp_thermal_state *st, int64_t raw_fps_cap) {
     if (!st) return 0;
     int prev_effective = sp_thermal_effective_fps(st);
-    st->user_fps_cap = sp_thermal_normalize_fps_cap(raw_fps_cap);
+    int norm = sp_thermal_normalize_fps_cap(raw_fps_cap);
+    if (norm != st->user_fps_cap) st->auto_rate = 60;
+    st->user_fps_cap = norm;
     sp_thermal_forget_failed_rates(st);
     return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
@@ -216,9 +227,18 @@ static int sp_thermal_apply_failed_rates(int fps, unsigned int failed_rates) {
 
 static int sp_thermal_base_effective_fps(const sp_thermal_state *st) {
     if (!st) return 0;
-    int u = st->user_fps_cap > 0
-                ? st->user_fps_cap
+    int u = 0;
+    if (sp_thermal_is_automatic_active(st)) {
+        // Automatic at 60 presents identically to Unlimited (no pacing unless phone_high_refresh
+        // caps at 60); at 40 it presents identically to the 40 fps cap.
+        u = st->auto_rate == 40
+                ? 40
                 : sp_thermal_unlimited_cap(st->display_max_hz, st->is_phone, st->phone_high_refresh);
+    } else if (st->user_fps_cap > 0) {
+        u = st->user_fps_cap;
+    } else {
+        u = sp_thermal_unlimited_cap(st->display_max_hz, st->is_phone, st->phone_high_refresh);
+    }
     int t = st->saver_enabled ? st->thermal_cap : 0;
     int eff = 0;
     if (u <= 0) eff = t;
@@ -245,6 +265,8 @@ SP_THERMAL_API int sp_thermal_screen_rate(const sp_thermal_state *st) {
 
 SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st) {
     if (!st || !st->saver_enabled || st->thermal_cap <= 0) return 0;
+    if (sp_thermal_is_automatic_active(st))
+        return st->auto_rate == 40 ? (st->thermal_cap < 40) : 1;
     return st->user_fps_cap <= 0 || st->thermal_cap < st->user_fps_cap;
 }
 
@@ -855,6 +877,171 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
         }
     } else {
         g->bad_windows = 0;
+    }
+    return 0;
+}
+
+// ---- Automatic 60 <-> 40 fps rate switching (ProMotion iPhones only) ----
+
+static void sp_thermal_auto_clear_windows(sp_thermal_auto_state *a) {
+    a->ring_count = 0;
+    a->ring_head = 0;
+    a->low_active = 0;
+    a->low_since_s = 0.0;
+}
+
+SP_THERMAL_API void sp_thermal_auto_init(sp_thermal_auto_state *a, double now_s) {
+    if (!a) return;
+    memset(a, 0, sizeof *a);
+    double t = isfinite(now_s) ? now_s : 0.0;
+    a->rate = 60;
+    a->entered_60_s = t;
+    a->grace_until_s = t + SP_THERMAL_AUTO_GRACE_S;
+    a->return_wait_s = SP_THERMAL_AUTO_RETURN_FIRST_S;
+}
+
+SP_THERMAL_API void sp_thermal_auto_set_paused(sp_thermal_auto_state *a, int paused, double now_s) {
+    if (!a) return;
+    double t = isfinite(now_s) ? now_s : 0.0;
+    if (paused) {
+        a->in_pause = 1;
+        sp_thermal_auto_clear_windows(a);
+    } else if (a->in_pause) {
+        a->in_pause = 0;
+        double until = t + SP_THERMAL_AUTO_GRACE_S;
+        if (until > a->grace_until_s) a->grace_until_s = until;
+        sp_thermal_auto_clear_windows(a);
+    }
+}
+
+SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_s, double dt_s,
+                                           uint64_t frames, uint64_t late_frames,
+                                           uint64_t instructions, int instructions_valid, int paused,
+                                           sp_thermal_auto_reason *reason_out,
+                                           double *metric_out, double *window_s_out) {
+    if (reason_out) *reason_out = SP_THERMAL_AUTO_REASON_NONE;
+    if (metric_out) *metric_out = 0.0;
+    if (window_s_out) *window_s_out = 0.0;
+    if (!a || !isfinite(now_s) || !isfinite(dt_s)) return 0;
+
+    // Treat zero/tiny frame rates (loading screens, stalls, non-positive intervals) as paused.
+    int effective_paused = paused || dt_s <= 0.0 || frames == 0 ||
+                           ((double)frames / dt_s < SP_THERMAL_AUTO_MIN_FPS);
+    if (effective_paused) {
+        sp_thermal_auto_set_paused(a, 1, now_s);
+        return 0;
+    }
+    if (a->in_pause) {
+        // First clean tick after loading or background: arm the 5 s grace period and skip this
+        // boundary sample so partial-stall frames never skew the post-grace window.
+        sp_thermal_auto_set_paused(a, 0, now_s);
+        return 0;
+    }
+    if (now_s < a->grace_until_s) {
+        sp_thermal_auto_clear_windows(a);
+        return 0;
+    }
+
+    int instr_ok = (instructions_valid && instructions > 0) ? 1 : 0;
+    uint64_t clamped_late = late_frames > frames ? frames : late_frames;
+
+    if (a->rate == 60) {
+        // Once 60 has held for a full minute after a return, reset the return backoff to 15 s.
+        if (a->returned_to_60 && now_s - a->entered_60_s >= SP_THERMAL_AUTO_HELD_S) {
+            a->return_wait_s = SP_THERMAL_AUTO_RETURN_FIRST_S;
+            a->returned_to_60 = 0;
+        }
+
+        sp_thermal_auto_sample *slot = &a->ring[a->ring_head];
+        slot->dt_s = dt_s;
+        slot->instructions = instr_ok ? instructions : 0;
+        slot->frames = frames;
+        slot->late_frames = clamped_late;
+        slot->instructions_valid = instr_ok;
+        a->ring_head = (a->ring_head + 1) % SP_THERMAL_AUTO_DROP_RING;
+        if (a->ring_count < SP_THERMAL_AUTO_DROP_RING) a->ring_count++;
+
+        // Walk backwards across the most recent 5 s of clean samples.
+        double total_dt = 0.0, instr_dt = 0.0, total_instr = 0.0;
+        uint64_t total_frames = 0, total_late = 0, instr_frames = 0;
+        for (int i = 0; i < a->ring_count; i++) {
+            int idx = (a->ring_head - 1 - i + SP_THERMAL_AUTO_DROP_RING) % SP_THERMAL_AUTO_DROP_RING;
+            const sp_thermal_auto_sample *s = &a->ring[idx];
+            total_dt += s->dt_s;
+            total_frames += s->frames;
+            total_late += s->late_frames;
+            if (s->instructions_valid) {
+                instr_dt += s->dt_s;
+                instr_frames += s->frames;
+                total_instr += (double)s->instructions;
+            }
+            if (total_dt >= SP_THERMAL_AUTO_DROP_WINDOW_S - 1e-6) break;
+        }
+        if (total_dt < SP_THERMAL_AUTO_DROP_WINDOW_S - 1e-6 || total_frames == 0) return 0;
+
+        sp_thermal_auto_reason reason = SP_THERMAL_AUTO_REASON_NONE;
+        double metric = 0.0;
+        if (instr_dt >= SP_THERMAL_AUTO_DROP_WINDOW_S - 1e-6 && instr_frames > 0) {
+            double avg_minstr = (total_instr / (double)instr_frames) / 1e6;
+            if (avg_minstr > SP_THERMAL_AUTO_DROP_MINSTR) {
+                reason = SP_THERMAL_AUTO_REASON_INSTR_HIGH;
+                metric = avg_minstr;
+            }
+        }
+        if (reason == SP_THERMAL_AUTO_REASON_NONE) {
+            double late_frac = (double)total_late / (double)total_frames;
+            if (late_frac > SP_THERMAL_AUTO_LATE_FRAC) {
+                reason = SP_THERMAL_AUTO_REASON_LATE_FRAMES;
+                metric = late_frac * 100.0;
+            }
+        }
+        if (reason == SP_THERMAL_AUTO_REASON_NONE) return 0;
+
+        // If 60 was left again within 60 s of returning, double the next return wait (up to 5 min).
+        if (a->returned_to_60 && now_s - a->entered_60_s < SP_THERMAL_AUTO_HELD_S) {
+            double next_wait = a->return_wait_s * 2.0;
+            if (next_wait < SP_THERMAL_AUTO_RETURN_FIRST_S) next_wait = SP_THERMAL_AUTO_RETURN_FIRST_S;
+            if (next_wait > SP_THERMAL_AUTO_RETURN_MAX_S) next_wait = SP_THERMAL_AUTO_RETURN_MAX_S;
+            a->return_wait_s = next_wait;
+        } else {
+            a->return_wait_s = SP_THERMAL_AUTO_RETURN_FIRST_S;
+        }
+        a->rate = 40;
+        sp_thermal_auto_clear_windows(a);
+        if (reason_out) *reason_out = reason;
+        if (metric_out) *metric_out = metric;
+        if (window_s_out) *window_s_out = total_dt;
+        return 1;
+    }
+
+    // Currently at 40 fps: return to 60 once instructions stay below 68 M/frame for return_wait_s.
+    // Without instruction readings, stay at 40 (only late frames at 60 can decide drops).
+    if (!instr_ok) {
+        a->low_active = 0;
+        a->low_since_s = 0.0;
+        return 0;
+    }
+    double minstr_frame = ((double)instructions / (double)frames) / 1e6;
+    if (minstr_frame < SP_THERMAL_AUTO_RETURN_MINSTR) {
+        if (!a->low_active) {
+            a->low_active = 1;
+            a->low_since_s = now_s - dt_s;
+        }
+        double held_s = now_s - a->low_since_s;
+        double need_s = a->return_wait_s > 0.0 ? a->return_wait_s : SP_THERMAL_AUTO_RETURN_FIRST_S;
+        if (held_s >= need_s - 1e-6) {
+            a->rate = 60;
+            a->entered_60_s = now_s;
+            a->returned_to_60 = 1;
+            sp_thermal_auto_clear_windows(a);
+            if (reason_out) *reason_out = SP_THERMAL_AUTO_REASON_INSTR_LOW;
+            if (metric_out) *metric_out = minstr_frame;
+            if (window_s_out) *window_s_out = held_s;
+            return 1;
+        }
+    } else {
+        a->low_active = 0;
+        a->low_since_s = 0.0;
     }
     return 0;
 }

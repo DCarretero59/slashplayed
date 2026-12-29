@@ -19,7 +19,11 @@
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
+
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);  // libproc.h (macOS SDK only)
 
 #define SP_THERMAL_API static
 #if TARGET_OS_VISION
@@ -31,10 +35,13 @@
 #if !TARGET_OS_VISION
 #include "spquickcontrols.h"
 _Static_assert(SP_QC_MAX_CAP_OPTIONS == SP_THERMAL_MAX_CAP_OPTIONS, "cap option capacity matches spthermal.h");
+_Static_assert(SP_QC_FPS_AUTO == SP_FPS_CAP_AUTO, "auto cap sentinel matches spthermal.h");
 #endif
 
 static os_unfair_lock sp_thermal_lock = OS_UNFAIR_LOCK_INIT;
 static sp_thermal_state sp_thermal_st;
+static sp_thermal_auto_state sp_thermal_auto;
+static uint64_t sp_thermal_auto_gen;  // bumped under sp_thermal_lock on Automatic start/reset
 static sp_thermal_pacer_state sp_thermal_pacer;
 static sp_thermal_latency_stats sp_thermal_latency;
 static sp_thermal_cadence_guard sp_thermal_cadence;
@@ -75,7 +82,10 @@ static _Atomic uint64_t sp_thermal_cooldown_deadline_ns; // 0 unless a step-up c
 static _Atomic int sp_thermal_cached_fps;                // effective fps for spstats.m
 static _Atomic uint32_t sp_thermal_cached_cap_packed;    // (fps | (thermal_capped << 16)) for sphud.m
 static _Atomic int sp_thermal_cached_hz;                 // effective display Hz for zero-lock screen checks
-static _Atomic int sp_thermal_feature_active;            // 1 when user cap > 0 or Thermal Saver enabled
+static _Atomic int sp_thermal_feature_active;            // 1 when user cap > 0, Automatic active, or Thermal Saver enabled
+static _Atomic int sp_thermal_auto_active;               // 1 only when Automatic is active on a 120 Hz ProMotion iPhone
+static _Atomic uint64_t sp_thermal_auto_late_60;         // monotonic count of >19 ms (<=500 ms) client present gaps
+static _Atomic uint64_t sp_thermal_auto_stalls;          // monotonic count of >500 ms client present gaps
 static _Atomic(void *) sp_thermal_client_layer;          // pointer-equality filter only; retained by sphover.m
 
 // Defined in sploading.m (or stubbed by ThermalRuntimeHarness.m).
@@ -104,6 +114,14 @@ static void sp_thermal_sleep_seconds(double s) {
     uint64_t ns = (uint64_t)(s * 1e9);
     struct timespec ts = { .tv_sec = (time_t)(ns / 1000000000ULL), .tv_nsec = (long)(ns % 1000000000ULL) };
     nanosleep(&ts, NULL);
+}
+
+static BOOL sp_thermal_read_instructions(uint64_t *instructions_out) {
+    struct rusage_info_v6 r;
+    memset(&r, 0, sizeof r);
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&r) != 0) return NO;
+    if (instructions_out) *instructions_out = r.ri_instructions;
+    return YES;
 }
 #endif
 
@@ -576,8 +594,10 @@ static BOOL sp_thermal_publish_locked(void) {
     atomic_store_explicit(&sp_thermal_cached_hz, sp_thermal_st.display_max_hz, memory_order_relaxed);
     int unlimited_cap = sp_thermal_unlimited_cap(sp_thermal_st.display_max_hz, sp_thermal_st.is_phone,
                                                  sp_thermal_st.phone_high_refresh);
+    int auto_active = (sp_thermal_started && sp_thermal_is_automatic_active(&sp_thermal_st)) ? 1 : 0;
+    atomic_store_explicit(&sp_thermal_auto_active, auto_active, memory_order_release);
     atomic_store_explicit(&sp_thermal_feature_active,
-                          (sp_thermal_st.user_fps_cap > 0 || sp_thermal_st.saver_enabled || unlimited_cap > 0) ? 1 : 0,
+                          (sp_thermal_st.user_fps_cap > 0 || auto_active || sp_thermal_st.saver_enabled || unlimited_cap > 0) ? 1 : 0,
                           memory_order_relaxed);
     uint64_t deadline = 0;
     if (sp_thermal_st.cooldown_active) {
@@ -724,7 +744,7 @@ static void sp_thermal_note_hover_off(void) {
     int cap = 0, saver = 0;
     const char *cap_src = NULL, *saver_src = NULL;
     sp_thermal_read_config(&cap, &cap_src, &saver, &saver_src);
-    if (cap > 0 || saver)
+    if (cap != 0 || saver)
         sp_thermal_say(@"frame rate cap and Thermal Saver inactive (SP_HOVER_OFF)");
 }
 
@@ -787,6 +807,8 @@ static void sp_thermal_attach_layer(CALayer *layer) {
         sp_thermal_init(&sp_thermal_st, cap, saver, init_level, hz);
         sp_thermal_set_device_caps(&sp_thermal_st, is_phone, high_refresh);
         sp_thermal_set_low_power_mode(&sp_thermal_st, init_lp);
+        sp_thermal_auto_init(&sp_thermal_auto, (double)now / 1e9);
+        sp_thermal_auto_gen++;
         sp_thermal_last_poll_ns = now;
         sp_thermal_started = YES;
         if (sp_thermal_publish_locked()) should_drain = YES;
@@ -804,13 +826,18 @@ static void sp_thermal_attach_layer(CALayer *layer) {
 
     if (first_start) {
         int eff = sp_thermal_effective_fps(&snap);
-        NSString *cap_str = cap > 0 ? [NSString stringWithFormat:@"%d fps (%s)", cap, cap_src]
-                                    : [NSString stringWithFormat:@"Unlimited (%s)", cap_src];
+        NSString *cap_str = cap == SP_FPS_CAP_AUTO
+            ? [NSString stringWithFormat:@"Automatic (%s)", cap_src]
+            : (cap > 0 ? [NSString stringWithFormat:@"%d fps (%s)", cap, cap_src]
+                       : [NSString stringWithFormat:@"Unlimited (%s)", cap_src]);
         NSString *saver_str = [NSString stringWithFormat:@"%s (%s)", saver ? "on" : "off", saver_src];
         NSString *startup_msg;
         if (snap.thermal_cap > 0) {
             startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz -> capping at %d fps (state %s)",
                            cap_str, saver_str, hz, eff, sp_thermal_level_name(snap.level)];
+        } else if (cap == SP_FPS_CAP_AUTO && !sp_thermal_is_automatic_active(&snap)) {
+            startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz -> Unlimited (ProMotion iPhone required)",
+                           cap_str, saver_str, hz];
         } else if (cap <= 0 && eff > 0) {
             startup_msg = [NSString stringWithFormat:@"frame rate cap %@, Thermal Saver %@, display %d Hz -> holding %d fps ceiling on iPhone",
                            cap_str, saver_str, hz, eff];
@@ -882,10 +909,12 @@ static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *e
                                               SP_THERMAL_LOW_POWER_GRACE_S);
             }
         }
-        user_cap = sp_thermal_st.user_fps_cap;
+        user_cap = (sp_thermal_st.user_fps_cap == SP_FPS_CAP_AUTO && !sp_thermal_is_automatic_active(&sp_thermal_st))
+                       ? 0
+                       : sp_thermal_st.user_fps_cap;
         saver_on = sp_thermal_st.saver_enabled;
         eff = sp_thermal_effective_fps(&sp_thermal_st);
-        thermal_cap = sp_thermal_st.thermal_cap;
+        thermal_cap = sp_thermal_is_thermal_capped(&sp_thermal_st) ? sp_thermal_st.thermal_cap : 0;
         lp_capped = sp_thermal_is_low_power_capped(&sp_thermal_st);
         hz = sp_thermal_st.display_max_hz;
         cap_env = sp_thermal_cap_from_env ? 1 : 0;
@@ -919,8 +948,9 @@ static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *e
         }
         int is_phone = 0;
         sp_thermal_device_caps(&is_phone, NULL);
+        if (user_cap == SP_FPS_CAP_AUTO && !(is_phone && hz >= 120)) user_cap = 0;
         lp_capped = (lp && is_phone && hz >= 120 && user_cap == 40) ? 1 : 0;
-        eff = lp_capped ? 30 : user_cap;
+        eff = lp_capped ? 30 : (user_cap == SP_FPS_CAP_AUTO ? 0 : user_cap);
         thermal_cap = 0;
     }
 
@@ -948,7 +978,8 @@ static void sp_thermal_apply_user_fps_cap(int cap) {
     int norm = sp_thermal_normalize_fps_cap((int64_t)cap);
     sp_qc_persist_fps_cap(NSUserDefaults.standardUserDefaults, (int64_t)norm, @SP_FPS_CAP_KEY);
     int hz = sp_thermal_read_display_hz();
-    BOOL has_env = sp_thermal_parse_env_fps_cap(getenv("SP_FPS_CAP")) >= 0;
+    uint64_t now = sp_thermal_now_ns();
+    BOOL has_env = sp_thermal_parse_env_fps_cap(getenv("SP_FPS_CAP")) != -1;
 
     sp_thermal_state snap;
     BOOL started = NO, should_drain = NO;
@@ -962,6 +993,8 @@ static void sp_thermal_apply_user_fps_cap(int cap) {
         prev_eff = sp_thermal_effective_fps(&sp_thermal_st);
         sp_thermal_set_display_hz(&sp_thermal_st, hz);
         sp_thermal_set_user_fps_cap(&sp_thermal_st, (int64_t)norm);
+        sp_thermal_auto_init(&sp_thermal_auto, (double)now / 1e9);
+        sp_thermal_auto_gen++;
         sp_thermal_cadence_reset(&sp_thermal_cadence);
         new_eff = sp_thermal_effective_fps(&sp_thermal_st);
         should_drain = sp_thermal_publish_locked();
@@ -975,7 +1008,7 @@ static void sp_thermal_apply_user_fps_cap(int cap) {
     NSString *cap_str = sp_qc_fps_option_title(norm);
     const char *env_note = has_env ? ", SP_FPS_CAP override at next launch" : "";
     if (started) {
-        if (snap.thermal_cap > 0 && (norm == 0 || snap.thermal_cap < norm)) {
+        if (sp_thermal_is_thermal_capped(&snap)) {
             sp_thermal_say([NSString stringWithFormat:@"quick control: frame rate cap %@ (active cap %d fps, Thermal Saver%s)",
                             cap_str, new_eff, env_note]);
         } else {
@@ -1053,6 +1086,7 @@ static void sp_thermal_flush_for_background(void) {
     if (!atomic_load_explicit(&sp_thermal_feature_active, memory_order_acquire) &&
         !atomic_load_explicit(&sp_thermal_intercept_active, memory_order_acquire))
         return;
+    double now_s = (double)sp_thermal_now_ns() / 1e9;
     BOOL should_drain = NO;
     os_unfair_lock_lock(&sp_thermal_lock);
     if (sp_thermal_started) {
@@ -1060,6 +1094,7 @@ static void sp_thermal_flush_for_background(void) {
         sp_thermal_reset_timing(&sp_thermal_st);
         sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
         sp_thermal_cadence_reset(&sp_thermal_cadence);
+        sp_thermal_auto_set_paused(&sp_thermal_auto, 1, now_s);
         sp_thermal_clear_inflight_locked();
         sp_thermal_main_input_valid = NO;
         sp_thermal_main_was_held = NO;
@@ -1247,6 +1282,122 @@ static BOOL sp_thermal_take_shown_line(char *out, size_t size) {
     snprintf(out, size, "cap shown: %d fps, on time %d, early %d, 1 late %d, later %d (%d gaps)",
              snap.target_fps, snap.on_time, snap.early, snap.one_late, snap.later, total);
     return YES;
+}
+
+// Lock-free check for spstats.m: 1 only when Automatic is active on a 120 Hz ProMotion iPhone.
+static int sp_thermal_auto_wanted(void) {
+    return atomic_load_explicit(&sp_thermal_auto_active, memory_order_relaxed);
+}
+
+// Called from sp_stats_frame on each client-layer present. Single predicted-not-taken atomic load
+// when Automatic is not active; otherwise counts >19 ms late frames and >500 ms loading/stall gaps.
+static void sp_thermal_note_present_gap(uint64_t gap_ns) {
+    if (__builtin_expect(!atomic_load_explicit(&sp_thermal_auto_active, memory_order_relaxed), 1))
+        return;
+    if (gap_ns > SP_THERMAL_AUTO_STALL_NS) {
+        atomic_fetch_add_explicit(&sp_thermal_auto_stalls, 1, memory_order_relaxed);
+    } else if (gap_ns > SP_THERMAL_AUTO_LATE_60_NS) {
+        atomic_fetch_add_explicit(&sp_thermal_auto_late_60, 1, memory_order_relaxed);
+    }
+}
+
+// Called ~1 Hz off the main thread by sp_stats_watch (and by ThermalRuntimeHarness) only while
+// Automatic is active. Reads the process's CPU instruction counter outside sp_thermal_lock, feeds
+// the pure-C policy in spthermal_policy.c, publishes any 60 <-> 40 switch, and logs each switch once.
+static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) {
+    if (!atomic_load_explicit(&sp_thermal_auto_active, memory_order_acquire)) return;
+
+    static uint64_t prev_gen;
+    static uint64_t prev_ns, prev_frames, prev_late, prev_stalls, prev_instructions;
+    static BOOL has_baseline, has_prev_instructions;
+
+    uint64_t now_ns = sp_thermal_now_ns();
+    uint64_t late_now = atomic_load_explicit(&sp_thermal_auto_late_60, memory_order_relaxed);
+    uint64_t stalls_now = atomic_load_explicit(&sp_thermal_auto_stalls, memory_order_relaxed);
+    uint64_t instr_now = 0;
+    BOOL instr_read_ok = sp_thermal_read_instructions(&instr_now);
+    int loading = !atomic_load_explicit(&sp_loading_presented, memory_order_relaxed);
+    int gpu_paused = sp_gpu_is_paused() ? 1 : 0;
+
+    int switched = 0, new_rate = 0, eff_fps = 0;
+    sp_thermal_auto_reason reason = SP_THERMAL_AUTO_REASON_NONE;
+    double metric = 0.0, window_s = 0.0;
+    BOOL should_drain = NO;
+
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (sp_thermal_started && sp_thermal_is_automatic_active(&sp_thermal_st)) {
+        if (!has_baseline || prev_gen != sp_thermal_auto_gen) {
+            prev_gen = sp_thermal_auto_gen;
+            prev_ns = now_ns;
+            prev_frames = total_frames;
+            prev_late = late_now;
+            prev_stalls = stalls_now;
+            prev_instructions = instr_now;
+            has_prev_instructions = instr_read_ok;
+            has_baseline = YES;
+            if (!is_active_mode || loading || gpu_paused)
+                sp_thermal_auto_set_paused(&sp_thermal_auto, 1, (double)now_ns / 1e9);
+        } else {
+            double now_s = (double)now_ns / 1e9;
+            double dt_s = now_ns > prev_ns ? (double)(now_ns - prev_ns) / 1e9 : 0.0;
+            uint64_t d_frames = total_frames >= prev_frames ? total_frames - prev_frames : 0;
+            uint64_t d_late = late_now >= prev_late ? late_now - prev_late : 0;
+            uint64_t d_stalls = stalls_now >= prev_stalls ? stalls_now - prev_stalls : 0;
+            int instr_valid = (instr_read_ok && has_prev_instructions && instr_now > prev_instructions) ? 1 : 0;
+            uint64_t d_instr = instr_valid ? (instr_now - prev_instructions) : 0;
+            int paused = (!is_active_mode || loading || gpu_paused || d_stalls > 0) ? 1 : 0;
+
+            prev_ns = now_ns;
+            prev_frames = total_frames;
+            prev_late = late_now;
+            prev_stalls = stalls_now;
+            if (instr_read_ok) {
+                prev_instructions = instr_now;
+                has_prev_instructions = YES;
+            } else {
+                has_prev_instructions = NO;
+            }
+
+            switched = sp_thermal_auto_observe(&sp_thermal_auto, now_s, dt_s, d_frames, d_late,
+                                               d_instr, instr_valid, paused,
+                                               &reason, &metric, &window_s);
+            if (switched) {
+                new_rate = sp_thermal_auto.rate;
+                sp_thermal_st.auto_rate = new_rate;
+                eff_fps = sp_thermal_effective_fps(&sp_thermal_st);
+                should_drain = sp_thermal_publish_locked();
+            }
+        }
+    }
+    os_unfair_lock_unlock(&sp_thermal_lock);
+
+    if (should_drain) sp_thermal_drain_deferred_async();
+    if (switched) {
+        NSString *detail;
+        switch (reason) {
+        case SP_THERMAL_AUTO_REASON_INSTR_HIGH:
+            detail = [NSString stringWithFormat:@"%.0f M instructions a frame over %.0f s", metric, window_s];
+            break;
+        case SP_THERMAL_AUTO_REASON_LATE_FRAMES:
+            detail = [NSString stringWithFormat:@"%.0f%% late frames over %.0f s", metric, window_s];
+            break;
+        case SP_THERMAL_AUTO_REASON_INSTR_LOW:
+            detail = [NSString stringWithFormat:@"%.0f M instructions a frame for %.0f s", metric, window_s];
+            break;
+        case SP_THERMAL_AUTO_REASON_NONE:
+        default:
+            detail = @"policy";
+            break;
+        }
+        int from_rate = new_rate == 40 ? 60 : 40;
+        if (eff_fps > 0 && eff_fps < new_rate) {
+            sp_thermal_say([NSString stringWithFormat:@"automatic: %d -> %d fps (%@, held at %d fps)",
+                            from_rate, new_rate, detail, eff_fps]);
+        } else {
+            sp_thermal_say([NSString stringWithFormat:@"automatic: %d -> %d fps (%@)",
+                            from_rate, new_rate, detail]);
+        }
+    }
 }
 
 // Intercepts a presentDrawable* call when a cap is active on the client's layer or earlier deferred

@@ -217,16 +217,22 @@ final class QuickControlsTests: XCTestCase {
             XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 48), [0, 60, 40, 30])
         }
 
-        // 120 Hz ProMotion iPhone (with or without key): Unlimited, 40, 30 (Unlimited stays at 60).
+        // 120 Hz ProMotion iPhone (with or without key): Unlimited, Automatic, 40, 30 (Unlimited stays at 60).
         for key: Int32 in [0, 1] {
             let iphone120 = sp_thermal_effective_display_hz(120, 1, key)
             XCTAssertEqual(iphone120, 120)
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 0), [0, 40, 30])
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 40), [0, 40, 30])
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 48), [0, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 0), [0, SP_FPS_CAP_AUTO, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: Int64(SP_FPS_CAP_AUTO)), [0, SP_FPS_CAP_AUTO, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 40), [0, SP_FPS_CAP_AUTO, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 48), [0, SP_FPS_CAP_AUTO, 40, 30])
             // Persisted 60 from an iPad backup stays visible on a 120 Hz iPhone.
-            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 60), [0, 60, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 60), [0, SP_FPS_CAP_AUTO, 60, 40, 30])
         }
+
+        // Automatic is NEVER shown on iPads or 60 Hz iPhones, even if persisted in currentCap.
+        XCTAssertEqual(capOptions(hz: 120, isPhone: 0, currentCap: Int64(SP_FPS_CAP_AUTO)), [0, 60, 40, 30])
+        XCTAssertEqual(capOptions(hz: 60, isPhone: 1, currentCap: Int64(SP_FPS_CAP_AUTO)), [0, 30])
+        XCTAssertEqual(capOptions(hz: 60, isPhone: 0, currentCap: Int64(SP_FPS_CAP_AUTO)), [0, 30])
 
         // 60 Hz iPhone and 60 Hz iPad (with or without key): Unlimited and 30.
         for isPhone: Int32 in [0, 1] {
@@ -266,8 +272,8 @@ final class QuickControlsTests: XCTestCase {
     func testSettingsAndQuickControlsShowIdenticalChoicesPerDeviceKind() {
         withCleanStandardDefaults {
             let configs: [(hz: Int, isPhone: Bool, key: Bool, expected: [Int32])] = [
-                (120, true, false, [0, 40, 30]),
-                (120, true, true, [0, 40, 30]),
+                (120, true, false, [0, SP_FPS_CAP_AUTO, 40, 30]),
+                (120, true, true, [0, SP_FPS_CAP_AUTO, 40, 30]),
                 (60, true, false, [0, 30]),
                 (60, true, true, [0, 30]),
                 (120, false, false, [0, 60, 40, 30]),
@@ -306,12 +312,136 @@ final class QuickControlsTests: XCTestCase {
                 }
             }
 
-            // Low Power Mode and cadence fallback show the active rate and reason in the Display menu.
+            // Low Power Mode, cadence fallback, and Automatic show the active rate and reason in the Display menu.
+            XCTAssertEqual(sp_qc_fps_option_title(SP_QC_FPS_AUTO), "Automatic")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 0, 0, false, false, false), "Frame Rate: Automatic (60 fps)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 60, 0, false, false, false), "Frame Rate: Automatic (60 fps)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 40, 0, false, false, false), "Frame Rate: Automatic (40 fps)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 60, 0, false, false, true), "Frame Rate: Automatic (60 fps, Env)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 40, 0, false, false, true), "Frame Rate: Automatic (40 fps, Env)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 30, 0, true, false, false), "Frame Rate: 30 fps (Low Power Mode)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 30, 0, false, false, false), "Frame Rate: 30 fps (Fallback)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 30, 30, false, false, false), "Frame Rate: 30 fps (Thermal)")
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(SP_QC_FPS_AUTO, 40, 0, false, true, false), "Frame Rate (Inactive)")
             XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, true, false, false), "Frame Rate: 30 fps (Low Power Mode)")
             XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, true, false, true), "Frame Rate: 30 fps (Low Power Mode, Env)")
             XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, false, false), "Frame Rate: 30 fps (Fallback)")
             XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 0, false, false, true), "Frame Rate: 30 fps (Fallback, Env)")
             XCTAssertEqual(sp_qc_frame_rate_menu_title(40, 30, 30, false, false, false), "Frame Rate: 30 fps (Thermal)")
+        }
+    }
+
+    func testAutomaticRuntimeHarnessFullCycleAndOtherChoicesUnchanged() {
+        withCleanStandardDefaults {
+            // Persist Automatic via quick-control persistence helper and verify round-trip.
+            sp_qc_persist_fps_cap(UserDefaults.standard, Int64(SP_QC_FPS_AUTO), SP_FPS_CAP_KEY)
+            XCTAssertEqual(UserDefaults.standard.integer(forKey: SP_FPS_CAP_KEY), Int(SP_QC_FPS_AUTO))
+
+            // 1. ProMotion iPhone (120 Hz): full 60 -> 40 -> 60 runtime cycle.
+            SPThermalRuntimeHarness.reset(withDisplayHz: 120, isPhone: true, phoneHighRefresh: false)
+            SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+            SPThermalRuntimeHarness.setVirtualTimeSeconds(100.0)
+            SPThermalRuntimeHarness.setInstructionsReadable(true)
+            SPThermalRuntimeHarness.setInstructions(1_000_000_000)
+
+            let layer = NSObject()
+            SPThermalRuntimeHarness.attachLayer(layer)
+
+            // Starts at 60: presents identically to Unlimited (zero interception, zero screen-rate wish).
+            XCTAssertEqual(SPThermalRuntimeHarness.autoWantedFlag(), 1)
+            XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 60)
+            XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 0)
+            XCTAssertEqual(SPThermalRuntimeHarness.interceptActiveFlag(), 0)
+            XCTAssertEqual(SPThermalRuntimeHarness.capPacingActiveFlag(), 0)
+            XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0)
+
+            // Baseline tick at t=100, then grace ticks (t=101..104, < 105.0) with heavy work must NOT drop.
+            var totalFrames: UInt64 = 0
+            SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
+            for _ in 0..<4 {
+                SPThermalRuntimeHarness.advanceVirtualTimeSeconds(1.0)
+                totalFrames += 60
+                SPThermalRuntimeHarness.addMillions(ofInstructions:60.0 * 140.0)
+                SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
+                XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 60)
+            }
+
+            // 5 s heavy post-grace (t=105..109, 130 M instructions/frame) drops 60 -> 40 on the 5th second and engages 40 fps pacing.
+            for i in 1...5 {
+                SPThermalRuntimeHarness.advanceVirtualTimeSeconds(1.0)
+                totalFrames += 60
+                SPThermalRuntimeHarness.addMillions(ofInstructions:60.0 * 130.0)
+                SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
+                if i < 5 {
+                    XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 60)
+                }
+            }
+            XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 40)
+            XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40)
+            XCTAssertEqual(SPThermalRuntimeHarness.interceptActiveFlag(), 1)
+            XCTAssertEqual(SPThermalRuntimeHarness.capPacingActiveFlag(), 1)
+            XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 40)
+
+            // Quick status reports Automatic with active 40 fps.
+            var userCap: Int32 = 0, saverOn: Int32 = 0, effFps: Int32 = 0, thermalCap: Int32 = 0
+            var inactive: Int32 = 0, capEnv: Int32 = 0, saverEnv: Int32 = 0
+            var opts = [Int32](repeating: -1, count: Int(SP_THERMAL_MAX_CAP_OPTIONS))
+            var count: Int32 = 0
+            SPThermalRuntimeHarness.quickStatus(
+                withUserCap: &userCap, saverOn: &saverOn, effectiveFps: &effFps, thermalCap: &thermalCap,
+                inactive: &inactive, capEnv: &capEnv, saverEnv: &saverEnv,
+                options: &opts, capacity: Int32(opts.count), optionCount: &count
+            )
+            XCTAssertEqual(userCap, SP_FPS_CAP_AUTO)
+            XCTAssertEqual(effFps, 40)
+            XCTAssertEqual(sp_qc_frame_rate_menu_title(userCap, effFps, thermalCap, false, false, false),
+                           "Frame Rate: Automatic (40 fps)")
+
+            // 15 s quiet (55 M instructions/frame at 40 fps) returns 40 -> 60 and restores zero-interception Unlimited presentation.
+            for i in 1...15 {
+                SPThermalRuntimeHarness.advanceVirtualTimeSeconds(1.0)
+                totalFrames += 40
+                SPThermalRuntimeHarness.addMillions(ofInstructions:40.0 * 55.0)
+                SPThermalRuntimeHarness.autoTick(withTotalFrames: totalFrames, activeMode: true)
+                if i < 15 {
+                    XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 40)
+                }
+            }
+            XCTAssertEqual(SPThermalRuntimeHarness.autoCurrentRate(), 60)
+            XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 0)
+            XCTAssertEqual(SPThermalRuntimeHarness.interceptActiveFlag(), 0)
+            XCTAssertEqual(SPThermalRuntimeHarness.capPacingActiveFlag(), 0)
+            XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 0)
+
+            // 2. Saved Automatic on iPad (120 Hz) or 60 Hz iPhone acts as Unlimited and keeps Automatic off.
+            for (hz, isPhone) in [(120, false), (60, true)] {
+                SPThermalRuntimeHarness.reset(withDisplayHz: hz, isPhone: isPhone, phoneHighRefresh: false)
+                SPThermalRuntimeHarness.attachLayer(NSObject())
+                XCTAssertEqual(SPThermalRuntimeHarness.autoWantedFlag(), 0)
+                XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 0)
+                XCTAssertEqual(SPThermalRuntimeHarness.interceptActiveFlag(), 0)
+                SPThermalRuntimeHarness.quickStatus(
+                    withUserCap: &userCap, saverOn: &saverOn, effectiveFps: &effFps, thermalCap: &thermalCap,
+                    inactive: &inactive, capEnv: &capEnv, saverEnv: &saverEnv,
+                    options: &opts, capacity: Int32(opts.count), optionCount: &count
+                )
+                XCTAssertEqual(userCap, 0, "saved Automatic on non-ProMotion-iPhone must show as Unlimited")
+            }
+
+            // 3. Nothing changes with Unlimited, 40, or 30: autoWanted stays 0 and ticks are no-ops.
+            for choice: Int32 in [0, 40, 30] {
+                SPThermalRuntimeHarness.reset(withDisplayHz: 120, isPhone: true, phoneHighRefresh: false)
+                SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+                SPThermalRuntimeHarness.setVirtualTimeSeconds(200.0)
+                sp_qc_persist_fps_cap(UserDefaults.standard, Int64(choice), SP_FPS_CAP_KEY)
+                SPThermalRuntimeHarness.attachLayer(NSObject())
+                XCTAssertEqual(SPThermalRuntimeHarness.autoWantedFlag(), 0)
+                XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), choice)
+                SPThermalRuntimeHarness.advanceVirtualTimeSeconds(10.0)
+                SPThermalRuntimeHarness.addMillions(ofInstructions:60.0 * 140.0)
+                SPThermalRuntimeHarness.autoTick(withTotalFrames: 600, activeMode: true)
+                XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), choice)
+            }
         }
     }
 

@@ -46,12 +46,14 @@ private let fpsCapKey = SP_FPS_CAP_KEY
 private let thermalSaverKey = SP_THERMAL_SAVER_KEY
 private let perfHudKey = SP_PERF_HUD_KEY
 
-// 0 (Unlimited: removes the key), 60, 40, or 30 fps. Applies from the next game started.
+// 0 (Unlimited: removes the key), SP_FPS_CAP_AUTO (Automatic on 120 Hz iPhone), 60, 40, or 30 fps.
+// Applies from the next game started.
 private func setFrameRateCap(_ fps: Int) {
     let cap = Int(sp_thermal_normalize_fps_cap(Int64(fps)))
-    if cap > 0 { UserDefaults.standard.set(cap, forKey: fpsCapKey) }
+    if cap != 0 { UserDefaults.standard.set(cap, forKey: fpsCapKey) }
     else { UserDefaults.standard.removeObject(forKey: fpsCapKey) }
-    say("display frame rate: " + (cap > 0 ? "\(cap) fps" : "Unlimited"))
+    let label = cap == Int(SP_FPS_CAP_AUTO) ? "Automatic" : (cap > 0 ? "\(cap) fps" : "Unlimited")
+    say("display frame rate: " + label)
 }
 
 // Effective Core Animation cadence ceiling in Hz, matching spthermal.m. Prefers the hosting window's
@@ -269,10 +271,13 @@ final class Settings: ObservableObject {
         let scale = UserDefaults.standard.integer(forKey: scaleKey)
         s.scale = scale == 1 || scale == 2 ? scale : 0
         #if !os(visionOS)
-        s.fpsCap = Int(sp_thermal_normalize_fps_cap(Int64(UserDefaults.standard.integer(forKey: fpsCapKey))))
+        s.displayMaxHz = effectiveDisplayHz(for: host)
+        let rawCap = Int(sp_thermal_normalize_fps_cap(Int64(UserDefaults.standard.integer(forKey: fpsCapKey))))
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        // Automatic is only offered on 120 Hz ProMotion iPhones; a saved Automatic elsewhere acts as Unlimited.
+        s.fpsCap = (rawCap == Int(SP_FPS_CAP_AUTO) && !(isPhone && s.displayMaxHz >= 120)) ? 0 : rawCap
         s.thermalSaver = UserDefaults.standard.bool(forKey: thermalSaverKey)
         s.perfHud = UserDefaults.standard.bool(forKey: perfHudKey)
-        s.displayMaxHz = effectiveDisplayHz(for: host)
         #endif
         s.chordRightFinger = UserDefaults.standard.bool(forKey: chordRightFingerKey)
         let resp = UserDefaults.standard.string(forKey: touchResponseKey) ?? "standard"
@@ -512,7 +517,7 @@ final class Settings: ObservableObject {
     // whatever's saved, so they can be screenshotted without a credential; Cancel is what a drill expects to
     // be tapped, if anything). `reset-<flavor>` is Reset's Reset tapped: it resets that game's settings with
     // no alert, so a test can check what it deletes and the next start's seeding. `scale-<0|1|2>` picks that
-    // Display > Scale (0 is Automatic), `fps-<0|60|40|30>` picks Frame Rate (iOS/iPadOS),
+    // Display > Scale (0 is Automatic), `fps-<0|auto|60|40|30>` picks Frame Rate (iOS/iPadOS),
     // `thermal-saver-<0|1>` toggles Thermal Saver (iOS/iPadOS), and `perf-hud-<0|1>` toggles Performance
     // Overlay (iOS/iPadOS), so tests can set them without taps; each is saved, as a tap's is.
     // `files-<flavor>` is that game's Open in Files tapped. `region-<flavor>-<us|eu|kr|tw|follow>` picks that game's
@@ -645,7 +650,7 @@ final class Settings: ObservableObject {
             open = { setScale(i); self.reload(); self.scrollTo?("display") }
         }
         #if !os(visionOS)
-        if open == nil, let fps = ["fps-0": 0, "fps-60": 60, "fps-40": 40, "fps-30": 30][state] {
+        if open == nil, let fps = ["fps-0": 0, "fps-auto": Int(SP_FPS_CAP_AUTO), "fps-60": 60, "fps-40": 40, "fps-30": 30][state] {
             open = { setFrameRateCap(fps); self.reload(); self.scrollTo?("display") }
         }
         if open == nil, let on = ["thermal-saver-0": false, "thermal-saver-1": true][state] {
@@ -823,7 +828,7 @@ struct SettingsView: View {
         if settings.now.displayMaxHz >= 120 {
             let isPhone = UIDevice.current.userInterfaceIdiom == .phone
             let rateDesc = isPhone
-                ? "Unlimited runs at up to 60 fps on iPhone; 40 and 30 fps divide a 120 Hz screen evenly."
+                ? "Unlimited runs at up to 60 fps on iPhone; Automatic runs at 60 fps where frames are light and drops to 40 fps in heavier scenes; 40 and 30 fps divide a 120 Hz screen evenly."
                 : "60, 40, and 30 fps divide a 120 Hz screen evenly."
             return base + " Frame Rate caps presentation speed to trade smoothness for lower heat and battery use; \(rateDesc) Thermal Saver steps down to 30 fps when this \(noun) gets hot (20 fps if critical), steps up to 40 fps while warm, and restores your setting once cool." + overlay + " Changes apply the next time a game starts; Frame Rate and Thermal Saver can also be adjusted live in game from the two-finger touch menu."
         }
@@ -847,7 +852,7 @@ struct SettingsView: View {
             LabeledContent("Frame Rate") {
                 Picker("Frame Rate", selection: Binding(get: { settings.now.fpsCap }, set: { setFrameRateCap($0); settings.reload() })) {
                     ForEach(frameRateCapOptions(displayMaxHz: settings.now.displayMaxHz, currentCap: settings.now.fpsCap), id: \.self) { cap in
-                        Text(cap > 0 ? "\(cap) fps" : "Unlimited").tag(cap)
+                        Text(cap == Int(SP_FPS_CAP_AUTO) ? "Automatic" : (cap > 0 ? "\(cap) fps" : "Unlimited")).tag(cap)
                     }
                 }
                 .pickerStyle(.menu)

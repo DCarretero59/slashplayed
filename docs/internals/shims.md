@@ -872,11 +872,13 @@ figures here and in [research.md](../research.md) are from builds that added the
 
 **Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
 **Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz iPhones
-and iPads; Unlimited, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to
-60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or 30 fps on 120 Hz
-ProMotion iPads; default Unlimited) and an opt-in **Thermal
-Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
-`SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
+and iPads; Unlimited, Automatic (`-2`), 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited
+stays at up to 60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or
+30 fps on 120 Hz ProMotion iPads; default Unlimited) and an opt-in **Thermal
+Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP`
+(including `auto`/`automatic`) and `SP_THERMAL_SAVER`. Automatic is never offered on iPads, 60 Hz
+iPhones, or Vision Pro (a saved `-2` acts as Unlimited there, and older versions normalize `-2` to
+0 = Unlimited). On Vision Pro, Settings hides both controls and the runtime ignores persisted
 defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
 client attaches its `CAMetalLayer` (after the start screen and Settings close, so changes take effect on
 the game started next), and can also be updated live mid-session from the iPhone/iPad touch edit menu's
@@ -954,7 +956,28 @@ hook, and `sp_window_track_scene`'s display-rate check perform only lock-free at
 locks or syscalls.
 
 `sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
-`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With
+`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably.
+
+**Automatic Frame Rate (`spthermal_policy.c`, `spthermal.m`, `spstats.m`).** On 120 Hz ProMotion
+iPhones only (opt-in, stored in `sp_fps_cap` as `-2`), Automatic starts at 60 fps at launch and
+switches between 60 fps (zero pacing, identical to Unlimited) and 40 fps (identical to the 40 fps
+cap) using the process's CPU instructions per frame (`proc_pid_rusage(RUSAGE_INFO_V6).ri_instructions`,
+sampled ~1 Hz off the main thread by `sp_stats_watch` without adding a timer or thread; completely
+off unless Automatic is active). CPU energy per frame follows DVFS clock, heat, and P/E core
+placement (the same crowd swings 21–63 mJ/frame), whereas instructions per frame follow the scene's
+work alone at every rate (~43–75 M in quiet places, 75–90 M in between, 110–190 M in crowds), and
+GPU ms/frame cannot separate them because iOS scales GPU clocks to fill the frame. Automatic drops
+`60 -> 40` when the 5 s rolling average exceeds 80 M instructions/frame or more than 10% of frames
+in those 5 s are late at 60 (>19 ms gap, <=500 ms; if instructions cannot be read, only late frames
+decide). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
+again within 60 s, the next return wait doubles up to 5 minutes, resetting to 15 s after 60 holds
+for a minute. Switching is suppressed while loading (`!sp_loading_presented`, <10 fps, or >500 ms
+stall), in the background, and for 5 s after either ends. Low Power Mode, Thermal Saver, and 40 fps
+cadence fallback/retries compose on top with the lowest rate winning. Each switch logs once
+(`thermal: automatic: …`), and the in-game Display menu shows `Frame Rate: Automatic (60 fps)` or
+`(40 fps)`.
+
+With
 **Thermal Saver** enabled, `Serious` steps the effective cap down immediately to 30 fps (never raising it
 above the user's explicit cap) and `Critical` steps it down to 20 fps. Stepping back up requires 30 s of
 sustained cooling (`Critical -> Serious` to 30 fps; on 120 Hz displays `Serious -> Fair` to a 40 fps
