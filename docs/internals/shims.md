@@ -751,7 +751,8 @@ heap, and that no shader may write. Neither pass may bind the first texture, nor
 
 **What turns it off for good**: the client asking for the handle of an RGBA16F target, or putting one in an argument
 buffer, since a shader could then read it with no call that says so; and a GPU on which the draw doesn't give back
-every value a half can have, bit for bit, which is checked at the start.
+every value a half can have, bit for bit, which is checked at the start. A GPU error in a command
+buffer with a drawn copy does too, unless it's only that the game was in the background.
 
 **Comparing.** As for `SP_DEPTH_DRAW`, with `colordraw:` in the log. Only one of the two can be `ab` at a time. An iPhone lowers
 its GPU's clock when there's less to do, so the GPU time may hardly change even where there's a saving: look at power

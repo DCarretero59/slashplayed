@@ -597,6 +597,31 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> c, MTLLoadAction l, id<MTLTe
 }
 
 // What would let a shader read a target that no call names turns it off for good.
+// A made-up error, as a real one could take this Mac's screen with it. Only one where a copy was drawn counts.
+static NSInteger error_code;
+static NSError *an_error(id self, SEL _cmd) { return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:error_code userInfo:nil]; }
+- (void)testStopsAfterAGPUError {
+    [self start:"1"];
+    [self warm];
+    Method m = class_getInstanceMethod(object_getClass([queue commandBuffer]), @selector(error));
+    IMP was = method_getImplementation(m);
+    int (^failing)(Case, NSInteger) = ^(Case c, NSInteger code) {
+        error_code = code;
+        method_setImplementation(m, (IMP)an_error);
+        int way = [self compare:c seed:2];
+        usleep(50000);  // for the handlers
+        method_setImplementation(m, was);
+        return way;
+    };
+    XCTAssertEqual(failing(ComputeAfterFirst, MTLCommandBufferErrorPageFault), SPCD_AFTER);
+    XCTAssertEqual(failing(Plain, MTLCommandBufferErrorNotPermitted), SPCD_DRAWN);
+    XCTAssertEqual([self compare:Plain seed:2], SPCD_DRAWN);
+    XCTAssertEqual(failing(Plain, MTLCommandBufferErrorPageFault), SPCD_DRAWN);
+    for (int i = 0; i < 1000 && atomic_load(&spcd_ready) != -1; i++) usleep(1000);
+    XCTAssertEqual([self compare:Plain seed:2], -1);
+    XCTAssertTrue([said_by.lastObject hasPrefix:@"off: "], @"%@", said_by.lastObject);
+}
+
 - (void)testGivesUp {
     for (int how = 0; how < 2; how++) {
         [self start:"1"];
