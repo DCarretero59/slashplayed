@@ -1315,7 +1315,7 @@ A measuring tool, off by default. In a crowded place at a 40 fps cap, an iPhone'
 of what they do is wait for memory. The trial began by looking for something an app can say about its threads that lowers that
 clock, with public calls. On a phone nothing did: the main thread in the default class, alone or with the pool, and a
 throughput tier for the whole app left it at 3.8 to 3.9 GHz. What saved power was to use those cores less: the worker pool off
-them took a quarter off the CPU's ([SP_POOL_CORES](#the-worker-pool-on-the-slow-cores-sp_pool_cores)). So that's what it
+them took nearly a quarter off the CPU's ([SP_POOL_CORES](#the-worker-pool-on-the-slow-cores-sp_pool_cores)). So that's what it
 measures now (`shims/appkit/spclock.m`, its schedule in `spclock.h`).
 
 Each window of the `stats:` line (about 31 s) has one policy or none, A B A C A B …, so each policy has a baseline just before
