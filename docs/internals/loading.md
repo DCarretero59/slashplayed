@@ -170,13 +170,18 @@ beside the pending connect (`first_connect`). All of these have to hold (`sp_vpn
 - No other VPN is on, and the person has neither chosen their own nor declined.
 
 This start never enables or adds the configuration, so it can't turn another off that way or bring up iOS's prompt.
-A connect that goes through meanwhile wins, and stops Slashplayed's when it wasn't through it. In any other state,
-or when that start fails, the connect still has its 3 s and the rest goes as below, on what's on by then. The log
+A connect that goes through meanwhile wins, and stops Slashplayed's when it wasn't through it. When another VPN is
+on instead, and Slashplayed's own is set up and disconnected, was used last, and the person hasn't chosen their own
+or declined (`sp_vpn_may_ask`), the other VPN is unlikely to be a loopback still starting, so the launcher skips the
+rest of the first connect and the 8 s wait below and shows the choice screen right away (`asking now`) while the
+connect tries keep going behind it. If a connect goes through meanwhile, it wins and dismisses the screen by itself.
+In any other state, or when an early start fails, the connect still has its 3 s and the rest goes as below, on what's
+on by then. The log
 has one line of what was found, `no answer after 0.29 s; Slashplayed's VPN is disconnected, enabled, used last; other
 VPNs on: none: starting it now`, and `Slashplayed's VPN is on, after 0.56 s` once it's through (the times are the
 Mac's, with a made-up tunnel that connects in 0.2 s). `VPNWaitTests` runs the whole wait against a made-up device
-(`apps/client/vpntest/wait.m`) in every state it can find the VPNs in, with the early start and without: both have to
-come out the same.
+(`apps/client/vpntest/wait.m`) in every state it can find the VPNs in, with the early start and early ask and
+without: both have to come out the same.
 
 It never replaces another VPN by itself. When the connect fails, `spvpn.m` first reads its own
 configuration's status and which VPNs are connected (`sp_vpn_others`, since an app can't list another app's VPN

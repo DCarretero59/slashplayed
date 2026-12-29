@@ -84,6 +84,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- When another VPN is on and you last played using Slashplayed's own VPN, Slashplayed now asks whether
+  to switch to its VPN right away instead of waiting about 11 seconds first. If your other VPN is a
+  loopback that connects meanwhile, the prompt goes away by itself and the game starts.
 - Lowered main-thread CPU overhead in crowded scenes on iPhone, iPad, and Vision Pro by avoiding
   unnecessary per-call kernel transitions in the game's internal error-handling checkpoints.
 - The first **Copy Game Files from This Mac** to an iPad, iPhone, or Vision Pro spends much less time on the

@@ -52,12 +52,13 @@ static int fake_connect(int fd, const struct sockaddr *a, socklen_t size) {
 }
 
 static int fake_getifaddrs(struct ifaddrs **list) {
-    static struct ifaddrs i[3];
-    static struct sockaddr_in a[3];
-    const char *names[] = {"en0", "utun4", "utun5"}, *ips[] = {"192.0.2.1", "10.7.1.1", "192.0.2.9"};
-    BOOL up[] = {YES, own == NEVPNStatusConnected, other(0) && !num(@"hidden", 0)};
+    static struct ifaddrs i[4];
+    static struct sockaddr_in a[4];
+    const char *names[] = {"en0", "utun4", "utun5", "utun6"}, *ips[] = {"192.0.2.1", "10.7.1.1", "192.0.2.9", "192.0.2.10"};
+    BOOL otherUp = other(0) && !num(@"hidden", 0);
+    BOOL up[] = {YES, own == NEVPNStatusConnected, otherUp, otherUp && num(@"others", 1) >= 2};
     *list = NULL;
-    for (int n = 0; n < 3; n++) {
+    for (int n = 0; n < 4; n++) {
         if (!up[n]) continue;
         a[n] = (struct sockaddr_in){.sin_len = sizeof a[n], .sin_family = AF_INET, .sin_addr.s_addr = inet_addr(ips[n])};
         i[n] = (struct ifaddrs){.ifa_next = *list, .ifa_name = (char *)names[n], .ifa_flags = IFF_UP, .ifa_addr = (struct sockaddr *)&a[n]};
@@ -141,11 +142,22 @@ static void line(NSString *s) { printf("%.2f %s\n", at(), s.UTF8String); }
 - (void)removeObjectForKey:(NSString *)k { [keys removeObjectForKey:k]; }
 @end
 
+static void (^screenUseOwn)(void), (^screenKeepMine)(void);
+
 @interface FakeController : NSObject
 @property UIView *view;
 @end
 @implementation FakeController
-- (void)presentViewController:(FakeController *)v animated:(BOOL)animated completion:(void (^)(void))then { line(@"SCREEN"); }
+- (void)presentViewController:(FakeController *)v animated:(BOOL)animated completion:(void (^)(void))then {
+    line(@"SCREEN");
+    NSString *tap = word(@"tap", @"");
+    if (tap.length) {
+        in(num(@"tap_at", 0.5), ^{
+            if ([tap isEqual:@"own"] && screenUseOwn) screenUseOwn();
+            else if ([tap isEqual:@"mine"] && screenKeepMine) screenKeepMine();
+        });
+    }
+}
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))then { then(); }
 @end
 @interface FakeWindow : NSObject
@@ -215,7 +227,11 @@ BOOL sp_wg_seen(void) { return NO; }
 BOOL sp_wg_configured(void) { return NO; }
 void sp_vpn_wireguard(UIViewController *screen, BOOL on) {}
 UIViewController *sp_vpn_screen(NSString *noun, BOOL localDevVPN, BOOL hasTunnel, void (^turnOn)(void), void (^useOwn)(void),
-                                void (^keepMine)(void)) { return [UIViewController new]; }
+                                void (^keepMine)(void)) {
+    screenUseOwn = useOwn;
+    screenKeepMine = keepMine;
+    return [UIViewController new];
+}
 void sp_vpn_mode(UIViewController *screen, NSInteger mode) { line([NSString stringWithFormat:@"SHOW mode %ld", (long)mode]); }
 void sp_vpn_refused(UIViewController *screen, BOOL refused) { line([NSString stringWithFormat:@"SHOW refused %d", refused]); }
 void sp_screen_status(UIViewController *screen, NSString *text) { line([@"SHOW " stringByAppendingString:text]); }
@@ -282,6 +298,7 @@ int main(int argc, char **argv) {
         if (own == NEVPNStatusConnecting) in(0.8, ^{ if (!starts) own = NEVPNStatusConnected; });
         // Turned off in Settings, or another VPN's configuration enabled over it.
         if (num(@"disabled_at", 0)) in(num(@"disabled_at", 0), ^{ ownEnabled = NO; });
+        if (num(@"other_off_at", 0)) in(num(@"other_off_at", 0), ^{ otherGone = YES; });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, num(@"max", 28) * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ end(@"waiting"); });
         void (^pump)(double) = ^(double seconds) { pump_loop(seconds); };
         NSString *problem = sp_vpn_wait(&pump, @"iPhone");

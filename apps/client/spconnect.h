@@ -37,6 +37,10 @@ typedef struct {
 // Whether Slashplayed's own VPN may be started before the first connect has failed.
 BOOL sp_vpn_may_start(SPVPNs v);
 
+// Whether to ask the person to switch to Slashplayed's own VPN before the first connect has failed: another VPN
+// is on, Slashplayed's own is set up and disconnected, it was used last, and the person hasn't said no.
+BOOL sp_vpn_may_ask(SPVPNs v);
+
 typedef NS_ENUM(NSInteger, SPHeard) {
     SPHeardGoOn,       // keep trying
     SPHeardStartOver,  // the address changed: drop the tries under way and start with a new one now

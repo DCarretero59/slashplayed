@@ -139,6 +139,19 @@ final class VPNConnectTests: XCTestCase {
         }
     }
 
+    /// Of every state the VPNs can be in, only two ask early: Slashplayed's own set up and off, used last, another
+    /// VPN on, and nothing the person said against it (whether Slashplayed's is enabled or not). Never overlaps
+    /// with starting early.
+    func testOnlyTwoStatesAskEarly() {
+        for bits in 0..<64 {
+            let b = (0..<6).map { ObjCBool(bits >> $0 & 1 == 1) }
+            let v = SPVPNs(off: b[0], chosen: b[1], used: b[2], others: b[3], mine: b[4], declined: b[5])
+            let ask = sp_vpn_may_ask(v)
+            XCTAssertEqual(ask, bits == 0b001101 || bits == 0b001111, "\(v)")
+            XCTAssertFalse(ask && sp_vpn_may_start(v), "\(v)")
+        }
+    }
+
     static func meanwhile(_ port: Port, _ each: @escaping (Double) -> SPMeanwhile) -> (err: Int32, seconds: Double, calls: Int) {
         let t = now()
         var calls = 0
