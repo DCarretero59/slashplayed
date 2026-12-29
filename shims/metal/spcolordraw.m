@@ -236,6 +236,14 @@ static void spcd_other(SPDDHeld *h, SEL cmd) { spcd_as_asked((SPCDHeld *)h, ((SP
 - (Class)class { [self spLeave:sel_getName(_cmd)]; return [real class]; } \
 - (NSString *)description { return real ? [real description] : @"a pass or blit held for SP_COLOR_DRAW"; }
 
+// A GPU error in a command buffer with a drawn copy may be the draw's, and would come back every frame: real copies from
+// then on. Not when iOS refused the work because the game is in the background: that says nothing about the draw.
+static void spcd_give_up(NSString *why);
+static void spcd_done(id<MTLCommandBuffer> cb) {
+    NSError *e = cb.error;
+    if (e && e.code != MTLCommandBufferErrorNotPermitted) spcd_give_up([NSString stringWithFormat:@"GPU error %ld where a copy was drawn", (long)e.code]);
+}
+
 @interface SPCDPass : NSProxy <SPCDOpen> { SPCD_STAND_IN } @end
 @implementation SPCDPass
 SPCD_STAND_IN_METHODS
@@ -317,6 +325,7 @@ SPCD_STAGE(Fragment)
         return;
     }
     spdd_let_go(cb);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { spcd_done(done); }];
     @autoreleasepool {
         was->pass[0].colorAttachments[0].texture = was->to;
         [spcd_play(was, 0, was->pass[0], nil) endEncoding];
