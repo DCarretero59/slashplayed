@@ -239,7 +239,7 @@ static spck_window spck_window_end(double secs, BOOL play) {
     spck_look();
     // The tests' second is shorter.
     spck_window w = {.secs = secs * 1e9 / sp_stats_second, .fps = spck_cap_moved ? 0 : spck_cap ?: SPCK_UNLIMITED_FPS,
-                     .left = spck_left || spck_slipped, .play = play && !spck_low_power};
+                     .left = spck_left, .slipped = spck_slipped, .play = play && !spck_low_power};
     spck_peek(&w.late, &w.shown);
     spck_after = spck_read_counts();
     if (spck_state.now && !spck_undo()) spck_undo_left = spck_state.now, spck_undo_tries = 0;
@@ -295,8 +295,9 @@ static void spck_turn(const spck_window *w, uint64_t frames, BOOL playing) {
     }
     int next = spck_next(&spck_state, w);
     if (was) {
-        if (spck_state.dropped[was]) [line appendFormat:@" | LEFT: %s, not used again",
-                                              spck_slipped ? "the main thread's class changed" : "too many late frames"];
+        if (w->slipped) [line appendString:@" | LEFT: the main thread's class changed, not used again"];
+        else if (w->left || spck_too_late(w->late, w->shown))
+            [line appendFormat:@" | LEFT: too many late frames, %s", spck_state.dropped[was] ? "not used again" : "tried once more"];
         [line appendString:spck_undo_left ? @" | NOT all undone yet" : @" | undone"];
     } else if (!next) {
         const char *unfit = spck_unfit(w);

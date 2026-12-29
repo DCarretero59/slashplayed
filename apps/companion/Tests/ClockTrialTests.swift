@@ -3,7 +3,7 @@ import XCTest
 /// The trial of the client's threads on the slow cores (shims/appkit/spclock.m and spmainlow.m, SP_CLOCK_TRIAL) on a toy
 /// client of our own, through the shims' own stats path (shims/appkit/test/clock.m): the order of its windows, every class
 /// and priority back as it was after each policy, a main thread that's raised in time and never left low, a policy left
-/// for late frames and not used again, and nothing at all when off.
+/// for late frames and not used a third time, and nothing at all when off.
 final class ClockTrialTests: XCTestCase {
     private static let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-clock-\(getpid())")
     private static let tool = Result {

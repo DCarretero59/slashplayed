@@ -26,7 +26,8 @@ enum { SPCK_COUNT = sizeof spck_policies / sizeof *spck_policies - 1, SPCK_FRAME
 typedef struct {
     int now;                       // this window's policy, 0 for the baseline
     int turn;                      // the policy whose turn it is next
-    bool dropped[SPCK_COUNT + 1];  // left once, or can't be applied here: not again in this run
+    int late[SPCK_COUNT + 1];      // how often it was left for late frames
+    bool dropped[SPCK_COUNT + 1];  // left twice, or can't be applied here: not again in this run
 } spck_plan;
 
 // 0 for off. 1: on. 2 and up: on, and that policy first, for a session that starts cool to begin with another one.
@@ -46,7 +47,8 @@ typedef struct {
     double secs;
     int fps;          // the frame rate cap, or 60 without one, the same all through; 0 for a change of it
     int late, shown;  // the frames shown, and how many of them a refresh or more late
-    bool left;        // its policy was left at once, for late frames or because it didn't hold
+    bool left;        // its policy was left at once, for late frames
+    bool slipped;     // or because the main thread's class changed under it
     bool play;        // active from start to end, and not in Low Power Mode, which sets the clocks itself
 } spck_window;
 
@@ -68,10 +70,11 @@ static void spck_drop(spck_plan *p, int policy) {
     if (policy > 0 && policy <= SPCK_COUNT) p->dropped[policy] = true;
 }
 
-// A window has ended. Drops its policy if it made frames late, and returns the next window's.
+// A window has ended. Drops its policy if it had late frames a second time, and returns the next window's. Once can be
+// iOS: it takes a 40 fps cap's screen rate away for a few seconds now and then, whatever the policy (spscreenrate.m).
 static int spck_next(spck_plan *p, const spck_window *w) {
     if (p->now) {
-        if (w->left || spck_too_late(w->late, w->shown)) spck_drop(p, p->now);
+        if (w->slipped || ((w->left || spck_too_late(w->late, w->shown)) && ++p->late[p->now] > 1)) spck_drop(p, p->now);
         return p->now = 0;
     }
     if (spck_unfit(w)) return 0;  // the turn is kept for a baseline that will do

@@ -250,13 +250,19 @@ int main(int argc, char **argv) {
         spck_window w = good;
         w.shown = 1200, w.late = 60;
         p = (spck_plan){.now = 2, .turn = 1};
-        CHECK(!spck_next(&p, &w) && !p.dropped[2], "5%% late stays");
+        CHECK(!spck_next(&p, &w) && !p.late[2] && !p.dropped[2], "5%% late stays");
         w.late = 61, p.now = 2;
-        CHECK(!spck_next(&p, &w) && p.dropped[2], "61 of 1200 is dropped");
+        CHECK(!spck_next(&p, &w) && !p.dropped[2], "61 of 1200 once may be the screen's doing");
+        p.now = 2;
+        CHECK(!spck_next(&p, &w) && p.dropped[2], "twice, and it's dropped");
         CHECK(!spck_leave(60, 40) && spck_leave(61, 40) && !spck_leave(90, 60) && spck_leave(91, 60), "at once past a whole window's 5%%");
         CHECK(spck_next(&p, &good) == 1 && !spck_next(&p, &good) && spck_next(&p, &good) == 1, "2 isn't used again");
         w = good, w.left = true, w.shown = 1300, w.late = 61;
-        CHECK(!spck_next(&p, &w) && p.dropped[1], "one that was left is dropped, whatever the window's share");
+        CHECK(!spck_next(&p, &w) && p.late[1] == 1 && !p.dropped[1], "one that was left counts, whatever the window's share");
+        p.now = 1;
+        CHECK(!spck_next(&p, &w) && p.dropped[1], "and is dropped the second time");
+        w = good, w.slipped = true, p = (spck_plan){.now = 2, .turn = 1};
+        CHECK(!spck_next(&p, &w) && p.dropped[2], "one that didn't hold is dropped at once");
         CHECK(spck_gap_at_60(1. / 60) == SPCK_IN_TIME && spck_gap_at_60(1. / 120) == SPCK_IN_TIME && spck_gap_at_60(2. / 60) == SPCK_LATE &&
               spck_gap_at_60(3. / 120) == SPCK_IN_TIME && spck_gap_at_60(0.6) == SPCK_NO_FRAME && spck_gap_at_60(-1) == SPCK_NO_FRAME, "gaps without a cap");
         // A baseline that won't do keeps the turn.
@@ -342,11 +348,12 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "late")) {
         late_in[1] = 61;
         start("1");
-        CHECK(windows(8), "eight windows");
-        CHECK([order() hasPrefix:@"0 1 0 2 0 2 0 2"], "1 isn't used again: %s", order().UTF8String);
+        CHECK(windows(10), "ten windows");
+        CHECK([order() hasPrefix:@"0 1 0 2 0 1 0 2 0 2"], "1 has a second go, and no third: %s", order().UTF8String);
         CLEAN();
-        CHECK(looks_at[1] == 2, "left at the first look: %d", looks_at[1]);
-        CHECK([lines()[1] containsString:@"LEFT: too many late frames, not used again | undone"], "%s", [lines()[1] UTF8String]);
+        CHECK(looks_at[1] == 4, "left at the first look, both times: %d", looks_at[1]);
+        CHECK([lines()[1] containsString:@"LEFT: too many late frames, tried once more | undone"], "%s", [lines()[1] UTF8String]);
+        CHECK([lines()[5] containsString:@"LEFT: too many late frames, not used again | undone"], "%s", [lines()[5] UTF8String]);
         CHECK(![lines()[2] containsString:@"too short"], "a whole baseline after it");
     } else if (!strcmp(mode, "client")) {
         // The client sets a priority of its own while a policy is on: it's the client's.

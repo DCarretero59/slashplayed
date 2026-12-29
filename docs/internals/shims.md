@@ -1350,8 +1350,10 @@ stands aside for it.
 drawable's own `presentedTime`. The trial listens for that in every window, baselines too, and presents nothing differently.
 Where the phone can't hold 60 fps by itself, the baselines are late and no policy starts.
 
-**It leaves a policy** as soon as more than 5% of a window's frames are late, and doesn't use it again in that run. It also ends
-one when the cap changes, Low Power Mode comes on, or the app leaves the foreground. What it changed is undone before the
+**It leaves a policy** as soon as more than 5% of a window's frames are late, and doesn't use it again after the second time.
+Once can be iOS, which takes a 40 fps cap's screen rate away for a few seconds now and then: `asked the screen for` and
+`display not following` lines near it say so. It also ends one when the cap changes, Low Power Mode comes on, or the app leaves
+the foreground. What it changed is undone before the
 window's lines are written, then read back from the kernel. Until all of it reads as before, no policy starts, and after five
 windows of play the trial stops and says to start the app again.
 
