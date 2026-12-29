@@ -390,6 +390,52 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(cap40.fps, 40.0, accuracy: 0.1)
         XCTAssertEqual(cap40.gapsOver34, 0)
         XCTAssertLessThan(cap40.medianMs, 40.0)
+
+        // Cap 48 @ 120 Hz on a native 48 Hz ProMotion grid (20.833 ms) with presenter thread + overshoot
+        let cap48 = simulate(hz: 48, cap: 48, cpuMs: 5, gpuMs: 11, mode: SP_CAP_QUEUE_ON,
+                             jitterFrac: 0.10, presenterDelayMs: 1.5, overshootMs: 1.5)
+        XCTAssertEqual(cap48.fps, 48.0, accuracy: 0.2)
+        XCTAssertEqual(cap48.gapsOver34, 0)
+        XCTAssertLessThan(cap48.medianMs, 35.0)
+    }
+
+    func testCapShownLineAndRuntimeCadenceFallback() throws {
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 120, isPhone: true, phoneHighRefresh: false)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(1.0)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        // Uncapped emits no `cap shown:` line.
+        XCTAssertNil(SPThermalRuntimeHarness.takeShownLine())
+
+        // At 40 fps on a display quantized to 60 Hz (alternating 16.7 / 33.3 ms), runtime falls back to 30 fps
+        // and emits `cap shown:` with early and 1-late gap counts.
+        SPThermalRuntimeHarness.applyUserFpsCap(40)
+        SPThermalRuntimeHarness.flushPresentQueue()
+        var t = 1.0
+        for i in 0..<130 {
+            let gap = (i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)
+            let d = SPTestThermalDrawable(label: "fb\(i)", layer: layer)
+            let cb = SPTestThermalCommandBuffer()
+            XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+            ))
+            cb.fireScheduled()
+            SPThermalRuntimeHarness.flushPresentQueue()
+            t += gap
+            cb.status = MTLCommandBufferStatus.completed.rawValue
+            cb.gpuEndTime = t - 0.012
+            d.completePresented(atTime: t)
+            SPThermalRuntimeHarness.flushPresentQueue()
+        }
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 30, "uneven 40 fps must fall back to 30 fps")
+        let shownLine = try XCTUnwrap(SPThermalRuntimeHarness.takeShownLine())
+        XCTAssertTrue(shownLine.hasPrefix("cap shown: "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("on time "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("early "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("1 late "), "got: \(shownLine)")
+        XCTAssertTrue(shownLine.contains("later "), "got: \(shownLine)")
+        XCTAssertNil(SPThermalRuntimeHarness.takeShownLine(), "second take in same empty window must be nil")
     }
 
     func testDrawableBoundTimestampsAndNoInflightCountLeak() {

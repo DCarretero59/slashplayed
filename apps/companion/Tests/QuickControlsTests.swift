@@ -9,9 +9,9 @@ final class QuickControlsTests: XCTestCase {
     private static let sec: UInt64 = 1_000_000_000
     private static let cooldown = UInt64(SP_THERMAL_COOLDOWN_NS)
 
-    private func capOptions(hz: Int32, currentCap: Int64) -> [Int32] {
+    private func capOptions(hz: Int32, isPhone: Int32 = 0, currentCap: Int64) -> [Int32] {
         var buf = [Int32](repeating: -1, count: Int(SP_THERMAL_MAX_CAP_OPTIONS))
-        let count = Int(sp_thermal_cap_options(hz, currentCap, &buf, Int32(buf.count)))
+        let count = Int(sp_thermal_cap_options(hz, isPhone, currentCap, &buf, Int32(buf.count)))
         return Array(buf.prefix(count))
     }
 
@@ -159,7 +159,7 @@ final class QuickControlsTests: XCTestCase {
         var source: UnsafePointer<CChar>?
 
         // Valid presets persist as integers and resolve as "Settings".
-        for preset: Int64 in [60, 40, 30] {
+        for preset: Int64 in [60, 48, 40, 30] {
             sp_qc_persist_fps_cap(defaults, preset, capKey)
             XCTAssertEqual(defaults.object(forKey: capKey) as? Int, Int(preset))
             let resolved = sp_thermal_resolve_fps_cap(nil, Int64(defaults.integer(forKey: capKey)), &source)
@@ -202,42 +202,102 @@ final class QuickControlsTests: XCTestCase {
     // MARK: - Refresh-rate-filtered cap menu options and titles
 
     func testRefreshRateFilteredCapMenuOptions() {
-        // 120 Hz ProMotion iPad (or iPhone with high-refresh enabled) offers Unlimited, 60, 40, and 30.
-        let ipad120 = sp_thermal_effective_display_hz(120, 0, 0)
-        XCTAssertEqual(capOptions(hz: ipad120, currentCap: 0), [0, 60, 40, 30])
-        XCTAssertEqual(capOptions(hz: ipad120, currentCap: 30), [0, 60, 40, 30])
-        XCTAssertEqual(capOptions(hz: ipad120, currentCap: 60), [0, 60, 40, 30])
+        // 120 Hz ProMotion iPad (with or without key): Unlimited, 60, 40, 30 (no 48).
+        for key: Int32 in [0, 1] {
+            let ipad120 = sp_thermal_effective_display_hz(120, 0, key)
+            XCTAssertEqual(ipad120, 120)
+            XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 0), [0, 60, 40, 30])
+            XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 30), [0, 60, 40, 30])
+            XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 60), [0, 60, 40, 30])
+            // Persisted 48 from a phone backup stays visible on a 120 Hz iPad.
+            XCTAssertEqual(capOptions(hz: ipad120, isPhone: 0, currentCap: 48), [0, 60, 48, 40, 30])
+        }
 
-        let iphoneHighRefresh = sp_thermal_effective_display_hz(120, 1, 1)
-        XCTAssertEqual(capOptions(hz: iphoneHighRefresh, currentCap: 0), [0, 60, 40, 30])
+        // 120 Hz ProMotion iPhone (with or without key): Unlimited, 48, 40, 30 (Unlimited stays at 60).
+        for key: Int32 in [0, 1] {
+            let iphone120 = sp_thermal_effective_display_hz(120, 1, key)
+            XCTAssertEqual(iphone120, 120)
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 0), [0, 48, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 48), [0, 48, 40, 30])
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 40), [0, 48, 40, 30])
+            // Persisted 60 from an iPad backup stays visible on a 120 Hz iPhone.
+            XCTAssertEqual(capOptions(hz: iphone120, isPhone: 1, currentCap: 60), [0, 60, 48, 40, 30])
+        }
 
-        // 60 Hz iPad and iPhone without CADisableMinimumFrameDurationOnPhone offer Unlimited and 30.
-        let iphoneDefault = sp_thermal_effective_display_hz(120, 1, 0)
-        XCTAssertEqual(iphoneDefault, 60)
-        XCTAssertEqual(capOptions(hz: iphoneDefault, currentCap: 0), [0, 30])
-        XCTAssertEqual(capOptions(hz: iphoneDefault, currentCap: 30), [0, 30])
+        // 60 Hz iPhone and 60 Hz iPad (with or without key): Unlimited and 30.
+        for isPhone: Int32 in [0, 1] {
+            for key: Int32 in [0, 1] {
+                let hz60 = sp_thermal_effective_display_hz(60, isPhone, key)
+                XCTAssertEqual(hz60, 60)
+                XCTAssertEqual(capOptions(hz: hz60, isPhone: isPhone, currentCap: 0), [0, 30])
+                XCTAssertEqual(capOptions(hz: hz60, isPhone: isPhone, currentCap: 30), [0, 30])
+            }
+        }
 
-        // A preset persisted on a 120 Hz display (60 or 40) remains visible on a 60 Hz screen so selection stays clear.
-        XCTAssertEqual(capOptions(hz: 60, currentCap: 60), [0, 60, 30])
-        XCTAssertEqual(capOptions(hz: 60, currentCap: 40), [0, 40, 30])
+        // A preset persisted on a 120 Hz display (60, 48, or 40) remains visible on a 60 Hz screen.
+        XCTAssertEqual(capOptions(hz: 60, isPhone: 0, currentCap: 60), [0, 60, 30])
+        XCTAssertEqual(capOptions(hz: 60, isPhone: 1, currentCap: 48), [0, 48, 30])
+        XCTAssertEqual(capOptions(hz: 60, isPhone: 0, currentCap: 40), [0, 40, 30])
 
         // Non-preset, negative, and 64-bit-truncated caps are ignored on 60 Hz screens.
         let low32Is40 = (Int64(1) << 32) | 40
-        for bad: Int64 in [-1, 45, 90, 120, low32Is40] {
-            XCTAssertEqual(capOptions(hz: 60, currentCap: bad), [0, 30])
+        let low32Is48 = (Int64(1) << 32) | 48
+        for bad: Int64 in [-1, 45, 90, 120, low32Is40, low32Is48] {
+            XCTAssertEqual(capOptions(hz: 60, isPhone: 1, currentCap: bad), [0, 30])
         }
 
         // Unknown/zero/negative refresh rates fall back safely to <= 60 Hz options.
-        XCTAssertEqual(capOptions(hz: 0, currentCap: 0), [0, 30])
-        XCTAssertEqual(capOptions(hz: -60, currentCap: 0), [0, 30])
+        XCTAssertEqual(capOptions(hz: 0, isPhone: 0, currentCap: 0), [0, 30])
+        XCTAssertEqual(capOptions(hz: -60, isPhone: 1, currentCap: 0), [0, 30])
 
         // Buffer capacity bounds and NULL output safety.
-        XCTAssertEqual(sp_thermal_cap_options(120, 0, nil, 4), 0)
-        var small = [Int32](repeating: -1, count: 4)
-        XCTAssertEqual(sp_thermal_cap_options(120, 0, &small, 0), 0)
-        XCTAssertEqual(small, [-1, -1, -1, -1])
-        XCTAssertEqual(sp_thermal_cap_options(120, 0, &small, 2), 2)
-        XCTAssertEqual(small, [0, 60, -1, -1])
+        XCTAssertEqual(sp_thermal_cap_options(120, 0, 0, nil, 5), 0)
+        var small = [Int32](repeating: -1, count: 5)
+        XCTAssertEqual(sp_thermal_cap_options(120, 0, 0, &small, 0), 0)
+        XCTAssertEqual(small, [-1, -1, -1, -1, -1])
+        XCTAssertEqual(sp_thermal_cap_options(120, 0, 0, &small, 2), 2)
+        XCTAssertEqual(small, [0, 60, -1, -1, -1])
+    }
+
+    func testSettingsAndQuickControlsShowIdenticalChoicesPerDeviceKind() {
+        withCleanStandardDefaults {
+            let configs: [(hz: Int, isPhone: Bool, key: Bool, expected: [Int32])] = [
+                (120, true, false, [0, 48, 40, 30]),
+                (120, true, true, [0, 48, 40, 30]),
+                (60, true, false, [0, 30]),
+                (60, true, true, [0, 30]),
+                (120, false, false, [0, 60, 40, 30]),
+                (120, false, true, [0, 60, 40, 30]),
+                (60, false, false, [0, 30]),
+                (60, false, true, [0, 30]),
+            ]
+            for cfg in configs {
+                SPThermalRuntimeHarness.reset(withDisplayHz: cfg.hz, isPhone: cfg.isPhone, phoneHighRefresh: cfg.key)
+                let layer = NSObject()
+                SPThermalRuntimeHarness.attachLayer(layer)
+                var userCap: Int32 = 0, saverOn: Int32 = 0, effFps: Int32 = 0, thermalCap: Int32 = 0
+                var inactive: Int32 = 0, capEnv: Int32 = 0, saverEnv: Int32 = 0
+                var opts = [Int32](repeating: -1, count: Int(SP_THERMAL_MAX_CAP_OPTIONS))
+                var count: Int32 = 0
+                SPThermalRuntimeHarness.quickStatus(
+                    withUserCap: &userCap, saverOn: &saverOn, effectiveFps: &effFps, thermalCap: &thermalCap,
+                    inactive: &inactive, capEnv: &capEnv, saverEnv: &saverEnv,
+                    options: &opts, capacity: Int32(opts.count), optionCount: &count
+                )
+                let quickMenu = Array(opts.prefix(Int(count)))
+                let effHz = sp_thermal_effective_display_hz(Int32(cfg.hz), cfg.isPhone ? 1 : 0, cfg.key ? 1 : 0)
+                let settingsMenu = capOptions(hz: effHz, isPhone: cfg.isPhone ? 1 : 0, currentCap: 0)
+                XCTAssertEqual(quickMenu, cfg.expected, "quick menu mismatch for \(cfg)")
+                XCTAssertEqual(settingsMenu, quickMenu, "Settings and quick controls must match for \(cfg)")
+
+                // Unlimited on 120 Hz iPhone with key must stay capped at 60 fps in runtime too.
+                if cfg.isPhone && cfg.hz == 120 && cfg.key {
+                    XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 60)
+                } else {
+                    XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 0)
+                }
+            }
+        }
     }
 
     private func withCleanStandardDefaults(_ body: () throws -> Void) rethrows {

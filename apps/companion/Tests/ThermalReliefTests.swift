@@ -26,7 +26,7 @@ final class ThermalReliefTests: XCTestCase {
         let defaults = try scratchDefaults()
 
         var source: UnsafePointer<CChar>?
-        for valid in [60, 40, 30] {
+        for valid in [60, 48, 40, 30] {
             let normalized = Int(sp_thermal_normalize_fps_cap(Int64(valid)))
             XCTAssertEqual(normalized, valid)
             defaults.set(normalized, forKey: SP_FPS_CAP_KEY)
@@ -41,7 +41,8 @@ final class ThermalReliefTests: XCTestCase {
 
         // Out-of-range and 64-bit values must normalize to 0 without trapping or truncating into a preset.
         let low32Is30 = (Int64(1) << 32) | 30
-        let invalidValues: [Int64] = [-10, 0, 1, 24, 45, 90, 120, 999, Int64.max, Int64.min, low32Is30]
+        let low32Is48 = (Int64(1) << 32) | 48
+        let invalidValues: [Int64] = [-10, 0, 1, 24, 45, 90, 120, 999, Int64.max, Int64.min, low32Is30, low32Is48]
         for invalid in invalidValues {
             XCTAssertEqual(sp_thermal_normalize_fps_cap(invalid), 0, "expected 0 for \(invalid)")
             XCTAssertEqual(sp_thermal_resolve_fps_cap(nil, invalid, &source), 0)
@@ -61,19 +62,147 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertEqual(source.map(String.init(cString:)), "default")
     }
 
-    func testEffectiveDisplayHzCapsIPhoneWithoutHighRefreshKey() {
-        // ProMotion iPhone without CADisableMinimumFrameDurationOnPhone is capped at 60 Hz by Core Animation.
-        XCTAssertEqual(sp_thermal_effective_display_hz(120, 1, 0), 60)
-        // ProMotion iPhone with the plist key enabled keeps 120 Hz.
+    func testEffectiveDisplayHzAndIPhoneUnlimitedCeiling() {
+        // ProMotion iPhone reports 120 Hz panel cadence with or without CADisableMinimumFrameDurationOnPhone.
+        XCTAssertEqual(sp_thermal_effective_display_hz(120, 1, 0), 120)
         XCTAssertEqual(sp_thermal_effective_display_hz(120, 1, 1), 120)
-        // 60 Hz iPhone stays 60 Hz.
         XCTAssertEqual(sp_thermal_effective_display_hz(60, 1, 0), 60)
-        // iPad does not require CADisableMinimumFrameDurationOnPhone for 120 Hz.
+        // iPad keeps its reported refresh rate.
         XCTAssertEqual(sp_thermal_effective_display_hz(120, 0, 0), 120)
         XCTAssertEqual(sp_thermal_effective_display_hz(60, 0, 0), 60)
         // Unknown or zero falls back to 60 Hz.
         XCTAssertEqual(sp_thermal_effective_display_hz(0, 0, 0), 60)
         XCTAssertEqual(sp_thermal_effective_display_hz(-1, 1, 0), 60)
+
+        // Unlimited on iPhone stays at 60 fps regardless of CADisableMinimumFrameDurationOnPhone:
+        // without the key Core Animation holds 60 Hz (0 = zero interception); with the key we cap at 60.
+        XCTAssertEqual(sp_thermal_unlimited_cap(120, 1, 0), 0)
+        XCTAssertEqual(sp_thermal_unlimited_cap(120, 1, 1), 60)
+        XCTAssertEqual(sp_thermal_unlimited_cap(60, 1, 1), 0)
+        XCTAssertEqual(sp_thermal_unlimited_cap(120, 0, 0), 0)
+        XCTAssertEqual(sp_thermal_unlimited_cap(120, 0, 1), 0)
+
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 0, 0, SP_THERMAL_NOMINAL, 120)
+        XCTAssertEqual(sp_thermal_set_device_caps(&st, 1, 1), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 60, "Unlimited on 120 Hz iPhone with key must stay at 60 fps")
+        XCTAssertEqual(sp_thermal_set_user_fps_cap(&st, 48), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 48)
+        XCTAssertEqual(sp_thermal_set_user_fps_cap(&st, 0), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 60)
+
+        // Shipping Info.plist must NOT enable CADisableMinimumFrameDurationOnPhone.
+        let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let plist = try? String(contentsOf: repoRoot.appendingPathComponent("apps/client/Info.plist"), encoding: .utf8)
+        XCTAssertNotNil(plist)
+        XCTAssertFalse(plist?.contains("CADisableMinimumFrameDurationOnPhone") ?? true)
+    }
+
+    func testCadenceAndThermalSaverFor48And40Fps() {
+        // 48 fps on 120 Hz ProMotion uses its native 1/48 s interval (20.833 ms), NOT 3/120 (25 ms).
+        let step48 = sp_thermal_cadence_step(48, 120)
+        XCTAssertEqual(step48, 1.0 / 48.0, accuracy: 1e-6)
+        let dur48 = sp_thermal_present_duration(48, 120)
+        XCTAssertEqual(dur48, (1.0 / 48.0) - (0.25 / 120.0), accuracy: 1e-6)
+        XCTAssertGreaterThan(dur48, 1.0 / 60.0, "48 fps min duration must exceed 60 Hz frame time")
+        XCTAssertLessThan(dur48, step48)
+
+        // 40 fps on 120 Hz ProMotion uses 3/120 s (25.0 ms).
+        let step40 = sp_thermal_cadence_step(40, 120)
+        XCTAssertEqual(step40, 3.0 / 120.0, accuracy: 1e-6)
+        let dur40 = sp_thermal_present_duration(40, 120)
+        XCTAssertEqual(dur40, (3.0 / 120.0) - (0.25 / 120.0), accuracy: 1e-6)
+        XCTAssertGreaterThan(dur40, step48, "40 fps min duration must exceed 48 Hz frame time")
+
+        // SP_FPS_CAP accepts 48 and 40.
+        var source: UnsafePointer<CChar>?
+        XCTAssertEqual(sp_thermal_resolve_fps_cap("48", 0, &source), 48)
+        XCTAssertEqual(source.map(String.init(cString:)), "SP_FPS_CAP")
+        XCTAssertEqual(sp_thermal_resolve_fps_cap("40", 0, &source), 40)
+        XCTAssertEqual(source.map(String.init(cString:)), "SP_FPS_CAP")
+
+        // Thermal Saver with 48 fps user cap on 120 Hz iPhone: Serious -> 30, Fair recovery -> 40, Nominal -> 48.
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 48, 1, SP_THERMAL_NOMINAL, 120)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 48)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_SERIOUS, 10 * Self.sec), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_FAIR, 20 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec), 0)
+        XCTAssertEqual(sp_thermal_update(&st, SP_THERMAL_NOMINAL, 60 * Self.sec + Self.cooldown), 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 48)
+    }
+
+    func testUnevenRhythmFallbackAndBurstImmunity() {
+        // 1. 40 fps on a 60 Hz-quantized screen (alternating 16.7 / 33.3 ms) falls back to 30 fps.
+        var st = sp_thermal_state()
+        var g = sp_thermal_cadence_guard()
+        var shown = sp_thermal_shown_stats()
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        var t = 1.0
+        var fromFps: Int32 = 0, toFps: Int32 = 0
+        var fellBackAt = -1
+        for i in 0..<140 {
+            let gap = (i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)
+            t += gap
+            if sp_thermal_cadence_observe(&g, &st, &shown, t, t - 0.015, &fromFps, &toFps, nil, nil, nil) == 1 {
+                fellBackAt = i
+                break
+            }
+        }
+        XCTAssertGreaterThanOrEqual(fellBackAt, Int(SP_THERMAL_CADENCE_WINDOW * SP_THERMAL_CADENCE_BAD_WINDOWS) - 1)
+        XCTAssertEqual(fromFps, 40)
+        XCTAssertEqual(toFps, 30)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+        XCTAssertEqual(shown.on_time, 0)
+        XCTAssertGreaterThan(shown.early, 0)
+        XCTAssertGreaterThan(shown.one_late, 0)
+
+        // 2. 48 fps when display holds 40 Hz (25 ms) falls back 48 -> 40, then stays at 40.
+        sp_thermal_init(&st, 48, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        shown = sp_thermal_shown_stats()
+        t = 1.0
+        var fallbacks: [(Int32, Int32)] = []
+        for _ in 0..<300 {
+            t += 0.025
+            if sp_thermal_cadence_observe(&g, &st, &shown, t, t - 0.015, &fromFps, &toFps, nil, nil, nil) == 1 {
+                fallbacks.append((fromFps, toFps))
+            }
+        }
+        XCTAssertEqual(fallbacks.count, 1)
+        XCTAssertEqual(fallbacks.first?.0, 48)
+        XCTAssertEqual(fallbacks.first?.1, 40)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        // 3. Short disturbance (45 frames of alternating 16.7 / 33.3 ms surrounded by steady 25 ms) must NOT fall back.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        t = 1.0
+        for i in 0..<240 {
+            let inBurst = (i >= 40 && i < 85)
+            let gap = inBurst ? ((i % 2 == 0) ? (1.0 / 60.0) : (2.0 / 60.0)) : 0.025
+            t += gap
+            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, t - 0.012, nil, nil, nil, nil, nil), 0,
+                           "short disturbance at frame \(i) must not trigger fallback")
+        }
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        // 4. GPU-overloaded frames (gpu_end_s > prev_pt + step_s) at 40 fps showing 33.3 ms must NOT trigger fallback.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_cadence_reset(&g)
+        t = 1.0
+        for _ in 0..<200 {
+            let prev = t
+            t += 1.0 / 30.0
+            let gpuEnd = prev + 0.030  // GPU took 30 ms > 25 ms step
+            XCTAssertEqual(sp_thermal_cadence_observe(&g, &st, nil, t, gpuEnd, nil, nil, nil, nil, nil), 0,
+                           "GPU overload must not trigger display cadence fallback")
+        }
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
     }
 
     func testEnvironmentOverridesBeatSettings() {

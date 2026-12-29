@@ -250,6 +250,9 @@ static void sp_stats_line(double secs, spf_window *w, uint32_t from, uint32_t to
     char cap_lat[128];
     if (sp_thermal_take_latency_line(cap_lat, sizeof cap_lat))
         sp_stats_say(cap_lat);
+    char cap_shown[160];
+    if (sp_thermal_take_shown_line(cap_shown, sizeof cap_shown))
+        sp_stats_say(cap_shown);
 }
 
 static uint32_t sp_stats_window_mode;  // the stats thread's own: the mode's word as the last window ended

@@ -47,26 +47,41 @@ static double sp_thermal_present_margin(double step_s, int display_max_hz) {
 }
 
 SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw) {
-    return (raw == 30 || raw == 40 || raw == 60) ? (int)raw : 0;
+    return (raw == 30 || raw == 40 || raw == 48 || raw == 60) ? (int)raw : 0;
 }
 
-SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int64_t current_cap,
+SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int is_phone, int64_t current_cap,
                                                 int *out_caps, int out_capacity) {
     if (!out_caps || out_capacity <= 0) return 0;
     int norm_current = sp_thermal_normalize_fps_cap(current_cap);
     int high_refresh = display_max_hz >= 120;
+    int phone = is_phone ? 1 : 0;
     int n = 0;
     if (n < out_capacity) out_caps[n++] = 0;
-    if ((high_refresh || norm_current == 60) && n < out_capacity) out_caps[n++] = 60;
+    if (((high_refresh && !phone) || norm_current == 60) && n < out_capacity) out_caps[n++] = 60;
+    if (((high_refresh && phone) || norm_current == 48) && n < out_capacity) out_caps[n++] = 48;
     if ((high_refresh || norm_current == 40) && n < out_capacity) out_caps[n++] = 40;
     if (n < out_capacity) out_caps[n++] = 30;
     return n;
 }
 
 SP_THERMAL_API int sp_thermal_effective_display_hz(int screen_max_hz, int is_phone, int phone_high_refresh_enabled) {
-    int hz = screen_max_hz > 0 ? screen_max_hz : 60;
-    if (is_phone && !phone_high_refresh_enabled && hz > 60) return 60;
-    return hz;
+    (void)is_phone;
+    (void)phone_high_refresh_enabled;
+    return screen_max_hz > 0 ? screen_max_hz : 60;
+}
+
+SP_THERMAL_API int sp_thermal_unlimited_cap(int display_max_hz, int is_phone, int phone_high_refresh_enabled) {
+    int hz = display_max_hz > 0 ? display_max_hz : 60;
+    return (is_phone && phone_high_refresh_enabled && hz > 60) ? 60 : 0;
+}
+
+SP_THERMAL_API int sp_thermal_set_device_caps(sp_thermal_state *st, int is_phone, int phone_high_refresh_enabled) {
+    if (!st) return 0;
+    int prev_effective = sp_thermal_effective_fps(st);
+    st->is_phone = is_phone ? 1 : 0;
+    st->phone_high_refresh = phone_high_refresh_enabled ? 1 : 0;
+    return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
 
 SP_THERMAL_API int sp_thermal_parse_env_fps_cap(const char *env) {
@@ -148,7 +163,9 @@ SP_THERMAL_API void sp_thermal_init(sp_thermal_state *st, int user_fps_cap, int 
 SP_THERMAL_API int sp_thermal_set_display_hz(sp_thermal_state *st, int display_max_hz) {
     if (!st) return 0;
     int prev_effective = sp_thermal_effective_fps(st);
-    st->display_max_hz = display_max_hz > 0 ? display_max_hz : 60;
+    int new_hz = display_max_hz > 0 ? display_max_hz : 60;
+    if (new_hz != st->display_max_hz) st->cadence_fallback_fps = 0;
+    st->display_max_hz = new_hz;
     if (st->saver_enabled && st->thermal_cap == SP_THERMAL_RECOVERY_FPS && st->display_max_hz < 120) {
         // Moved from a 120 Hz screen to a <= 60 Hz screen while in 40 fps recovery: align cap to 30 fps.
         st->thermal_cap = SP_THERMAL_SERIOUS_FPS;
@@ -160,6 +177,7 @@ SP_THERMAL_QUICK_API int sp_thermal_set_user_fps_cap(sp_thermal_state *st, int64
     if (!st) return 0;
     int prev_effective = sp_thermal_effective_fps(st);
     st->user_fps_cap = sp_thermal_normalize_fps_cap(raw_fps_cap);
+    st->cadence_fallback_fps = 0;
     return sp_thermal_effective_fps(st) != prev_effective ? 1 : 0;
 }
 
@@ -179,11 +197,17 @@ SP_THERMAL_QUICK_API int sp_thermal_set_saver_enabled(sp_thermal_state *st, int 
 
 SP_THERMAL_API int sp_thermal_effective_fps(const sp_thermal_state *st) {
     if (!st) return 0;
-    int u = st->user_fps_cap;
+    int u = st->user_fps_cap > 0
+                ? st->user_fps_cap
+                : sp_thermal_unlimited_cap(st->display_max_hz, st->is_phone, st->phone_high_refresh);
     int t = st->saver_enabled ? st->thermal_cap : 0;
-    if (u <= 0) return t;
-    if (t <= 0) return u;
-    return u < t ? u : t;
+    int eff = 0;
+    if (u <= 0) eff = t;
+    else if (t <= 0) eff = u;
+    else eff = u < t ? u : t;
+    if (eff > 0 && st->cadence_fallback_fps > 0 && st->cadence_fallback_fps < eff)
+        eff = st->cadence_fallback_fps;
+    return eff;
 }
 
 SP_THERMAL_API int sp_thermal_is_thermal_capped(const sp_thermal_state *st) {
@@ -237,6 +261,8 @@ SP_THERMAL_API int sp_thermal_update(sp_thermal_state *st, sp_thermal_level new_
 SP_THERMAL_API double sp_thermal_cadence_step(int effective_fps, int display_max_hz) {
     if (effective_fps <= 0) return 0.0;
     int hz = display_max_hz > 0 ? display_max_hz : 60;
+    // ProMotion iPhones natively support 48 Hz (20.833 ms = 240/5), which does not divide 120 evenly.
+    if (effective_fps == 48 && hz >= 120) return 1.0 / 48.0;
     if (effective_fps <= hz) {
         int refreshes = (hz + effective_fps - 1) / effective_fps;
         return (double)refreshes / (double)hz;
@@ -399,10 +425,10 @@ SP_THERMAL_API void sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
     if (!p || !isfinite(presented_s) || presented_s <= 0.0) return;
     p->frames_since_present = 0;
 
-    double vsync = display_max_hz > 0 ? 1.0 / (double)display_max_hz : (1.0 / 60.0);
+    double tol = sp_thermal_shown_tolerance(display_max_hz);
     if (p->prev_presented_s > 0.0 && presented_s > p->prev_presented_s) {
         double gap = presented_s - p->prev_presented_s;
-        if (step_s > 0.0 && gap > step_s + vsync * 0.5) {
+        if (step_s > 0.0 && gap > step_s + tol) {
             p->backoff_frames = SP_THERMAL_PACER_BACKOFF_FRAMES;
         }
     }
@@ -542,4 +568,114 @@ SP_THERMAL_API int sp_thermal_latency_summarize(sp_thermal_latency_stats *snap,
         *median_hold_ms_out = sp_thermal_percentile_sorted(snap->holds_ms, snap->hold_count, 0.50);
     }
     return snap->count;
+}
+
+// ---- Shown-frame gap buckets (`cap shown:`) and uneven-rhythm fallback ----
+
+SP_THERMAL_API double sp_thermal_shown_tolerance(int display_max_hz) {
+    double hz = display_max_hz > 0 ? (double)display_max_hz : 60.0;
+    double tol = 0.25 / hz;
+    if (tol > 0.0025) tol = 0.0025;
+    return tol;
+}
+
+SP_THERMAL_API int sp_thermal_next_lower_even_fps(int fps) {
+    if (fps == 48) return 40;
+    if (fps == 40) return 30;
+    return 0;
+}
+
+SP_THERMAL_API sp_thermal_shown_bucket sp_thermal_classify_shown_gap(double gap_s, double step_s,
+                                                                     int display_max_hz) {
+    if (!isfinite(gap_s) || gap_s <= 0.0 || gap_s > 0.5 || !isfinite(step_s) || step_s <= 0.0)
+        return SP_THERMAL_GAP_NONE;
+    double hz = display_max_hz > 0 ? (double)display_max_hz : 60.0;
+    double vsync = 1.0 / hz;
+    double tol = sp_thermal_shown_tolerance(display_max_hz);
+    if (gap_s < step_s - tol) return SP_THERMAL_GAP_EARLY;
+    if (gap_s <= step_s + tol) return SP_THERMAL_GAP_ON_TIME;
+    if (gap_s <= step_s + vsync + tol) return SP_THERMAL_GAP_ONE_LATE;
+    return SP_THERMAL_GAP_LATER;
+}
+
+SP_THERMAL_API void sp_thermal_cadence_reset(sp_thermal_cadence_guard *g) {
+    if (!g) return;
+    memset(g, 0, sizeof *g);
+}
+
+SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_thermal_shown_stats *out) {
+    if (!src || !out) return;
+    *out = *src;
+    memset(src, 0, sizeof *src);
+}
+
+SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_thermal_state *st,
+                                              sp_thermal_shown_stats *shown,
+                                              double presented_s, double gpu_end_s,
+                                              int *from_fps_out, int *to_fps_out,
+                                              int *on_time_out, int *early_out, int *late_out) {
+    if (!g || !st || !isfinite(presented_s) || presented_s <= 0.0) return 0;
+    double prev_pt = g->prev_presented_s;
+    if (presented_s > g->prev_presented_s) g->prev_presented_s = presented_s;
+    if (prev_pt <= 0.0 || presented_s <= prev_pt) return 0;
+
+    int eff = sp_thermal_effective_fps(st);
+    if (eff <= 0) return 0;
+
+    double gap_s = presented_s - prev_pt;
+    double step_s = sp_thermal_cadence_step(eff, st->display_max_hz);
+    sp_thermal_shown_bucket bucket = sp_thermal_classify_shown_gap(gap_s, step_s, st->display_max_hz);
+    if (bucket == SP_THERMAL_GAP_NONE) return 0;
+
+    if (shown) {
+        shown->target_fps = eff;
+        switch (bucket) {
+        case SP_THERMAL_GAP_ON_TIME: shown->on_time++; break;
+        case SP_THERMAL_GAP_EARLY: shown->early++; break;
+        case SP_THERMAL_GAP_ONE_LATE: shown->one_late++; break;
+        case SP_THERMAL_GAP_LATER: shown->later++; break;
+        case SP_THERMAL_GAP_NONE: break;
+        }
+    }
+
+    int next_fps = sp_thermal_next_lower_even_fps(eff);
+    if (next_fps <= 0) return 0;
+
+    if (bucket == SP_THERMAL_GAP_ON_TIME) {
+        g->win_on_time++;
+    } else if (bucket == SP_THERMAL_GAP_EARLY) {
+        g->win_early++;
+    } else {
+        // Late frame: only blame the display if the GPU finished before the target vsync (or GPU
+        // timestamps are unavailable). GPU-overloaded frames do not count as display cadence failure.
+        int gpu_overloaded = isfinite(gpu_end_s) && gpu_end_s > 0.0 && gpu_end_s > prev_pt + step_s - 0.0005;
+        if (!gpu_overloaded) g->win_late++;
+    }
+
+    int win_total = g->win_on_time + g->win_early + g->win_late;
+    if (win_total < SP_THERMAL_CADENCE_WINDOW) return 0;
+
+    int on_time = g->win_on_time;
+    int early = g->win_early;
+    int late = g->win_late;
+    g->win_on_time = 0;
+    g->win_early = 0;
+    g->win_late = 0;
+
+    if (on_time < SP_THERMAL_CADENCE_WINDOW / 2) {
+        g->bad_windows++;
+        if (g->bad_windows >= SP_THERMAL_CADENCE_BAD_WINDOWS) {
+            st->cadence_fallback_fps = next_fps;
+            g->bad_windows = 0;
+            if (from_fps_out) *from_fps_out = eff;
+            if (to_fps_out) *to_fps_out = next_fps;
+            if (on_time_out) *on_time_out = on_time;
+            if (early_out) *early_out = early;
+            if (late_out) *late_out = late;
+            return 1;
+        }
+    } else {
+        g->bad_windows = 0;
+    }
+    return 0;
 }

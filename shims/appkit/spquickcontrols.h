@@ -13,7 +13,7 @@
 // Capacity for Frame Rate cap options passed to sp_thermal_cap_options. Kept decoupled from
 // spthermal.h because spevent.m includes this header before spthermal.m defines SP_THERMAL_API
 // as static in the libspAppKit.m unity build; spthermal.m enforces parity via _Static_assert.
-#define SP_QC_MAX_CAP_OPTIONS 4
+#define SP_QC_MAX_CAP_OPTIONS 5
 
 typedef struct {
     double x;
@@ -166,11 +166,11 @@ static inline sp_qc_paste_action sp_qc_paste_route(
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Persists a Frame Rate cap preset (30, 40, or 60) or removes the key for Unlimited (0) or invalid
-// values, matching apps/client/spsettings.swift.
+// Persists a Frame Rate cap preset (30, 40, 48, or 60) or removes the key for Unlimited (0) or
+// invalid values, matching apps/client/spsettings.swift.
 static inline void sp_qc_persist_fps_cap(NSUserDefaults *_Nullable defaults, int64_t raw_cap, NSString *_Nullable key) {
     if (!defaults || !key.length) return;
-    if (raw_cap == 30 || raw_cap == 40 || raw_cap == 60) [defaults setInteger:(NSInteger)raw_cap forKey:key];
+    if (raw_cap == 30 || raw_cap == 40 || raw_cap == 48 || raw_cap == 60) [defaults setInteger:(NSInteger)raw_cap forKey:key];
     else [defaults removeObjectForKey:key];
 }
 

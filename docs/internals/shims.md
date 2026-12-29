@@ -871,9 +871,10 @@ figures here and in [research.md](../research.md) are from builds that added the
 - iPad, Retail: `serious` by about 6 min in (see the iPad section above).
 
 **Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
-**Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz displays
-and iPhone, where Core Animation caps apps at 60 Hz without `CADisableMinimumFrameDurationOnPhone`;
-Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads; default Unlimited) and an opt-in **Thermal
+**Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz iPhones
+and iPads; Unlimited, 48, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to
+60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or 30 fps on 120 Hz
+ProMotion iPads, which do not support 48 Hz; default Unlimited) and an opt-in **Thermal
 Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
 `SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
 defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
@@ -895,9 +896,15 @@ clears the cadence (clamping fast requests to `presentAfterMinimumDuration:` and
 enqueueing cannot bypass the cap and a discarded predecessor cannot advance a later target early).
 Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
 leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
-(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
-exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. While a cap is active, holding only
-presentation lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
+(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 48, 40, and 30 fps
+hit native ProMotion and 60 Hz/90 Hz intervals cleanly (48 fps uses its native 1/48 s ProMotion step
+on 120 Hz screens). Because Apple's ProMotion documentation does not specify whether `CAMetalLayer`
+presentation on an iPhone without `CADisableMinimumFrameDurationOnPhone` switches to 48 Hz or 40 Hz
+or quantizes to 60 Hz, `spthermal.m` watches actual hardware `presentedTime` gaps in
+`addPresentedHandler:`: if two consecutive 60-frame windows of non-GPU-bound frames fail to land on
+time (avoiding short disturbances and GPU-overload drops), it logs once and falls back to the next
+lower even rate (`48 -> 40 -> 30`) for the session. While a cap is active, holding only presentation
+lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
 each shown frame answers input sampled up to three capped intervals earlier. An opt-in experiment, off by
 default (`SP_CAP_QUEUE=1` to enable, `SP_CAP_QUEUE=ab` to alternate not-held and held on each stats
 window; unset or `0` keeps presentation-only pacing), paces the start of each frame without lowering
@@ -914,7 +921,9 @@ thread, backs off immediately on late frames, and falls back to presentation-onl
 callbacks stop, `GPUEndTime` is unavailable, or repeated `nextDrawable` starvation occurs. Whenever a cap
 is active (in every `SP_CAP_QUEUE` mode), `spstats.m` logs one `cap latency:` line per stats window
 (`held` or `not held`, median and p95 from input sample to `MTLDrawable.presentedTime`, and median hold),
-copying samples out under `sp_thermal_lock` and sorting on the background stats thread outside the lock.
+copying samples out under `sp_thermal_lock` and sorting on the background stats thread outside the lock,
+followed by a separate `cap shown:` line counting actual shown-frame gaps (`on time`, `early`, `1 late`,
+and `later`).
 Because pacing acts only on presentation cadence and start-of-frame timing, backing scale, touch
 coordinate mapping, cursor alignment, and Metal drawable dimensions stay untouched; with both settings at
 their defaults, the present hot path, `nextEventMatchingMask:`'s pacer check, `nextDrawable`'s token
@@ -926,7 +935,7 @@ locks or syscalls.
 **Thermal Saver** enabled, `Serious` steps the effective cap down immediately to 30 fps (never raising it
 above the user's explicit cap) and `Critical` steps it down to 20 fps. Stepping back up requires 30 s of
 sustained cooling (`Critical -> Serious` to 30 fps; on 120 Hz displays `Serious -> Fair` to a 40 fps
-recovery cap and `Fair -> Nominal` back to the user's cap; on <= 60 Hz displays including iPhone, `Fair`
+recovery cap and `Fair -> Nominal` back to the user's cap; on <= 60 Hz displays, `Fair`
 holds 30 fps until `Nominal` so no unachievable 40 fps step is reported). State transitions log concisely
 as `[sp:AppKit] thermal: …` (included in triage `events:` summaries alongside `lifecycle:`), and active
 caps appear at the end of `spstats.m`'s `stats:` and `lifecycle:` lines (`, cap 30 fps`).

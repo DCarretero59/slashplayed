@@ -40,6 +40,12 @@
 #define SP_THERMAL_PACER_MARGIN_S 0.0045
 #define SP_THERMAL_LATENCY_CAP 2048
 
+// Uneven-rhythm cadence guard: evaluate 60 display-eligible gaps per window and require 2 consecutive
+// bad windows (120 gaps, ~2.5-3 s) before falling back to the next lower even rate, so short bursts
+// never trigger a fallback.
+#define SP_THERMAL_CADENCE_WINDOW 60
+#define SP_THERMAL_CADENCE_BAD_WINDOWS 2
+
 // Mirrors NSProcessInfoThermalState (0..3) without pulling in Foundation.
 typedef enum {
     SP_THERMAL_NOMINAL = 0,
@@ -62,9 +68,12 @@ typedef enum {
 typedef struct {
     int user_fps_cap;          // 0 = Unlimited, else frames per second
     int saver_enabled;         // 0 = off (default), 1 = on
-    int display_max_hz;        // effective display cadence ceiling (60 on iPhone without CADisableMinimumFrameDurationOnPhone)
+    int display_max_hz;        // panel refresh rate in Hz (120 on ProMotion iPhone/iPad, 60 otherwise)
+    int is_phone;              // 1 on iPhone, 0 on iPad / Vision Pro
+    int phone_high_refresh;    // 1 if CADisableMinimumFrameDurationOnPhone is enabled, else 0
     sp_thermal_level level;    // latest observed thermal level
     int thermal_cap;           // 0 = none, 40 = 120 Hz recovery, 30 = serious, 20 = critical
+    int cadence_fallback_fps;  // 0 = none, else lower even rate (40 or 30) after sustained uneven rhythm
     int cooldown_active;       // 1 while waiting SP_THERMAL_COOLDOWN_NS before stepping up
     uint64_t cooldown_since_ns;
     double last_presented_s;   // latest actual hardware MTLDrawable.presentedTime (0 until reported)
@@ -75,23 +84,37 @@ typedef struct {
 } sp_thermal_state;
 
 // Maximum number of Frame Rate cap options offered in Settings and the in-game quick menu
-// (Unlimited, 60 fps, 40 fps, and 30 fps).
-#define SP_THERMAL_MAX_CAP_OPTIONS 4
+// (Unlimited, 60, 48, 40, and 30 fps when a persisted cross-device preset is also kept visible).
+#define SP_THERMAL_MAX_CAP_OPTIONS 5
 
-// Settings presets accepted in NSUserDefaults: 30, 40, 60, or 0 (Unlimited). Takes full-width 64-bit
-// NSInteger/Int so out-of-range plist values neither trap in Swift nor truncate in C.
+// Settings presets accepted in NSUserDefaults: 30, 40, 48, 60, or 0 (Unlimited). Takes full-width
+// 64-bit NSInteger/Int so out-of-range plist values neither trap in Swift nor truncate in C.
 SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw);
 
-// Writes the selectable Frame Rate cap presets (in order: 0 = Unlimited, 60, 40, 30) appropriate
-// for `display_max_hz` into `out_caps` (up to `out_capacity`), returning the number written.
-// Displays >= 120 Hz offer 0, 60, 40, and 30; lower-refresh displays offer 0 and 30, plus
-// `current_cap` if it is a valid preset (60 or 40) already active from a higher-refresh screen.
-SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int64_t current_cap,
+// Writes the selectable Frame Rate cap presets (in descending order: 0 = Unlimited, 60, 48, 40, 30)
+// appropriate for `display_max_hz` and `is_phone` into `out_caps` (up to `out_capacity`), returning
+// the number written:
+// - 120 Hz ProMotion iPhone: 0, 48, 40, 30 (Unlimited stays at 60 fps on iPhone)
+// - 120 Hz ProMotion iPad: 0, 60, 40, 30 (iPad Pro does not support 48 Hz)
+// - 60 Hz iPhone and iPad: 0, 30
+// Any valid persisted preset (`current_cap`) not in the native set is kept visible so selection
+// remains clear across displays or restored backups.
+SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int is_phone, int64_t current_cap,
                                                 int *out_caps, int out_capacity);
 
-// Effective Core Animation cadence ceiling in Hz. On iPhone without CADisableMinimumFrameDurationOnPhone,
-// iOS caps apps at 60 Hz even when UIScreen.maximumFramesPerSecond reports 120.
+// Panel cadence ceiling in Hz. ProMotion iPhones report 120 Hz and natively support 48 Hz and 40 Hz
+// (neither is above 60 Hz); Unlimited on an iPhone is held to 60 fps regardless of
+// CADisableMinimumFrameDurationOnPhone (see sp_thermal_unlimited_cap).
 SP_THERMAL_API int sp_thermal_effective_display_hz(int screen_max_hz, int is_phone, int phone_high_refresh_enabled);
+
+// Implicit FPS cap applied when user_fps_cap is Unlimited (0): 60 on an iPhone with
+// CADisableMinimumFrameDurationOnPhone enabled and a > 60 Hz screen (so Unlimited never draws 120
+// on a phone), else 0 (without the key, Core Animation already holds iPhone to 60 Hz).
+SP_THERMAL_API int sp_thermal_unlimited_cap(int display_max_hz, int is_phone, int phone_high_refresh_enabled);
+
+// Updates device idiom and CADisableMinimumFrameDurationOnPhone state on `st`. Returns 1 if the
+// effective FPS cap changed, else 0.
+SP_THERMAL_API int sp_thermal_set_device_caps(sp_thermal_state *st, int is_phone, int phone_high_refresh_enabled);
 
 // Dev environment overrides (apps/client/run.sh): SP_FPS_CAP ("0" for Unlimited, or 15..240) and
 // SP_THERMAL_SAVER ("1"/"true"/"on"/"yes" or "0"/"false"/"off"/"no"). Return -1 when unset or invalid.
@@ -267,5 +290,58 @@ SP_THERMAL_API void sp_thermal_latency_detach(sp_thermal_latency_stats *src,
 SP_THERMAL_API int sp_thermal_latency_summarize(sp_thermal_latency_stats *snap,
                                                 double *median_ms_out, double *p95_ms_out,
                                                 double *median_hold_ms_out);
+
+// ---- Shown-frame gap buckets (`cap shown:`) and uneven-rhythm fallback ----
+
+typedef enum {
+    SP_THERMAL_GAP_NONE = 0,      // first frame or pause > 0.5 s (ignored)
+    SP_THERMAL_GAP_ON_TIME = 1,   // within step_s +/- tolerance
+    SP_THERMAL_GAP_EARLY = 2,     // < step_s - tolerance
+    SP_THERMAL_GAP_ONE_LATE = 3,  // (step_s + tolerance, step_s + vsync + tolerance]
+    SP_THERMAL_GAP_LATER = 4,     // > step_s + vsync + tolerance
+} sp_thermal_shown_bucket;
+
+typedef struct {
+    int on_time;
+    int early;
+    int one_late;
+    int later;
+    int target_fps;
+} sp_thermal_shown_stats;
+
+typedef struct {
+    double prev_presented_s;
+    int win_on_time;
+    int win_early;
+    int win_late;
+    int bad_windows;
+} sp_thermal_cadence_guard;
+
+// Tolerance around the target cadence step for shown-frame gap classification (min(2.5 ms, 0.25 vsync)).
+SP_THERMAL_API double sp_thermal_shown_tolerance(int display_max_hz);
+
+// Next lower even refresh rate for uneven-rhythm fallback (48 -> 40, 40 -> 30, else 0).
+SP_THERMAL_API int sp_thermal_next_lower_even_fps(int fps);
+
+// Classifies a gap between consecutive shown frames against `step_s` and `display_max_hz`.
+SP_THERMAL_API sp_thermal_shown_bucket sp_thermal_classify_shown_gap(double gap_s, double step_s,
+                                                                     int display_max_hz);
+
+// Resets cadence-guard tracking (preserves st->cadence_fallback_fps).
+SP_THERMAL_API void sp_thermal_cadence_reset(sp_thermal_cadence_guard *g);
+
+// Copies out `src` into `out` and zeros `src` for the next stats window.
+SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_thermal_shown_stats *out);
+
+// Observes one hardware-presented frame while capped: records its shown-gap bucket into `shown`
+// (when non-NULL) and checks for sustained uneven display rhythm on fallback-eligible rates (48/40).
+// GPU-overloaded late frames (gpu_end_s > prev_presented_s + step_s - 0.5 ms) do not count against
+// the display. Returns 1 iff a fallback triggered (updating st->cadence_fallback_fps and filling
+// optional out parameters), else 0.
+SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_thermal_state *st,
+                                              sp_thermal_shown_stats *shown,
+                                              double presented_s, double gpu_end_s,
+                                              int *from_fps_out, int *to_fps_out,
+                                              int *on_time_out, int *early_out, int *late_out);
 
 #endif

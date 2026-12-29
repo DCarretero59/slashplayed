@@ -27,6 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// minimal UIKit display-Hz stubs).
 @interface SPThermalRuntimeHarness : NSObject
 + (void)resetWithDisplayHz:(NSInteger)hz;
++ (void)resetWithDisplayHz:(NSInteger)hz isPhone:(BOOL)isPhone phoneHighRefresh:(BOOL)phoneHighRefresh;
 + (void)attachLayer:(id)layer;
 + (void)detachLayer:(id)layer;
 + (void)applyUserFpsCap:(int)cap;
@@ -73,6 +74,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (double)totalSleepSeconds;
 + (void)resetSleepStats;
 + (nullable NSString *)takeLatencyLine;
++ (nullable NSString *)takeShownLine;
 @end
 
 NS_ASSUME_NONNULL_END

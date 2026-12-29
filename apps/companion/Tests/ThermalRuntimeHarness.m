@@ -64,6 +64,7 @@ static _Atomic int sp_test_sleep_count;
 static double sp_test_last_sleep_s;
 static double sp_test_total_sleep_s;
 static double sp_test_sleep_overshoot_s;
+static int sp_test_phone_high_refresh;
 
 static BOOL sp_gpu_is_paused(void) {
     return atomic_load_explicit(&sp_test_gpu_paused, memory_order_acquire) != 0;
@@ -188,6 +189,10 @@ static void sp_thermal_sleep_seconds(double s) {
 @implementation SPThermalRuntimeHarness
 
 + (void)resetWithDisplayHz:(NSInteger)hz {
+    [self resetWithDisplayHz:hz isPhone:NO phoneHighRefresh:NO];
+}
+
++ (void)resetWithDisplayHz:(NSInteger)hz isPhone:(BOOL)isPhone phoneHighRefresh:(BOOL)phoneHighRefresh {
     dispatch_sync(sp_thermal_present_queue(), ^{
         [sp_thermal_deferred_queue removeAllObjects];
     });
@@ -195,6 +200,8 @@ static void sp_thermal_sleep_seconds(double s) {
     memset(&sp_thermal_st, 0, sizeof sp_thermal_st);
     sp_thermal_pacer_reset(&sp_thermal_pacer, 0);
     memset(&sp_thermal_latency, 0, sizeof sp_thermal_latency);
+    sp_thermal_cadence_reset(&sp_thermal_cadence);
+    memset(&sp_thermal_shown, 0, sizeof sp_thermal_shown);
     sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;
     sp_thermal_started = NO;
     sp_thermal_timing_gen = 0;
@@ -232,6 +239,8 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_test_last_sleep_s = 0.0;
     sp_test_total_sleep_s = 0.0;
     sp_test_sleep_overshoot_s = 0.0;
+    sp_test_phone_high_refresh = phoneHighRefresh ? 1 : 0;
+    SPTestUIDevice.currentDevice.userInterfaceIdiom = isPhone ? SPTestUserInterfaceIdiomPhone : SPTestUserInterfaceIdiomPad;
 
     SPTestScreen *screen = [SPTestScreen new];
     screen.maximumFramesPerSecond = hz;
@@ -397,6 +406,12 @@ static void sp_thermal_sleep_seconds(double s) {
 + (nullable NSString *)takeLatencyLine {
     char buf[128];
     if (!sp_thermal_take_latency_line(buf, sizeof buf)) return nil;
+    return [NSString stringWithUTF8String:buf];
+}
+
++ (nullable NSString *)takeShownLine {
+    char buf[160];
+    if (!sp_thermal_take_shown_line(buf, sizeof buf)) return nil;
     return [NSString stringWithUTF8String:buf];
 }
 
