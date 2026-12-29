@@ -33,6 +33,14 @@ static _Atomic uint64_t sp_stats_frames, sp_stats_slow, sp_stats_worst_ns, sp_st
 static uint64_t sp_stats_read_total_frames(void) {
     return atomic_load_explicit(&sp_stats_frames, memory_order_relaxed);
 }
+
+// Whether the process has already received a memory warning or has less than 256 MiB of jetsam
+// headroom left (os_proc_available_memory() returns 0 when no limit applies, e.g. on macOS).
+static BOOL sp_memory_under_pressure(void) {
+    if (atomic_load_explicit(&sp_frame_warned_ns, memory_order_relaxed) != 0) return YES;
+    size_t avail = os_proc_available_memory();
+    return avail > 0 && avail < (256u << 20);
+}
 #endif
 
 static void sp_stats_frame(id<MTLCommandBuffer> cb) {

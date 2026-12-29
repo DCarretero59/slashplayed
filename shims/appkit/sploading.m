@@ -31,6 +31,9 @@ static int sp_loading_drill = -2;  // SP_LOADING_DRILL: -2 none, -1 `loading`, e
 static UIActivityIndicatorView *sp_loading_spinner;
 static CFAbsoluteTime sp_loading_since;
 static _Atomic int sp_loading_presented;  // the client's first present has been seen
+#if !TARGET_OS_VISION
+static void sp_keyboard_warm(void);  // spkeyboard.m
+#endif
 
 // Its own lines, "[sp:AppKit] loading: …", like the launcher's "[sp:launch] update: …": not through
 // sp_stub_log, whose "stub hit:" is for the client's calls into stubs, which these aren't.
@@ -213,4 +216,7 @@ __attribute__((visibility("default"))) void sp_uikit_loading(const char *title) 
         else dispatch_async(dispatch_get_main_queue(), ^{ sp_loading_show_progress(percent); });
     }];
     sp_loading_attach();
+#if !TARGET_OS_VISION
+    if (sp_loading_view) sp_keyboard_warm();
+#endif
 }

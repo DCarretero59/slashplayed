@@ -157,6 +157,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- Opening the on-screen keyboard for the first time in a game on iPhone or iPad no longer freezes the game
+  for a fraction of a second while iOS loads the keyboard. Slashplayed now loads the keyboard quietly
+  behind the loading screen before the game begins, skipping it when a hardware keyboard is attached or
+  memory is tight.
 - When your Mac doesn't have enough free space to pack only the games ticked for your iPad, iPhone, or
   Vision Pro, **Copy Game Files from This Mac** now stops before copying anything and tells you how much
   space your Mac needs and has, instead of silently copying all of your Mac's unpacked game files (for

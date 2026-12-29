@@ -40,6 +40,7 @@
 // started or ended. The buffer is emptied at every Return, Paste, and Done, and when the game is touched.
 
 #if !TARGET_OS_VISION
+#include <time.h>
 #define SP_KB_LINKAGE static
 #include "spkeyboardpaste.m"
 
@@ -696,6 +697,123 @@ static NSRange sp_kb_clamp(NSRange r, NSUInteger len) {
 }
 @end
 
+// ---- prewarming UIKit and TextInputUI's keyboard subsystem
+
+// Lightweight throwaway UITextInput used once while the loading screen is up to warm UIKit and
+// TextInputUI's keyboard layout, font, and input-manager caches before the client's first frames.
+// Kept separate from SPKeyboardView so warming never touches SPKeyboardQueue, sp_events, the
+// keyboard bar, hover/zoom state, or "shown"/"closed" logs, while declaring identical
+// UITextInputTraits so UIKit loads the exact dark, non-auto-capitalizing keyboard.
+@interface SPKeyboardWarmView : UIView <UITextInput>
+@end
+
+@implementation SPKeyboardWarmView {
+    UITextInputStringTokenizer *_tokenizer;
+}
+@synthesize inputDelegate, markedTextStyle;
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (UIEditingInteractionConfiguration)editingInteractionConfiguration { return UIEditingInteractionConfigurationNone; }
+- (BOOL)hasText { return NO; }
+- (void)insertText:(NSString *)text {}
+- (void)deleteBackward {}
+- (NSString *)textInRange:(UITextRange *)range { return @""; }
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text {}
+- (UITextRange *)selectedTextRange { return sp_kb_range(NSMakeRange(0, 0)); }
+- (void)setSelectedTextRange:(UITextRange *)range {}
+- (UITextRange *)markedTextRange { return nil; }
+- (void)setMarkedText:(NSString *)text selectedRange:(NSRange)selectedRange {}
+- (void)unmarkText {}
+- (UITextPosition *)beginningOfDocument { SPTextPosition *p = [SPTextPosition new]; p.offset = 0; p.start = YES; return p; }
+- (UITextPosition *)endOfDocument { SPTextPosition *p = [SPTextPosition new]; p.offset = 0; return p; }
+- (UITextRange *)textRangeFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to { return sp_kb_range(NSMakeRange(0, 0)); }
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset { return nil; }
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position inDirection:(UITextLayoutDirection)direction
+                                  offset:(NSInteger)offset { return position; }
+- (NSComparisonResult)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other { return NSOrderedSame; }
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to { return 0; }
+- (id<UITextInputTokenizer>)tokenizer {
+    if (!_tokenizer) _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
+    return _tokenizer;
+}
+- (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(UITextLayoutDirection)direction { return range.end; }
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position
+                                       inDirection:(UITextLayoutDirection)direction { return sp_kb_range(NSMakeRange(0, 0)); }
+- (NSWritingDirection)baseWritingDirectionForPosition:(UITextPosition *)position
+                                          inDirection:(UITextStorageDirection)direction { return NSWritingDirectionNatural; }
+- (void)setBaseWritingDirection:(NSWritingDirection)writingDirection forRange:(UITextRange *)range {}
+- (CGRect)firstRectForRange:(UITextRange *)range { return CGRectZero; }
+- (CGRect)caretRectForPosition:(UITextPosition *)position { return CGRectZero; }
+- (NSArray<UITextSelectionRect *> *)selectionRectsForRange:(UITextRange *)range { return @[]; }
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point { return self.endOfDocument; }
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point withinRange:(UITextRange *)range { return range.end; }
+- (UITextRange *)characterRangeAtPoint:(CGPoint)point { return sp_kb_range(NSMakeRange(0, 0)); }
+- (UIView *)textInputView { return self; }
+
+// Identical UITextInputTraits to SPKeyboardView so UIKit caches the same dark, non-auto-cap layout.
+- (UIKeyboardAppearance)keyboardAppearance { return UIKeyboardAppearanceDark; }
+- (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
+- (UITextSmartQuotesType)smartQuotesType { return UITextSmartQuotesTypeNo; }
+- (UITextSmartDashesType)smartDashesType { return UITextSmartDashesTypeNo; }
+- (UITextInlinePredictionType)inlinePredictionType { return UITextInlinePredictionTypeNo; }
+- (UIWritingToolsBehavior)writingToolsBehavior { return UIWritingToolsBehaviorNone; }
+@end
+
+static BOOL sp_kb_warmed;
+static BOOL sp_kb_warming;
+
+#ifndef SP_KB_WARM_APP_ACTIVE
+static BOOL sp_kb_warm_app_active(UIView *host) {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return NO;
+    UIWindow *w = host.window;
+    if (!w || !w.isKeyWindow) return NO;
+    if (w.windowScene && w.windowScene.activationState != UISceneActivationStateForegroundActive) return NO;
+    if (w.rootViewController.presentedViewController) return NO;
+    return YES;
+}
+#define SP_KB_WARM_APP_ACTIVE(host) sp_kb_warm_app_active(host)
+#endif
+
+static BOOL sp_keyboard_up(void);
+
+// Runs once per process after the loading screen is committed and before the client's first frames.
+// Synchronous become+resign inside performWithoutAnimation: with Core Animation actions disabled
+// loads the keyboard subsystem without ever committing a visible keyboard frame, then immediately
+// restores SPInputView as first responder. SP_KEYBOARD_WARM=0 disables it.
+static void sp_keyboard_warm(void) {
+    if (sp_kb_warmed) return;
+    sp_kb_warmed = YES;
+    const char *env = getenv("SP_KEYBOARD_WARM");
+    if (env && !strcmp(env, "0")) return;
+    if (sp_keyboard_up()) return;
+    if (GCKeyboard.coalescedKeyboard) return;
+    if (sp_memory_under_pressure()) return;
+    SPInputView *host = (SPInputView *)sp_window.rootViewController.view;
+    if (![host isKindOfClass:SPInputView.class]) return;
+    if (!SP_KB_WARM_APP_ACTIVE(host)) return;
+
+    sp_kb_warming = YES;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    __block BOOL became = NO;
+    Class transaction = NSClassFromString(@"CATransaction");
+    [transaction begin];
+    [transaction setDisableActions:YES];
+    [UIView performWithoutAnimation:^{
+        SPKeyboardWarmView *warm = [[SPKeyboardWarmView alloc] initWithFrame:CGRectZero];
+        [host addSubview:warm];
+        became = [warm becomeFirstResponder];
+        if (became) [warm resignFirstResponder];
+        [warm removeFromSuperview];
+        if (!sp_window.rootViewController.presentedViewController && !sp_keyboard_up())
+            [host becomeFirstResponder];
+    }];
+    [transaction commit];
+    double ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
+    sp_kb_warming = NO;
+    sp_keyboard_say([NSString stringWithFormat:@"warmed in %.1f ms%s", ms, became ? "" : " (skipped by UIKit)"]);
+}
+
 // ---- for spevent.m
 
 static BOOL sp_keyboard_up(void) {
@@ -727,7 +845,7 @@ static void sp_keyboard_open(CGRect target) {
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserverForName:UIKeyboardWillChangeFrameNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *n) {
-            if (!sp_keyboard_up() || !sp_kb_host.window) return;
+            if (sp_kb_warming || !sp_keyboard_up() || !sp_kb_host.window) return;
             UIWindow *w = sp_kb_host.window;
             CGRect kb = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
             sp_kb_frame = [w convertRect:kb fromCoordinateSpace:w.windowScene.screen.coordinateSpace];
@@ -735,6 +853,7 @@ static void sp_keyboard_open(CGRect target) {
         }];
         [nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *n) {
+            if (sp_kb_warming) return;
             sp_kb_frame = CGRectZero;
             sp_kb_apply_zoom(n.userInfo);
         }];

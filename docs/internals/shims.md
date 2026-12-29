@@ -467,7 +467,18 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   Since the menu is out of sight there and a tap on a box brings nothing up (GitHub issue #158, an
   authenticator's code), a Keyboard button sits in the game's top right until the strip first shows, while
   no keyboard is up and none is connected; it opens the keyboard at the last touch on the game, or the
-  game's middle.
+  game's middle. To avoid a 0.24-0.57 s main-thread stall on the first in-game opening while UIKit and
+  TextInputUI load the keyboard's layout, font, and input-manager caches, `sploading.m` calls
+  `sp_keyboard_warm` once per process right after the loading screen is committed and before the client's
+  first frames (iPhone and iPad only). It uses a separate zero-frame `SPKeyboardWarmView` (`UITextInput`
+  with identical `UITextInputTraits`) that becomes and immediately resigns first responder inside
+  `performWithoutAnimation:` with Core Animation actions disabled, then restores `SPInputView` as first
+  responder and logs one timing line (`keyboard: warmed in ... ms`), leaving `SPKeyboardView`, the key
+  queue, zoom, and hover state untouched. It is skipped when `SP_KEYBOARD_WARM=0`, when a hardware
+  keyboard is connected, under memory pressure (a prior memory warning or under 256 MiB of jetsam
+  headroom), or when the app or scene isn't foreground-active and key without a presented controller
+  (covering Stage Manager and modal screens). `KeyboardTraitsTests` checks the traits, the once-only and
+  skip guards, and that the first real opening still works afterwards.
 - **Mouselook.** The client hides the cursor, dissociates it from the mouse and reads drag deltas. The
   CoreGraphics shim's cursor calls go to the AppKit shim; while dissociated, deltas come from
   `GCMouse`'s raw movement and the position stays put. iPadOS honours pointer lock, so it's on by

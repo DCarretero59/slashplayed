@@ -32,4 +32,9 @@ final class KeyboardTraitsTests: XCTestCase {
 
     func testTheLoginScreensKeyboardHasNoAutomaticCapitals() throws { try check("login") }
     func testChatsKeyboardHasNoAutomaticCapitals() throws { try check("chat") }
+    func testKeyboardWarmRunsOnceLeavesStateCleanAndFirstOpenWorks() throws { try check("warm-once") }
+    func testKeyboardWarmSkippedWhenDisabledByEnv() throws { try check("warm-off") }
+    func testKeyboardWarmSkippedWithHardwareKeyboard() throws { try check("warm-hwkb") }
+    func testKeyboardWarmSkippedUnderMemoryPressure() throws { try check("warm-mem") }
+    func testKeyboardWarmSkippedWhenAppInactive() throws { try check("warm-inactive") }
 }
