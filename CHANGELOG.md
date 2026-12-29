@@ -92,6 +92,7 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- Checking for addon updates on the device takes less time if you have many addons you added by hand.
 - The first start of a game with no game data should be shorter on Wi-Fi: Slashplayed now downloads the lists
   of game data the game needs first, many at a time, while you sign in. After a patch it gets the new ones
   the same way. On cellular, in Low Data Mode, or with little space left, the game gets them itself, as before.

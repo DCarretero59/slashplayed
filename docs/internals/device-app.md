@@ -522,6 +522,10 @@ least one game has addons Slashplayed installed, the start screen runs a check i
 reconciles any pending staging journals and stops any further swap under `swap_lock()`, since the game reads
 `AddOns/` from then on.
 
+Every check lists the folders in `AddOns/` to find recorded addons still on disk and their dependencies.
+Automatic updates stop at the recorded rows. Manual updates also read the TOCs of hand-added folders
+matched to the catalog. Only the Installed list groups the remaining folders and reads their TOCs.
+
 The check runs up to six repository queries in parallel. It reuses release metadata across games and
 checks pinned digests even on unchanged tags. For older public links without digest pins it can confirm
 an unchanged tag with a HEAD request to github.com, whose redirect counts only when it's to that repository's

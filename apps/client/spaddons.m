@@ -1508,7 +1508,15 @@ static NSString *toc_version(NSDictionary *fields) {
     return [v containsString:@"@"] ? nil : v;  // an unpackaged "@project-version@"
 }
 
-NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDictionary *catalog, NSString *flavor) {
+static NSArray<NSDictionary *> *sorted_addon_rows(NSMutableArray *rows) {
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+    }];
+    return rows;
+}
+
+NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDictionary *catalog, NSString *flavor,
+                                      SPAddonListScope scope) {
     NSString *dir = addons_dir(game);
     NSArray<NSString *> *present = folders_in(dir);
     NSSet<NSString *> *presentSet = [NSSet setWithArray:present];
@@ -1584,6 +1592,10 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
         }
         [rows addObject:row];
     }
+    // Automatic updates stop at the record. Keep the full folder inventory above for missing
+    // dependencies and case-only renames, but no hand-added folder needs its contents read.
+    if (scope == SPAddonListScopeAutomaticUpdates) return sorted_addon_rows(rows);
+
     // Folders added by hand that a catalog addon installs: updatable from it.
     for (NSDictionary *e in offered.allValues) {
         NSDictionary *ef = [e[@"file"] isKindOfClass:NSDictionary.class] ? e[@"file"] : nil;
@@ -1605,6 +1617,10 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
         if (is_sha256(ef[@"sha256"])) row[@"latest_sha256"] = [ef[@"sha256"] lowercaseString];
         [rows addObject:row];
     }
+    // Even Update All has no source for the remaining folders. Only the Installed screen
+    // needs to group them by prefix and read each group's TOC for its title and version.
+    if (scope == SPAddonListScopeManualUpdates) return sorted_addon_rows(rows);
+
     // The rest, updated by hand: one row per folder, with the folders named after another's prefix under it.
     NSArray<NSString *> *rest = case_sorted(left);
     NSMutableDictionary<NSString *, NSMutableArray *> *groups = [NSMutableDictionary dictionary];
@@ -1622,10 +1638,7 @@ NSArray<NSDictionary *> *sp_addons_list(NSString *game, NSString *record, NSDict
                           @"version": toc_version(toc) ?: @"", @"source": @"hand", @"folders": groups[owner],
                           @"needs": needs(toc_requires(toc))}];
     }
-    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
-    }];
-    return rows;
+    return sorted_addon_rows(rows);
 }
 
 // ---- GitHub
@@ -3290,7 +3303,8 @@ static NSArray<NSDictionary *> *updates_for(NSString *flavor, NSDictionary *cata
                                             NSMutableArray<NSString *> *problems) {
     NSMutableArray *out = [NSMutableArray array];
     NSArray *offered = sp_addons_offered(catalog, flavor);
-    for (NSDictionary *row in sp_addons_list(game, record, catalog, flavor)) {
+    SPAddonListScope scope = recorded ? SPAddonListScopeAutomaticUpdates : SPAddonListScopeManualUpdates;
+    for (NSDictionary *row in sp_addons_list(game, record, catalog, flavor, scope)) {
         if (![row[@"update"] boolValue] || (only && ![only containsObject:row[@"id"]])) continue;
         if (recorded && row[@"catalog"]) continue;  // hand-added folders update only on a tap
         if (recorded && [row[@"source"] isEqual:@"github"] && !positive_id(row[@"repo_id"])) {
@@ -3527,7 +3541,7 @@ static NSDictionary *refresh_catalog(SPAddonsFetch fetch, NSString **problem) {
 }
 
 NSArray<NSDictionary *> *sp_addons_rows(NSString *flavor) {
-    return sp_addons_list(game_path(flavor), record_path(flavor), sp_addons_cached_catalog(), flavor);
+    return sp_addons_list(game_path(flavor), record_path(flavor), sp_addons_cached_catalog(), flavor, SPAddonListScopeInstalled);
 }
 
 NSArray<NSDictionary *> *sp_addons_browse(NSString *flavor) {
