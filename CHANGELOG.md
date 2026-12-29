@@ -84,6 +84,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- The first start of a game with no game data should be shorter on Wi-Fi: Slashplayed now downloads the lists
+  of game data the game needs first, many at a time, while you sign in. After a patch it gets the new ones
+  the same way. On cellular, in Low Data Mode, or with little space left, the game gets them itself, as before.
 - **Device > Sync Addons & Profiles…** in the Mac companion now sends `Interface/AddOns/` files in
   verified folder batches instead of one by one, cutting a large first-time addon sync from tens of
   thousands of transfers to dozens while keeping `SavedVariables`, `EllesmereUI.lua` scale preservation,

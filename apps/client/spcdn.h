@@ -64,6 +64,11 @@ SPStream sp_cdn_stream(double timeout, void (^_Nullable progress)(unsigned long 
 BOOL sp_cdn_store_config(NSArray<NSURL *> *servers, NSString *key, SPFetch fetch, NSString *data,
                          unsigned long long *fetched, NSString *_Nullable *_Nonnull problem);
 
+// Whether `s` is one of the CDN's keys (32 lowercase hex digits), so safe in a path, and where the CDN keeps the
+// `kind` (config, data, patch) file it names: <kind>/ab/cd/abcd…. For spindexes.m.
+BOOL sp_cdn_is_key(NSString *s);
+NSString *sp_cdn_path(NSString *kind, NSString *key);
+
 // Whether version `a` is a later one than `b` (.build.info's Version: 1.15.9.70003, part by part as
 // numbers), as the companion's GameStore.isVersion: NO when either isn't all numbers.
 BOOL sp_version_newer(NSString *_Nullable a, NSString *_Nullable b);

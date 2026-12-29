@@ -46,7 +46,8 @@ the owner asks for it.
   installed, `Library/spaddons-<flavor>.json`; Foundation only, tested in the companion's `AddonsTests`; its Settings pages are
   `spaddonsscreen.swift`), `sppatch.m` (the check for a newer build; its screen is `sppatchscreen.swift`; it fetches the new client with
   `spcdn.m`, the port of `BlizzardCDN.swift`, and checks its imports with `spbind.m`; both Foundation only,
-  tested in the companion's tests; an Update or an install puts that slice in place, signing nothing), `spapple.m` (the
+  tested in the companion's tests; an Update or an install puts that slice in place, signing nothing), `spindexes.m` (the
+  CDN indexes the game data lacks, fetched before the client starts; Foundation only, tested in `IndexFetchTests`), `spapple.m` (the
   Apple token: the one file that holds it, and the app's renewed profiles from Apple through `spapple/`, a Rust
   static library on the vendored isideload, `scripts/build-spapple.sh`; the helper installs them through misagent,
   `spjit.m`'s `sp_jit_profiles`; and the optional Apple sign-in that makes a token on the device, its screen

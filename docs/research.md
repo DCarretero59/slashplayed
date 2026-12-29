@@ -360,6 +360,62 @@ shims: its connections and the sandbox redirects need nothing more. The tests:
   (NPC dialogs, the map) can sit under it, depending on which way the iPhone is turned. The app
   needs to keep the game's window inside the safe area.
 
+## Fetching the CDN indexes (2026-12-29)
+
+Can the launcher fetch what the client streams many times faster than the client does? For the CDN indexes, yes.
+Measured on an M4 Mac over its home connection, against Blizzard's HTTPS CDN with the launcher's own code. The set
+is everything the current CDN config names (all of the games share one): 1,508 files, 158.3 MB. Every file matched
+its name in every run.
+
+| At a time | First run | Second run | MB/s |
+|---|---|---|---|
+| 1 | 37.9 s | 25.9 s | 4.2–6.1 |
+| 4 | 7.5 s | 6.5 s | 21–24 |
+| 8 | 11.0 s (the first run of all) | 3.5 s | 14–45 |
+| 16 | 2.4 s | 2.4 s | 66 |
+
+`spindexes.m` itself, with its checks, flushes, and renames: 3.2 s from empty, and 0.5 s for 102 missing indexes
+(10.7 MB), as many as a patch brought in the test above. Its peak was 28 MB of memory.
+
+- **One HTTP/2 connection** carried every run, so the pace is the number of requests under way, not of
+  connections: an index is 0.1 MB, and asked for one at a time, most of the time is spent waiting for an answer.
+- **The 322 MB** the iPhone's store had after 30 s isn't all download. The config names 158 MB of indexes, and two
+  group indexes that aren't on the CDN, which the client makes from the others and which are about as big again.
+- **The config's `archives-index-size` list isn't in its `archives` list's order**: only its sum is of use.
+
+**Why the client's pace is what it is.**
+
+- *Known.* It isn't the CDN or the network, on the Mac or on the iPhone (25 MB/s bursts). The shims add no wait:
+  the client's sleeps, `select`, `poll`, `kqueue`, and `fsync` go straight to the system, and its socket reads and
+  writes go through a shim that only passes them on. On Wi-Fi a
+  download's socket gets `TCP_NODELAY` and nothing else, with no buffer size or service class set. Only cellular
+  and hotspots get the background service class. Threads keep the QoS the client gave them unless `SP_QOS_SHAPE=1`.
+  Rounded `msync` calls cost 19 µs each on an M4, and a redirected path a few µs.
+- *Likely.* The client asks for its content in small pieces, few at a time, so each waits out a round trip. Its
+  4.7 MB/s on the Mac is what our own fetch of 0.1 MB files gets one at a time, and an iPhone's Wi-Fi answers later.
+- *Unknown.* How many requests it has under way, and whether iOS's timer coalescing or its slower cores for
+  background threads explain the rest of the gap to the Mac.
+
+**The content itself: studied, not built.** From empty, Classic Era's store was 2.9 GB at the end of a first launch
+that took a few minutes; an update is some 35 MB (Classic Era) to 417 MB (Retail). Fetching that ahead needs three
+things:
+
+1. *Which blocks.* The config, the encoding file, and the archives' indexes give every block of a build and where
+   it is on the CDN. They don't say which ones a start needs: that's the client's choice, by region, language, and
+   what it opens first. The whole of Classic Era is about 33 GB.
+2. *Writing the local store.* A block goes into a `data.NNN` archive after a 30-byte header, and into one of sixteen
+   `.idx` files with their own hashes and versions. `GameStoreCompactor.swift` writes both on the Mac, but as a whole
+   new store. Adding to one that a client wrote is new: its free space, its open archive, and its other per-product
+   index folders have to agree, or the client calls the data damaged.
+3. *Being the only writer.* The client can't be running, so all of it would be time in front of the player.
+
+At 16 requests a time the network part of 2.9 GB would be about a minute on this Mac's connection, so a first start
+could lose about a minute or more, and a Retail hotfix a few. The risk is high: a wrong index costs the player the
+whole store. A smaller step comes first: log, on a device, how many requests the client has under way and how long
+each takes. If it's one or two at a time, the pace can perhaps be raised without writing its store at all.
+
+Not run on a device yet: a start with the fetch, from an empty store or after a patch.
+
 ## Loading and signing images on the device (2026-10-24)
 
 Superseded: the launcher loads the unchanged client with spguest

@@ -107,6 +107,9 @@ static NSString *cdn_path(NSString *kind, NSString *key) {
     return [NSString stringWithFormat:@"%@/%@/%@/%@", kind, [key substringToIndex:2], [key substringWithRange:NSMakeRange(2, 2)], key];
 }
 
+BOOL sp_cdn_is_key(NSString *s) { return is_key(s); }
+NSString *sp_cdn_path(NSString *kind, NSString *key) { return cdn_path(kind, key); }
+
 // zlib (a Z chunk). `expected` when the size is known (a chunk table gives it), else 0. Only a first guess at
 // the buffer, and never past what zlib can make of `in` (1032 to 1), so a table can't ask for gigabytes.
 static NSData *inflate_all(NSData *in, NSUInteger expected) {

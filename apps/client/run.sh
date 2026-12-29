@@ -41,6 +41,7 @@
 # there (launcher.m's profiles_drill). SP_RENEW=now has the launcher renew the app's profiles from Apple with the
 # device's Apple token (push-apple-token.sh) however long they have left, SP_RENEW=off never (spapple.m's
 # sp_profiles_renew; it otherwise renews in their last 5 days).
+# SP_FETCH_INDEXES=0 leaves the CDN indexes to the game (launcher.m, spindexes.m), to time a start without them.
 # SP_SKIP_INTRO=1 starts the game without its intro movie or Retail's Screen Narrator question (launcher.m
 # skip_intro), for runs nobody watches. It sets them in the device's Config.wtf, so they stay skipped there.
 # SP_START=1 launches without naming a game, as the home screen does, so the start screen shows (spstart.m)
@@ -113,6 +114,7 @@ fi
 [ -n "$SP_LOADING_DRILL" ] && export DEVICECTL_CHILD_SP_LOADING_DRILL=$SP_LOADING_DRILL
 [ -n "$SP_PROFILES_DRILL" ] && export DEVICECTL_CHILD_SP_PROFILES_DRILL=$SP_PROFILES_DRILL
 [ -n "$SP_RENEW" ] && export DEVICECTL_CHILD_SP_RENEW=$SP_RENEW
+[ -n "$SP_FETCH_INDEXES" ] && export DEVICECTL_CHILD_SP_FETCH_INDEXES=$SP_FETCH_INDEXES
 [ -n "$SP_SKIP_INTRO" ] && export DEVICECTL_CHILD_SP_SKIP_INTRO=$SP_SKIP_INTRO
 [ -n "$SP_VPN_NO_LOCALDEVVPN" ] && export DEVICECTL_CHILD_SP_VPN_NO_LOCALDEVVPN=$SP_VPN_NO_LOCALDEVVPN
 [ -n "$SP_VPN_NO_TUNNEL" ] && export DEVICECTL_CHILD_SP_VPN_NO_TUNNEL=$SP_VPN_NO_TUNNEL
