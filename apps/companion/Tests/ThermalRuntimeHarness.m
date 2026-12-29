@@ -200,10 +200,13 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_thermal_timing_gen = 0;
     sp_thermal_last_poll_ns = 0;
     sp_thermal_deferred_count = 0;
-    sp_thermal_inflight_drawables = 0;
+    sp_thermal_clear_inflight_locked();
+    sp_thermal_next_token_id = 0;
     sp_thermal_max_drawables = 3;
+    sp_thermal_last_published_fps = 0;
     sp_thermal_main_input_ns = 0;
     sp_thermal_main_input_valid = NO;
+    sp_thermal_main_was_held = NO;
     sp_thermal_last_paced_seq = UINT64_MAX;
     sp_thermal_live_cap_set = NO;
     sp_thermal_live_cap = 0;
@@ -292,6 +295,20 @@ static void sp_thermal_sleep_seconds(double s) {
 
 + (int)capQueueHoldingFlag {
     return atomic_load_explicit(&sp_thermal_cap_queue_holding, memory_order_acquire);
+}
+
++ (int)pacerDisabledFlag {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    int d = sp_thermal_pacer.disabled;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return d;
+}
+
++ (sp_thermal_pacer_disable_reason)pacerDisableReason {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    sp_thermal_pacer_disable_reason r = sp_thermal_pacer.disable_reason;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return r;
 }
 
 + (int)inflightDrawables {
