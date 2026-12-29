@@ -187,12 +187,14 @@ static double sp_stats_second = 1e9;         // the tests' is shorter
 #define SP_WINDOW_LEAST 1.0                  // seconds: under this a rate says nothing
 
 // Main thread. Only a store and a signal: the stats thread ends its window when it gets to run.
+static void sptr_wake_signal(void);
 static void sp_stats_set_mode(uint32_t mode) {
     uint32_t was = atomic_load_explicit(&sp_stats_mode, memory_order_relaxed);
     if ((was & 3) == mode) return;
     atomic_store_explicit(&sp_stats_mode_at, sp_frame_now(), memory_order_relaxed);
     atomic_store_explicit(&sp_stats_mode, ((was >> 2) + 1) << 2 | mode, memory_order_release);
     dispatch_semaphore_signal(sp_stats_wake);
+    sptr_wake_signal();
 }
 
 // Sleeps that many seconds; YES at once when the mode isn't `mode` any more.
@@ -324,6 +326,7 @@ static void *sp_stats_watch(void *unused) {
 }
 
 #include "sphitch.m"
+#include "spthreads.m"
 
 static void sp_stats_start(void) {
     static BOOL started;
@@ -337,6 +340,7 @@ static void sp_stats_start(void) {
     pthread_create(&t, NULL, sp_stats_watch, NULL);
     pthread_detach(t);
     sphi_start();
+    sptr_start();
     NSSet *thermal = [NSSet setWithObjects:NSProcessInfoThermalStateDidChangeNotification,
                                            NSProcessInfoPowerStateDidChangeNotification, nil];
     NSDictionary<NSNotificationName, NSString *> *events = @{

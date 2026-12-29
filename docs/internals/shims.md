@@ -1159,6 +1159,46 @@ present is 80 ms old and looks again, about 12 times a second, and only a gap ov
 off. With `SP_HOVER_OFF=1` the presents aren't hooked, so it never sees a frame. The companion's `HitchTests` run it on a
 toy client.
 
+### What the other threads were doing (SP_THREAD_REPORT)
+
+`stats:` lists only the busiest three threads by CPU percentage, and `SP_HITCH_STACKS` samples only the main thread.
+`SP_THREAD_REPORT=<seconds>` (off by default; `1` is 30 s, clamped to 5–600 s) has `shims/appkit/spthreads.m` log,
+every interval in active play, per thread name: CPU ms per frame (and percentage of one core), share of that CPU on
+the fast cores (`PROC_PIDTHREADCOUNTS`, or `?` when unavailable), priority, process-wide context switches
+(`TASK_EVENTS_INFO`) and wakeups (`RUSAGE_INFO_V6`) per second (XNU exposes those per task, not per thread), and
+bounded stack samples of up to three busiest non-main threads (made-up figures and names):
+
+```
+[sp:AppKit] threads: 30.0 s (1800 frames, 60.0 fps) | 58 threads | csw 4200/s, wakeups 280/s (idle 90/s)
+  main                               7.10 ms/f ( 42.6%) fast  41% pri 47
+  Worker 0                           1.15 ms/f (  6.9%) fast  32% pri 37
+  Worker 1                           1.10 ms/f (  6.6%) fast  28% pri 37
+  other 55                           0.40 ms/f (  2.4%)
+  samples: Worker 0 (6 samples, 2 waiting)
+    4x running:
+      0 libspMetal.dylib+0x1200 (sp_metal_commit) < Metal+0x4400 (-[MTLIOAccelCommandBuffer commit])
+      1 libsystem_pthread.dylib+0x6ce4 (_pthread_start)
+    2x waiting:
+      0 libsystem_kernel.dylib+0xbb4 (__psynch_cvwait)
+  cost: 0.22 ms cpu (outside samples) | 12 samples (stopped 24 us max, 180 us total)
+```
+
+- **Zero cost when off.** Off, `sptr_start` runs one `getenv` and returns: no thread, no semaphore, and no buffer is
+  allocated.
+- **Bounded cost and sampling.** Outside the samples, a report costs under 1 ms of CPU (idle threads skip the kernel's
+  per-tid `PROC_PIDTHREADCOUNTS` lookup, and PC symbol lookups are cached across reports). Sampling is capped to at most
+  3 non-main threads, 6 samples per thread spaced by 5 ms, 80 ms of wall time, and 2 ms of cumulative thread-stopped
+  time per report.
+- **Same lock-safety rules as `SP_HITCH_STACKS`.** It shares `spstack.h` (`sp_stack_sample`), pre-touches its stack
+  copy page and sample buffers before any `thread_suspend`, raises its own QoS to user-interactive only for the brief
+  sampling burst so it cannot be preempted while holding a target stopped, and never suspends itself, the main thread,
+  or `sp hitch`. Between `thread_suspend` and `thread_resume`, nothing allocates, locks, logs, or resolves symbols. If
+  the app leaves active play mid-report, sampling aborts immediately and the partial report is discarded.
+- **Private log only.** Because stacks can contain image+offset frames from the client, reports go straight to `stderr`
+  (`Documents/spconsole.log`), never `os_log`, and must never be posted publicly. `apps/client/run.sh` forwards
+  `SP_THREAD_REPORT`. The companion's `ThreadReportTests` cover parsing, off-mode zero allocation, reporting,
+  malloc-lock safety, threads exiting mid-read, 100+ threads, and backgrounding mid-report.
+
 ## Logs and diagnostics
 
 On the device the libSystem shim copies stderr to `Documents/spconsole.log` (older launches rotate to
