@@ -160,7 +160,8 @@ static void *flow_main(void *unused) {
     for (;; usleep(25000)) flow_one();
     return NULL;
 }
-static int times(NSString *s) { return (int)[log_text() componentsSeparatedByString:s].count - 1; }
+// Lines that begin so. Under Xcode the os_log copy of each is in stderr too, behind a date.
+static int times(NSString *s) { return (int)[log_text() componentsSeparatedByString:[@"\n[sp:AppKit] " stringByAppendingString:s]].count - 1; }
 static void wait_is_over(void) {
     os_unfair_lock_lock(&sppl_lock);
     sppl_now.not_before = 0;
