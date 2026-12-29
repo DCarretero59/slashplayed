@@ -256,7 +256,8 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
     double nd_s = token ? token->_ndS : 0.0;
     int was_held = (token && token->_wasHeld) ? 1 : 0;
     BOOL should_drain = NO;
-    int fell_back = 0;
+    int fell_back = 0, retried_fps = 0;
+    double retry_wait_s = 0.0;
     int fb_from = 0, fb_to = 0, fb_on = 0, fb_early = 0, fb_late = 0;
     sp_thermal_pacer_disable_reason disabled_reason = SP_PACER_DISABLE_NONE;
     os_unfair_lock_lock(&sp_thermal_lock);
@@ -282,16 +283,22 @@ static void sp_thermal_finish_present(uint64_t gen, uint64_t present_id, double 
             if (fell_back) {
                 sp_thermal_pacer_reset(&sp_thermal_pacer, 1);
                 if (sp_thermal_publish_locked()) should_drain = YES;
+            } else if (sp_thermal_retry_failed_rate(&sp_thermal_st, pt)) {
+                retried_fps = sp_thermal_effective_fps(&sp_thermal_st);
+                if (sp_thermal_publish_locked()) should_drain = YES;
             }
+            retry_wait_s = sp_thermal_st.retry_wait_s;
         }
     }
     if (sp_thermal_deferred_count > 0) should_drain = YES;
     os_unfair_lock_unlock(&sp_thermal_lock);
     if (disabled_reason != SP_PACER_DISABLE_NONE) sp_thermal_log_pacer_disabled(disabled_reason);
     if (fell_back) {
-        sp_thermal_say([NSString stringWithFormat:@"display not following %d fps (on time %d/%d, early %d, late %d); falling back to %d fps",
-                        fb_from, fb_on, SP_THERMAL_CADENCE_WINDOW, fb_early, fb_late, fb_to]);
+        sp_thermal_say([NSString stringWithFormat:@"display not following %d fps (on time %d/%d, early %d, late %d); falling back to %d fps for %.0f s",
+                        fb_from, fb_on, SP_THERMAL_CADENCE_WINDOW, fb_early, fb_late, fb_to, retry_wait_s]);
     }
+    if (retried_fps)
+        sp_thermal_say([NSString stringWithFormat:@"trying %d fps again after %.0f s", retried_fps, retry_wait_s]);
     if (should_drain) sp_thermal_drain_deferred_async();
 }
 

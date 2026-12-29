@@ -430,6 +430,29 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertTrue(shownLine.contains("1 late "), "got: \(shownLine)")
         XCTAssertTrue(shownLine.contains("later "), "got: \(shownLine)")
         XCTAssertNil(SPThermalRuntimeHarness.takeShownLine(), "second take in same empty window must be nil")
+
+        // 5 s of even 30 fps later the screen is asked for 40 again, and with 25 ms steps it stays.
+        func show(_ i: Int, gap: Double) {
+            let d = SPTestThermalDrawable(label: "back\(i)", layer: layer)
+            let cb = SPTestThermalCommandBuffer()
+            XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+            ))
+            cb.fireScheduled()
+            SPThermalRuntimeHarness.flushPresentQueue()
+            cb.status = MTLCommandBufferStatus.completed.rawValue
+            cb.gpuEndTime = t + 0.010
+            t += gap
+            d.completePresented(atTime: t)
+            SPThermalRuntimeHarness.flushPresentQueue()
+        }
+        for i in 0..<120 { show(i, gap: 1.0 / 30.0) }
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 30, "tried again too early")
+        for i in 120..<155 { show(i, gap: 1.0 / 30.0) }
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40, "40 fps wasn't tried again")
+        XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 40)
+        for i in 155..<500 { show(i, gap: 0.025) }
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40)
     }
 
     /// A 40 fps cap on a ProMotion iPhone asks the screen for 40 Hz, and nothing else does.

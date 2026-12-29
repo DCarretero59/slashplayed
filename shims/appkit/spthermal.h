@@ -49,9 +49,17 @@
 // bad windows (120 gaps, ~3 s) before falling back to the next lower even rate, so short bursts
 // never trigger a fallback. After Low Power Mode turns off, ignore the first 5 seconds so ProMotion
 // has time to leave 60 Hz before judging 40 fps.
+//
+// iOS also takes the rate away for a moment by itself, on a cool phone with nothing to do, so a rate that
+// failed is tried again: 5 s later, then after twice the last wait each time, up to 5 minutes. A try the
+// screen doesn't follow costs little, about 3 s in which 40 fps is shown on 60 Hz steps. A rate that held
+// for a minute starts at 5 s again.
 #define SP_THERMAL_CADENCE_WINDOW 60
 #define SP_THERMAL_CADENCE_BAD_WINDOWS 2
 #define SP_THERMAL_LOW_POWER_GRACE_S 5.0
+#define SP_THERMAL_RETRY_FIRST_S 5.0
+#define SP_THERMAL_RETRY_LONGEST_S 300.0
+#define SP_THERMAL_RETRY_HELD_S 60.0
 
 // Mirrors NSProcessInfoThermalState (0..3) without pulling in Foundation.
 typedef enum {
@@ -85,6 +93,9 @@ typedef struct {
     sp_thermal_level level;    // latest observed thermal level
     int thermal_cap;           // 0 = none, 40 = 120 Hz recovery, 30 = serious, 20 = critical
     unsigned int failed_rates; // bitmask of SP_THERMAL_FAILED_40
+    double retry_wait_s;       // the wait after the last failure; 0 before the first, or after a new pick
+    double retry_at_s;         // when the failed rate is tried again, on presentedTime's clock
+    double retried_s;          // when it last was; 0 for never
     int cooldown_active;       // 1 while waiting SP_THERMAL_COOLDOWN_NS before stepping up
     uint64_t cooldown_since_ns;
     double last_presented_s;   // latest actual hardware MTLDrawable.presentedTime (0 until reported)
@@ -387,7 +398,7 @@ SP_THERMAL_API int sp_thermal_next_lower_even_fps(int fps);
 SP_THERMAL_API sp_thermal_shown_bucket sp_thermal_classify_shown_gap(double gap_s, double step_s,
                                                                      int display_max_hz);
 
-// Resets cadence-guard tracking (preserves st->failed_rates).
+// Resets cadence-guard tracking (preserves st->failed_rates and its next try).
 SP_THERMAL_API void sp_thermal_cadence_reset(sp_thermal_cadence_guard *g);
 
 // Suppresses cadence-guard fallback evaluation until `now_s + duration_s` (e.g. 5 s after Low Power
@@ -410,5 +421,9 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
                                               double margin_s,
                                               int *from_fps_out, int *to_fps_out,
                                               int *on_time_out, int *early_out, int *late_out);
+
+// Forgets a failed rate once its wait is over (SP_THERMAL_RETRY_FIRST_S and on), so the cap has it again and the
+// cadence guard judges it anew. `now_s` is on presentedTime's clock. Returns 1 iff the effective rate changed.
+SP_THERMAL_API int sp_thermal_retry_failed_rate(sp_thermal_state *st, double now_s);
 
 #endif
