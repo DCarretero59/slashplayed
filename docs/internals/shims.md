@@ -1278,6 +1278,62 @@ figures and names):
   active. Hard caps stop further main sampling for the rest of a report if any sample exceeds 500 us or cumulative
   stopped time reaches 5,000 us (5 ms).
 
+### What lowers the fast cores' clock (SP_CLOCK_TRIAL)
+
+A measuring tool, off by default; no setting comes of it yet. In a crowded place at a 40 fps cap, an iPhone's fast cores
+run at about 4 GHz though most of what they do is wait for memory, for about twice the power that the same work takes
+at under 2 GHz. An app can't set a clock. iOS's performance controller picks it, from how long at least one of
+the app's threads runs, and from what each thread's class and priority say about it. `SP_CLOCK_TRIAL=1` tries what an app
+can say, with public calls (`shims/appkit/spclock.m`, its schedule in `spclock.h`).
+
+Each window of the `stats:` line (about 31 s) has one policy or none, A B A C A D …, so each policy has a baseline just
+before and just after it, and the phone getting warmer cancels out. `SP_CLOCK_TRIAL=2` to `6` begins with that policy
+instead, for a session that starts cool: a whole round takes a little over 6 minutes. In the order they're tried:
+
+| | Policy | Why |
+| --- | --- | --- |
+| 1 | main thread in the default class, pool at priority 20 | Both at once: nothing the app runs asks for speed as the user-interactive class does, and the pool's work may go to the slow cores. |
+| 2 | pool at priority 20 (the utility class's) | The client's five "ThreadPool High" threads do the part of a frame that can wait a little; the main thread is left alone. |
+| 3 | main thread in the default class, pool at that class's priority (31) | What a game on another engine [reported](https://forums.unrealengine.com/t/overheating-on-ios-devices-caused-by-high-cpu-power-impact/2735149): the same 60 fps on less battery, where the utility class halved the frame rate. |
+| 4 | main thread in the default class | 3's half, to tell which of the two did it. |
+| 5 | pool at priority 4 (background) | Keeps the pool off the fast cores altogether. The largest saving on a Mac, and the likeliest to make frames late. |
+| 6 | throughput tier 5 for the whole app | The one hint that says "slower is fine" and nothing else. A Mac ignores it. |
+
+**It needs** a frame rate cap, since a frame is only late against one, and `SP_MAIN_QOS=1`, without which the main thread
+has no class to give back and 1, 3, and 4 are skipped. A policy only follows a whole baseline window of play, under one
+cap, out of Low Power Mode, with at most 5% of its frames late. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes
+the same windows.
+
+**It leaves a policy** as soon as more than 5% of a window's frames are late (`cap shown:`'s count, a refresh or more),
+and doesn't use it again in that run. It also ends one when the cap changes, Low Power Mode comes on, or the app leaves
+the foreground. What it changed is undone before the window's lines are written, then read back from the kernel. Until all of it
+reads as before, no policy starts, and after five windows of play the trial stops and says to start the app again.
+
+The line comes after the window's others (made-up figures):
+
+```
+clock trial: 2 "pool utility", 31.0 s, cap 40 fps, late 3 of 1238 (0.2%) | main 15.1 ms/frame, 86% fast at 3.10 GHz, 1.3 per cycle, 14.2 mJ/frame | pool 27.3 ms/frame, 12% fast at 2.90 GHz, 1.1 per cycle, 9.8 mJ/frame | undone | next: 0 "baseline"
+```
+
+Compare a policy with the mean of the two baselines around it, and read `stats:` for the power of the whole phone. Leave
+out a policy whose two baselines differ, and any window with a loading screen in it.
+
+- **The undo decided what's here.** In [XNU](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/thread_policy.c),
+  any thread policy but the class itself, the latency and throughput tiers included, takes a thread out of its class for
+  good. So the main thread only changes class, the tier is the app's, and a pool thread that has a class is left alone.
+- **The main thread changes its own class** (only it can), in a run loop block. From a main queue block it doesn't
+  last: libdispatch gives the thread its old class back afterwards. It's looked at every second.
+- **A priority is read back more than once.** The kernel lends a thread that holds a lock the priority of one that waits
+  for it. One that the client has set meanwhile is the client's, and stays.
+- **Left out:** the latency tier (it makes every timer in the app coarser, the audio's and the frame pacer's too),
+  the main thread in the utility class, realtime threads and audio work intervals (the clock went up, or frames came late),
+  and splitting the main thread's work with waits (nothing saved once the pool fills them).
+- **On a Mac none of it lowers the clock** (an M4, a toy with the crowd's load); there it moves work to the slow cores.
+  Whether an iPhone's controller does more with it is what the trial is for.
+
+`ClockTrialTests` runs it on a toy client on the Mac, with every class, priority, and tier read from the kernel: the order,
+the undo, the early exit, and nothing at all when it's off.
+
 ## Logs and diagnostics
 
 On the device the libSystem shim copies stderr to `Documents/spconsole.log` (older launches rotate to
