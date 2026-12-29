@@ -376,3 +376,124 @@ SP_THERMAL_API const char *sp_thermal_level_name(sp_thermal_level level) {
     }
     return "?";
 }
+
+// ---- Start-of-frame cap pacer and input-to-shown latency stats ----
+
+SP_THERMAL_API int sp_thermal_parse_cap_queue_env(const char *env) {
+    return sp_thermal_parse_env_bool(env) == 0 ? 0 : 1;
+}
+
+SP_THERMAL_API void sp_thermal_pacer_reset(sp_thermal_pacer_state *p, int keep_disabled) {
+    if (!p) return;
+    int disabled = keep_disabled ? p->disabled : 0;
+    memset(p, 0, sizeof *p);
+    p->disabled = disabled;
+}
+
+SP_THERMAL_API void sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
+                                                  double presented_s, double gpu_end_s,
+                                                  double input_s, double nd_s,
+                                                  double step_s, int display_max_hz) {
+    if (!p || !isfinite(presented_s) || presented_s <= 0.0) return;
+    p->frames_since_present = 0;
+
+    double vsync = display_max_hz > 0 ? 1.0 / (double)display_max_hz : (1.0 / 60.0);
+    if (p->prev_presented_s > 0.0 && presented_s > p->prev_presented_s) {
+        double gap = presented_s - p->prev_presented_s;
+        if (step_s > 0.0 && gap > step_s + vsync * 0.5) {
+            p->backoff_frames = SP_THERMAL_PACER_BACKOFF_FRAMES;
+        }
+    }
+    if (presented_s > p->prev_presented_s) p->prev_presented_s = presented_s;
+
+    if (isfinite(gpu_end_s) && gpu_end_s > 0.0 && isfinite(input_s) && input_s > 0.0) {
+        double blocked = (isfinite(nd_s) && nd_s > 0.0) ? nd_s : 0.0;
+        double work = gpu_end_s - input_s - blocked;
+        if (work > 0.0 && work < 0.25) {
+            p->work_ring[p->work_idx] = work;
+            p->work_idx = (p->work_idx + 1) % SP_THERMAL_PACER_WINDOW;
+            if (p->work_count < SP_THERMAL_PACER_WINDOW) p->work_count++;
+            if (p->valid_presents < 1000000) p->valid_presents++;
+        }
+    }
+}
+
+SP_THERMAL_API void sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p) {
+    if (!p) return;
+    p->backoff_frames = SP_THERMAL_PACER_BACKOFF_FRAMES;
+    p->starvation_count++;
+    if (p->starvation_count >= SP_THERMAL_PACER_STARVATION_LIMIT) p->disabled = 1;
+}
+
+SP_THERMAL_API double sp_thermal_pacer_hold_duration(sp_thermal_pacer_state *p,
+                                                     double now_s, double last_presented_s,
+                                                     int pending_count, double step_s) {
+    if (!p || p->disabled) return 0.0;
+    if (step_s <= 0.0 || !isfinite(now_s) || !isfinite(last_presented_s) || last_presented_s <= 0.0)
+        return 0.0;
+    if (p->valid_presents < 3 || p->work_count <= 0) return 0.0;
+    if (p->frames_since_present > 6) return 0.0;
+    p->frames_since_present++;
+
+    if (p->backoff_frames > 0) {
+        p->backoff_frames--;
+        return 0.0;
+    }
+    // No recent presentation (loading screen, pause, or stalled driver): do not hold.
+    if (now_s < last_presented_s || now_s - last_presented_s > step_s * 2.0) return 0.0;
+
+    double max_work = 0.0;
+    for (int i = 0; i < p->work_count; i++) {
+        if (p->work_ring[i] > max_work) max_work = p->work_ring[i];
+    }
+    int q = pending_count > 0 ? pending_count : 0;
+    double need = max_work + SP_THERMAL_PACER_MARGIN_S;
+    double next_target = last_presented_s + step_s * (double)(q + 1);
+    double hold = (next_target - need) - now_s;
+    if (hold < 0.0005) return 0.0;
+    if (hold > step_s) hold = step_s;
+    return hold;
+}
+
+SP_THERMAL_API void sp_thermal_latency_record(sp_thermal_latency_stats *s, double latency_ms) {
+    if (!s || !isfinite(latency_ms) || latency_ms <= 0.0 || latency_ms > 2000.0) return;
+    int idx = s->total_seen;
+    s->total_seen++;
+    if (s->count < SP_THERMAL_LATENCY_CAP) {
+        s->samples_ms[s->count++] = (float)latency_ms;
+    } else {
+        // Simple deterministic stride overwrite so long windows stay bounded with zero allocation.
+        s->samples_ms[idx % SP_THERMAL_LATENCY_CAP] = (float)latency_ms;
+    }
+}
+
+static int sp_thermal_cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+SP_THERMAL_API int sp_thermal_latency_take(sp_thermal_latency_stats *s,
+                                           double *median_ms_out, double *p95_ms_out) {
+    if (median_ms_out) *median_ms_out = 0.0;
+    if (p95_ms_out) *p95_ms_out = 0.0;
+    if (!s || s->count <= 0) return 0;
+    int n = s->count;
+    float sorted[SP_THERMAL_LATENCY_CAP];
+    memcpy(sorted, s->samples_ms, (size_t)n * sizeof(float));
+    s->count = 0;
+    s->total_seen = 0;
+    qsort(sorted, (size_t)n, sizeof(float), sp_thermal_cmp_float);
+    if (median_ms_out) {
+        double idx = 0.50 * (double)(n - 1);
+        int lo = (int)floor(idx), hi = (int)ceil(idx);
+        *median_ms_out = lo == hi ? (double)sorted[lo]
+                                  : (double)sorted[lo] + ((double)sorted[hi] - (double)sorted[lo]) * (idx - (double)lo);
+    }
+    if (p95_ms_out) {
+        double idx = 0.95 * (double)(n - 1);
+        int lo = (int)floor(idx), hi = (int)ceil(idx);
+        *p95_ms_out = lo == hi ? (double)sorted[lo]
+                               : (double)sorted[lo] + ((double)sorted[hi] - (double)sorted[lo]) * (idx - (double)lo);
+    }
+    return n;
+}

@@ -95,6 +95,7 @@ static int sp_logged_events;
 static void sp_touchpad_poll(void);  // sptouchpad.m: touchpad swipes as F16-F19
 static void sp_clipboard_keep_paste(void);  // spclipboard.m: the edit menu's Paste, read with no prompt
 static void sp_keyboard_rotation(BOOL starting);  // spkeyboard.m: the iPhone's zoom comes off for a turn
+static void sp_thermal_pace_frame_start(void);  // spthermal.m: start-of-frame cap pacer (no-op when uncapped)
 
 // UIKit points in the scene window <-> AppKit points in the client's window. A point in the strip beside
 // the game converts to one outside the window (x < 0 or past its width), as on a Mac.
@@ -1882,6 +1883,7 @@ static void sp_quit_drill(NSApplication *app) {
 - (id)nextEventMatchingMask:(uint64_t)mask untilDate:(id)date inMode:(id)mode dequeue:(BOOL)dequeue {
     SP_LOG_ONCE("-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:] (pumps UIKit)");
     sp_quit_drill(self);
+    sp_thermal_pace_frame_start();
     // Drain already-queued matching events first. If none matches `mask` (including when unrelated
     // events sit in sp_events), pump UIKit once so restricted-mask queries can never starve UIKit.
     for (NSUInteger i = 0; i < sp_events.count; i++) {

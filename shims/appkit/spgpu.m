@@ -273,6 +273,9 @@ static id sp_gpu_next_drawable(id self, SEL _cmd) {
     uint64_t t = sp_gpu_now_ns();
     id d = orig(self, _cmd);
     sp_stats_drawable(sp_gpu_now_ns() - t);
+#if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
+    if (!d) sp_thermal_note_drawable_starvation();
+#endif
     return d;
 }
 

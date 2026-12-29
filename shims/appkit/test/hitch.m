@@ -50,6 +50,7 @@ static UIViewController *sp_make_root_view_controller(void) { return nil; }
 static int sp_thermal_current_effective_fps(void) { return 0; }
 static void sp_thermal_poll(void) {}
 static void sp_thermal_on_state_change(void) {}
+static BOOL sp_thermal_take_latency_line(char *out, size_t size) { (void)out; (void)size; return NO; }
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }

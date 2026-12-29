@@ -8,6 +8,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- When a **Frame Rate** cap (such as 30 fps or 40 fps) or **Thermal Saver** is active on iPhone or iPad,
+  Slashplayed now paces the start of each frame so touches and camera movement reach the screen with less
+  delay while keeping the same smooth frame rate. Uncapped play is unchanged.
+
 - When another VPN is on, Slashplayed's **Use Slashplayed's VPN?** screen now has an unticked **Don't ask
   again** option (off by default) so you can agree once to switch to Slashplayed's VPN automatically at every
   game start (turning your other VPN off and leaving it off afterwards) with no prompt and no extra wait. If

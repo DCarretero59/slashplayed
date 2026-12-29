@@ -32,6 +32,14 @@
 // Individual in-flight drawable tracking table size (CAMetalLayer holds 2-3 drawables at once).
 #define SP_THERMAL_PENDING_SLOTS 16
 
+// Start-of-frame cap pacer (Option B): rolling peak work window, late-frame backoff, and
+// per-stats-window input-sample-to-shown latency collector.
+#define SP_THERMAL_PACER_WINDOW 16
+#define SP_THERMAL_PACER_BACKOFF_FRAMES 4
+#define SP_THERMAL_PACER_STARVATION_LIMIT 3
+#define SP_THERMAL_PACER_MARGIN_S 0.0045
+#define SP_THERMAL_LATENCY_CAP 2048
+
 // Mirrors NSProcessInfoThermalState (0..3) without pulling in Foundation.
 typedef enum {
     SP_THERMAL_NOMINAL = 0,
@@ -174,5 +182,60 @@ SP_THERMAL_API void sp_thermal_reset_timing(sp_thermal_state *st);
 
 // Human-readable name matching spstats.m ("nominal", "fair", "SERIOUS", "CRITICAL").
 SP_THERMAL_API const char *sp_thermal_level_name(sp_thermal_level level);
+
+// ---- Start-of-frame cap pacer and input-to-shown latency stats ----
+
+typedef struct {
+    double work_ring[SP_THERMAL_PACER_WINDOW];  // recent input-to-GPU-end times minus nextDrawable wait (s)
+    int work_count;
+    int work_idx;
+    double prev_presented_s;    // previous actual hardware presentedTime (for late-frame detection)
+    int backoff_frames;         // remaining frames to skip holding after a late frame or starvation
+    int valid_presents;         // count of valid presented+GPUEndTime samples seen since reset
+    int frames_since_present;   // frames started since the last valid presented callback
+    int starvation_count;       // nil-drawable events while capped & active
+    int disabled;               // 1 after repeated starvation (session fallback to today's behavior)
+} sp_thermal_pacer_state;
+
+typedef struct {
+    float samples_ms[SP_THERMAL_LATENCY_CAP];
+    int count;
+    int total_seen;  // total samples recorded in this window (may exceed cap)
+} sp_thermal_latency_stats;
+
+// Parses SP_CAP_QUEUE: returns 0 when explicitly disabled ("0"/"false"/"off"/"no"), else 1 (default on).
+SP_THERMAL_API int sp_thermal_parse_cap_queue_env(const char *env);
+
+// Resets pacer timing state (on uncap, layer attach/detach, or background). Preserves `disabled`
+// only when `keep_disabled` is nonzero.
+SP_THERMAL_API void sp_thermal_pacer_reset(sp_thermal_pacer_state *p, int keep_disabled);
+
+// Records one presented frame's hardware timestamps (from MTLDrawable.addPresentedHandler:).
+// Detects late frames (gap > step + 0.5 vsync) for immediate backoff and updates the rolling-max
+// frame work window (gpu_end_s - input_s - nd_s).
+SP_THERMAL_API void sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
+                                                  double presented_s, double gpu_end_s,
+                                                  double input_s, double nd_s,
+                                                  double step_s, int display_max_hz);
+
+// Records drawable starvation (nil nextDrawable while capped and active): backs off immediately,
+// and latches `disabled = 1` after SP_THERMAL_PACER_STARVATION_LIMIT occurrences.
+SP_THERMAL_API void sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p);
+
+// Computes how long (seconds) to hold before sampling input for the next frame so it finishes just
+// in time for its target vsync with a short queue. Always returns 0.0 when disabled, uncapped,
+// warming up, in backoff, missing presented callbacks, or when the frame has no slack; never
+// exceeds `step_s`.
+SP_THERMAL_API double sp_thermal_pacer_hold_duration(sp_thermal_pacer_state *p,
+                                                     double now_s, double last_presented_s,
+                                                     int pending_count, double step_s);
+
+// Records one input-sample-to-shown latency sample (milliseconds) into the current stats window.
+SP_THERMAL_API void sp_thermal_latency_record(sp_thermal_latency_stats *s, double latency_ms);
+
+// Computes median and p95 (ms) over the recorded samples, resets `s`, and returns the sample count
+// (0 if no valid samples were recorded).
+SP_THERMAL_API int sp_thermal_latency_take(sp_thermal_latency_stats *s,
+                                           double *median_ms_out, double *p95_ms_out);
 
 #endif

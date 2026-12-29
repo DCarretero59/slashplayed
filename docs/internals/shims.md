@@ -896,10 +896,22 @@ enqueueing cannot bypass the cap and a discarded predecessor cannot advance a la
 Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
 leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
 (at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
-exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. Because pacing acts only on
-presentation cadence, backing scale, touch coordinate mapping, cursor alignment, and Metal drawable
-dimensions stay untouched; with both settings at their defaults, both the present hot path and
-`sp_window_track_scene`'s display-rate check perform only lock-free atomic loads with zero locks or syscalls.
+exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. While a cap is active, holding only
+presentation lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
+each shown frame answers input sampled up to three capped intervals earlier; to keep the queue short
+without lowering `maximumDrawableCount` or dropping frames on heavy scenes, `sp_thermal_pace_frame_start`
+(called at the top of `-[NSApplication nextEventMatchingMask:…]` in `spevent.m`) performs at most one
+timed `nanosleep` per presented frame on the client's main thread before it samples input, targeting the
+next capped vsync minus the rolling 16-frame peak of measured input-to-GPU-end work (excluding
+`nextDrawable` waits) plus a 4.5 ms safety margin. It never holds longer than one capped interval, skips
+holding while loading, in the background, or off the main thread, backs off immediately when a presented
+frame is late, and falls back to presentation-only pacing if presented callbacks stop, `GPUEndTime` is
+unavailable, repeated `nextDrawable` starvation occurs, or `SP_CAP_QUEUE=0` is set. While capped,
+`spstats.m` logs one `cap latency:` line per stats window with the median and p95 time from input sample
+to `MTLDrawable.presentedTime`. Because pacing acts only on
+presentation cadence and start-of-frame timing, backing scale, touch coordinate mapping, cursor alignment, and Metal drawable
+dimensions stay untouched; with both settings at their defaults, the present hot path,
+`nextEventMatchingMask:`'s pacer check, and `sp_window_track_scene`'s display-rate check perform only lock-free atomic loads with zero locks or syscalls.
 
 `sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
 `NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With
