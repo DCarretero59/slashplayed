@@ -342,6 +342,10 @@ static NSString *said(void (^run)(void)) {
     XCTAssertEqual(sp_aside_need(8100 * MB, HIGHER, HIGHER), 0u);  // an M1 iPad: one limit
     XCTAssertEqual(sp_aside_need(8100 * MB, 0, HIGHER), 0u);
     XCTAssertEqual(sp_aside_need(8100 * MB, LOWER, 0), 0u);
+    // Wider margin used when SP_STAY_CONNECTED=awake is on (512 MB under the background limit).
+    XCTAssertEqual(sp_aside_need_margin(6231 * MB, 6144 * MB, 8192 * MB, 512 * MB), 599 * MB);
+    XCTAssertEqual(sp_aside_need_margin(5604 * MB, 6144 * MB, 8192 * MB, 512 * MB), 0u);
+    XCTAssertEqual(sp_aside_need_margin(6000 * MB, LOWER, HIGHER, LOWER), 0u);
     uint64_t sizes[] = {90, 50, 40, 10};
     XCTAssertEqual(sp_aside_pick(sizes, 4, 0, 200), 0u);
     XCTAssertEqual(sp_aside_pick(sizes, 4, 0, 45), 1u);

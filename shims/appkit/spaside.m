@@ -586,7 +586,7 @@ static void sp_aside_check_later(uint64_t graphics_before, uint64_t marked) {
 }
 
 // After sp_gpu_enter_background, in sceneDidEnterBackground:, while the GPU may still be used.
-static void sp_aside_leave(void) {
+static void sp_aside_leave_margin(uint64_t margin) {
     sp_aside_generation++;
     sp_aside_wait_start = 0;
     sp_aside_complained = NO;
@@ -595,7 +595,7 @@ static void sp_aside_leave(void) {
         return;
     }
     if (!sp_aside_device || sp_aside_useless) return;
-    uint64_t footprint = sp_aside_footprint(), need = sp_aside_need(footprint, sp_aside_lowest, sp_aside_limit());
+    uint64_t footprint = sp_aside_footprint(), need = sp_aside_need_margin(footprint, sp_aside_lowest, sp_aside_limit(), margin);
     if (!need) return;
     if (!sp_gpu_is_paused() || !sp_gpu_drained) return sp_aside_say(@"nothing set aside: the GPU is still busy");
     if (sp_aside_available() < 2 * SP_ASIDE_STAGING) return sp_aside_say(@"nothing set aside: no memory left to copy with");
@@ -639,6 +639,8 @@ static void sp_aside_leave(void) {
         sp_aside_check_later(graphics, marked);
     }
 }
+
+__attribute__((unused)) static void sp_aside_leave(void) { sp_aside_leave_margin(SP_ASIDE_MARGIN); }
 
 // Refills what was taken, as far as it gets: the next try goes on from there. A try can fail only because the
 // scene isn't in front yet, as iOS refuses GPU work until it is.

@@ -10,8 +10,9 @@
 // Only the process stays awake. The GPU gate (spgpu.m) is closed as always, so the client's render threads are
 // parked at it and the main thread stays in UIKit: the client's own loop doesn't run. Whether its network threads
 // answer the server without it is what this is here to find out, so the log says for each trip how long the game
-// was kept running, what ended that, and what became of each server connection ("away:" lines, no addresses).
-// The stats' windows go on beside them, marked background: footprint, memory left, and battery are theirs to say.
+// was kept running, what ended that, how much memory was left, and what became of each server connection ("away:"
+// lines, no addresses). The stats' windows go on beside them, marked background: footprint, memory left, and
+// battery are theirs to say.
 //
 // Why the client's loop doesn't run too: docs/internals/shims.md, "Staying connected".
 #import <UIKit/UIKit.h>
@@ -23,13 +24,16 @@
 
 #if TARGET_OS_VISION
 static void sp_stay_scene(spstay_event event) { (void)event; }
+static uint64_t sp_stay_aside_margin(void) { return SP_ASIDE_MARGIN; }
 #else
 
 static spstay sp_stay_trip;  // all of it on the main thread, which is in UIKit's run loop while away
 static spstay_links sp_stay_links;
 static spstay_facts sp_stay_left;  // when it began
-static BOOL sp_stay_warned, sp_stay_interrupted;
-static dispatch_source_t sp_stay_timer;
+static uint32_t sp_stay_warnings;
+static spstay_pressure sp_stay_pressure;
+static BOOL sp_stay_interrupted, sp_stay_seen_available;
+static dispatch_source_t sp_stay_timer, sp_stay_fast_timer, sp_stay_pressure_src;
 static double sp_stay_next_line, sp_stay_returned;
 static int sp_stay_battery_left;
 static uint64_t sp_stay_footprint_left;
@@ -70,23 +74,35 @@ static int sp_stay_battery(void) {
     return level < 0 ? -1 : (int)lroundf(level * 100);
 }
 
-static spstay_facts sp_stay_facts(void) {
-    struct rusage u = {0};
-    getrusage(RUSAGE_SELF, &u);
-    uint64_t left = sp_aside_available(), lowest = sp_aside_lowest, room = left ?: UINT64_MAX;
-    if (lowest) {
+// Bytes left before the background's limit. On fast 4 Hz checks (with_footprint = NO), only os_proc_available_memory()
+// is called. Once any non-zero reading or limit has been seen, 0 means 0 bytes left (at/over limit), not unknown.
+static uint64_t sp_stay_room_now(BOOL with_footprint) {
+    uint64_t left = sp_aside_available();
+    if (left) sp_stay_seen_available = YES;
+    uint64_t lowest = sp_aside_lowest;
+    uint64_t room = (left || sp_stay_seen_available || lowest) ? left : UINT64_MAX;
+    if (with_footprint && lowest) {
         uint64_t footprint = sp_aside_footprint();
         room = MIN(room, lowest > footprint ? lowest - footprint : 0);
     }
+    return room;
+}
+
+static spstay_facts sp_stay_facts(void) {
+    struct rusage u = {0};
+    getrusage(RUSAGE_SELF, &u);
+    NSProcessInfoThermalState thermal = NSProcessInfo.processInfo.thermalState;
     return (spstay_facts){
         .now = sp_stay_now(),
         .cpu = u.ru_utime.tv_sec + u.ru_stime.tv_sec + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6,
         .links = spstay_links_open(&sp_stay_links),
-        .room = room,
+        .room = sp_stay_room_now(YES),
+        .warnings = sp_stay_warnings,
+        .pressure = sp_stay_pressure,
         .interrupted = sp_stay_interrupted,
-        .critical = NSProcessInfo.processInfo.thermalState == NSProcessInfoThermalStateCritical,
+        .serious = thermal == NSProcessInfoThermalStateSerious,
+        .critical = thermal == NSProcessInfoThermalStateCritical,
         .low_power = NSProcessInfo.processInfo.lowPowerModeEnabled,
-        .warned = sp_stay_warned,
         .other_audio = sp_stay_other_audio(),
     };
 }
@@ -109,18 +125,53 @@ static NSString *sp_stay_links_line(void) {
     return [@"server connections: " stringByAppendingString:@(text)];
 }
 
-static void sp_stay_rest(const spstay_facts *f) {
-    sp_stay_say([NSString stringWithFormat:@"no longer kept running after %.0f s: %s | %@", f->now - sp_stay_trip.left,
-                 spstay_why_text(sp_stay_trip.why), sp_stay_links_line()]);
+static NSString *sp_stay_mem_line(uint64_t room, uint32_t warnings, spstay_pressure pressure) {
+    char text[128];
+    spstay_memory_text(room, warnings, pressure, text, sizeof text);
+    return @(text);
+}
+
+static void sp_stay_end_fast_timer(void) {
+    if (sp_stay_fast_timer) dispatch_source_cancel(sp_stay_fast_timer);
+    sp_stay_fast_timer = nil;
+}
+
+static void sp_stay_rest(double now, uint64_t room) {
+    sp_stay_end_fast_timer();
+    sp_stay_say([NSString stringWithFormat:@"no longer kept running after %.0f s: %s (%@) | %@", now - sp_stay_trip.left,
+                 spstay_why_text(sp_stay_trip.why), sp_stay_mem_line(room, sp_stay_trip.warnings, sp_stay_pressure),
+                 sp_stay_links_line()]);
     sp_stay_silence(NO);
     // The background task's time (about 30 s) only runs down once nothing else keeps the app running. Stopped later
     // than it would have ended anyway, the game is suspended now, not another 30 s on.
-    if (f->now - sp_stay_trip.left >= 25) sp_bg_task_end(UIApplication.sharedApplication, "no longer kept running");
+    if (now - sp_stay_trip.left >= 25) sp_bg_task_end(UIApplication.sharedApplication, "no longer kept running");
 }
 
 static void sp_stay_end_timer(void) {
+    sp_stay_end_fast_timer();
     if (sp_stay_timer) dispatch_source_cancel(sp_stay_timer);
     sp_stay_timer = nil;
+}
+
+static void sp_stay_fast_tick(void) {
+    if (!sp_stay_trip.away || !sp_stay_trip.awake) return sp_stay_end_fast_timer();
+    double now = sp_stay_now();
+    uint64_t room = sp_stay_room_now(NO);
+    if (spstay_check_memory(&sp_stay_trip, now, room, sp_stay_warnings, sp_stay_pressure) != SPSTAY_GO)
+        sp_stay_rest(now, room);
+}
+
+// Start the lightweight 4 Hz os_proc_available_memory() timer once a warning has been seen.
+static void sp_stay_sync_fast_timer(void) {
+    BOOL want = sp_stay_trip.away && sp_stay_trip.awake && spstay_poll_interval(&sp_stay_trip) < SPSTAY_POLL_NORMAL;
+    if (!want) return sp_stay_end_fast_timer();
+    if (sp_stay_fast_timer) return;
+    uint64_t step = (uint64_t)(SPSTAY_POLL_WARNED * NSEC_PER_SEC);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)step), step, step / 5);
+    dispatch_source_set_event_handler(timer, ^{ sp_stay_fast_tick(); });
+    sp_stay_fast_timer = timer;
+    dispatch_resume(timer);
 }
 
 static void sp_stay_tick(void) {
@@ -136,11 +187,13 @@ static void sp_stay_tick(void) {
     }
     sp_stay_look("leaving", now - sp_stay_trip.left);
     spstay_facts f = sp_stay_facts();
-    if (spstay_tick(&sp_stay_trip, &f) != SPSTAY_GO) return sp_stay_rest(&f);
+    if (spstay_tick(&sp_stay_trip, &f) != SPSTAY_GO) return sp_stay_rest(f.now, f.room);
+    sp_stay_sync_fast_timer();
     if (!sp_stay_trip.awake || now - sp_stay_trip.left < sp_stay_next_line) return;
     sp_stay_next_line += SP_STAY_LINE_S;
-    sp_stay_say([NSString stringWithFormat:@"%.0f s, still running | CPU time %.1f s | %@", now - sp_stay_trip.left,
-                 f.cpu - sp_stay_left.cpu, sp_stay_links_line()]);
+    sp_stay_say([NSString stringWithFormat:@"%.0f s, still running | CPU time %.1f s | %@ | %@", now - sp_stay_trip.left,
+                 f.cpu - sp_stay_left.cpu, sp_stay_mem_line(f.room, sp_stay_trip.warnings, sp_stay_pressure),
+                 sp_stay_links_line()]);
 }
 
 static void sp_stay_begin_timer(void) {
@@ -150,13 +203,14 @@ static void sp_stay_begin_timer(void) {
     dispatch_source_set_event_handler(timer, ^{ sp_stay_tick(); });
     sp_stay_timer = timer;
     dispatch_resume(timer);
+    sp_stay_sync_fast_timer();
 }
 
 // About to leave, maybe: Control Center and a notification look the same. The silence starts here, in front, where
 // iOS lets any app start audio; if the player doesn't leave, it stops when the scene is active again.
 static void sp_stay_leaving(void) {
     if (sp_stay_trip.away) return;
-    sp_stay_warned = NO;
+    sp_stay_warnings = 0;
     sp_net_link now[SP_STAY_MAX_LINKS];
     spstay_links_begin(&sp_stay_links, now, MAX(sp_stay_read_links(now, SP_STAY_MAX_LINKS), 0));
     spstay_facts f = sp_stay_facts();
@@ -179,21 +233,25 @@ static void sp_stay_leave(void) {
     if (why != SPSTAY_GO) sp_stay_silence(NO);
     NSString *what = why == SPSTAY_GO ? [NSString stringWithFormat:@"kept running for up to %.0f s", SPSTAY_LIMIT]
                                       : [NSString stringWithFormat:@"not kept running: %s", spstay_why_text(why)];
-    sp_stay_say([NSString stringWithFormat:@"left, %@ | mode awake | %d server connections, %d for downloads%s", what,
+    sp_stay_say([NSString stringWithFormat:@"left, %@ (%@) | mode awake | %d server connections, %d for downloads%s", what,
+                 sp_stay_mem_line(sp_stay_left.room, sp_stay_trip.warnings, sp_stay_pressure),
                  sp_stay_links.n, web, n < 0 ? " (not tracked: SP_NET_TUNE=0)" : ""]);
     sp_stay_begin_timer();
 }
 
 static void sp_stay_back(void) {
     if (!sp_stay_trip.away) return;
+    sp_stay_end_fast_timer();
     sp_stay_look("leaving", sp_stay_now() - sp_stay_trip.left);
     spstay_facts f = sp_stay_facts();
     double awake = spstay_back(&sp_stay_trip, f.now);
     char text[256];
     spstay_back_text(&sp_stay_trip, f.now, awake, text, sizeof text);
-    sp_stay_say([NSString stringWithFormat:@"%s | mode awake | CPU time %.1f s | battery %d%% -> %d%% | footprint %llu -> %llu MB | %@", text,
-                 f.cpu - sp_stay_left.cpu, sp_stay_battery_left, sp_stay_battery(), sp_stay_footprint_left >> 20,
-                 sp_aside_footprint() >> 20, sp_stay_links_line()]);
+    sp_stay_say([NSString stringWithFormat:@"%s | mode awake | CPU time %.1f s | battery %d%% -> %d%% | footprint %llu -> %llu MB (min %@) | %@",
+                 text, f.cpu - sp_stay_left.cpu, sp_stay_battery_left, sp_stay_battery(), sp_stay_footprint_left >> 20,
+                 sp_aside_footprint() >> 20,
+                 sp_stay_mem_line(sp_stay_trip.room_min, sp_stay_trip.warnings, sp_stay_trip.max_pressure),
+                 sp_stay_links_line()]);
     sp_stay_returned = f.now;
 }
 
@@ -207,7 +265,8 @@ static BOOL sp_stay_on(void) {
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *note) {
-        sp_stay_warned = YES;
+        (void)note;
+        sp_stay_warnings++;
         if (sp_stay_trip.away) sp_stay_tick();
     }];
     [nc addObserverForName:@"AVAudioSessionInterruptionNotification" object:nil queue:NSOperationQueue.mainQueue
@@ -215,7 +274,27 @@ static BOOL sp_stay_on(void) {
         sp_stay_interrupted = [note.userInfo[@"AVAudioSessionInterruptionTypeKey"] longValue] == 1;  // began
         if (sp_stay_trip.away) sp_stay_tick();
     }];
+    sp_stay_pressure_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        dispatch_get_main_queue());
+    dispatch_source_set_event_handler(sp_stay_pressure_src, ^{
+        unsigned long data = dispatch_source_get_data(sp_stay_pressure_src);
+        if (data & DISPATCH_MEMORYPRESSURE_CRITICAL) sp_stay_pressure = SPSTAY_PRESSURE_CRITICAL;
+        else if (data & DISPATCH_MEMORYPRESSURE_WARN) {
+            sp_stay_pressure = SPSTAY_PRESSURE_WARN;
+            sp_stay_warnings++;
+        } else if (data & DISPATCH_MEMORYPRESSURE_NORMAL) {
+            sp_stay_pressure = SPSTAY_PRESSURE_NORMAL;
+        }
+        if (sp_stay_trip.away) sp_stay_tick();
+    });
+    dispatch_resume(sp_stay_pressure_src);
     return YES;
+}
+
+// Wider target margin for sp_aside_leave when SP_STAY_CONNECTED=awake is enabled, unchanged (256 MB) when off.
+static uint64_t sp_stay_aside_margin(void) {
+    return sp_stay_on() ? SPSTAY_ASIDE_MARGIN : SP_ASIDE_MARGIN;
 }
 
 // From the scene delegate (spuikit.m).
@@ -229,6 +308,7 @@ static void sp_stay_scene(spstay_event event) {
         sp_stay_back();
         sp_stay_silence(NO);
         sp_stay_interrupted = NO;  // an interruption doesn't always report its end
+        sp_stay_warnings = 0;
         return;
     }
 }

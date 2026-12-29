@@ -13,15 +13,48 @@
 #define SPSTAY_LIMIT 300.0        // seconds: the longest the app is kept running while the player is away
 #define SPSTAY_GAP 5.0            // this long without a tick, which comes every second: the app wasn't running
 #define SPSTAY_SETTLE 5.0         // Metal's memory leaves the footprint only a second or more after the GPU stops
-#define SPSTAY_ROOM (128ULL << 20)  // memory left before the background's limit
+// Absolute headroom floors (bytes left under the background limit, via os_proc_available_memory).
+// iOS sends a memory warning at ~80% of the process limit (e.g. ~4.9 GB of 6,144 MB on an A20 Pro iPhone, ~1 s
+// after leaving when the limit drops). Stopping on the first warning disabled the feature in Forever even with
+// 700 MB left and a paused game. Instead, we require a clear absolute margin that escalates with warnings and
+// stays safe on 6 GB and 8 GB devices as well as 12 GB phones.
+#define SPSTAY_ROOM (256ULL << 20)        // unwarned floor
+#define SPSTAY_WARN_ROOM (384ULL << 20)   // floor after 1 distinct memory warning
+#define SPSTAY_WARN2_ROOM (512ULL << 20)  // floor on/after a 2nd distinct memory warning
+#define SPSTAY_ASIDE_MARGIN (512ULL << 20)  // target margin for sp_aside_leave when SP_STAY_CONNECTED=awake
+#define SPSTAY_MAX_WARNINGS 2             // a 3rd distinct warning in one trip stops unconditionally
+#define SPSTAY_WARN_COALESCE 2.0          // seconds: warnings within this window count as one burst
+#define SPSTAY_WARN_SHRINK (32ULL << 20)  // on a 2nd warning, a room drop of this much since the 1st stops at once
+#define SPSTAY_DROP_FAST (64ULL << 20)    // drop in one check or one 10 s window after settle: stop at once
+#define SPSTAY_DROP_WINDOW 10.0           // seconds: window for rapid memory growth
+#define SPSTAY_DROP_TOTAL (128ULL << 20)  // cumulative drop from post-settle best room while warned: stop at once
+#define SPSTAY_POLL_NORMAL 1.0            // seconds: 1 Hz when unwarned
+#define SPSTAY_POLL_WARNED 0.25           // seconds: 4 Hz lightweight os_proc_available_memory() check when warned
 // iOS ends an app that uses 48 s of CPU in 60 s in the background. A budget for each minute of a trip, small
-// enough that two halves of neighbouring minutes stay under that too.
+// enough that two halves of neighbouring minutes stay under that too; tighter when thermal state is serious.
 #define SPSTAY_CPU_BUDGET 20.0
+#define SPSTAY_CPU_BUDGET_SERIOUS 5.0
 #define SPSTAY_CPU_WINDOW 60.0
 #define SPSTAY_LINKS 8
 
 // The scene's events, as spuikit.m passes them on.
 typedef enum { SPSTAY_LEAVING, SPSTAY_LEFT, SPSTAY_COMING, SPSTAY_BACK } spstay_event;
+
+// System-wide memory pressure from DISPATCH_SOURCE_TYPE_MEMORYPRESSURE.
+typedef enum {
+    SPSTAY_PRESSURE_NORMAL = 0,
+    SPSTAY_PRESSURE_WARN = 1,
+    SPSTAY_PRESSURE_CRITICAL = 2,
+} spstay_pressure;
+
+static inline const char *spstay_pressure_text(spstay_pressure p) {
+    switch (p) {
+    case SPSTAY_PRESSURE_NORMAL: return "normal";
+    case SPSTAY_PRESSURE_WARN: return "warn";
+    case SPSTAY_PRESSURE_CRITICAL: return "critical";
+    }
+    return "?";
+}
 
 // Why the app isn't kept running (any more).
 typedef enum {
@@ -33,7 +66,9 @@ typedef enum {
     SPSTAY_HEAT,
     SPSTAY_LOW_POWER,
     SPSTAY_WARNING,
+    SPSTAY_PRESSURE,
     SPSTAY_MEMORY,
+    SPSTAY_MEMORY_GROWTH,
     SPSTAY_CPU,
     SPSTAY_NO_AUDIO,
 } spstay_why;
@@ -48,7 +83,9 @@ static inline const char *spstay_why_text(spstay_why why) {
     case SPSTAY_HEAT: return "critical heat";
     case SPSTAY_LOW_POWER: return "Low Power Mode";
     case SPSTAY_WARNING: return "a memory warning";
+    case SPSTAY_PRESSURE: return "critical system memory pressure";
     case SPSTAY_MEMORY: return "too close to the background's memory limit";
+    case SPSTAY_MEMORY_GROWTH: return "memory grew while away";
     case SPSTAY_CPU: return "too much CPU time";
     case SPSTAY_NO_AUDIO: return "the silence couldn't be played";
     }
@@ -56,22 +93,37 @@ static inline const char *spstay_why_text(spstay_why why) {
 }
 
 typedef struct {
-    double now;     // seconds, on a clock that runs on while the app or the device sleeps
-    double cpu;     // seconds of CPU time the process has used
-    int links;      // the game's connections that are open; under 0: not known
-    uint64_t room;  // memory left before the background's limit; UINT64_MAX: not known
-    bool interrupted, other_audio, critical, low_power, warned;
+    double now;                // seconds, on a clock that runs on while the app or the device sleeps
+    double cpu;                // seconds of CPU time the process has used
+    int links;                 // the game's connections that are open; under 0: not known
+    uint64_t room;             // memory left before the background's limit; UINT64_MAX: not known
+    uint32_t warnings;         // cumulative warnings received during this trip
+    spstay_pressure pressure;  // system-wide memory pressure
+    bool interrupted, other_audio, serious, critical, low_power;
 } spstay_facts;
 
 // One trip to the background.
 typedef struct {
-    bool away, awake;      // awake: kept running, until something is against it
-    double left, last;     // when it began, and the last tick
-    double stopped;        // when keeping it running ended, 0 while it hasn't
+    bool away, awake;           // awake: kept running, until something is against it
+    double left, last;          // when it began, and the last tick
+    double stopped;             // when keeping it running ended, 0 while it hasn't
     double cpu_from, cpu_mark;  // the CPU budget's window
-    double gap, gap_at;    // time the app wasn't running, and how far into the trip that first happened
-    double awake_gap;      // the part of it while it should have been
-    bool other_audio;      // another app was playing at the last tick
+    double gap, gap_at;         // time the app wasn't running, and how far into the trip that first happened
+    double awake_gap;           // the part of it while it should have been
+    bool other_audio;           // another app was playing at the last tick
+    bool settled;               // true once we have observed a post-settle room sample
+    uint32_t seen_warnings;     // last f->warnings processed
+    uint32_t warnings;          // distinct warning events (bursts within SPSTAY_WARN_COALESCE count as one)
+    double last_warn_at;        // timestamp of the last distinct warning event
+    uint64_t prev_warn_room;    // room at the last distinct warning (UINT64_MAX if none)
+    uint64_t room_last;         // most recent room reading
+    uint64_t room_min;          // lowest known room seen while awake (UINT64_MAX if none)
+    uint64_t room_best;         // highest known room seen since settle
+    uint64_t room_prev;         // previous post-settle room reading
+    double room_win_at;         // start of the current half-window (SPSTAY_DROP_WINDOW / 2)
+    uint64_t room_win_prev;     // highest room in the previous half-window
+    uint64_t room_win_curr;     // highest room in the current half-window
+    spstay_pressure max_pressure;
     spstay_why why;
 } spstay;
 
@@ -80,7 +132,7 @@ static inline spstay_why spstay_against(const spstay_facts *f) {
     if (f->interrupted) return SPSTAY_INTERRUPTED;
     if (f->critical) return SPSTAY_HEAT;
     if (f->low_power) return SPSTAY_LOW_POWER;
-    if (f->warned) return SPSTAY_WARNING;
+    if (f->pressure == SPSTAY_PRESSURE_CRITICAL) return SPSTAY_PRESSURE;
     return SPSTAY_GO;
 }
 
@@ -88,6 +140,72 @@ static inline void spstay_stop(spstay *s, spstay_why why, double now) {
     s->awake = false;
     s->why = why;
     s->stopped = now;
+}
+
+// How often to check os_proc_available_memory() while kept running: 4 Hz after a warning, 1 Hz otherwise.
+static inline double spstay_poll_interval(const spstay *s) {
+    return (s->away && s->awake && s->warnings > 0) ? SPSTAY_POLL_WARNED : SPSTAY_POLL_NORMAL;
+}
+
+// Evaluate memory headroom, warnings, rapid growth, and system-wide pressure.
+static inline spstay_why spstay_eval_memory(spstay *s, double now, uint64_t room, uint32_t warnings,
+                                            spstay_pressure pressure) {
+    s->room_last = room;
+    if (room != UINT64_MAX && room < s->room_min) s->room_min = room;
+    if (pressure > s->max_pressure) s->max_pressure = pressure;
+    if (pressure == SPSTAY_PRESSURE_CRITICAL) return SPSTAY_PRESSURE;
+
+    double away = now - s->left;
+    if (warnings > s->seen_warnings) {
+        s->seen_warnings = warnings;
+        bool coalesced = s->warnings > 0 && (now - s->last_warn_at) < SPSTAY_WARN_COALESCE;
+        if (!coalesced) {
+            s->warnings++;
+            s->last_warn_at = now;
+            if (s->warnings > SPSTAY_MAX_WARNINGS) return SPSTAY_WARNING;
+            if (room == UINT64_MAX) return SPSTAY_WARNING;
+            if (s->warnings >= 2) {
+                if (away >= SPSTAY_SETTLE && s->prev_warn_room != UINT64_MAX &&
+                    s->prev_warn_room > room && s->prev_warn_room - room >= SPSTAY_WARN_SHRINK)
+                    return SPSTAY_WARNING;
+                if (away >= SPSTAY_SETTLE && room < SPSTAY_WARN2_ROOM) return SPSTAY_WARNING;
+            }
+            s->prev_warn_room = room;
+        } else if (room == UINT64_MAX) {
+            return SPSTAY_WARNING;
+        }
+    }
+
+    if (away >= SPSTAY_SETTLE) {
+        if (s->warnings > 0 && room == UINT64_MAX) return SPSTAY_WARNING;
+        uint64_t floor = s->warnings >= 2 ? SPSTAY_WARN2_ROOM : s->warnings == 1 ? SPSTAY_WARN_ROOM : SPSTAY_ROOM;
+        if (room != UINT64_MAX && room < floor) return SPSTAY_MEMORY;
+        if (room != UINT64_MAX) {
+            if (!s->settled) {
+                s->settled = true;
+                s->room_best = room;
+                s->room_prev = room;
+                s->room_win_at = now;
+                s->room_win_prev = room;
+                s->room_win_curr = room;
+            } else {
+                if (room > s->room_best) s->room_best = room;
+                if (room > s->room_win_curr) s->room_win_curr = room;
+                uint64_t win_high = s->room_win_prev > s->room_win_curr ? s->room_win_prev : s->room_win_curr;
+                if (s->room_prev > room && s->room_prev - room >= SPSTAY_DROP_FAST) return SPSTAY_MEMORY_GROWTH;
+                if (win_high > room && win_high - room >= SPSTAY_DROP_FAST) return SPSTAY_MEMORY_GROWTH;
+                if (s->warnings > 0 && s->room_best > room && s->room_best - room >= SPSTAY_DROP_TOTAL)
+                    return SPSTAY_MEMORY_GROWTH;
+                if (now - s->room_win_at >= SPSTAY_DROP_WINDOW / 2.0) {
+                    s->room_win_at = now;
+                    s->room_win_prev = s->room_win_curr;
+                    s->room_win_curr = room;
+                }
+                s->room_prev = room;
+            }
+        }
+    }
+    return SPSTAY_GO;
 }
 
 // The player left. SPSTAY_GO: keep the app running. Music another app was playing already is no reason not to:
@@ -98,7 +216,11 @@ static inline spstay_why spstay_leave(spstay *s, const spstay_facts *f) {
     s->left = s->last = s->cpu_from = f->now;
     s->cpu_mark = f->cpu;
     s->other_audio = f->other_audio;
+    s->prev_warn_room = UINT64_MAX;
+    s->room_last = f->room;
+    s->room_min = f->room;
     spstay_why why = spstay_against(f);
+    if (why == SPSTAY_GO) why = spstay_eval_memory(s, f->now, f->room, f->warnings, f->pressure);
     if (why != SPSTAY_GO) spstay_stop(s, why, f->now);
     return why;
 }
@@ -113,6 +235,16 @@ static inline void spstay_note_gap(spstay *s, double now) {
     s->last = now;
 }
 
+// Fast memory-only check between 1 s ticks when warned: avoids getsockopt, getrusage, and AVAudioSession IPC.
+static inline spstay_why spstay_check_memory(spstay *s, double now, uint64_t room, uint32_t warnings,
+                                             spstay_pressure pressure) {
+    if (!s->away || !s->awake) return SPSTAY_GO;
+    spstay_note_gap(s, now);
+    spstay_why why = spstay_eval_memory(s, now, room, warnings, pressure);
+    if (why != SPSTAY_GO) spstay_stop(s, why, now);
+    return why;
+}
+
 // Every second while away. Other than SPSTAY_GO, once: stop keeping it running, for this reason.
 static inline spstay_why spstay_tick(spstay *s, const spstay_facts *f) {
     if (!s->away) return SPSTAY_GO;
@@ -121,13 +253,14 @@ static inline spstay_why spstay_tick(spstay *s, const spstay_facts *f) {
     s->other_audio = f->other_audio;
     if (!s->awake) return SPSTAY_GO;
     double away = f->now - s->left;
+    double cpu_budget = f->serious ? SPSTAY_CPU_BUDGET_SERIOUS : SPSTAY_CPU_BUDGET;
     spstay_why why = spstay_against(f);
     if (why == SPSTAY_GO) {
         if (away >= SPSTAY_LIMIT) why = SPSTAY_TIME;
         else if (started) why = SPSTAY_OTHER_AUDIO;
-        else if (away >= SPSTAY_SETTLE && f->room < SPSTAY_ROOM) why = SPSTAY_MEMORY;
-        else if (f->cpu - s->cpu_mark >= SPSTAY_CPU_BUDGET) why = SPSTAY_CPU;
+        else why = spstay_eval_memory(s, f->now, f->room, f->warnings, f->pressure);
     }
+    if (why == SPSTAY_GO && f->cpu - s->cpu_mark >= cpu_budget) why = SPSTAY_CPU;
     if (f->now - s->cpu_from >= SPSTAY_CPU_WINDOW) {
         s->cpu_from = f->now;
         s->cpu_mark = f->cpu;
@@ -235,6 +368,17 @@ static inline void spstay_links_text(const spstay_links *l, char *out, size_t si
     }
     if (l->fresh && used < size) snprintf(out + used, size - used, "%s%d new", l->n ? "; " : "", l->fresh);
     else if (!l->n && size) snprintf(out, size, "none");
+}
+
+// "542 MB left, 1 warning, pressure normal" (all lowercase so DeviceLogs.summarize never miscounts it).
+static inline void spstay_memory_text(uint64_t room, uint32_t warnings, spstay_pressure pressure,
+                                      char *out, size_t size) {
+    if (room == UINT64_MAX)
+        snprintf(out, size, "? MB left, %u warning%s, pressure %s", warnings, warnings == 1 ? "" : "s",
+                 spstay_pressure_text(pressure));
+    else
+        snprintf(out, size, "%llu MB left, %u warning%s, pressure %s", (unsigned long long)(room >> 20),
+                 warnings, warnings == 1 ? "" : "s", spstay_pressure_text(pressure));
 }
 
 // "back after 126 s, kept running for 126 s" and what ended that, or why it never began. And what iOS made of it:
