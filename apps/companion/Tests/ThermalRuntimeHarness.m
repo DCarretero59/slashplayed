@@ -107,6 +107,9 @@ static void sp_thermal_sleep_seconds(double s) {
 // first inclusion of spthermal.h (matching libspAppKit.m's unity build).
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
+// sppool.m's: what it's told about each shown frame.
+static int sp_test_pool_frames, sp_test_pool_late, sp_test_pool_fps;
+static void sp_pool_shown(BOOL late, int fps) { sp_test_pool_frames++, sp_test_pool_late += late, sp_test_pool_fps = fps; }
 #include "../../../shims/appkit/spthermal.m"
 #pragma clang diagnostic pop
 
@@ -216,6 +219,7 @@ static void sp_thermal_sleep_seconds(double s) {
     memset(&sp_thermal_latency, 0, sizeof sp_thermal_latency);
     sp_thermal_cadence_reset(&sp_thermal_cadence);
     memset(&sp_thermal_shown, 0, sizeof sp_thermal_shown);
+    sp_test_pool_frames = sp_test_pool_late = sp_test_pool_fps = 0;
     sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;
     sp_thermal_started = NO;
     sp_thermal_timing_gen = 0;
@@ -461,6 +465,10 @@ static void sp_thermal_sleep_seconds(double s) {
     char buf[128];
     if (!sp_thermal_take_latency_line(buf, sizeof buf)) return nil;
     return [NSString stringWithUTF8String:buf];
+}
+
++ (NSString *)poolFrames {
+    return [NSString stringWithFormat:@"%d frames, %d late, %d fps", sp_test_pool_frames, sp_test_pool_late, sp_test_pool_fps];
 }
 
 + (nullable NSString *)takeShownLine {

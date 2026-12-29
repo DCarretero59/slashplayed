@@ -70,6 +70,8 @@
 # ("power:" lines), from the battery's gauge, read that often through the helper (1: 10 s, 5..60 s).
 # SP_STAY_CONNECTED=awake has the AppKit shim (shims/appkit/spstay.m, an experiment, iPad and iPhone) keep the game
 # running for up to 5 minutes while another app is in front, by playing silence; "away:" lines say how it went.
+# SP_POOL_CORES=1 has the AppKit shim (sppool.m, an experiment) keep the client's worker pool on the slow cores while a
+# frame rate cap holds.
 # SP_MAIN_QOS=1 has the launcher (spmainqos.h, an experiment) keep the main thread in the user-interactive class, which
 # the client's own priority call takes it out of; "guest: qos:" lines say so.
 set -e
@@ -110,6 +112,7 @@ fi
 [ -n "$SP_AUDIO_DIAG" ] && export DEVICECTL_CHILD_SP_AUDIO_DIAG=$SP_AUDIO_DIAG
 [ -n "$SP_AUDIO_RATE" ] && export DEVICECTL_CHILD_SP_AUDIO_RATE=$SP_AUDIO_RATE
 [ -n "$SP_AUDIO_BUFFER_FRAMES" ] && export DEVICECTL_CHILD_SP_AUDIO_BUFFER_FRAMES=$SP_AUDIO_BUFFER_FRAMES
+[ -n "$SP_POOL_CORES" ] && export DEVICECTL_CHILD_SP_POOL_CORES=$SP_POOL_CORES
 [ -n "$SP_MAIN_QOS" ] && export DEVICECTL_CHILD_SP_MAIN_QOS=$SP_MAIN_QOS
 [ -n "$SP_QOS_SHAPE" ] && export DEVICECTL_CHILD_SP_QOS_SHAPE=$SP_QOS_SHAPE
 [ -n "$SP_QOS_OBSERVE" ] && export DEVICECTL_CHILD_SP_QOS_OBSERVE=$SP_QOS_OBSERVE

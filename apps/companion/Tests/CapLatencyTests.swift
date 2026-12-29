@@ -429,6 +429,12 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertTrue(shownLine.contains("early "), "got: \(shownLine)")
         XCTAssertTrue(shownLine.contains("1 late "), "got: \(shownLine)")
         XCTAssertTrue(shownLine.contains("later "), "got: \(shownLine)")
+        // The pool's rules hear of the same frames, half of them late.
+        let counts = shownLine.matches(of: #/(\d+)/#).compactMap { Int($0.output.1) }
+        let heard = SPThermalRuntimeHarness.poolFrames().matches(of: #/(\d+)/#).compactMap { Int($0.output.1) }
+        XCTAssertEqual(heard.first, counts.last, "pool: \(heard), log: \(shownLine)")
+        XCTAssertGreaterThan(heard[1], 50)
+        XCTAssertLessThan(heard[1], heard[0])
         XCTAssertNil(SPThermalRuntimeHarness.takeShownLine(), "second take in same empty window must be nil")
 
         // 5 s of even 30 fps later the screen is asked for 40 again, and with 25 ms steps it stays.
