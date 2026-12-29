@@ -1045,7 +1045,7 @@ threads do a part of every frame, at a priority just under the main thread's, so
 the fast cores. Under a frame rate cap that part has time to spare. So while a cap holds, they run at priority 20, the
 utility class's, which keeps them on the slow cores.
 
-On an iPhone in a crowded place at a 40 fps cap, that took the CPU from about 1,265 mW to 961 (one 30 s window against its two
+On an iPhone in a crowded place at a 40 fps cap, that took the CPU from about 1,243 mW to 961 (one 30 s window against its two
 neighbours, 1,201 and 1,284), with 2 late frames of 1,194: the pool's energy fell from 12.0 to 3.6 mJ a frame, though it took
 28.7 ms instead of 17.5 on more cores at once. That window had them at priority 4; one at 20, cut short, kept them off the fast
 cores just the same, and 20 leaves them ahead of the background's work.
