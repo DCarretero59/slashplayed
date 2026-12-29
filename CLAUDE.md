@@ -58,6 +58,9 @@ the owner asks for it.
   `spguestlaunch.m` is the launcher's load step and its preflight), `guesttest/` (spguest's test: a toy
   guest of our own, `build.sh mac` on the Mac, which CI runs, and `build.sh device`/`run.sh` on a device;
   `research/guestloadtest/README.md` has the research and the device runs),
+  `sppower.m` (`SP_POWER_METER`: the whole device's power in the log, from the battery's gauge, which the helper's
+  `Power.swift` reads through the diagnostics relay) with `powertest/` (both on the Mac against a made-up relay; the
+  companion's `PowerMeterTests` runs it),
   `vpntest/` (the whole VPN wait, `spvpn.m` and `spconnect.m`, on the Mac against a made-up device; the companion's
   `VPNWaitTests` runs it),
   `helper/` (the

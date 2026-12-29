@@ -872,11 +872,13 @@ figures here and in [research.md](../research.md) are from builds that added the
 
 **Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
 **Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz iPhones
-and iPads; Unlimited, 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited stays at up to
-60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or 30 fps on 120 Hz
-ProMotion iPads; default Unlimited) and an opt-in **Thermal
-Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
-`SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
+and iPads; Unlimited, Automatic (`-2`), 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited
+stays at up to 60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or
+30 fps on 120 Hz ProMotion iPads; default Unlimited) and an opt-in **Thermal
+Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP`
+(including `auto`/`automatic`) and `SP_THERMAL_SAVER`. Automatic is never offered on iPads, 60 Hz
+iPhones, or Vision Pro (a saved `-2` acts as Unlimited there, and older versions normalize `-2` to
+0 = Unlimited). On Vision Pro, Settings hides both controls and the runtime ignores persisted
 defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
 client attaches its `CAMetalLayer` (after the start screen and Settings close, so changes take effect on
 the game started next), and can also be updated live mid-session from the iPhone/iPad touch edit menu's
@@ -954,7 +956,28 @@ hook, and `sp_window_track_scene`'s display-rate check perform only lock-free at
 locks or syscalls.
 
 `sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
-`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With
+`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably.
+
+**Automatic Frame Rate (`spthermal_policy.c`, `spthermal.m`, `spstats.m`).** On 120 Hz ProMotion
+iPhones only (opt-in, stored in `sp_fps_cap` as `-2`), Automatic starts at 60 fps at launch and
+switches between 60 fps (zero pacing, identical to Unlimited) and 40 fps (identical to the 40 fps
+cap) using the process's CPU instructions per frame (`proc_pid_rusage(RUSAGE_INFO_V6).ri_instructions`,
+sampled ~1 Hz off the main thread by `sp_stats_watch` without adding a timer or thread; completely
+off unless Automatic is active). CPU energy per frame follows DVFS clock, heat, and P/E core
+placement (the same crowd swings 21–63 mJ/frame), whereas instructions per frame follow the scene's
+work alone at every rate (~43–75 M in quiet places, 75–90 M in between, 110–190 M in crowds), and
+GPU ms/frame cannot separate them because iOS scales GPU clocks to fill the frame. Automatic drops
+`60 -> 40` when the 5 s rolling average exceeds 80 M instructions/frame or more than 10% of frames
+in those 5 s are late at 60 (>19 ms gap, <=500 ms; if instructions cannot be read, only late frames
+decide). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
+again within 60 s, the next return wait doubles up to 5 minutes, resetting to 15 s after 60 holds
+for a minute. Switching is suppressed while loading (`!sp_loading_presented`, <10 fps, or >500 ms
+stall), in the background, and for 5 s after either ends. Low Power Mode, Thermal Saver, and 40 fps
+cadence fallback/retries compose on top with the lowest rate winning. Each switch logs once
+(`thermal: automatic: …`), and the in-game Display menu shows `Frame Rate: Automatic (60 fps)` or
+`(40 fps)`.
+
+With
 **Thermal Saver** enabled, `Serious` steps the effective cap down immediately to 30 fps (never raising it
 above the user's explicit cap) and `Critical` steps it down to 20 fps. Stepping back up requires 30 s of
 sustained cooling (`Critical -> Serious` to 30 fps; on 120 Hz displays `Serious -> Fair` to a 40 fps
@@ -1122,6 +1145,44 @@ as that window started. What the system doesn't give is left out. The level move
 time between two of them: each has its own `battery: was battery 81% unplugged, now battery 80% unplugged, …` line, up to a
 window (30 s) after the step. Take the first step to the last, unplugged throughout and at one brightness. The first step
 only starts the clock, since the level it left was already partly used.
+
+### The whole device's power (SP_POWER_METER)
+
+`cpu energy` in `frames:` is only the app's CPU: the GPU's energy, the screen's, and the radios' aren't given to an app.
+`SP_POWER_METER=<seconds>` (off by default; `1` is 10 s, clamped to 5–60 s) logs what the whole device draws, once a stats
+window (made-up figures). Not yet run on a device:
+
+```
+[sp:AppKit] power: 4.62 W (system, 31 samples) | battery -1103 mA at 4.210 V, 4.64 W, 2913 of 4870 mAh, 33.1 C | unplugged | 3 readings in 31 s, 1 new, the last 14 s old | helper 6 ms cpu, 11 MB, 104 left
+```
+
+- **Where it comes from.** The on-device helper asks the device's diagnostics relay for the battery's registry entry every
+  few seconds ([`power`](loading.md#the-on-device-jit-helper)), and the launcher (`apps/client/sppower.m`) makes the line. It
+  needs what the helper needs, the loopback VPN on and the device on Wi-Fi, for as long as the game runs.
+- **`system`** is the average over all the time between this window's last reading and the one before's: the gauge keeps a
+  running total of the system's load in mW and of how many samples went into it (`PowerTelemetryData`), so nothing between
+  two readings is missed. When the device has no such total the line starts with the battery's figure, and says so.
+- **`battery`** is current times voltage at each reading, averaged. Unplugged the two should agree; if they don't, trust
+  neither until it's known why (a device with two packs may give one's current). The mAh are a third check: over ten
+  minutes or more, the charge used times the voltage is the same energy.
+- **`CHARGING` or `PLUGGED IN`**: the battery's watts aren't what the device uses. Leave those windows out of a comparison.
+- **`new`** counts readings with a later gauge time than the one before. How often the gauge updates isn't documented; a
+  window with none repeats the last figures, and `the last N s old` says from when.
+- **`helper`** is what asking cost in the helper's own process: its CPU time in the window, its footprint, and what's left of
+  its memory limit. The relay's own work isn't in it. Between readings nothing runs: the launcher's thread sleeps in a read, the helper's in
+  a poll, and the open tunnel sends nothing.
+- **`no reading (…)`** says why. The helper is started again one window later, then after 2, 4, and 8, and not after the
+  fifth failure in a row or once the device refuses the pairing record.
+
+Why the app can't read it itself, from iOS 27.3.1's own sandbox profile for apps and extensions (`container`, decompiled
+from its kernelcache): of the battery's registry entry (`IOPMPowerSource`) an app gets `BatteryInstalled` and
+`ExternalConnected`, and with an entitlement of Apple's `BatteryData`; not the current, the voltage, the charge, or
+`PowerTelemetryData`. powerd's exact figures (`IOPSCopyPowerSourcesInfoPrecise`) need `com.apple.private.iokit.batterydataprecise`
+(seen in the Mac's powerd), and `IOPSGetPercentRemaining` refuses any bundle ID that isn't `com.apple.`. `UIDevice`'s level
+moves in steps of 5%. MetricKit in the 27.3 SDK has CPU and GPU time but no energy or battery, and reports by the day.
+
+`apps/client/run.sh` passes the switch on. The companion's `PowerMeterTests` run the launcher's side and the helper's loop
+over their real connection against a made-up relay.
 
 ### What the footprint is made of
 

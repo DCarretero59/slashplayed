@@ -23,6 +23,37 @@
 #define SP_FPS_CAP_KEY "sp_fps_cap"
 #define SP_THERMAL_SAVER_KEY "sp_thermal_saver"
 
+// Sentinel stored in NSUserDefaults ("sp_fps_cap") for "Automatic" on 120 Hz ProMotion iPhones
+// (60 fps where frames are cheap, 40 fps where they aren't). Negative so it never collides with
+// positive FPS caps or sp_thermal_parse_env_fps_cap's -1 "unset/invalid" sentinel; older versions
+// normalize any unknown value to 0 (Unlimited).
+#define SP_FPS_CAP_AUTO (-2)
+
+// Automatic frame-rate switching thresholds (ProMotion iPhones only). CPU energy per frame follows
+// DVFS clock, heat, and P/E core placement (the same crowd swings 21-63 mJ/frame, and efficiency
+// cores lower it further), whereas CPU instructions per frame (ri_instructions) follow the scene's
+// work alone at every rate: ~43-75 M in quiet places (at 60 or 40 fps), 75-90 M in between, and
+// 110-190 M in crowds. GPU ms/frame also cannot separate them because iOS scales GPU clocks to fill
+// the frame.
+// - Drop 60 -> 40 when the 5 s rolling average exceeds 80 M instructions/frame, or when >10% of
+//   frames in those 5 s are late at 60 (>19 ms gap, <=500 ms).
+// - Return 40 -> 60 after 15 s continuously below 68 M instructions/frame (12 M hysteresis band).
+//   If 60 is left again within 60 s, the return wait doubles up to 5 min, resetting to 15 s after
+//   60 holds for 60 s.
+// - Suppress switching while loading, in the background, or for 5 s after either ends; start at 60.
+#define SP_THERMAL_AUTO_DROP_MINSTR 80.0
+#define SP_THERMAL_AUTO_RETURN_MINSTR 68.0
+#define SP_THERMAL_AUTO_DROP_WINDOW_S 5.0
+#define SP_THERMAL_AUTO_LATE_FRAC 0.10
+#define SP_THERMAL_AUTO_RETURN_FIRST_S 15.0
+#define SP_THERMAL_AUTO_RETURN_MAX_S 300.0
+#define SP_THERMAL_AUTO_HELD_S 60.0
+#define SP_THERMAL_AUTO_GRACE_S 5.0
+#define SP_THERMAL_AUTO_LATE_60_NS 19000000ULL  // >19 ms misses 60 Hz (16.67 ms + ~2.3 ms jitter)
+#define SP_THERMAL_AUTO_STALL_NS 500000000ULL   // >500 ms gap is a loading screen or pause, not late
+#define SP_THERMAL_AUTO_MIN_FPS 10.0            // <10 fps in a ~1 s look indicates loading or stall
+#define SP_THERMAL_AUTO_DROP_RING 8             // ~1 s sample ring covering the 5 s drop window
+
 // Thermal Saver step-down targets and recovery hysteresis.
 #define SP_THERMAL_SERIOUS_FPS 30
 #define SP_THERMAL_CRITICAL_FPS 20
@@ -84,7 +115,8 @@ typedef enum {
 #define SP_THERMAL_FAILED_40 (1u << 0)
 
 typedef struct {
-    int user_fps_cap;          // 0 = Unlimited, else frames per second
+    int user_fps_cap;          // 0 = Unlimited, SP_FPS_CAP_AUTO = Automatic, else frames per second
+    int auto_rate;             // 60 (default) or 40 when Automatic is active on a 120 Hz iPhone
     int saver_enabled;         // 0 = off (default), 1 = on
     int display_max_hz;        // panel refresh rate in Hz (120 on ProMotion iPhone/iPad, 60 otherwise)
     int is_phone;              // 1 on iPhone, 0 on iPad / Vision Pro
@@ -106,24 +138,28 @@ typedef struct {
 } sp_thermal_state;
 
 // Maximum number of Frame Rate cap options offered in Settings and the in-game quick menu
-// (Unlimited, 60, 40, and 30 fps).
-#define SP_THERMAL_MAX_CAP_OPTIONS 4
+// (Unlimited, Automatic, 60, 40, and 30 fps — up to 5 if a persisted 60 is shown on a 120 Hz iPhone).
+#define SP_THERMAL_MAX_CAP_OPTIONS 5
 
-// Settings presets accepted in NSUserDefaults: 30, 40, 60, or 0 (Unlimited); a legacy saved 48
-// maps to 40 (not Unlimited). Takes full-width 64-bit NSInteger/Int so out-of-range plist values
-// neither trap in Swift nor truncate in C.
+// Settings presets accepted in NSUserDefaults: SP_FPS_CAP_AUTO (-2), 30, 40, 60, or 0 (Unlimited);
+// a legacy saved 48 maps to 40 (not Unlimited). Takes full-width 64-bit NSInteger/Int so
+// out-of-range plist values neither trap in Swift nor truncate in C.
 SP_THERMAL_API int sp_thermal_normalize_fps_cap(int64_t raw);
 
-// Writes the selectable Frame Rate cap presets (in descending order: 0 = Unlimited, 60, 40, 30)
-// appropriate for `display_max_hz` and `is_phone` into `out_caps` (up to `out_capacity`), returning
-// the number written:
-// - 120 Hz ProMotion iPhone: 0, 40, 30 (Unlimited stays at 60 fps on iPhone)
+// Writes the selectable Frame Rate cap presets (in descending order: 0 = Unlimited, Automatic on
+// 120 Hz iPhone, 60, 40, 30) appropriate for `display_max_hz` and `is_phone` into `out_caps`
+// (up to `out_capacity`), returning the number written:
+// - 120 Hz ProMotion iPhone: 0, SP_FPS_CAP_AUTO, 40, 30 (Unlimited stays at 60 fps on iPhone)
 // - 120 Hz ProMotion iPad: 0, 60, 40, 30
 // - 60 Hz iPhone and iPad: 0, 30
-// Any valid persisted preset (`current_cap`) not in the native set is kept visible so selection
-// remains clear across displays or restored backups.
+// Automatic is never shown on iPads or 60 Hz iPhones, even if persisted in `current_cap`. Other
+// valid persisted presets (`current_cap` 40 or 60) not in the native set stay visible.
 SP_THERMAL_QUICK_API int sp_thermal_cap_options(int display_max_hz, int is_phone, int64_t current_cap,
                                                 int *out_caps, int out_capacity);
+
+// Returns 1 when Automatic mode is selected AND supported on this device (120 Hz ProMotion iPhone),
+// else 0 (a saved Automatic on iPad, 60 Hz iPhone, or Vision Pro acts as Unlimited).
+SP_THERMAL_API int sp_thermal_is_automatic_active(const sp_thermal_state *st);
 
 // Panel cadence ceiling in Hz. ProMotion iPhones report 120 Hz and support 40 Hz (every 3rd
 // refresh); Unlimited on an iPhone is held to 60 fps regardless of
@@ -425,5 +461,54 @@ SP_THERMAL_API int sp_thermal_cadence_observe(sp_thermal_cadence_guard *g, sp_th
 // Forgets a failed rate once its wait is over (SP_THERMAL_RETRY_FIRST_S and on), so the cap has it again and the
 // cadence guard judges it anew. `now_s` is on presentedTime's clock. Returns 1 iff the effective rate changed.
 SP_THERMAL_API int sp_thermal_retry_failed_rate(sp_thermal_state *st, double now_s);
+
+// ---- Automatic 60 <-> 40 fps rate switching (ProMotion iPhones only) ----
+
+typedef enum {
+    SP_THERMAL_AUTO_REASON_NONE = 0,
+    SP_THERMAL_AUTO_REASON_INSTR_HIGH = 1,   // 60 -> 40: 5 s avg CPU M instructions/frame > SP_THERMAL_AUTO_DROP_MINSTR
+    SP_THERMAL_AUTO_REASON_LATE_FRAMES = 2,  // 60 -> 40: >10% late frames at 60 over 5 s
+    SP_THERMAL_AUTO_REASON_INSTR_LOW = 3,    // 40 -> 60: CPU M instructions/frame < SP_THERMAL_AUTO_RETURN_MINSTR for return_wait_s
+} sp_thermal_auto_reason;
+
+typedef struct {
+    double dt_s;              // sample duration (s)
+    uint64_t instructions;    // process CPU instructions in this sample, 0 if !instructions_valid
+    uint64_t frames;          // frames shown in this sample
+    uint64_t late_frames;     // frames > 19 ms (and <= 500 ms) in this sample
+    int instructions_valid;   // 1 if instructions counter advanced validly, 0 otherwise
+} sp_thermal_auto_sample;
+
+typedef struct {
+    int rate;             // 60 (default at launch) or 40
+    int in_pause;         // 1 while loading or backgrounded
+    int returned_to_60;   // 1 after a 40 -> 60 return (arms doubling backoff if 60 is left within 60 s)
+    int low_active;       // 1 while a continuous < 68 M instructions/frame streak is underway at 40 fps
+    double grace_until_s; // monotonic s until which switching is suppressed (5 s after launch/loading/bg)
+    double entered_60_s;  // monotonic s when 60 was last entered
+    double return_wait_s; // sustained low-work duration needed for 40 -> 60 (15..300 s)
+    double low_since_s;   // monotonic s when the current < 68 M instructions/frame streak began
+    int ring_count;       // populated entries in ring (0..SP_THERMAL_AUTO_DROP_RING)
+    int ring_head;        // next write slot in ring
+    sp_thermal_auto_sample ring[SP_THERMAL_AUTO_DROP_RING];
+} sp_thermal_auto_state;
+
+// Initializes Automatic state at `now_s`: starts at 60 fps with a 5 s post-launch grace period and
+// the initial 15 s return wait.
+SP_THERMAL_API void sp_thermal_auto_init(sp_thermal_auto_state *a, double now_s);
+
+// Marks entry into or exit from a paused state (loading or background). Entering clears accumulated
+// windows; leaving starts a 5 s grace period from `now_s`.
+SP_THERMAL_API void sp_thermal_auto_set_paused(sp_thermal_auto_state *a, int paused, double now_s);
+
+// Advances the Automatic state machine with one ~1 s sample at monotonic time `now_s`.
+// Returns 1 iff `a->rate` changed (60 -> 40 or 40 -> 60), populating optional `reason_out`,
+// `metric_out` (M instructions/frame for instruction reasons, late % for
+// SP_THERMAL_AUTO_REASON_LATE_FRAMES), and `window_s_out` (elapsed seconds for the trigger).
+SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_s, double dt_s,
+                                           uint64_t frames, uint64_t late_frames,
+                                           uint64_t instructions, int instructions_valid, int paused,
+                                           sp_thermal_auto_reason *reason_out,
+                                           double *metric_out, double *window_s_out);
 
 #endif
