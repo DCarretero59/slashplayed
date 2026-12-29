@@ -38,4 +38,21 @@ final class MemoryPartsTests: XCTestCase {
                             mergingStderr: true)
         try TestShell.check(tool, [])
     }
+
+    /// Fast setjmp/longjmp in libspSystem: skips signal syscalls on the normal path, preserves registers,
+    /// and restores the pre-signal mask and SS_ONSTACK when longjmp exits a signal handler.
+    func testFastSetjmp() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-setjmp-\(getpid())")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let system = ClientAssemblyTests.repo.appending(path: "shims/system")
+        try TestShell.check("/bin/sh", [system.appending(path: "build.sh").path, "macos", scratch.path, "@executable_path/"],
+                            mergingStderr: true)
+        let tool = scratch.appending(path: "setjmp").path
+        try TestShell.check(ClientAssembly.xcrun,
+                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1", system.appending(path: "test/setjmp.c").path,
+                             scratch.appending(path: "libspSystem.dylib").path, scratch.appending(path: "libspdl.dylib").path, "-o", tool],
+                            mergingStderr: true)
+        try TestShell.check(tool, [])
+    }
 }

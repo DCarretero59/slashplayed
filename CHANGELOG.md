@@ -84,6 +84,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- Lowered main-thread CPU overhead in crowded scenes on iPhone, iPad, and Vision Pro by avoiding
+  unnecessary per-call kernel transitions in the game's internal error-handling checkpoints.
 - The first **Copy Game Files from This Mac** to an iPad, iPhone, or Vision Pro spends much less time on the
   game's roughly 1,500 small index files: they now go many at a time instead of one by one. Any that don't
   arrive are sent again by themselves.

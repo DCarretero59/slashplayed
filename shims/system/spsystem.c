@@ -25,6 +25,7 @@
 #include <mach/mach.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdarg.h>
@@ -959,12 +960,19 @@ int sp_msync(void *addr, size_t len, int flags) {
     return r;
 }
 
-// While tracing, the client's signal handlers are wrapped so a delivered signal is logged (with the
-// fault address and pc/lr offsets) before the client's handler runs.
-// Then pc, lr and a frame-pointer walk, each as image+offset (and the nearest exported symbol), so
-// faults in system libraries can be read without device symbols. dladdr isn't async-signal-safe;
-// this is diagnostics on the way to a crash.
+// Client signal handlers are wrapped in sp_signal_trampoline so:
+// 1. sp_longjmp knows when a jump exits a signal handler and can restore the pre-signal mask and
+//    SS_ONSTACK state (which our fast _setjmp-backed setjmp skips on the hot path).
+// 2. While tracing (SP_SYSTEM_TRACE=1), delivered signals are logged with fault address, pc/lr
+//    offsets, and a frame-pointer walk before the client's handler runs. dladdr isn't
+//    async-signal-safe; tracing is diagnostics on the way to a crash.
 static struct sigaction client_act[NSIG];
+static pthread_key_t sp_sig_key;
+static _Atomic int sp_sig_key_ready;
+static void (*real_longjmp_fn)(jmp_buf, int);
+
+_Static_assert(sizeof(sigset_t) == 4, "Darwin sigset_t must be 32 bits");
+_Static_assert(sizeof(jmp_buf) == 48 * sizeof(int), "Darwin arm64 jmp_buf must be 48 ints");
 
 static void log_frame(int i, uintptr_t pc) {
     Dl_info info;
@@ -975,7 +983,7 @@ static void log_frame(int i, uintptr_t pc) {
         vlog("    %2d 0x%lx\n", i, pc);
 }
 
-static void trace_signal(int sig, siginfo_t *si, void *ctx) {
+static void trace_signal_log(int sig, siginfo_t *si, void *ctx) {
     _STRUCT_MCONTEXT64 *mc = ((ucontext_t *)ctx)->uc_mcontext;
     vlog("signal %d (code %d) addr %p at pc +0x%lx lr +0x%lx\n", sig, si->si_code, si->si_addr,
          (unsigned long)(__darwin_arm_thread_state64_get_pc(mc->__ss) - text),
@@ -993,9 +1001,31 @@ static void trace_signal(int sig, siginfo_t *si, void *ctx) {
         if (frame[0] <= (uintptr_t)fp) break;
         fp = (uintptr_t *)frame[0];
     }
-    struct sigaction *a = &client_act[sig];
-    if (a->sa_flags & SA_SIGINFO) a->sa_sigaction(sig, si, ctx);
-    else if (a->sa_handler != SIG_DFL && a->sa_handler != SIG_IGN) a->sa_handler(sig);
+}
+
+// Packs (depth[7:0], sigmask[39:8], onstack[40]) into one TSD slot (no heap allocation, async-signal-safe
+// on Darwin libsystem_pthread). Nested handlers preserve the outermost pre-signal mask and onstack state.
+static void sp_signal_trampoline(int sig, siginfo_t *si, void *ctx) {
+    int ready = atomic_load_explicit(&sp_sig_key_ready, memory_order_acquire);
+    uintptr_t prev = ready ? (uintptr_t)pthread_getspecific(sp_sig_key) : 0;
+    if (ready) {
+        uintptr_t depth = prev & 0xffu;
+        uintptr_t next;
+        if (depth == 0) {
+            ucontext_t *uc = (ucontext_t *)ctx;
+            uint32_t mask = uc ? (uint32_t)uc->uc_sigmask : 0u;
+            uintptr_t onstack = (uc && uc->uc_onstack) ? 1u : 0u;
+            next = 1u | ((uintptr_t)mask << 8) | (onstack << 40);
+        } else {
+            next = (prev & ~(uintptr_t)0xffu) | (depth < 255u ? depth + 1u : 255u);
+        }
+        pthread_setspecific(sp_sig_key, (void *)next);
+    }
+    if (__builtin_expect(tracing, 0)) trace_signal_log(sig, si, ctx);
+    struct sigaction a = (sig > 0 && sig < NSIG) ? client_act[sig] : (struct sigaction){0};
+    if (a.sa_flags & SA_SIGINFO) a.sa_sigaction(sig, si, ctx);
+    else if (a.sa_handler != SIG_DFL && a.sa_handler != SIG_IGN) a.sa_handler(sig);
+    if (ready) pthread_setspecific(sp_sig_key, (void *)prev);
 }
 
 int sp_sigaction(int sig, const struct sigaction *act, struct sigaction *old) __asm__("_sigaction");
@@ -1003,18 +1033,77 @@ int sp_sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     REAL(int (*)(int, const struct sigaction *, struct sigaction *), "sigaction");
     struct sigaction prev = sig > 0 && sig < NSIG ? client_act[sig] : (struct sigaction){0};
     struct sigaction wrapped;
-    int wrap = tracing && act && sig > 0 && sig < NSIG && act->sa_handler != SIG_DFL && act->sa_handler != SIG_IGN;
+    int wrap = act && sig > 0 && sig < NSIG && act->sa_handler != SIG_DFL && act->sa_handler != SIG_IGN;
     if (wrap) {
         wrapped = *act;
-        wrapped.sa_sigaction = trace_signal;
+        wrapped.sa_sigaction = sp_signal_trampoline;
         wrapped.sa_flags |= SA_SIGINFO;
+        // Publish before installing when moving from SIG_DFL/SIG_IGN so an immediate signal sees it.
+        if (prev.sa_handler == SIG_DFL || prev.sa_handler == SIG_IGN) client_act[sig] = *act;
     }
     int r = fn(sig, wrap ? &wrapped : act, old);
     if (!r && act && sig > 0 && sig < NSIG) client_act[sig] = *act;
-    if (!r && old && old->sa_sigaction == trace_signal) *old = prev;
+    else if (r && wrap && (prev.sa_handler == SIG_DFL || prev.sa_handler == SIG_IGN)) client_act[sig] = prev;
+    if (!r && old && old->sa_sigaction == sp_signal_trampoline) *old = prev;
     if (act) TRACE("sigaction(%d, handler %p, flags 0x%x) = %d", sig, (void *)act->sa_handler, act->sa_flags, r);
     return r;
 }
+
+void (*sp_signal(int sig, void (*func)(int)))(int) __asm__("_signal");
+void (*sp_signal(int sig, void (*func)(int)))(int) {
+    struct sigaction act = {.sa_handler = func, .sa_flags = SA_RESTART}, old;
+    sigemptyset(&act.sa_mask);
+    return sp_sigaction(sig, &act, &old) < 0 ? SIG_ERR : old.sa_handler;
+}
+
+// Fast setjmp/longjmp for the client: Darwin's setjmp makes two syscalls every time (sigprocmask +
+// sigaltstack) to save the signal mask and alternate-stack state, while _setjmp saves only registers.
+// In crowded scenes on iPhone this accounted for ~20% of main-thread samples in long frames.
+//
+// setjmp returns twice, so it must not allocate a stack frame: a bare assembly tail branch to __setjmp
+// (C _setjmp) keeps the caller's sp/fp/lr intact with zero overhead.
+//
+// longjmp is the rare half: on the normal path (not inside a signal handler) it checks one TSD slot
+// and tail-calls _longjmp with zero syscalls. If jumping out of a signal handler (tracked by
+// sp_signal_trampoline), it delegates to Darwin's real longjmp on a copy populated with the pre-signal
+// mask and onstack state so the blocked signal and SS_ONSTACK are both restored cleanly.
+// sigsetjmp/siglongjmp are left untouched (re-exported straight from libSystem.B).
+#if defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".globl _setjmp\n"
+    ".p2align 2\n"
+    "_setjmp:\n"
+    "    b __setjmp\n"
+);
+
+static __attribute__((noreturn, noinline)) void sp_longjmp_from_signal(jmp_buf env, int val, uintptr_t packed) {
+    pthread_setspecific(sp_sig_key, NULL);
+    sigset_t mask = (sigset_t)((packed >> 8) & 0xffffffffu);
+    int onstack = (int)((packed >> 40) & 1u);
+    if (real_longjmp_fn) {
+        jmp_buf copy;
+        memcpy(copy, env, sizeof copy);
+        // Darwin arm64 jmp_buf (libplatform setjmp.s): int[44] is sigset_t mask, int[47] is ss_flags.
+        copy[44] = (int)mask;
+        copy[47] = onstack ? SS_ONSTACK : 0;
+        real_longjmp_fn(copy, val);
+    }
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    _longjmp(env, val);
+}
+
+__attribute__((noreturn)) void sp_longjmp(jmp_buf env, int val) __asm__("_longjmp");
+void sp_longjmp(jmp_buf env, int val) {
+    uintptr_t packed = atomic_load_explicit(&sp_sig_key_ready, memory_order_acquire)
+                           ? (uintptr_t)pthread_getspecific(sp_sig_key)
+                           : 0;
+    if (__builtin_expect(packed != 0, 0)) sp_longjmp_from_signal(env, val, packed);
+    _longjmp(env, val);
+}
+#else
+#error "setjmp/longjmp tail-branch shim requires arm64"
+#endif
 
 int sp_proc_pidpath(int pid, void *buf, uint32_t len) __asm__("_proc_pidpath");
 int sp_proc_pidpath(int pid, void *buf, uint32_t len) {
@@ -2086,6 +2175,10 @@ static void memory_watch_start(void) {
 __attribute__((visibility("default"))) unsigned char dispatch_queue_offsets[64];
 
 __attribute__((constructor)) static void sp_init(void) {
+    if (pthread_key_create(&sp_sig_key, NULL) == 0)
+        atomic_store_explicit(&sp_sig_key_ready, 1, memory_order_release);
+    void *plat = dlopen("/usr/lib/system/libsystem_platform.dylib", RTLD_NOLOAD | RTLD_LAZY);
+    if (plat) real_longjmp_fn = sp_real_dlsym(plat, "longjmp");
 #if !TARGET_OS_OSX
     console_tee_start();
     memory_watch_start();
