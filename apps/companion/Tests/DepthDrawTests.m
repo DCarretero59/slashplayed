@@ -85,6 +85,14 @@ static id<MTLCommandBuffer> buffer(id<MTLCommandQueue> q, int kind) {
 }
 #define KEPT __attribute__((objc_precise_lifetime))  // to the end of its scope: the command buffer may not retain it
 
+@interface SPDDOlderGPUDevice : NSObject
+@property (nonatomic, strong) id<MTLDevice> real;
+@end
+@implementation SPDDOlderGPUDevice
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily { (void)gpuFamily; return NO; }
+- (id)forwardingTargetForSelector:(SEL)sel { return _real; }
+@end
+
 @interface DepthDrawTests : XCTestCase @end
 @implementation DepthDrawTests {
     int kind;
@@ -163,6 +171,7 @@ static id<MTLCommandBuffer> buffer(id<MTLCommandQueue> q, int kind) {
     unsetenv("SP_DEPTH_DRAW");
     unsetenv("SP_GPU_DUMP");
     while (nundo) { nundo--; method_setImplementation(undo[nundo].m, *undo[nundo].orig); *undo[nundo].orig = NULL; }
+    spdd_dev = nil;
     atomic_store(&spdd_ready, 0);
     atomic_store(&spdd_on, 0);
     spdd_npipes = 0;
@@ -979,7 +988,6 @@ static void strip_present(id self, SEL _cmd, id<CAMetalDrawable> d) {
     XCTAssertEqual([self compare:Plain seed:2], SPDD_NOT_READY);
     XCTAssertTrue([[said_by lastObject] hasPrefix:@"off: "]);
 }
-static BOOL no_family(id self, SEL _cmd, NSInteger f) { return NO; }
 // A made-up error, as a real one could take this Mac's screen with it. Only one where a copy was drawn counts.
 static NSInteger error_code;
 static NSError *an_error(id self, SEL _cmd) { return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:error_code userInfo:nil]; }
@@ -1006,11 +1014,10 @@ static NSError *an_error(id self, SEL _cmd) { return [NSError errorWithDomain:MT
 }
 
 - (void)testOlderGPU {
-    Method m = class_getInstanceMethod(object_getClass(dev), @selector(supportsFamily:));
-    IMP was = method_setImplementation(m, (IMP)no_family);
+    SPDDOlderGPUDevice *older = [SPDDOlderGPUDevice new];
+    older.real = dev;
     setenv("SP_DEPTH_DRAW", "1", 1);
-    spdd_install(dev);
-    method_setImplementation(m, was);
+    spdd_install((id<MTLDevice>)older);
     XCTAssertEqual(nundo, 0);
     XCTAssertEqual(atomic_load(&spdd_ready), -1);
 }

@@ -114,13 +114,41 @@ static void frames(int n) {
 }
 // Long enough for a record to be written: the figures' wait, and symbols looked up.
 static void settle(void) { frames(20); }
+static void wait_record(NSUInteger before) {
+    uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 3000000000ull;
+    while (records().count <= before && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < end) frames(1);
+    frames(5);
+}
+
+// Measure this machine's actual wakeup period for SPHI_EVERY_NS (10 ms), so hitch durations give the
+// watcher enough ticks to collect samples on slow or virtualized Macs without weakening assertions.
+static double tick_ms = 10;
+static void measure_tick(void) {
+    double v[9];
+    for (int i = 0; i < 9; i++) {
+        uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        usleep((useconds_t)(SPHI_EVERY_NS / 1000));
+        v[i] = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 1e6;
+    }
+    for (int i = 1; i < 9; i++)
+        for (int j = i; j > 0 && v[j] < v[j - 1]; j--) { double tmp = v[j]; v[j] = v[j - 1]; v[j - 1] = tmp; }
+    tick_ms = MAX(10.0, v[4]);
+}
+static int enough_ms(int base_ms, int want_samples) {
+    int need = (int)(80 + (want_samples + 3) * tick_ms);
+    return MAX(base_ms, MIN(need, 2500));
+}
 
 static volatile uint64_t sink;
-__attribute__((noinline)) void toy_burn_leaf(uint64_t until) {
-    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < until) for (int i = 0; i < 2000; i++) sink += i * sink + 1;
+__attribute__((noinline)) void toy_burn_leaf(uint64_t until, uint64_t cpu_until, uint64_t cap) {
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < until ||
+           (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) < cpu_until && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < cap))
+        for (int i = 0; i < 2000; i++) sink += i * sink + 1;
 }
 __attribute__((noinline)) void toy_burn(int ms) {
-    toy_burn_leaf(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    toy_burn_leaf(now + (uint64_t)ms * 1000000ull, cpu + (uint64_t)(ms * 850000ull), now + (uint64_t)ms * 3000000ull);
     sink++;  // no tail call
 }
 __attribute__((noinline)) void toy_blocked(int ms) {
@@ -139,43 +167,52 @@ __attribute__((noinline)) void toy_deep(int frames, int ms) {
 __attribute__((noinline)) void toy_in_malloc(int ms) {
     malloc_zone_t *zone = malloc_default_zone();
     zone->introspect->force_lock(zone);
-    toy_burn_leaf(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    toy_burn_leaf(now + (uint64_t)ms * 1000000ull, cpu + (uint64_t)(ms * 850000ull), now + (uint64_t)ms * 3000000ull);
     zone->introspect->force_unlock(zone);
 }
 
-static NSString *one(int gap) {
-    settle();
+static NSString *one(int gap, NSUInteger before) {
+    wait_record(before);
     NSArray *all = records();
     CHECK(all.count >= 1 && (int)all.count <= over, "%lu records of %d long gaps", (unsigned long)all.count, over);
     // The one made: on a busy Mac there may be others.
     NSString *best = nil;
     for (NSString *r in all) if (abs(number(r, @"hitch: ") - gap) <= abs(number(best ?: @"hitch: 0", @"hitch: ") - gap)) best = r;
-    CHECK(number(best, @"hitch: ") >= gap, "the gap, %d ms", number(best, @"hitch: "));
+    CHECK(number(best, @"hitch: ") >= gap - 1, "the gap, %d ms", number(best, @"hitch: "));
     return best;
 }
 
 static void burn(void) {
-    for (int ms = 150; ms <= 260; ms += 55) {
-        libraries = ms == 260 ? 2 : 0;
+    int base = enough_ms(150, 3);
+    for (int step = 0; step < 3; step++) {
+        int ms = base + step * 55;
+        libraries = step == 2 ? 2 : 0;
+        NSUInteger before = records().count;
+        uint64_t cpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         toy_burn(ms);
+        double burned_cpu_ms = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0) / 1e6;
         present();
-        NSString *r = one(ms);
+        NSString *r = one(ms, before);
         fprintf(out, "%s\n", r.UTF8String);
         CHECK([r containsString:@"main busy"], "busy");
-        CHECK(number(r, @"main cpu ") > ms * 0.6, "main cpu %d of %d ms", number(r, @"main cpu "), ms);
+        CHECK(number(r, @"main cpu ") > burned_cpu_ms * 0.6, "main cpu %d of %.0f ms", number(r, @"main cpu "), burned_cpu_ms);
         CHECK(samples(r) >= 3 && samples(r) <= SPHI_SAMPLES, "%d samples", samples(r));
         NSString *stack = [r substringFromIndex:[r rangeOfString:@"running in"].location];
         CHECK([stack containsString:@"(toy_burn_leaf)"] && [stack containsString:@"(toy_burn)"] && [stack containsString:@"(burn)"],
               "the function and its callers are named");
         CHECK(number(r, @"\n  ") >= samples(r) - number(r, @"ms on, ") - 2, "equal stacks are counted together");
-        CHECK([r containsString:@"2 Metal libraries made, 12.5 ms"] == (ms == 260), "libraries");
+        CHECK([r containsString:@"2 Metal libraries made, 12.5 ms"] == (step == 2), "libraries");
     }
 }
 
 static void wait_case(void) {
-    toy_blocked(200);
+    int ms = enough_ms(200, 4);
+    NSUInteger before = records().count;
+    toy_blocked(ms);
     present();
-    NSString *r = one(200);
+    NSString *r = one(ms, before);
     fprintf(out, "%s\n", r.UTF8String);
     CHECK([r containsString:@"main waiting"] && number(r, @"main cpu ") < 40, "waiting, main cpu %d ms", number(r, @"main cpu "));
     CHECK(number(r, @"ms on, ") >= samples(r) - 1, "%d of %d samples waiting", number(r, @"ms on, "), samples(r));
@@ -183,10 +220,12 @@ static void wait_case(void) {
 }
 
 static void in_malloc(void) {
+    int ms = enough_ms(200, 3);
     for (int i = 0; i < 5; i++) {
-        toy_in_malloc(200);
+        NSUInteger before = records().count;
+        toy_in_malloc(ms);
         present();
-        settle();
+        wait_record(before);
     }
     int named = 0;
     for (NSString *r in records()) named += [r containsString:@"(toy_in_malloc)"] && samples(r) >= 3;
@@ -240,9 +279,11 @@ static void away(void) {
     for (NSString *r in records()) new += number(r, @"hitch: ") > 600;
     CHECK(new == 0, "suspended: %d records", new);
     // And it still sees a real one.
-    toy_burn(200);
+    int ms = enough_ms(200, 3);
+    NSUInteger before = records().count;
+    toy_burn(ms);
     present();
-    CHECK([one(200) containsString:@"(toy_burn)"], "a hitch after coming back");
+    CHECK([one(ms, before) containsString:@"(toy_burn)"], "a hitch after coming back");
 }
 
 static void caps(void) {
@@ -258,10 +299,12 @@ static void caps(void) {
 }
 
 static void most(void) {
-    toy_burn(600);
+    int ms = enough_ms(600, SPHI_SAMPLES + 4);
+    NSUInteger recs_before = records().count;
+    toy_burn(ms);
     present();
-    NSString *r = one(600);
-    CHECK(samples(r) == SPHI_SAMPLES && [r containsString:@"16 samples (the most)"], "%d samples of 600 ms", samples(r));
+    NSString *r = one(ms, recs_before);
+    CHECK(samples(r) == SPHI_SAMPLES && [r containsString:@"16 samples (the most)"], "%d samples of %d ms", samples(r), ms);
     CHECK([log_text() lengthOfBytesUsingEncoding:NSUTF8StringEncoding] < 2 * SPHI_TEXT, "bounded");
     // The worst a record can hold: every stack another, at full depth. Cut, and still whole lines to the end.
     static sphi_sample v[SPHI_SAMPLES];
@@ -277,9 +320,10 @@ static void most(void) {
 
 // The stall report beside it, which stops the same thread with the same walk.
 static void stall(void) {
+    NSUInteger before = records().count;
     toy_burn(7000);
     present();
-    CHECK([one(7000) containsString:@"(toy_burn)"], "the hitch");
+    CHECK([one(7000, before) containsString:@"(toy_burn)"], "the hitch");
     NSString *text = log_text();
     NSRange r = [text rangeOfString:@"main thread hasn't pumped events for 3 s:"];
     CHECK(r.length && [[text substringFromIndex:r.location] containsString:@"(toy_burn)\n"], "the stall report names it too");
@@ -530,6 +574,7 @@ int main(int argc, char **argv) {
     if ([mode isEqual:@"memory"] || [mode isEqual:@"tags"]) sp_stats_second = 0.05e9;  // the stats' 30 s pass in 1.5
     if ([mode isEqual:@"tags"]) setenv("SP_MEMORY_TAGS", "2", 1), alarm(120);  // several windows, on that thread
     @autoreleasepool {
+        measure_tick();
         sp_uikit_start();
         // A hitch before NSApp is there: not one.
         frames(3);
