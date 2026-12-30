@@ -941,8 +941,9 @@ late held frames (`>= 3` of `60` held frames whose own work plus margin and over
 missing vsync in `2` consecutive windows; frames too heavy for the step by themselves count neither as
 good nor as bad, and short slow bursts, loading, backgrounding, thermal steps, and cap changes reset the
 window so they never trip it), a stuck or
-leaked in-flight drawable count (`inflight >= maximumDrawableCount` for `8` consecutive frames or an
-un-retired drawable token older than `max(1 s, 15 * step)` while frames are actively presenting), or
+leaked in-flight drawable count (`inflight >= maximumDrawableCount` at `8` frame starts in a row that
+follow a held frame, since without holds a full queue is normal, as after a loading screen's slow
+frames; or an un-retired drawable token older than `max(1 s, 15 * step)` while frames are actively presenting), or
 repeated `nextDrawable` starvation (`3` nil drawables). Whenever a cap
 is active (in every `SP_CAP_QUEUE` mode, including unset), `spstats.m` logs one `cap latency:` line per
 stats window (`held` or `not held`, median and p95 from input sample to `MTLDrawable.presentedTime`, and
