@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include "../../../shims/appkit/test/sleep.h"
 
 static NSMutableDictionary<NSString *, NSString *> *keys;
 static double num(NSString *k, double otherwise) { return keys[k] ? keys[k].doubleValue : otherwise; }

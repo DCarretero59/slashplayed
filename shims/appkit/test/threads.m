@@ -80,6 +80,7 @@ int test_proc_pid_rusage(int pid, int flavor, rusage_info_t *buf) {
 #define proc_pid_rusage test_proc_pid_rusage
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
+#include "sleep.h"
 #include "../spstats.m"
 #undef sleep
 
@@ -596,16 +597,18 @@ int main(int argc, char **argv) {
         sptr_second = 6e7;  // 5 s interval -> 300 ms real time
         boot_main("5", "20");
         uint64_t deadline = sp_frame_now() + 2500000000ull;
-        while (sp_frame_now() < deadline && reports().count < 1) {
+        NSString *rep = nil;
+        // One that's all written ("cost:" is its last line) and got all its samples: a stop that the machine itself drew
+        // out, as a virtual Mac does, ends a report's sampling early, as it should, and two or three samples may miss the burn.
+        while (sp_frame_now() < deadline && (![rep containsString:@"\n  cost: "] || [rep containsString:@"[sample cap hit]"])) {
             sp_uikit_pump(NO);
             uint64_t b0 = sp_frame_now();
             while (sp_frame_now() - b0 < 4000000ull) toy_main_burn(20000);
             usleep(1500);
             sp_stats_frame(nil);
+            rep = reports().lastObject;
         }
-        NSArray<NSString *> *reps = reports();
-        CHECK(reps.count >= 1, "main-report emitted a report");
-        NSString *rep = reps.firstObject;
+        CHECK(rep, "main-report emitted a report");
         if (strcmp(mode, "main-sample") == 0) {
             fprintf(out, "%s\n", rep.UTF8String);
             unlink(log_path);

@@ -59,6 +59,7 @@ static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) { (v
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
+#include "sleep.h"
 #include "../spstats.m"
 #undef sleep
 
@@ -628,9 +629,10 @@ int main(int argc, char **argv) {
         present();
         frames(5);
         CHECK(records().count == 0, "nothing before NSApp");
+        // From here on a long gap is a record, so from here on they're counted, in the quiet frames too.
+        over = 0, longest = 0;
         sp_NSApp = [NSObject new];
         frames(10);
-        over = 0, longest = 0;
         if ([mode isEqual:@"burn"]) burn();
         else if ([mode isEqual:@"wait"]) wait_case();
         else if ([mode isEqual:@"malloc"]) in_malloc();
