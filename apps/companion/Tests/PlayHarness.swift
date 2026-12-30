@@ -1,7 +1,7 @@
 import XCTest
 
 /// Play as the app runs it (Pipeline), against devices, a Mac install, Xcode's accounts, and Blizzard's
-/// services that are all made up here: folders behind fake-devicectl.py, and BlizzardCDNTests' CDN. Nothing
+/// services that are all made up here: folders behind fake-devicectl.c, and BlizzardCDNTests' CDN. Nothing
 /// of this Mac's (its Library, its accounts, a paired device) is read or written, and no Blizzard file.
 @MainActor
 class PlayHarness: XCTestCase {
@@ -43,6 +43,15 @@ class PlayHarness: XCTestCase {
         }
     }
 
+    /// fake-devicectl.c, compiled once. Each test has a link to it in its devices' folder, which is how it finds them.
+    private static let devicectl = Result<URL, Error> {
+        let tool = TestIsolation.root.appending(path: "fake-devicectl")
+        try TestShell.check(ClientAssembly.xcrun, ["clang", "-arch", "arm64", "-O1", "-Wall", "-Werror", "-framework", "CoreFoundation",
+                                                   ClientAssemblyTests.repo.appending(path: "apps/companion/Tests/fake-devicectl.c").path,
+                                                   "-o", tool.path], mergingStderr: true)
+        return tool
+    }
+
     var home: URL { root.appending(path: "devices") }
     var mac: URL { root.appending(path: "mac") }
     func device(_ path: String, on udid: String = phone) -> URL { home.appending(path: "\(udid)/data/\(path)") }
@@ -63,10 +72,7 @@ class PlayHarness: XCTestCase {
         XCTAssertIdentical(defaults, Self.defaults)
 
         let fake = home.appending(path: "devicectl")
-        if Self.joined == nil {
-            try FileManager.default.copyItem(at: ClientAssemblyTests.repo.appending(path: "apps/companion/Tests/fake-devicectl.py"), to: fake)
-        }
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        if Self.joined == nil { try FileManager.default.createSymbolicLink(at: fake, withDestinationURL: Self.devicectl.get()) }
         let (xcrun, retryWait, dropWait, stopWait, log) = (Device.xcrun, Device.retryWait, Device.dropWait, Device.stopWait, Device.log)
         restore.append { (Device.xcrun, Device.retryWait, Device.dropWait, Device.stopWait, Device.log) = (xcrun, retryWait, dropWait, stopWait, log) }
         Device.xcrun = fake.path
@@ -339,7 +345,7 @@ class PlayHarness: XCTestCase {
         try "\(calls.lowerBound) \(calls.upperBound) \(text)".write(to: home.appending(path: "fault"), atomically: true, encoding: .utf8)
     }
 
-    /// What goes wrong with the folders the next Play copies to a device (fake-devicectl.py's `folder`).
+    /// What goes wrong with the folders the next Play copies to a device (fake-devicectl.c's `folder`).
     func folders(_ what: String) throws { try what.write(to: home.appending(path: "folder"), atomically: true, encoding: .utf8) }
 
     /// How many bytes of game files the phone has room for (nil: any), until it's changed.
@@ -350,7 +356,7 @@ class PlayHarness: XCTestCase {
 
     /// Plays in a process of its own, `test` (which only plays) of this class, on this test's devices, Mac, and
     /// settings, and kills it (SIGKILL) at the `n`th `call`: "before" the device does anything, "during", or "after"
-    /// its answer (fake-devicectl.py's `kill`). This process then plays as the companion opened again.
+    /// its answer (fake-devicectl.c's `kill`). This process then plays as the companion opened again.
     func playUntilKilled(_ when: String, _ n: Int, _ call: String, test: String) async throws {
         try? FileManager.default.removeItem(at: home.appending(path: "calls.log"))
         try "\(when) \(n) \(call)".write(to: home.appending(path: "kill"), atomically: true, encoding: .utf8)

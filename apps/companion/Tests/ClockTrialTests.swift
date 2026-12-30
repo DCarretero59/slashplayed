@@ -20,13 +20,23 @@ final class ClockTrialTests: XCTestCase {
         return tool
     }
 
+    /// A trial is mostly waiting for its made-up windows to pass, and nothing in it is a matter of how soon.
+    private static let cases = SideBySide([
+        "schedule", "off", "round", "late", "client", "lent", "slipped", "gone", "classes", "noclass", "background",
+        "stuck", "unlimited", "raise", "adapt", "feature", "nopool", "nometal", "lowpower", "latebase", "capchange",
+        "ab"
+    ]) {
+        _ = try TestShell.check(tool.get().path, [$0])
+    }
+
     override class func tearDown() {
+        cases.finish()
         try? FileManager.default.removeItem(at: scratch)
         super.tearDown()
     }
 
     private func check(_ mode: String) throws {
-        try TestShell.check(Self.tool.get().path, [mode])
+        try Self.cases.result(mode)
     }
 
     func testTheSchedule() throws { try check("schedule") }

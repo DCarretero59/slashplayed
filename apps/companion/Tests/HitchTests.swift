@@ -19,13 +19,19 @@ final class HitchTests: XCTestCase {
         return tool
     }
 
+    /// The three that wait longest. The others time the main thread's frames, so each of them runs alone.
+    private static let cases = SideBySide(["windows", "tags", "memory"]) {
+        _ = try TestShell.check(tool.get().path, [$0])
+    }
+
     override class func tearDown() {
+        cases.finish()
         try? FileManager.default.removeItem(at: scratch)
         super.tearDown()
     }
 
     private func check(_ mode: String) throws {
-        try TestShell.check(Self.tool.get().path, [mode])
+        try Self.cases.result(mode)
     }
 
     func testAComputingMainThreadIsNamed() throws { try check("burn") }

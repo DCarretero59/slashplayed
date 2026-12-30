@@ -20,13 +20,20 @@ final class PowerMeterTests: XCTestCase {
         return tool
     }
 
+    /// Each has a connection and a relay of its own, and mostly waits for readings.
+    private static let cases = SideBySide(["off", "play", "charging", "plugged", "no-telemetry", "pack",
+                                            "reconnect", "gone", "back", "rejected", "no-record", "silent", "stop", "stop-stuck"]) {
+        _ = try TestShell.check(tool.get().path, [$0], mergingStderr: true)
+    }
+
     override class func tearDown() {
+        cases.finish()
         try? FileManager.default.removeItem(at: scratch)
         super.tearDown()
     }
 
     private func check(_ mode: String) throws {
-        try TestShell.check(Self.tool.get().path, [mode], mergingStderr: true)
+        try Self.cases.result(mode)
     }
 
     func testOffItDoesNothing() throws { try check("off") }

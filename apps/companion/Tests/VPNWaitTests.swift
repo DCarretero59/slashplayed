@@ -93,28 +93,48 @@ final class VPNWaitTests: XCTestCase {
     }
 
     override class func tearDown() {
+        runs.finish()
         try? FileManager.default.removeItem(at: scratch)
         super.tearDown()
     }
 
-    /// All at once, each on a thread of its own: they mostly sleep.
-    private static func run(_ all: [String]) throws -> [Run] {
-        let tool = try Self.tool.get().path, group = DispatchGroup(), lock = NSLock()
-        var results: [Result<Run, Error>?] = Array(repeating: nil, count: all.count)
-        for (i, keys) in all.enumerated() {
-            group.enter()
-            Thread.detachNewThread {
-                let r = Result { try Run(TestShell.check(tool, keys.split(separator: " ").map(String.init))) }
-                lock.withLock { results[i] = r }
-                group.leave()
-            }
-        }
-        group.wait()
-        return try results.map { try $0!.get() }
-    }
+    /// Every test's runs, all at once: they do nothing but sleep.
+    private static let runs = SideBySide(pairs + [
+        "own=off enabled=0 other=vpn tap=own tap_at=0.5 max=16",
+        "own=off enabled=0 other=vpn tap=own tap_at=0.5 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn wakes=1.5 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn wakes=0.15 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn tap=mine tap_at=0.4 max=4 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn suspend=0.6 suspended=2 wakes=3.2 max=10 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn other_off_at=0.8 max=4 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn wakes=0.7 tap=own tap_at=0.4 max=8 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn uikit=0.8 max=8 sp_vpn_used_own=1",
+        "own=off start=6 wakes=0.6 sp_vpn_used_own=1",
+        "own=on",
+        "own=off enabled=0 other=loop sp_vpn_used_own=1",
+        "own=off sp_vpn_mine=1 sp_vpn_used_own=1 max=5",
+        "free=1 other=loop",
+        "own=off enabled=0 other=vpn max=4 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn tap=own tap_always=1 tap_at=0.5 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 failing=9 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 save_fail=1 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 refused=9 max=16",
+        "own=off sp_vpn_always=1 sp_vpn_used_own=1",
+        "own=off enabled=0 sp_vpn_always=1 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 save_fail=1 tap=mine tap_at=0.4 max=16",
+        "own=none other=vpn sp_vpn_always=1 tap=mine tap_at=0.4 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 clear_always=1 max=4",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 load=0.5 suspend=0.4 suspended=4 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 start=1 suspend=0.6 suspended=5 max=16",
+    ], atOnce: .max) { try Run(TestShell.check(tool.get().path, $0.split(separator: " ").map(String.init))) }
+    /// Each state without Slashplayed's own VPN used last, and with.
+    private static let pairs = states.flatMap { [$0.keys, $0.keys + " sp_vpn_used_own=1"] }
+
+    private static func run(_ all: [String]) throws -> [Run] { try all.map(runs.result) }
 
     func testAnEarlyStartNeverComesOutWorse() throws {
-        let runs = try Self.run(Self.states.flatMap { [$0.keys, $0.keys + " sp_vpn_used_own=1"] })
+        let runs = try Self.run(Self.pairs)
         for (i, state) in Self.states.enumerated() {
             let waited = runs[2 * i], r = runs[2 * i + 1], logs = "\(state.name)\n\(waited.log)\n\(r.log)"
             XCTAssertEqual(r.end, waited.end, logs)

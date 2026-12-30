@@ -129,7 +129,9 @@ targets:
     type: bundle.unit-test
     platform: macOS
     sources:
-      - Tests
+      # The made-up devicectl is a program of its own, which PlayHarness.swift compiles.
+      - path: Tests
+        excludes: [fake-devicectl.c]
       - Sources/AboutLinks.swift
       - Sources/AddonSync.swift
       - Sources/BindCheck.swift

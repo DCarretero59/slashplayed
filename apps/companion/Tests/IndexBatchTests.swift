@@ -1,7 +1,7 @@
 import XCTest
 
 /// The CDN indexes sent a folder at a time (GameFiles.sendIndexes, Transfer.run), through Play against made-up
-/// devices (PlayHarness). What a real devicectl does with a folder is assumed (fake-devicectl.py says what), and what
+/// devices (PlayHarness). What a real devicectl does with a folder is assumed (fake-devicectl.c says what), and what
 /// it might do instead is tried here: whatever that is, the device ends with what one call a file gives it.
 @MainActor
 final class IndexBatchTests: PlayHarness {
