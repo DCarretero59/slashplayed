@@ -155,8 +155,14 @@ static int sp_guest_pthread_setname_np(const char *name) {
     return r;
 }
 
+// SP_WAIT_REPORT=1: libspSystem's counting __ulock_wait and __ulock_wake (shims/system/spwait.h), for the client's
+// imports alone. NULL, the default: they bind to the system's.
+static void *(*sp_wait_symbol)(const char *name);
+
 static void *sp_guest_symbol_hook(const char *name, void *context) {
     (void)context;
+    void *counted = name && sp_wait_symbol ? sp_wait_symbol(name) : NULL;
+    if (counted) return counted;
     if ((sp_qos_shape_on || sp_qos_observe_on) && name && strcmp(name, "_pthread_setname_np") == 0)
         return (void *)sp_guest_pthread_setname_np;
     return name ? sp_main_qos_symbol(name) : NULL;
@@ -206,13 +212,18 @@ int sp_guest_main(NSString *path, int argc, char **argv, void (^detached)(void),
         say([NSString stringWithFormat:@"qos: thread shaping %s, observation %s",
              sp_qos_shape_on ? "on" : "off", sp_qos_observe_on ? "on" : "off"]);
     sp_main_qos_start(say_line);
+    const char *waits = getenv("SP_WAIT_REPORT");
+    if (waits && !strcmp(waits, "1")) {
+        sp_wait_symbol = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sp_wait_symbol");
+        say(sp_wait_symbol ? @"waits: counted" : @"waits: not counted, libspSystem has no sp_wait_symbol");
+    }
 
     double t0 = now();
     char err[512];
     SPGuestOptions o = {
         .prepare_text = prepare_text,
         .rewrite = rewrite,
-        .symbol = (sp_qos_shape_on || sp_qos_observe_on || sp_main_qos.main) ? sp_guest_symbol_hook : NULL,
+        .symbol = (sp_qos_shape_on || sp_qos_observe_on || sp_main_qos.main || sp_wait_symbol) ? sp_guest_symbol_hook : NULL,
         .log = say_line,
     };
     SPGuest *g = spguest_load(path.fileSystemRepresentation, &o, err, sizeof err);

@@ -55,6 +55,7 @@
 #include "spnet_tune.h"
 #include "spmemory.h"
 #include "spalias.h"
+#include "spwait.h"
 
 #define PAGE 0x4000
 

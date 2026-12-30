@@ -1351,6 +1351,43 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
   reporting, malloc-lock safety, threads exiting mid-read, queue labels and queues freed mid-read, 100+ threads,
   backgrounding mid-report, and main-thread sampling.
 
+### Sleeping and waking (SP_WAIT_REPORT)
+
+The client's threads sleep and wake each other with two system calls, `__ulock_wait` and `__ulock_wake`.
+`SP_WAIT_REPORT=1` (off by default) counts them and adds one line to each stats window, here broken up (made-up figures):
+
+```
+[sp:AppKit] waits: a frame, lengths <2/5/10/20/50/200/more us
+  | main x1: 4.2 waits (12% changed; 20/10/20/20/15/10/5%, 0% timed out), 31.0 wakes (40% nobody, 2% all),
+    cpu 0.031 ms (wait 2.10, changed 0.25, wake 1.10, nobody 0.15 us) + 0.004 off core in wakes,
+    woken to running 9.1-12.4 us (3% over 50)
+  | High x5: ...
+  | rest x14: ...
+```
+
+- **The three groups** are the main thread, the client's `ThreadPool High` workers, and all its other threads; `x5` is how
+  many of them made a call in this window. Figures are per frame for the whole group.
+- **Waits.** `changed`: the value had already changed, so the thread came straight back. The rest by how long they lasted, each
+  number the share up to that many microseconds. A real sleep takes about 2 us or more, so the first number is mostly values
+  that changed on the way into the kernel.
+- **Wakes.** `nobody`: no thread was waiting there. `all`: meant for every waiter, not one.
+- **`cpu`** is the CPU time inside the calls, and in brackets that of one call of each kind (`-`: none was measured). It's the
+  thread's own CPU clock around one call in 16, picked at random, less what reading that clock takes, so time spent asleep or
+  waiting for a core isn't in it. `off core in wakes` is time a waking thread wasn't running in the middle of its call, for
+  instance because the woken one took its core.
+- **`woken to running`** is how long a woken thread took to get going, so mostly its wait for a core: from just before the wake
+  to its return, for the same one call in 16. A range, because several threads may wait at one address, and then it isn't known
+  which wake was whose: the least and the most it can have been, on average. It isn't CPU time.
+- `failed` (a signal, or a call the kernel refused), `of another kind` (another operation than compare and wait), and
+  `threads not counted` (past 256) are only there when there are any.
+
+**Off, nothing changes**: the client's two imports bind to the system's calls as always. On, the launcher
+(`spguestlaunch.m`) binds those two, for the client alone, to counting ones in libspSystem (`shims/system/spwait.h`). They
+pass every call on as it is and return the kernel's answer, `errno` included. Each thread counts in memory of its own, without
+locks. On an M4 that adds about 35 ns to a call on a fast core, about 100 ns on a slow one: for 500 calls a frame, 0.02 to
+0.05 ms of CPU. The figures in the line leave most of that out. The companion's `WaitReportTests` run it on threads of
+their own: the kernel's answers for every operation and flag, known counts, and a pool that would hang on a lost wake.
+
 ### What the main thread was doing in ordinary frames (SP_MAIN_SAMPLES)
 
 `SP_HITCH_STACKS` samples the main thread only during slow frames, and `SP_THREAD_REPORT` alone samples only non-main

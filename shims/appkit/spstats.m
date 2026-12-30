@@ -279,6 +279,17 @@ static void sp_stats_meter(double secs) {
     if (window && secs >= SP_WINDOW_LEAST) window(secs, sp_stats_say);
 }
 
+// How often the client's threads slept and woke each other, when SP_WAIT_REPORT asks for it (shims/system/spwait.h).
+static void sp_stats_waits(uint64_t frames) {
+    static void (*report)(uint64_t, void (*)(const char *));
+    static BOOL looked;
+    if (!looked) {
+        const char *on = getenv("SP_WAIT_REPORT");
+        looked = YES, report = on && !strcmp(on, "1") ? dlsym(RTLD_DEFAULT, "sp_wait_report") : NULL;
+    }
+    if (report) report(frames, sp_stats_say);
+}
+
 // The gaps over 150 ms since the last call: eight at most, and how many more there were.
 static void sp_stats_gaps(void) {
     spf_gap g;
@@ -367,6 +378,7 @@ static void *sp_stats_watch(void *unused) {
             sp_stats_line(secs, &w, mode, next);
             sp_stats_memory(secs, mode, next);
             sp_stats_meter(secs);
+            sp_stats_waits(secs >= SP_WINDOW_LEAST ? w.frames : 0);
             if (spck_on) spck_turn(&trial, w.frames, playing);
         }
         last = now, mode = next;
