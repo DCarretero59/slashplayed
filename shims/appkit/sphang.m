@@ -35,8 +35,8 @@
 // Adjacent Mach trap stubs (e.g. semaphore_wait_trap and semaphore_wait_signal_trap) are only
 // 12 bytes apart (`mov; svc; ret`), so a wide fixed offset would spill into neighboring stubs.
 // At init we scan up to 8 instructions from each symbol (stopping at ret/retab) for `svc #0x80`
-// and record its exact post-svc PC (`lo = hi = svc_addr + 4`), falling back to `[start + 4,
-// start + 12]` only if `svc #0x80` is not found in the stub.
+// and record its exact post-svc PC. One with no svc there isn't the stub we know, and is left out: a thread
+// in it then counts as busy and is never stopped.
 enum {
     SPHANG_UL_COMPARE_AND_WAIT = 1,
     SPHANG_UL_COMPARE_AND_WAIT64 = 5,
@@ -45,7 +45,7 @@ enum {
 
 typedef struct {
     const char *name;
-    uintptr_t lo, hi;  // inclusive allowed PC range (just past svc #0x80)
+    uintptr_t pc;      // just past its svc #0x80
     bool ulock;        // true for __ulock_wait / __ulock_wait2: require x0 low byte in {1, 5}
 } sp_hang_stub;
 
@@ -72,28 +72,26 @@ static void sp_hang_init_stubs(void) {
         { "__ulock_wait", true },
         { "__ulock_wait2", true },
     };
+    // From the kernel's library itself, not process-wide: if a shim ever wraps one of these names, the lookup
+    // would find the wrapper, which no thread waits in.
+    void *kernel = dlopen("/usr/lib/system/libsystem_kernel.dylib", RTLD_LAZY | RTLD_NOLOAD);
     sp_hang_stub_count = 0;
     for (size_t i = 0; i < sizeof(list) / sizeof(list[0]) && sp_hang_stub_count < SPHANG_MAX_STUBS; i++) {
-        void *sym = dlsym(RTLD_DEFAULT, list[i].name);
+        void *sym = dlsym(kernel ?: RTLD_DEFAULT, list[i].name);
         if (!sym) continue;
-        uintptr_t start = (uintptr_t)sym;
-        uintptr_t lo = start + 4, hi = start + 12;
+        uintptr_t start = (uintptr_t)sym, pc = 0;
         const uint32_t *ins = (const uint32_t *)start;
         for (int k = 0; k < 8; k++) {
             uint32_t op = ins[k];
             if (op == 0xd4001001u) {  // svc #0x80
-                lo = hi = start + (uintptr_t)(k + 1) * 4u;
+                pc = start + (uintptr_t)(k + 1) * 4u;
                 break;
             }
             if (op == 0xd65f03c0u || op == 0xd65f0fffu) break;  // ret / retab
         }
-        sp_hang_stubs[sp_hang_stub_count++] = (sp_hang_stub){
-            .name = list[i].name,
-            .lo = lo,
-            .hi = hi,
-            .ulock = list[i].ulock,
-        };
+        if (pc) sp_hang_stubs[sp_hang_stub_count++] = (sp_hang_stub){list[i].name, pc, list[i].ulock};
     }
+    if (kernel) dlclose(kernel);  // it never leaves the process
 }
 
 // Pure read-only table check (safe between thread_suspend and thread_resume: no locks, allocations,
@@ -101,7 +99,7 @@ static void sp_hang_init_stubs(void) {
 static const char *sp_hang_allowed_wait(uintptr_t pc, uint64_t x0) {
     for (int i = 0; i < sp_hang_stub_count; i++) {
         const sp_hang_stub *st = &sp_hang_stubs[i];
-        if (pc < st->lo || pc > st->hi) continue;
+        if (pc != st->pc) continue;
         if (st->ulock) {
             uint32_t op = (uint32_t)(x0 & 0xffu);
             if (op != SPHANG_UL_COMPARE_AND_WAIT && op != SPHANG_UL_COMPARE_AND_WAIT64) return NULL;
@@ -207,7 +205,7 @@ static sphang_try_result sp_hang_try_suspend_port(thread_act_t port, const char 
     if (out_pc) *out_pc = 0;
 
     thread_extended_info_data_t x0, x1;
-    arm_thread_state64_t s0, s1;
+    arm_thread_state64_t s0 = {0}, s1 = {0};  // s1 stays zero when the checks before its read say no
     mach_msg_type_number_t nx = THREAD_EXTENDED_INFO_COUNT, ns = ARM_THREAD_STATE64_COUNT;
     if (thread_info(port, THREAD_EXTENDED_INFO, (thread_info_t)&x0, &nx) != KERN_SUCCESS)
         return SPHANG_TRY_DEAD;
@@ -238,7 +236,7 @@ static sphang_try_result sp_hang_try_suspend_port(thread_act_t port, const char 
         if (out_stub) *out_stub = stub0;
         return SPHANG_TRY_PAUSED;
     }
-    uintptr_t pc_after = (ns == ARM_THREAD_STATE64_COUNT) ? (uintptr_t)arm_thread_state64_get_pc(s1) : pc0;
+    uintptr_t pc_after = (uintptr_t)arm_thread_state64_get_pc(s1);
     (void)thread_resume(port);
     if (out_pc && pc_after) *out_pc = pc_after;
     return SPHANG_TRY_BUSY;
