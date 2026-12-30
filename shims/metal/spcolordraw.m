@@ -1,10 +1,11 @@
-// SP_COLOR_DRAW: an experiment, off by default. The client draws a pass into a texture S, copies all of S to another, D,
+// SP_COLOR_DRAW: on by default on iPhone and iPad. The client draws a pass into a texture S, copies all of S to another, D,
 // and then draws on in S, reading D. With this on, the first pass draws straight into D, there's no copy, and the
 // second pass starts by drawing D into S, which its tiles hold anyway (research/colordraw has the measurements).
 // S and D end up with the same bits either way. #included by libspMetal.m after spdepthdraw.m, whose held objects and
 // comparison it uses, and by the companion's ColorDrawTests.
 //
-//   SP_COLOR_DRAW=1   on
+//   SP_COLOR_DRAW=0   off
+//   SP_COLOR_DRAW=1   on, and says how the copies went every 1,800 frames, not every 108,000
 //   SP_COLOR_DRAW=ab  on and off in turn, a second each, with the GPU time of both in the log (scripts/depthdraw.py)
 //
 // Off, it's one getenv, and nothing is hooked.
@@ -502,9 +503,11 @@ static void spcd_frame(void) {
     spcd_frames++;
     if (spcd_said != 1 && atomic_load_explicit(&spcd_count[SPCD_DRAWN], memory_order_relaxed)) spcd_say(@"copies are being drawn"), spcd_said = 1;
     if (spcd_frames % SPDD_LOG) return;
+    static int every;  // as spdd_frame's
+    if (!every) every = getenv("SP_COLOR_DRAW") ? SPDD_LOG : SPDD_LOG_PLAYER;
     BOOL none = !spcd_said;
     if (none) spcd_said = 2;
-    if (none || spdd_compared.counts != spcd_counts) spcd_say([NSString stringWithFormat:@"%@in %d frames: %@", none ? @"NOTHING IS DRAWN, so this session compares nothing, " : @"", SPDD_LOG, spcd_counts()]);
+    if (none || (spdd_compared.counts != spcd_counts && spcd_frames % every == 0)) spcd_say([NSString stringWithFormat:@"%@in %d frames: %@", none ? @"NOTHING IS DRAWN, so this session compares nothing, " : @"", none ? SPDD_LOG : every, spcd_counts()]);
 }
 
 // ---- setting up
@@ -543,9 +546,9 @@ static BOOL spcd_check(void) {
 }
 
 static void spcd_install(id<MTLDevice> dev) {
-    const char *v = getenv("SP_COLOR_DRAW");
-    if (!v || (strcmp(v, "1") && strcmp(v, "ab"))) return;
-    BOOL ab = !strcmp(v, "ab");
+    int asked = spdd_asked(getenv("SP_COLOR_DRAW"));
+    if (asked == SPDD_OFF) return;
+    BOOL ab = asked == SPDD_AB;
     if (ab && spdd_ab) return spcd_say(@"off: SP_DEPTH_DRAW=ab is being compared, and only one can be");
     spcd_dev = dev;
     @autoreleasepool {

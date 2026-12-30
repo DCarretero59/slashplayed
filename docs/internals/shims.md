@@ -727,10 +727,11 @@ timestamps that the ordered ones do wait.
 
 ### A depth copy, drawn (SP_DEPTH_DRAW)
 
-An experiment, off by default, that no player has: `SP_DEPTH_DRAW=1` has `shims/metal/spdepthdraw.m` take the client's
-copy of its whole depth and stencil texture out of the blit, and draw it at the start of the pass that loads it. The
-pass then needn't load what the blit just stored. On an M4 that's 0.22 ms of GPU time a frame, for 14 us of CPU
-(`research/depthdraw`). Off, it's one `getenv`, and nothing is hooked.
+`shims/metal/spdepthdraw.m` takes the client's copy of its whole depth and stencil texture out of the blit, and draws it
+at the start of the pass that loads it. The pass then needn't load what the blit just stored. On an M4 that's 0.22 ms of
+GPU time a frame at 1902x1338, for 14 us of CPU, and about 3.5 mJ of the whole Mac's energy (`research/depthdraw`). It's
+on by default on iPhone and iPad, and off on the headset, where nobody has played with it; `SP_DEPTH_DRAW=0` or `1`
+overrides either. Off, it's one `getenv`, and nothing is hooked.
 
 **Knowing what comes next.** When the client asks for the copy, nobody knows what it will do after it. So the copy is
 held, and the next call decides. The blit encoder, and once it has ended its command buffer, gets another class
@@ -758,7 +759,7 @@ turns it off for good too, unless it's only that the game was in the background.
 **Comparing.** `SP_DEPTH_DRAW=ab` turns it on, off, off, and on, for 60 frames each, and logs a line for each four:
 GPU time a frame (the time its command buffers kept the GPU busy, the first 15 frames of a block left out), time from
 frame to frame, the thermal state, and which way the copies went. `scripts/depthdraw.py <spconsole.log>` reads them. With `1`
-the ways are logged every 1,800 frames. Either way the log says once that copies are being drawn, or `NOTHING IS DRAWN`
+the ways are logged every 1,800 frames, and for a player, with no switch, every 108,000. Either way the log says once that copies are being drawn, or `NOTHING IS DRAWN`
 and why, after 200 copies with none drawn or 1,800 frames with no copy: then the session compares nothing.
 With `SP_GPU_DUMP`, the dump shows what was encoded: the pass with one draw more, and no copy.
 
@@ -767,11 +768,13 @@ random, and compare the bits of every target.
 
 ### A colour copy, drawn (SP_COLOR_DRAW)
 
-Another experiment, off by default, that no player has. The client draws a full-screen pass into one texture, copies all
-of that to a second one, and in the next pass draws on in the first, reading the second. With `SP_COLOR_DRAW=1`,
+The client draws a full-screen pass into one texture, copies all
+of that to a second one, and in the next pass draws on in the first, reading the second.
 `shims/metal/spcolordraw.m` draws the first pass straight into the second texture, leaves the copy out, and starts the
 next pass by drawing the second texture into the first instead of loading it. Both end with the same bits. On an M4
-that's 0.20 to 0.41 ms of GPU time a frame (`research/colordraw`). Off, it's one `getenv`, and nothing is hooked.
+that's 0.20 to 0.41 ms of GPU time a frame at 1902x1338, and about 4 mJ of the whole Mac's energy
+(`research/colordraw`). On and off by default where the depth copy is (above); `SP_COLOR_DRAW=0` or `1` overrides it. Off,
+it's one `getenv`, and nothing is hooked.
 
 **Three steps written down.** Whether the first pass may draw elsewhere is only known when the next one has ended: a
 copy has to follow, and the next pass mustn't read its own target, whose old contents wouldn't be there. So nothing is

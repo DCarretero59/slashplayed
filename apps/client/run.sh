@@ -54,10 +54,10 @@
 # SP_GPU_DUMP=<seconds> has the Metal shim (shims/metal/spgpudump.m) write down what two whole frames ask of the
 # GPU, that often (1: every 60 s), with GPU times (SP_GPU_DUMP=60,notimes: without; 60,split: of each dispatch in a
 # short compute encoder too); scripts/gpudump.py reads them.
-# SP_DEPTH_DRAW=1 has the Metal shim (shims/metal/spdepthdraw.m, an experiment) draw a whole depth copy in the pass that
-# loads it, instead of copying it first; ab: on and off in turn, with both's GPU time in the log (scripts/depthdraw.py).
-# SP_COLOR_DRAW=1 has it (shims/metal/spcolordraw.m, an experiment) draw a pass straight into the copy the next pass
-# reads, instead of copying it there; ab as for SP_DEPTH_DRAW, of which only one at a time.
+# SP_DEPTH_DRAW=0 stops the Metal shim (shims/metal/spdepthdraw.m) drawing a whole depth copy in the pass that loads it,
+# instead of copying it first, as it does on iPhone and iPad; 1: on, on the headset too, with more in the log; ab: on and off in turn, with both's GPU time in the log (scripts/depthdraw.py).
+# SP_COLOR_DRAW=0 stops it (shims/metal/spcolordraw.m) drawing a pass straight into the copy the next pass reads, instead
+# of copying it there; 1 and ab as for SP_DEPTH_DRAW, ab for only one at a time.
 # SP_HITCH_STACKS=<ms> has the AppKit shim (shims/appkit/sphitch.m) log what the main thread was doing in each
 # frame longer than that (1: 80 ms, at least 50), as "hitch:" records with stacks in Documents/spconsole.log.
 # SP_THREAD_REPORT=<seconds> has the AppKit shim (shims/appkit/spthreads.m) log per-thread CPU, fast-core share,
