@@ -6,9 +6,9 @@ final class VPNConnectTests: XCTestCase {
     /// A port of our own.
     final class Port {
         enum Kind { case answers, refuses, silent }
-        let fd: Int32
+        private let fd: Int32
         private(set) var address = sockaddr_in()
-        private var fill: [Int32] = []
+        private static var silent = in_port_t(50_000)
 
         init(_ kind: Kind) {
             fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -21,38 +21,44 @@ final class VPNConnectTests: XCTestCase {
                     precondition(Darwin.bind(fd, $0, size) == 0 && getsockname(fd, $0, &size) == 0)
                 }
             }
+            listen(fd, 64)
             // Port 1, which nothing listens on, refuses. (One bound but not listening doesn't on a Mac whose
-            // firewall is in stealth mode.) Listening with its queue full, a port drops each SYN, as the network
-            // does with 10.7.0.1's while the VPN is off.
-            if kind == .refuses { address.sin_port = in_port_t(1).bigEndian } else { listen(fd, kind == .silent ? 1 : 64) }
+            // firewall is in stealth mode.)
+            if kind == .refuses { address.sin_port = in_port_t(1).bigEndian }
+            // An address of the loopback network that no Mac has: a SYN to it is dropped, as the network does with
+            // 10.7.0.1's while the VPN is off. (A port with its queue full drops them only in stealth mode, and
+            // resets them on any other Mac, GitHub's among them.) Each has a port of its own, for wake to know it by.
             if kind == .silent {
-                for _ in 0..<4 {
-                    let c = socket(AF_INET, SOCK_STREAM, 0)
-                    _ = fcntl(c, F_SETFL, O_NONBLOCK)
-                    _ = withUnsafePointer(to: &address) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, size) }
-                    }
-                    fill.append(c)
-                }
-                usleep(20000)
+                Self.silent += 1
+                address.sin_addr.s_addr = inet_addr("127.0.0.2")
+                address.sin_port = Self.silent.bigEndian
             }
         }
 
-        /// A silent port starts answering, the SYNs sent again to it included.
+        /// What was asked of a silent port goes through after all, as when a SYN sent again gets an answer: each connect
+        /// under way to it in this process becomes one that's connected, to the port behind this one.
         func wake() {
-            fill.forEach { close($0) }
-            fill = []
-            _ = fcntl(fd, F_SETFL, O_NONBLOCK)
-            for _ in 0..<200 {
-                while case let c = accept(fd, nil, nil), c >= 0 { close(c) }
-                usleep(10000)
+            var listening = sockaddr_in(), size = socklen_t(MemoryLayout<sockaddr_in>.size), woken = 0
+            withUnsafeMutablePointer(to: &listening) {
+                _ = $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &size) }
             }
+            for waiting in 0..<getdtablesize() {
+                var info = socket_fdinfo()
+                let got = proc_pidfdinfo(getpid(), waiting, PROC_PIDFDSOCKETINFO, &info, Int32(MemoryLayout<socket_fdinfo>.size))
+                guard got == MemoryLayout<socket_fdinfo>.size, info.psi.soi_kind == SOCKINFO_TCP,
+                      info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_fport == Int32(address.sin_port) else { continue }
+                let c = socket(AF_INET, SOCK_STREAM, 0)
+                let connected = withUnsafePointer(to: &listening) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, size) }
+                }
+                precondition(connected == 0 && fcntl(c, F_SETFL, O_NONBLOCK) == 0 && dup2(c, waiting) == waiting)
+                close(c)
+                woken += 1
+            }
+            XCTAssertGreaterThan(woken, 0, "no connect was under way")
         }
 
-        deinit {
-            fill.forEach { close($0) }
-            close(fd)
-        }
+        deinit { close(fd) }
     }
 
     static func now() -> Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9 }
