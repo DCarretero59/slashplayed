@@ -1,7 +1,7 @@
 import XCTest
 import Darwin
 
-/// Folder-batched addon sync tests (`AddonSync.executePush` / `runPushWorkflow`) against `fake-devicectl.py`
+/// Folder-batched addon sync tests (`AddonSync.executePush` / `runPushWorkflow`) against `fake-devicectl.c`
 /// via `PlayHarness`. Covers call counts and Mac timing on a 454-addon / 27,857-file tree, single-addon
 /// 28,000-file trees, bad filenames (spaces, NFC/NFD Unicode, case-only collisions, deep nesting, empty,
 /// oversized), file/folder collisions, missing/cut/nested batch arrivals, existing-file loss detection,
@@ -241,6 +241,17 @@ final class AddonBatchTests: PlayHarness {
         XCTAssertEqual(second.calls.filter { $0.hasPrefix("copy to ") }.count, 0)
     }
 
+    /// A new file with its date, in the four calls it takes: Foundation's way costs the two tests of 28,000 files seconds.
+    private func writeDated(_ data: Data, _ path: String, _ date: Date) throws {
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        guard fd >= 0 else { throw Failure("\(path): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        let at = timespec(tv_sec: Int(date.timeIntervalSince1970), tv_nsec: 0)
+        guard data.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == data.count, futimens(fd, [at, at]) == 0 else {
+            throw Failure("\(path): \(String(cString: strerror(errno)))")
+        }
+    }
+
     // MARK: 2. Scale Test & Benchmark: 454 Addon Folders, 27,857 Files
 
     func testLargeTree454Addons28000FilesCallsAndTiming() async throws {
@@ -259,9 +270,7 @@ final class AddonBatchTests: PlayHarness {
             try fm.createDirectory(at: sub, withIntermediateDirectories: true)
             let count = (a == 453) ? 677 : 60
             for f in 0..<count {
-                let fileURL = (f == 0 ? folder : sub).appending(path: String(format: "f_%04d.lua", f))
-                try payload.write(to: fileURL)
-                try fm.setAttributes([.modificationDate: t], ofItemAtPath: fileURL.path)
+                try writeDated(payload, (f == 0 ? folder : sub).path + String(format: "/f_%04d.lua", f), t)
                 totalCreated += 1
             }
         }
@@ -337,9 +346,7 @@ final class AddonBatchTests: PlayHarness {
             let sub = addonDir.appending(path: String(format: "part_%02d", s))
             try fm.createDirectory(at: sub, withIntermediateDirectories: true)
             for f in 0..<1000 {
-                let u = sub.appending(path: String(format: "f_%04d.ogg", f))
-                try payload.write(to: u)
-                try fm.setAttributes([.modificationDate: t], ofItemAtPath: u.path)
+                try writeDated(payload, sub.path + String(format: "/f_%04d.ogg", f), t)
             }
         }
 
