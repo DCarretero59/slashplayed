@@ -221,7 +221,10 @@ static void (^screenUseOwn)(BOOL), (^screenKeepMine)(void);
         });
     }
 }
-- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))then { then(); }
+- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))then {
+    line(@"DISMISS");
+    then();
+}
 @end
 @interface FakeWindow : NSObject
 @property FakeController *rootViewController;
