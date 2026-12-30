@@ -25,7 +25,7 @@ if [ -z "$BUNDLE" ]; then
   PREV=$(ls -td "$OUT/Logs/Test"/*.xcresult 2>/dev/null | head -n 1 || true)
 fi
 status=0
-xcodebuild -project SPCompanion.xcodeproj -scheme SPCompanion -derivedDataPath "$OUT" -quiet test \
+xcodebuild -project SPCompanion.xcodeproj -scheme SPCompanion -derivedDataPath "$OUT" test \
   -collect-test-diagnostics never "$@" || status=$?
 if [ "$status" -ne 0 ]; then
   if [ -z "$BUNDLE" ]; then
