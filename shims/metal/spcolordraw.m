@@ -554,6 +554,7 @@ static void spcd_install(id<MTLDevice> dev) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        if (!be) return spcd_give_up(@"no command buffer to look at");
         Class cc = object_getClass(cb), bc = object_getClass(be);
         [be endEncoding];
         SPDD_HOOK(bc, "copyFromTexture:toTexture:", spcd_tt_all);

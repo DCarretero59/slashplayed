@@ -678,6 +678,7 @@ static void spdd_install(id<MTLDevice> dev) {
         if (![dev supportsFamily:MTLGPUFamilyApple5]) return spdd_give_up(@"this GPU can't draw stencil values");
         id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        if (!be) return spdd_give_up(@"no command buffer to look at");
         Class cc = object_getClass(cb), bc = object_getClass(be), dc = object_getClass(dev);
         [be endEncoding];
 #define SPDD_CB "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
