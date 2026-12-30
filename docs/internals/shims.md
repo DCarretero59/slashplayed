@@ -328,6 +328,38 @@ summary and `pull-logs.sh` count, and hold no address, host, or port:
 [`research/staytest`](../../research/staytest/README.md) runs the shims' own code in a toy game in the Simulator, and
 says what was seen there and what only a phone can show.
 
+### Pausing the game's hang watcher (SP_HANG_PAUSE)
+
+While the game is paused in the background, the AppKit shim parks the client's main thread in UIKit and
+its render threads at the GPU gate, while the process can keep running (~26 s under the background task,
+or up to 300 s with `SP_STAY_CONNECTED=awake`). Left running during that pause, the game's own hang
+watcher (`WatchdogThread`) can mistake the background pause for a hang and burn a CPU core for minutes
+after the player returns.
+
+`shims/appkit/sphang.m` (with pure-C decisions in `sphang.h`, tested in `HangWatcherTests` and
+`shims/appkit/test/hang.m`) pauses that thread while the GPU gate is closed and resumes it once the
+client's main loop is running again:
+
+- **Safe suspend.** After the GPU gate closes for the background, `sphang.m` locates the thread by exact
+  name in the current task. It suspends the thread only when it is `TH_STATE_WAITING` in the kernel, and
+  checks immediately after stopping (using pure Mach calls only, with no allocations, locks, logs, or
+  symbol lookups, as in `spstack.h`) that it remained waiting at the exact same PC, SP, and CPU counters;
+  otherwise it resumes the thread at once and retries up to 5 times at 50 ms intervals before leaving it
+  alone.
+- **Resuming.** After the GPU gate reopens for the foreground, the thread stays suspended until the
+  client has presented at least 30 frames and at least 1 s has passed, so the main loop's heartbeat is
+  fresh before the watcher runs again. It always resumes 10 s after the return regardless of frames, and
+  immediately before `applicationShouldTerminate:`, `applicationWillTerminate:`,
+  `UIApplicationWillTerminateNotification`, or `atexit`. A second trip starting before the previous
+  suspend is given back reuses the single outstanding suspend and never suspends twice; a dead thread
+  port is handled cleanly. Outside a trip the thread is never touched, so real foreground hangs are
+  still seen unchanged.
+- **Modes and logging.** On by default (`SP_HANG_PAUSE=1`); `SP_HANG_PAUSE=0` disables it completely,
+  and `SP_HANG_PAUSE=log` leaves the thread untouched and only reports. Each trip logs one
+  `hang watcher:` line (how long it was paused and after how many frames it resumed, or why it was left
+  running), plus a `hang watcher:` line 60 s after the return showing how much CPU time that thread used
+  since the return. If no such thread exists, it does nothing and says so once.
+
 ## Window, screen and scene tracking
 
 There is one NSWindow, the size of the game rect in points, at the origin of one screen, so screen,

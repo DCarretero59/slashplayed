@@ -170,6 +170,9 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- Returning to the game after switching to another app no longer leaves the game's own hang watcher
+  spinning a CPU core and heating up the device for several minutes. Slashplayed now pauses the hang
+  watcher while the game itself is paused in the background and resumes it once frames are flowing again.
 - When your Mac doesn't have enough free space to pack only the games ticked for your iPad, iPhone, or
   Vision Pro, **Copy Game Files from This Mac** now stops before copying anything and tells you how much
   space your Mac needs and has, instead of silently copying all of your Mac's unpacked game files (for
