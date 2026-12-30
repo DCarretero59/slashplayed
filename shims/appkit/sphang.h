@@ -13,9 +13,10 @@
 #define SPHANG_RESUME_FRAMES 30
 #define SPHANG_RESUME_MIN_S 1.0
 #define SPHANG_RESUME_MAX_S 10.0
-#define SPHANG_RETRY_MAX 5
+#define SPHANG_RETRY_MAX 20
 #define SPHANG_RETRY_STEP_S 0.05
 #define SPHANG_REPORT_AFTER_S 60.0
+#define SPHANG_WHERE_MAX 64
 
 typedef enum {
     SPHANG_MODE_OFF = 0,    // SP_HANG_PAUSE=0: disabled, touches and logs nothing
@@ -25,7 +26,7 @@ typedef enum {
 
 typedef enum {
     SPHANG_IDLE = 0,       // in foreground, not suspended
-    SPHANG_PENDING = 1,    // in background, retrying until the thread is WAITING
+    SPHANG_PENDING = 1,    // in background, retrying until the thread is in an allowed wait call
     SPHANG_PAUSED = 2,     // in background, thread is suspended (exactly one suspend held)
     SPHANG_SKIPPED = 3,    // in background, left running (log mode, missing, busy, or ended)
     SPHANG_RETURNING = 4,  // back in foreground, still suspended until frames & time (or 10 s cap)
@@ -95,6 +96,10 @@ typedef struct {
     uint64_t frames_at_return;
     uint64_t frames_at_resume;
 
+    // System function name where the thread was paused (e.g. "__semwait_signal") or last seen
+    // when refused (e.g. "__psynch_mutexwait" or "the game's code").
+    char where[SPHANG_WHERE_MAX];
+
     // 60 s post-return CPU report for the watcher thread
     bool cpu_watch_active;
     double cpu_watch_since;
@@ -106,6 +111,14 @@ static inline sphang_mode sphang_parse_mode(const char *env) {
     if (!strcmp(env, "0")) return SPHANG_MODE_OFF;
     if (!strcmp(env, "log")) return SPHANG_MODE_LOG;
     return SPHANG_MODE_PAUSE;
+}
+
+static inline void sphang_set_where(sphang *h, const char *name) {
+    if (!name || !*name) {
+        h->where[0] = '\0';
+        return;
+    }
+    snprintf(h->where, sizeof h->where, "%s", name);
 }
 
 static inline void sphang_init(sphang *h, sphang_mode mode) {
@@ -136,6 +149,7 @@ static inline sphang_action sphang_enter_background(sphang *h, double now) {
     h->has_returned = false;
     h->tries = 0;
     h->why = SPHANG_WHY_NONE;
+    h->where[0] = '\0';
     h->cpu_watch_active = false;
 
     if (h->mode == SPHANG_MODE_LOG) {
@@ -268,24 +282,26 @@ static inline void sphang_trip_text(const sphang *h, char *out, size_t size) {
     if (!size) return;
     double paused = (h->paused_at > 0 && h->resumed_at >= h->paused_at) ? (h->resumed_at - h->paused_at) : 0.0;
     double away = (h->resumed_at >= h->left_at) ? (h->resumed_at - h->left_at) : 0.0;
+    char in_buf[SPHANG_WHERE_MAX + 8] = {0};
+    if (h->where[0]) snprintf(in_buf, sizeof in_buf, " (in %s)", h->where);
     switch (h->why) {
     case SPHANG_WHY_FRAMES: {
         double wait = (h->has_returned && h->resumed_at >= h->returned_at) ? (h->resumed_at - h->returned_at) : 0.0;
-        snprintf(out, size, "hang watcher: paused %.1f s, resumed %.1f s after return (%llu frames)",
-                 paused, wait, (unsigned long long)h->frames_at_resume);
+        snprintf(out, size, "hang watcher: paused %.1f s%s, resumed %.1f s after return (%llu frames)",
+                 paused, in_buf, wait, (unsigned long long)h->frames_at_resume);
         return;
     }
     case SPHANG_WHY_TIMEOUT:
-        snprintf(out, size, "hang watcher: paused %.1f s, resumed after %.1f s limit (%llu frames)",
-                 paused, h->cfg.resume_max_s, (unsigned long long)h->frames_at_resume);
+        snprintf(out, size, "hang watcher: paused %.1f s%s, resumed after %.1f s limit (%llu frames)",
+                 paused, in_buf, h->cfg.resume_max_s, (unsigned long long)h->frames_at_resume);
         return;
     case SPHANG_WHY_TERMINATE:
-        snprintf(out, size, "hang watcher: paused %.1f s, resumed on quit (%llu frames)",
-                 paused, (unsigned long long)h->frames_at_resume);
+        snprintf(out, size, "hang watcher: paused %.1f s%s, resumed on quit (%llu frames)",
+                 paused, in_buf, (unsigned long long)h->frames_at_resume);
         return;
     case SPHANG_WHY_GONE:
         if (h->paused_at > 0)
-            snprintf(out, size, "hang watcher: paused %.1f s, thread ended before resume", paused);
+            snprintf(out, size, "hang watcher: paused %.1f s%s, thread ended before resume", paused, in_buf);
         else
             snprintf(out, size, "hang watcher: left running for %.1f s (thread ended)", away);
         return;
@@ -293,8 +309,12 @@ static inline void sphang_trip_text(const sphang *h, char *out, size_t size) {
         snprintf(out, size, "hang watcher: left running for %.1f s (SP_HANG_PAUSE=log)", away);
         return;
     case SPHANG_WHY_BUSY:
-        snprintf(out, size, "hang watcher: left running for %.1f s (not waiting after %d %s)",
-                 away, h->tries, h->tries == 1 ? "try" : "tries");
+        if (h->where[0])
+            snprintf(out, size, "hang watcher: left running for %.1f s (last seen in %s after %d %s)",
+                     away, h->where, h->tries, h->tries == 1 ? "try" : "tries");
+        else
+            snprintf(out, size, "hang watcher: left running for %.1f s (not waiting after %d %s)",
+                     away, h->tries, h->tries == 1 ? "try" : "tries");
         return;
     case SPHANG_WHY_NOT_FOUND:
         snprintf(out, size, "hang watcher: no %s found, leaving alone", SPHANG_THREAD_NAME);

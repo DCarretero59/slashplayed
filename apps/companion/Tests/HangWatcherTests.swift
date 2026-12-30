@@ -29,7 +29,10 @@ final class HangWatcherTests: XCTestCase {
         _ = try TestShell.check("/usr/bin/env", args, mergingStderr: true)
     }
 
-    private static let cases = SideBySide(["timeout", "spin_on", "spin_off", "ticks", "two_trips", "sigstop"]) { name in
+    private static let cases = SideBySide([
+        "timeout", "spin_on", "spin_off", "ticks", "two_trips", "sigstop",
+        "busy", "refuse_mutex", "refuse_unfair", "refuse_pipe", "allow_calls",
+    ]) { name in
         switch name {
         case "spin_on": try exec("spin", pauseEnv: "1")
         case "spin_off": try exec("spin", pauseEnv: "0")
@@ -47,7 +50,7 @@ final class HangWatcherTests: XCTestCase {
     func testHeartbeatWatcherDoesNotSpinWithPause() throws { try Self.cases.result("spin_on") }
     func testHeartbeatWatcherSpinsWithoutPause() throws { try Self.cases.result("spin_off") }
     func testTickCounterFreezesWhilePausedAndResumes() throws { try Self.cases.result("ticks") }
-    func testBusyThreadIsLeftAloneAfterRetries() throws { try Self.exec("busy") }
+    func testBusyThreadIsLeftAloneAfterRetries() throws { try Self.cases.result("busy") }
     func testMallocAndLockLoopNeverDeadlocks() throws { try Self.exec("malloc") }
     func testQuitDuringBackgroundTripResumes() throws { try Self.exec("quit_during") }
     func testQuitRightAfterReturnResumes() throws { try Self.exec("quit_after") }
@@ -59,4 +62,9 @@ final class HangWatcherTests: XCTestCase {
     func testLogModeTouchesNothingAndReports() throws { try Self.exec("log_mode", pauseEnv: "log") }
     func testMissingThreadIsLoggedOnce() throws { try Self.exec("missing") }
     func testOffModeTouchesAndLogsNothing() throws { try Self.exec("off", pauseEnv: "0") }
+    func testContendedPthreadMutexIsNeverSuspended() throws { try Self.cases.result("refuse_mutex") }
+    func testContendedUnfairLockIsNeverSuspended() throws { try Self.cases.result("refuse_unfair") }
+    func testBlockingPipeReadIsNeverSuspended() throws { try Self.cases.result("refuse_pipe") }
+    func testAcceptedSleepCallsAreSuspended() throws { try Self.cases.result("allow_calls") }
+    func testCustomMallocZoneWithContendedLockNeverFreezesMain() throws { try Self.exec("malloc_zone") }
 }

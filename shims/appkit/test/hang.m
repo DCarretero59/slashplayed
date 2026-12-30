@@ -1,15 +1,21 @@
 // Pausing the game's hang watcher in the background (sphang.m, sphang.h, SP_HANG_PAUSE) on the Mac,
 // with the real stats path (spstats.m) and spuikit.m, on a toy client of our own. Built as pool.m is,
 // one case per process:
-//   ./hang <rules|spin|ticks|busy|malloc|quit_during|quit_after|two_trips|dead|sigstop|timeout|real_hang|log_mode|missing|off|bench>
+//   ./hang <rules|spin|ticks|busy|malloc|quit_during|quit_after|two_trips|dead|sigstop|timeout|real_hang|log_mode|missing|off|refuse_mutex|refuse_unfair|refuse_pipe|allow_calls|malloc_zone|bench_one>
 #import <UIKit/UIKit.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <objc/runtime.h>
+#include <os/lock.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout);
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 
 #define NSApplication SPHangTestApplication
 #define NSAlert SPHangTestAlert
@@ -129,6 +135,7 @@ static void case_rules(void) {
     sphang_init(&h, SPHANG_MODE_PAUSE);
     CHECK(sphang_enter_background(&h, 10.0) == SPHANG_ACT_TRY_SUSPEND, "bg requests try");
     CHECK(!sphang_suspend_result(&h, 10.0, SPHANG_TRY_PAUSED), "paused needs no retry");
+    sphang_set_where(&h, "__semwait_signal");
     CHECK(h.suspended && h.phase == SPHANG_PAUSED, "state paused");
     CHECK(sphang_enter_foreground(&h, 71.0, 1000, true, 5000000) == SPHANG_ACT_NONE, "fg enters returning");
     CHECK(h.phase == SPHANG_RETURNING && h.suspended, "still suspended on return");
@@ -141,7 +148,7 @@ static void case_rules(void) {
     sphang_did_resume(&h, false);
     CHECK(!h.suspended && h.phase == SPHANG_IDLE, "idle after resume");
     sphang_trip_text(&h, buf, sizeof buf);
-    CHECK(strstr(buf, "hang watcher: paused 62.2 s, resumed 1.2 s after return (30 frames)") != NULL,
+    CHECK(strstr(buf, "hang watcher: paused 62.2 s (in __semwait_signal), resumed 1.2 s after return (30 frames)") != NULL,
           "trip line: %s", buf);
     // 60 s CPU report
     CHECK(!sphang_check_cpu_report(&h, 130.9), "no cpu report before 60 s");
@@ -176,16 +183,17 @@ static void case_rules(void) {
     sphang_did_resume(&h, false);
     CHECK(!h.suspended, "single suspend given back");
 
-    // Busy retries: 4 retries, 5th gives up.
+    // Busy retries: 19 retries, 20th gives up.
     sphang_init(&h, SPHANG_MODE_PAUSE);
     sphang_enter_background(&h, 10.0);
     for (int i = 0; i < SPHANG_RETRY_MAX - 1; i++)
         CHECK(sphang_suspend_result(&h, 10.0 + i * 0.05, SPHANG_TRY_BUSY), "retry %d", i + 1);
-    CHECK(!sphang_suspend_result(&h, 10.25, SPHANG_TRY_BUSY), "gives up on 5th");
+    CHECK(!sphang_suspend_result(&h, 11.0, SPHANG_TRY_BUSY), "gives up on 20th");
     CHECK(!h.suspended && h.phase == SPHANG_SKIPPED && h.why == SPHANG_WHY_BUSY, "skipped busy");
+    sphang_set_where(&h, "__psynch_mutexwait");
     CHECK(sphang_enter_foreground(&h, 20.0, 0, true, 0) == SPHANG_ACT_LOG_TRIP, "logs skipped trip");
     sphang_trip_text(&h, buf, sizeof buf);
-    CHECK(strstr(buf, "not waiting after 5 tries") != NULL, "busy line: %s", buf);
+    CHECK(strstr(buf, "last seen in __psynch_mutexwait after 20 tries") != NULL, "busy line: %s", buf);
 
     // Log mode: never suspends, logs trip + arms 60 s CPU watch.
     sphang_init(&h, SPHANG_MODE_LOG);
@@ -359,8 +367,8 @@ static void case_busy(void) {
     usleep(10000);
 
     sp_hang_enter_background();
-    // Wait for all 5 tries (5 * 50 ms = 250 ms) to finish.
-    CHECK(wait_until(2.0, ^{
+    // Wait for all 20 tries (20 * 50 ms = 1.0 s) to finish.
+    CHECK(wait_until(3.0, ^{
         os_unfair_lock_lock(&sp_hang_lock);
         BOOL done = (sp_hang_state.phase == SPHANG_SKIPPED);
         os_unfair_lock_unlock(&sp_hang_lock);
@@ -368,7 +376,8 @@ static void case_busy(void) {
     }), "gave up after retries");
     CHECK(suspend_count_of(t) == 0, "busy thread left unsuspended");
     sp_hang_enter_foreground();
-    CHECK(wait_until(2.0, ^{ return [log_text() containsString:@"not waiting after 5 tries"]; }), "logged busy reason");
+    CHECK(wait_until(2.0, ^{ return [log_text() containsString:@"last seen in the game's code after 20 tries"]; }),
+          "logged busy reason (the game's code)");
 
     atomic_store(&busy_stop, 1);
     pthread_join(t, NULL);
@@ -401,8 +410,9 @@ static void case_malloc(void) {
     wait_until(2.0, ^BOOL{ return atomic_load(&malloc_ready) != 0; });
     thread_act_t port = pthread_mach_thread_np(t);
 
+    sp_hang_ensure_init();
     for (int i = 0; i < 200; i++) {
-        sphang_try_result r = sp_hang_try_suspend_port(port);
+        sphang_try_result r = sp_hang_try_suspend_port(port, NULL, NULL);
         // Exercise BOTH malloc and the mutex immediately: if we held the thread inside either, this deadlocks!
         void *q = malloc(256);
         free(q);
@@ -626,7 +636,313 @@ static void case_off(void) {
     stop_watcher(t, &w);
 }
 
-// ---- Case 16: single bench trial (prints watcher CPU ms to stdout for A/B harness)
+// ---- Case 16: refused waits (contended pthread mutex, os_unfair_lock, blocking pipe read)
+
+static pthread_mutex_t ref_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int ref_ready;
+static void *ref_mutex_main(void *arg) {
+    (void)arg;
+    pthread_setname_np(SPHANG_THREAD_NAME);
+    atomic_store(&ref_ready, 1);
+    pthread_mutex_lock(&ref_mu);
+    pthread_mutex_unlock(&ref_mu);
+    return NULL;
+}
+
+static void case_refuse_mutex(void) {
+    pthread_mutex_lock(&ref_mu);
+    pthread_t t;
+    pthread_create(&t, NULL, ref_mutex_main, NULL);
+    wait_until(2.0, ^BOOL{ return atomic_load(&ref_ready) != 0; });
+    usleep(30000);
+
+    sp_hang_enter_background();
+    CHECK(wait_until(3.0, ^{
+        os_unfair_lock_lock(&sp_hang_lock);
+        BOOL done = (sp_hang_state.phase == SPHANG_SKIPPED);
+        os_unfair_lock_unlock(&sp_hang_lock);
+        return done;
+    }), "refused contended pthread mutex after 20 tries");
+    CHECK(suspend_count_of(t) == 0, "mutex waiter never suspended");
+    sp_hang_enter_foreground();
+    CHECK(wait_until(2.0, ^{ return [log_text() containsString:@"last seen in __psynch_mutexwait after 20 tries"]; }),
+          "logged __psynch_mutexwait refusal");
+
+    pthread_mutex_unlock(&ref_mu);
+    pthread_join(t, NULL);
+}
+
+static os_unfair_lock ref_ufl = OS_UNFAIR_LOCK_INIT;
+static void *ref_unfair_main(void *arg) {
+    (void)arg;
+    pthread_setname_np(SPHANG_THREAD_NAME);
+    atomic_store(&ref_ready, 1);
+    os_unfair_lock_lock(&ref_ufl);
+    os_unfair_lock_unlock(&ref_ufl);
+    return NULL;
+}
+
+static void case_refuse_unfair(void) {
+    atomic_store(&ref_ready, 0);
+    os_unfair_lock_lock(&ref_ufl);
+    pthread_t t;
+    pthread_create(&t, NULL, ref_unfair_main, NULL);
+    wait_until(2.0, ^BOOL{ return atomic_load(&ref_ready) != 0; });
+    usleep(30000);
+
+    sp_hang_enter_background();
+    CHECK(wait_until(3.0, ^{
+        os_unfair_lock_lock(&sp_hang_lock);
+        BOOL done = (sp_hang_state.phase == SPHANG_SKIPPED);
+        os_unfair_lock_unlock(&sp_hang_lock);
+        return done;
+    }), "refused contended os_unfair_lock after 20 tries");
+    CHECK(suspend_count_of(t) == 0, "os_unfair_lock waiter never suspended");
+    sp_hang_enter_foreground();
+    CHECK(wait_until(2.0, ^{
+        NSString *l = log_text();
+        return (BOOL)([l containsString:@"last seen in __ulock_wait2 after 20 tries"] ||
+                      [l containsString:@"last seen in __ulock_wait after 20 tries"]);
+    }), "logged __ulock_wait* refusal for os_unfair_lock");
+
+    os_unfair_lock_unlock(&ref_ufl);
+    pthread_join(t, NULL);
+}
+
+static int ref_pipe[2];
+static void *ref_pipe_main(void *arg) {
+    (void)arg;
+    pthread_setname_np(SPHANG_THREAD_NAME);
+    atomic_store(&ref_ready, 1);
+    char ch;
+    (void)read(ref_pipe[0], &ch, 1);
+    return NULL;
+}
+
+static void case_refuse_pipe(void) {
+    atomic_store(&ref_ready, 0);
+    CHECK(pipe(ref_pipe) == 0, "pipe created");
+    pthread_t t;
+    pthread_create(&t, NULL, ref_pipe_main, NULL);
+    wait_until(2.0, ^BOOL{ return atomic_load(&ref_ready) != 0; });
+    usleep(30000);
+
+    sp_hang_enter_background();
+    CHECK(wait_until(3.0, ^{
+        os_unfair_lock_lock(&sp_hang_lock);
+        BOOL done = (sp_hang_state.phase == SPHANG_SKIPPED);
+        os_unfair_lock_unlock(&sp_hang_lock);
+        return done;
+    }), "refused blocking pipe read after 20 tries");
+    CHECK(suspend_count_of(t) == 0, "pipe reader never suspended");
+    sp_hang_enter_foreground();
+    CHECK(wait_until(2.0, ^{ return [log_text() containsString:@"last seen in read after 20 tries"]; }),
+          "logged read refusal");
+
+    char byte = 'x';
+    (void)write(ref_pipe[1], &byte, 1);
+    pthread_join(t, NULL);
+    close(ref_pipe[0]);
+    close(ref_pipe[1]);
+}
+
+// ---- Case 17: all accepted sleep/wait calls are suspended and named in the log
+
+typedef enum {
+    ALLOW_NANOSLEEP,
+    ALLOW_USLEEP,
+    ALLOW_COND_TIMEDWAIT,
+    ALLOW_DISPATCH_SEMA,
+    ALLOW_SELECT,
+    ALLOW_ULOCK_CMP,
+} allow_kind;
+
+static _Atomic int allow_ready;
+static _Atomic int allow_stop;
+static pthread_mutex_t allow_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t allow_cv = PTHREAD_COND_INITIALIZER;
+static dispatch_semaphore_t allow_sema;
+static _Atomic uint32_t allow_ulock_val;
+
+static void *allow_worker(void *arg) {
+    allow_kind k = (allow_kind)(intptr_t)arg;
+    pthread_setname_np(SPHANG_THREAD_NAME);
+    atomic_store(&allow_ready, 1);
+    switch (k) {
+    case ALLOW_NANOSLEEP: {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 400000000 };
+        while (!atomic_load(&allow_stop)) nanosleep(&ts, NULL);
+        break;
+    }
+    case ALLOW_USLEEP:
+        while (!atomic_load(&allow_stop)) usleep(400000);
+        break;
+    case ALLOW_COND_TIMEDWAIT: {
+        pthread_mutex_lock(&allow_mu);
+        while (!atomic_load(&allow_stop)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 2;
+            pthread_cond_timedwait(&allow_cv, &allow_mu, &ts);
+        }
+        pthread_mutex_unlock(&allow_mu);
+        break;
+    }
+    case ALLOW_DISPATCH_SEMA:
+        while (!atomic_load(&allow_stop))
+            dispatch_semaphore_wait(allow_sema, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        break;
+    case ALLOW_SELECT: {
+        while (!atomic_load(&allow_stop)) {
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 400000 };
+            select(0, NULL, NULL, NULL, &tv);
+        }
+        break;
+    }
+    case ALLOW_ULOCK_CMP:
+        while (!atomic_load(&allow_stop)) {
+            __ulock_wait(SPHANG_UL_COMPARE_AND_WAIT, (void *)&allow_ulock_val, 42, 0);
+        }
+        break;
+    }
+    return NULL;
+}
+
+static void check_allowed_call(allow_kind k, const char *label, const char *expect_prefix) {
+    atomic_store(&allow_ready, 0);
+    atomic_store(&allow_stop, 0);
+    atomic_store(&allow_ulock_val, 42);
+    if (k == ALLOW_DISPATCH_SEMA) allow_sema = dispatch_semaphore_create(0);
+
+    pthread_t t;
+    pthread_create(&t, NULL, allow_worker, (void *)(intptr_t)k);
+    wait_until(2.0, ^BOOL{ return atomic_load(&allow_ready) != 0; });
+    usleep(40000);
+
+    sp_hang_ensure_init();
+    const char *stub = NULL;
+    uintptr_t pc = 0;
+    thread_act_t port = pthread_mach_thread_np(t);
+    sphang_try_result res = sp_hang_try_suspend_port(port, &stub, &pc);
+    CHECK(res == SPHANG_TRY_PAUSED && stub != NULL && strncmp(stub, expect_prefix, strlen(expect_prefix)) == 0,
+          "%s suspended (res=%d, stub=%s)", label, res, stub ?: "(null)");
+    CHECK(suspend_count_of(t) == 1, "%s suspend_count == 1", label);
+    thread_resume(port);
+    CHECK(suspend_count_of(t) == 0, "%s resumed cleanly", label);
+
+    atomic_store(&allow_stop, 1);
+    if (k == ALLOW_COND_TIMEDWAIT) {
+        pthread_mutex_lock(&allow_mu);
+        pthread_cond_signal(&allow_cv);
+        pthread_mutex_unlock(&allow_mu);
+    } else if (k == ALLOW_DISPATCH_SEMA) {
+        dispatch_semaphore_signal(allow_sema);
+    } else if (k == ALLOW_ULOCK_CMP) {
+        atomic_store(&allow_ulock_val, 43);
+        __ulock_wake(SPHANG_UL_COMPARE_AND_WAIT | 0x100, (void *)&allow_ulock_val, 0);
+    }
+    pthread_join(t, NULL);
+}
+
+static void case_allow_calls(void) {
+    check_allowed_call(ALLOW_NANOSLEEP, "nanosleep", "__semwait_signal");
+    check_allowed_call(ALLOW_USLEEP, "usleep", "__semwait_signal");
+    check_allowed_call(ALLOW_COND_TIMEDWAIT, "pthread_cond_timedwait", "__psynch_cvwait");
+    check_allowed_call(ALLOW_DISPATCH_SEMA, "dispatch_semaphore_wait(timeout)", "semaphore_timedwait_trap");
+    check_allowed_call(ALLOW_SELECT, "select", "__select");
+    check_allowed_call(ALLOW_ULOCK_CMP, "__ulock_wait(UL_COMPARE_AND_WAIT)", "__ulock_wait");
+}
+
+// ---- Case 18: custom malloc zone lock held while waiting on a contended lock (200 trips, no freeze)
+
+static pthread_mutex_t cz_zone_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t cz_inner_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int cz_watcher_blocked;
+static _Atomic int cz_stop;
+static malloc_zone_t *cz_backing;
+static malloc_zone_t cz_zone;
+
+static size_t cz_size(malloc_zone_t *z, const void *ptr) {
+    (void)z;
+    return cz_backing->size(cz_backing, ptr);
+}
+static void *cz_malloc(malloc_zone_t *z, size_t sz) {
+    (void)z;
+    pthread_mutex_lock(&cz_zone_lock);
+    if (atomic_load(&cz_watcher_blocked) == 1) {
+        // Watcher path: holding malloc's zone lock, now block on a contended mutex!
+        atomic_store(&cz_watcher_blocked, 2);
+        pthread_mutex_lock(&cz_inner_lock);
+        pthread_mutex_unlock(&cz_inner_lock);
+    }
+    void *p = cz_backing->malloc(cz_backing, sz);
+    pthread_mutex_unlock(&cz_zone_lock);
+    return p;
+}
+static void cz_free(malloc_zone_t *z, void *ptr) {
+    (void)z;
+    pthread_mutex_lock(&cz_zone_lock);
+    cz_backing->free(cz_backing, ptr);
+    pthread_mutex_unlock(&cz_zone_lock);
+}
+
+static void *cz_watcher_main(void *arg) {
+    (void)arg;
+    pthread_setname_np(SPHANG_THREAD_NAME);
+    while (!atomic_load(&cz_stop)) {
+        if (atomic_load(&cz_watcher_blocked) == 1) {
+            void *p = malloc_zone_malloc(&cz_zone, 64);
+            if (p) malloc_zone_free(&cz_zone, p);
+        } else {
+            usleep(500);
+        }
+    }
+    return NULL;
+}
+
+static void case_malloc_zone(void) {
+    cz_backing = malloc_create_zone(0, 0);
+    memset(&cz_zone, 0, sizeof cz_zone);
+    cz_zone.version = 10;
+    cz_zone.zone_name = "sp_hang_test_zone";
+    cz_zone.size = cz_size;
+    cz_zone.malloc = cz_malloc;
+    cz_zone.free = cz_free;
+    malloc_zone_register(&cz_zone);
+
+    sp_hang_ensure_init();
+    pthread_t t;
+    pthread_create(&t, NULL, cz_watcher_main, NULL);
+    thread_act_t port = pthread_mach_thread_np(t);
+
+    for (int i = 0; i < 200; i++) {
+        pthread_mutex_lock(&cz_inner_lock);
+        atomic_store(&cz_watcher_blocked, 1);
+        // Wait until watcher holds cz_zone_lock and is blocked inside cz_inner_lock (__psynch_mutexwait).
+        wait_until(2.0, ^BOOL{ return atomic_load(&cz_watcher_blocked) == 2; });
+        usleep(500);
+
+        // Attempt to suspend the watcher while it holds malloc's zone lock and waits on a mutex.
+        sphang_try_result res = sp_hang_try_suspend_port(port, NULL, NULL);
+        CHECK(res == SPHANG_TRY_BUSY, "trip %d: refused watcher holding zone lock (res=%d)", i + 1, res);
+
+        // Release inner lock so watcher can finish and release cz_zone_lock, then main allocates
+        // through the same custom zone. If watcher had been suspended, main would deadlock here!
+        atomic_store(&cz_watcher_blocked, 0);
+        pthread_mutex_unlock(&cz_inner_lock);
+
+        void *p = malloc_zone_malloc(&cz_zone, 64);
+        CHECK(p != NULL, "trip %d: main allocated through custom zone without freeze", i + 1);
+        malloc_zone_free(&cz_zone, p);
+    }
+
+    atomic_store(&cz_stop, 1);
+    pthread_join(t, NULL);
+    malloc_zone_unregister(&cz_zone);
+    malloc_destroy_zone(cz_backing);
+}
+
+// ---- Case 19: single bench trial (prints watcher CPU ms to stdout for A/B harness)
 
 static void case_bench_one(void) {
     toy_watcher w;
@@ -674,6 +990,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "log_mode")) case_log_mode();
     else if (!strcmp(mode, "missing")) case_missing();
     else if (!strcmp(mode, "off")) case_off();
+    else if (!strcmp(mode, "refuse_mutex")) case_refuse_mutex();
+    else if (!strcmp(mode, "refuse_unfair")) case_refuse_unfair();
+    else if (!strcmp(mode, "refuse_pipe")) case_refuse_pipe();
+    else if (!strcmp(mode, "allow_calls")) case_allow_calls();
+    else if (!strcmp(mode, "malloc_zone")) case_malloc_zone();
     else if (!strcmp(mode, "bench_one")) case_bench_one();
     else { fprintf(out, "unknown mode: %s\n", mode); return 2; }
     unlink(log_path);

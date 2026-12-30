@@ -341,11 +341,19 @@ after the player returns.
 client's main loop is running again:
 
 - **Safe suspend.** After the GPU gate closes for the background, `sphang.m` locates the thread by exact
-  name in the current task. It suspends the thread only when it is `TH_STATE_WAITING` in the kernel, and
-  checks immediately after stopping (using pure Mach calls only, with no allocations, locks, logs, or
-  symbol lookups, as in `spstack.h`) that it remained waiting at the exact same PC, SP, and CPU counters;
-  otherwise it resumes the thread at once and retries up to 5 times at 50 ms intervals before leaving it
-  alone.
+  name in the current task. Suspending any `TH_STATE_WAITING` thread is not safe—a thread blocked on a
+  contended lock, page fault, or disk I/O may already hold malloc's, stdio's, or dyld's lock, which would
+  freeze the main thread in the background and prevent foreground return. Instead, `sphang.m` resolves
+  an allowlist of "asleep on purpose" syscall stubs once at init via `dlsym` (`__semwait_signal`,
+  `__semwait_signal_nocancel`, `__psynch_cvwait`, `semaphore_wait_trap`, `semaphore_timedwait_trap`,
+  `semaphore_wait_signal_trap`, `semaphore_timedwait_signal_trap`, `__select`, `__select_nocancel`,
+  `poll`, `__poll_nocancel`, `kevent`, `kevent64`, `mach_msg_trap`, `mach_msg2_trap`, plus
+  `__ulock_wait` / `__ulock_wait2` only when `x0 & 0xff` is `UL_COMPARE_AND_WAIT` or
+  `UL_COMPARE_AND_WAIT64`, never `UL_UNFAIR_LOCK`), and suspends only when the thread is
+  `TH_STATE_WAITING` with its PC right past that stub's `svc #0x80`. It re-verifies the same condition
+  plus PC, SP, `x0`, and CPU counters immediately after stopping (pure Mach calls and read-only table
+  checks only, with no allocations, locks, logs, or symbol lookups, as in `spstack.h`); otherwise it
+  resumes the thread at once and retries up to 20 times at 50 ms intervals before leaving it alone.
 - **Resuming.** After the GPU gate reopens for the foreground, the thread stays suspended until the
   client has presented at least 30 frames and at least 1 s has passed, so the main loop's heartbeat is
   fresh before the watcher runs again. It always resumes 10 s after the return regardless of frames, and
