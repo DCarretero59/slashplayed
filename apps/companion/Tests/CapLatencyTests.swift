@@ -629,6 +629,7 @@ final class CapLatencyTests: XCTestCase {
         burstLen: Int = 0,
         burstCpuMs: Double = 15.0,
         burstGpuMs: Double = 30.0,
+        shownCallbackMs: Double = 0.0,
         jitterFrac: Double = 0.0,
         frames: Int = 360,
         warmup: Int = 20
@@ -665,6 +666,7 @@ final class CapLatencyTests: XCTestCase {
         final class St {
             var pq: [PendingP] = []
             var dq: [DispF] = []
+            var toldQ: [(at: Double, item: DispF, shown: Double)] = []  // shown, the app not told yet
             var onScreen = false
             var freeCount = 3
             var lastShown = 0.0
@@ -709,9 +711,14 @@ final class CapLatencyTests: XCTestCase {
                     st.onScreen = true
                     item.cb.status = MTLCommandBufferStatus.completed.rawValue
                     item.cb.gpuEndTime = item.gpuEnd
-                    item.d.completePresented(atTime: sh)
-                    SPThermalRuntimeHarness.flushPresentQueue()
+                    st.toldQ.append((at: sh + shownCallbackMs / 1000.0, item: item, shown: sh))
                     st.shown[item.idx] = sh
+                    prog = true
+                }
+                while let told = st.toldQ.first, told.at <= t + 1e-9 {
+                    st.toldQ.removeFirst()
+                    told.item.d.completePresented(atTime: told.shown)
+                    SPThermalRuntimeHarness.flushPresentQueue()
                     prog = true
                 }
             }
@@ -1141,6 +1148,24 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(SPThermalRuntimeHarness.capQueueHoldingFlag(), 1)
     }
 
+    func testFullQueueAfterLoadingFramesDoesNotDisablePacer() {
+        // As a world loads: a few slow frames, then ordinary ones. The slow ones stay in the 16-frame peak, so nothing is
+        // held for a while and the queue is full, as it always is without holds. The app is told that a frame was shown a
+        // little after its drawable came free, so all 3 count as in flight, with none leaked.
+        let unheld = simulateGuard(mode: SP_CAP_QUEUE_OFF, frames: 240)
+        for cpu in [100.0, 140.0, 200.0] {
+            for told in [0.0, 1.5, 3.0, 6.0] {
+                for len in [3, 6, 24] {
+                    let r = simulateGuard(mode: SP_CAP_QUEUE_ON, burstStart: 30, burstLen: len, burstCpuMs: cpu,
+                                          burstGpuMs: 2.0, shownCallbackMs: told, frames: 240)
+                    XCTAssertFalse(r.disabled, "\(len) frames of \(cpu) ms, told \(told) ms late: reason \(r.reason.rawValue) at \(r.disabledAtFrame)")
+                    XCTAssertEqual(r.postDisableFps, 30.0, accuracy: 0.1)
+                    XCTAssertLessThan(r.postDisableMedianMs, unheld.postDisableMedianMs - 10.0, "holding goes on afterwards")
+                }
+            }
+        }
+    }
+
     func testLeakedTokenAndStuckInflightCountDisableForSession() {
         let leaked = simulateGuard(mode: SP_CAP_QUEUE_ON, leakAt: 20, frames: 200)
         XCTAssertTrue(leaked.disabled, "leaked unpresented drawable token must disable pacer for session")
@@ -1149,13 +1174,20 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(leaked.postDisableSleeps, 0)
         XCTAssertEqual(leaked.postDisableFps, 30.0, accuracy: 0.1)
 
-        // Also verify inflight >= max_drawables stuck for SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT frames.
+        // A full queue counts only after a held frame, SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT times in a row.
         var p = sp_thermal_pacer_state()
         sp_thermal_pacer_reset(&p, 0)
         let step = sp_thermal_cadence_step(30, 60)
+        for i in 1...(4 * SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT) {
+            XCTAssertEqual(sp_thermal_pacer_check_inflight(&p, 3, 3, 0.01, 5.0 + Double(i) * step, 5.0 + Double(i) * step - 0.01, step), 0)
+        }
+        XCTAssertEqual(p.stuck_inflight_frames, 0)
         for i in 1..<SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT {
+            sp_thermal_pacer_on_hold(&p, 0.0)
             XCTAssertEqual(sp_thermal_pacer_check_inflight(&p, 3, 3, 0.01, 10.0 + Double(i) * step, 10.0 + Double(i) * step - 0.01, step), 0)
         }
+        XCTAssertEqual(sp_thermal_pacer_check_inflight(&p, 3, 3, 0.01, 10.4, 10.39, step), 0, "not held: the count stays")
+        sp_thermal_pacer_on_hold(&p, 0.0)
         XCTAssertEqual(sp_thermal_pacer_check_inflight(&p, 3, 3, 0.01, 10.5, 10.49, step), 1)
         XCTAssertEqual(p.disabled, 1)
         XCTAssertEqual(p.disable_reason, SP_PACER_DISABLE_INFLIGHT_STUCK)

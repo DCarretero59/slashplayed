@@ -71,7 +71,7 @@
 #define SP_THERMAL_PACER_LATE_WINDOW 60       // held frames per evaluation window (~2 s at 30 fps)
 #define SP_THERMAL_PACER_LATE_THRESHOLD 3     // >= 5% (3/60) late held frames marks a bad window
 #define SP_THERMAL_PACER_BAD_WINDOWS_LIMIT 2  // 2 consecutive bad windows disable holds for the session
-#define SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT 8  // consecutive frames with inflight >= max_drawables
+#define SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT 8  // held frames in a row with inflight >= max_drawables
 #define SP_THERMAL_PACER_STALE_TOKEN_S 1.0    // active token older than max(1 s, 15 steps) while presenting
 #define SP_THERMAL_PACER_MARGIN_S 0.0045
 #define SP_THERMAL_LATENCY_CAP 2048
@@ -308,7 +308,8 @@ typedef struct {
     int held_window_total;      // held frames presented in current evaluation window
     int held_window_late;       // late held frames in current evaluation window
     int bad_windows;            // consecutive bad held-frame evaluation windows
-    int stuck_inflight_frames;  // consecutive held-mode frame starts with inflight >= max_drawables
+    int stuck_inflight_frames;  // starts after a held frame, in a row, with inflight >= max_drawables
+    int held_last_frame;        // 1 if the last frame start slept, until the next in-flight check reads it
     int disabled;               // 1 after a session-disable guard trips (sticky for the session)
     sp_thermal_pacer_disable_reason disable_reason;
 } sp_thermal_pacer_state;
@@ -342,8 +343,9 @@ SP_THERMAL_API int sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
                                                  double step_s, int display_max_hz,
                                                  int was_held);
 
-// Records sleep wake overshoot (max(0, actual_s - asked_s)) from a start-of-frame hold so future
-// holds subtract the worst overshoot of the last SP_THERMAL_PACER_WINDOW holds.
+// Marks this frame as held for the next in-flight check, and records sleep wake overshoot
+// (max(0, actual_s - asked_s)) from a start-of-frame hold so future holds subtract the worst
+// overshoot of the last SP_THERMAL_PACER_WINDOW holds.
 SP_THERMAL_API void sp_thermal_pacer_on_hold(sp_thermal_pacer_state *p, double overshoot_s);
 
 // Records drawable starvation (nil nextDrawable while capped and active): backs off immediately,
@@ -352,10 +354,11 @@ SP_THERMAL_API void sp_thermal_pacer_on_hold(sp_thermal_pacer_state *p, double o
 SP_THERMAL_API int sp_thermal_pacer_on_starvation(sp_thermal_pacer_state *p);
 
 // Checks in-flight drawable count health while holding is active: trips
-// SP_PACER_DISABLE_INFLIGHT_STUCK if `inflight_drawables >= max_drawables` for
-// SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT consecutive frames, or if the oldest un-retired drawable
-// token has aged past max(SP_THERMAL_PACER_STALE_TOKEN_S, 15 * step_s) while frames are actively
-// presenting. Returns 1 if this call newly disabled the pacer for the session, else 0.
+// SP_PACER_DISABLE_INFLIGHT_STUCK if `inflight_drawables >= max_drawables` at
+// SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT checks in a row that follow a held frame (one that wasn't
+// held leaves the count as it is: without holds a full queue is normal), or if the oldest un-retired
+// drawable token has aged past max(SP_THERMAL_PACER_STALE_TOKEN_S, 15 * step_s) while frames are
+// actively presenting. Returns 1 if this call newly disabled the pacer for the session, else 0.
 SP_THERMAL_API int sp_thermal_pacer_check_inflight(sp_thermal_pacer_state *p,
                                                    int inflight_drawables, int max_drawables,
                                                    double oldest_token_age_s,

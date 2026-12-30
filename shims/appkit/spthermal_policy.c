@@ -541,7 +541,9 @@ SP_THERMAL_API int sp_thermal_pacer_on_presented(sp_thermal_pacer_state *p,
 }
 
 SP_THERMAL_API void sp_thermal_pacer_on_hold(sp_thermal_pacer_state *p, double overshoot_s) {
-    if (!p || !isfinite(overshoot_s)) return;
+    if (!p) return;
+    p->held_last_frame = 1;
+    if (!isfinite(overshoot_s)) return;
     if (overshoot_s < 0.0) overshoot_s = 0.0;
     if (overshoot_s > 0.020) overshoot_s = 0.020;  // clamp stalls (e.g. preemption/debugger) to 20 ms
     p->overshoot_ring[p->overshoot_idx] = overshoot_s;
@@ -564,6 +566,8 @@ SP_THERMAL_API int sp_thermal_pacer_check_inflight(sp_thermal_pacer_state *p,
                                                    double now_s, double last_presented_s,
                                                    double step_s) {
     if (!p || p->disabled || step_s <= 0.0) return 0;
+    int was_held = p->held_last_frame;
+    p->held_last_frame = 0;
     int cap_q = max_drawables > 0 ? max_drawables : 3;
     // Only evaluate while frames are actively presenting (never during a loading screen or pause).
     int actively_presenting = isfinite(now_s) && isfinite(last_presented_s) &&
@@ -574,7 +578,9 @@ SP_THERMAL_API int sp_thermal_pacer_check_inflight(sp_thermal_pacer_state *p,
         return 0;
     }
     if (inflight_drawables >= cap_q) {
-        p->stuck_inflight_frames++;
+        // A full queue is only suspicious if a hold should have shortened it. Slow frames (a world loading) stay in the
+        // peak work for a whole ring, nothing is held meanwhile, and the queue fills up as it does without the pacer.
+        if (was_held) p->stuck_inflight_frames++;
         if (p->stuck_inflight_frames >= SP_THERMAL_PACER_STUCK_INFLIGHT_LIMIT)
             return sp_thermal_pacer_trip_disable(p, SP_PACER_DISABLE_INFLIGHT_STUCK);
     } else {
