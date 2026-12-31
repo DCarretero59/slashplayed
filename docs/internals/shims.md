@@ -193,9 +193,11 @@ its own: it answers Cancel and returns from its `main`, and the app opens again 
 ### Memory in the background
 
 Some iPhones hold an app to a lower memory limit in the background. On an iPhone with an A20 Pro (iOS 27.3)
-it's 6,143 MB against 8,191 in front, and it applies from the end of the background task, at least until the
-scene is active again (up to 2 s after). Forever plays there at 5.9 to 6.3 GB, so leaving it for longer than
-the task lasts could put it over, and iOS kills an app over its limit (inferred: no such kill has been seen).
+it's 6,143 MB against 8,191 in front, and it applies from about a second after leaving, as sustained execution
+ends, at least until the scene is active again (up to 2 s after). In 5 of 11 trips it had fallen before the scene was
+told it's in the background. Forever plays there at 4.3 to 6.5 GB, and iOS kills an app over its limit. One launch
+ended like that: 6,143 MB in use as it left, and its log stops as sustained execution ends, with no line for a quit
+(inferred: iOS left no report of the kill).
 
 `shims/appkit/spaside.m` gets it under. When the footprint on leaving is above the lower limit less 256 MB
 (512 MB when `SP_STAY_CONNECTED=awake` is enabled, so the app has room to stay awake for up to 5 minutes):
@@ -207,6 +209,9 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
 3. On return, before the gate opens, it's marked nonvolatile again. Metal answers `Empty` for what was taken,
    and that is copied back from the file. Work the client's threads have waiting at the gate runs after that.
 
+- **When.** As the scene is told it's in the background, or, with less than 128 MB to the lower limit, already as it
+  stops being active. The second pauses the picture for Control Center or a notification too, until the scene is active again, so it's
+  only for a game that would be over the limit.
 - **What can go.** Textures and buffers in `MTLStorageModePrivate` that the client made (the only kind nothing
   but the GPU can write, so a copy stays right while the gate is closed), and whole private heaps. The client
   keeps textures in heaps, and purgeable state belongs to the heap, so all that lives in one is listed, and a
@@ -223,7 +228,10 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
   counts the heaps left alone ("holding more than is known").
 - **The lower limit** has no API. A launching app starts out under it, so the footprint plus
   `os_proc_available_memory()` at the first scene events is that limit, and the same sum in front is the higher
-  one. Where the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
+  one. A game started again from its own start screen still has the higher one at those events, so the lowest limit seen
+  is kept in the app's defaults (`spMemoryLimit`, with the iOS version it was seen on) for later launches. What's needed
+  is told by the highest limit seen in the launch, not by the one of the moment, which may have fallen already. Where
+  the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
   where `spbc.m` refuses to read its stand-ins back.
 - **Metal keeps memory wired for about a second** after the GPU last used it (1.1 s on an M4), and the footprint
   falls only then. The background task gives it that second. After 3 s the log says what it came to, and if the

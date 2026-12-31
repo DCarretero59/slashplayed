@@ -8,19 +8,21 @@
 
 #define SP_ASIDE_MB (1ULL << 20)
 #define SP_ASIDE_MARGIN (256 * SP_ASIDE_MB)  // how far under the background limit to end up
+#define SP_ASIDE_CLOSE (128 * SP_ASIDE_MB)    // this near the background limit it can't wait for the background
 #define SP_ASIDE_MOST (1536 * SP_ASIDE_MB)   // never more than this at once
 #define SP_ASIDE_ROOM (64 * SP_ASIDE_MB)     // left free when bringing memory back
 
-// Whether the limit seen at launch is really a lower one than the limit in the foreground. Two readings of
-// the same limit differ by what was allocated between them, so a small difference says nothing.
-static inline bool sp_aside_limit_drops(uint64_t lowest, uint64_t now) {
-    return lowest >= 1024 * SP_ASIDE_MB && now > lowest + 256 * SP_ASIDE_MB;
+// Whether the limit seen at launch is really a lower one than the limit in the foreground (highest: the
+// highest limit seen, not the one now, which may have fallen already). Two readings of the same limit differ
+// by what was allocated between them, so a small difference says nothing.
+static inline bool sp_aside_limit_drops(uint64_t lowest, uint64_t highest) {
+    return lowest >= 1024 * SP_ASIDE_MB && highest > lowest + 256 * SP_ASIDE_MB;
 }
 
 // How much has to leave the footprint before the app is held to the lowest limit, with a chosen margin.
 // 0: there's room.
-static inline uint64_t sp_aside_need_margin(uint64_t footprint, uint64_t lowest, uint64_t now, uint64_t margin) {
-    if (!sp_aside_limit_drops(lowest, now)) return 0;
+static inline uint64_t sp_aside_need_margin(uint64_t footprint, uint64_t lowest, uint64_t highest, uint64_t margin) {
+    if (!sp_aside_limit_drops(lowest, highest)) return 0;
     if (margin >= lowest) return 0;
     uint64_t goal = lowest - margin;
     if (footprint <= goal) return 0;
@@ -28,8 +30,13 @@ static inline uint64_t sp_aside_need_margin(uint64_t footprint, uint64_t lowest,
 }
 
 // How much has to leave the footprint before the app is held to the lowest limit. 0: there's room.
-static inline uint64_t sp_aside_need(uint64_t footprint, uint64_t lowest, uint64_t now) {
-    return sp_aside_need_margin(footprint, lowest, now, SP_ASIDE_MARGIN);
+static inline uint64_t sp_aside_need(uint64_t footprint, uint64_t lowest, uint64_t highest) {
+    return sp_aside_need_margin(footprint, lowest, highest, SP_ASIDE_MARGIN);
+}
+
+// Whether to get under it already as the scene stops being active, before it's in the background.
+static inline bool sp_aside_too_close(uint64_t footprint, uint64_t lowest, uint64_t highest) {
+    return sp_aside_need_margin(footprint, lowest, highest, SP_ASIDE_CLOSE) > 0;
 }
 
 // The next of n sizes, largest first and starting at i, to take when `left` bytes are still wanted: the

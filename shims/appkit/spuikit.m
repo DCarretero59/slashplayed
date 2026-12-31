@@ -99,6 +99,7 @@ static void sp_gpu_enter_foreground(void);  // spgpu.m
 static BOOL sp_gpu_is_paused(void);  // spgpu.m
 static NSUInteger sp_gpu_release_completed(void);  // spgpu.m
 static void sp_aside_leave_margin(uint64_t margin);  // spaside.m
+static void sp_aside_leave_early(uint64_t margin);  // spaside.m
 static void sp_aside_forget(void);  // spaside.m
 static void sp_stay_scene(spstay_event event);  // spstay.m
 static uint64_t sp_stay_aside_margin(void);  // spstay.m
@@ -147,10 +148,12 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
 // Reclaim completed GPU command buffers and empty malloc magazines right as the scene resigns
 // active — before iOS drops the process from the foreground to the tighter background Jetsam limit —
 // while keeping the full Metal pause/drain in sceneDidEnterBackground: so temporary interruptions
-// (Control Center, paste prompts) never stall the main loop.
+// (Control Center, paste prompts) don't stall the main loop. The exception is a game about to be over the
+// background's limit, which can apply before that method is called (spaside.m).
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
     sp_memory_pressure_relief("scene will resign active");
+    sp_aside_leave_early(sp_stay_aside_margin());
     sp_stay_scene(SPSTAY_LEAVING);
 }
 // The scene delegate gets these: a scene-based app's delegate isn't sent applicationDidEnterBackground:.
