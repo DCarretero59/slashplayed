@@ -536,6 +536,46 @@ final class CapLatencyTests: XCTestCase {
         XCTAssertEqual(SPThermalRuntimeHarness.screenRateWanted(), 40)
     }
 
+    // Control Center over the game: the scene is inactive, the game draws on, and on an iPhone with an A20 Pro most of
+    // its frames were shown late. That took 40 fps away until the next trip to another app.
+    func testControlCenterDoesntCostThe40FpsCap() {
+        let layer = NSObject()
+        SPThermalRuntimeHarness.reset(withDisplayHz: 120, isPhone: true, phoneHighRefresh: false)
+        SPThermalRuntimeHarness.setVirtualClockEnabled(true)
+        defer { SPThermalRuntimeHarness.setVirtualClockEnabled(false) }
+        var t = 10.0
+        SPThermalRuntimeHarness.setVirtualTimeSeconds(t)
+        SPThermalRuntimeHarness.attachLayer(layer)
+        SPThermalRuntimeHarness.applyUserFpsCap(40)
+        SPThermalRuntimeHarness.flushPresentQueue()
+        func show(_ frames: Int) {
+            for i in 0..<frames where SPThermalRuntimeHarness.effectiveFps() == 40 {
+                let d = SPTestThermalDrawable(label: "cc\(i)", layer: layer)
+                let cb = SPTestThermalCommandBuffer()
+                XCTAssertTrue(SPThermalRuntimeHarness.interceptPresent(
+                    cb, drawable: d, mode: SP_THERMAL_PRESENT_RELATIVE, explicitDuration: false, value: 0.0
+                ))
+                cb.fireScheduled()
+                SPThermalRuntimeHarness.flushPresentQueue()
+                cb.status = MTLCommandBufferStatus.completed.rawValue
+                cb.gpuEndTime = t + 0.010
+                t += 1.0 / 30.0
+                SPThermalRuntimeHarness.setVirtualTimeSeconds(t)
+                d.completePresented(atTime: t)
+                SPThermalRuntimeHarness.flushPresentQueue()
+            }
+        }
+        let scene = { (name: String) in NotificationCenter.default.post(name: Notification.Name(name), object: nil) }
+        scene("UISceneWillDeactivateNotification")
+        show(300)
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40, "10 s under Control Center")
+        scene("UISceneDidActivateNotification")
+        show(120)
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 40, "4 s after it")
+        show(300)
+        XCTAssertEqual(SPThermalRuntimeHarness.effectiveFps(), 30, "a screen that stays on 60 Hz steps with nothing over it")
+    }
+
     func testDrawableBoundTimestampsAndNoInflightCountLeak() {
         let layer = NSObject()
         SPThermalRuntimeHarness.reset(withDisplayHz: 60)

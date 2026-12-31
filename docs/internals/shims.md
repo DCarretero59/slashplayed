@@ -520,7 +520,18 @@ and scroll events and `NSTextInputClient`), with no event taps. `spevent.m`:
   Since the menu is out of sight there and a tap on a box brings nothing up (GitHub issue #158, an
   authenticator's code), a Keyboard button sits in the game's top right until the strip first shows, while
   no keyboard is up and none is connected; it opens the keyboard at the last touch on the game, or the
-  game's middle.
+  game's middle. To avoid a 0.24-0.57 s main-thread stall on the first in-game opening while UIKit and
+  TextInputUI load the keyboard's layout, font, and input-manager caches, `sploading.m` calls
+  `sp_keyboard_warm` once per process right after the loading screen is committed and before the client's
+  first frames (iPhone and iPad only). It uses a separate zero-frame `SPKeyboardWarmView` (`UITextInput`
+  with identical `UITextInputTraits`) that becomes and immediately resigns first responder inside
+  `performWithoutAnimation:` with Core Animation actions disabled, then restores `SPInputView` as first
+  responder and logs one timing line (`keyboard: warmed in ... ms`), leaving `SPKeyboardView`, the key
+  queue, zoom, and hover state untouched. It is skipped when `SP_KEYBOARD_WARM=0`, when a hardware
+  keyboard is connected, under memory pressure (a prior memory warning or under 256 MiB of jetsam
+  headroom), or when the app or scene isn't foreground-active and key without a presented controller
+  (covering Stage Manager and modal screens). `KeyboardTraitsTests` checks the traits, the once-only and
+  skip guards, and that the first real opening still works afterwards.
 - **Mouselook.** The client hides the cursor, dissociates it from the mouse and reads drag deltas. The
   CoreGraphics shim's cursor calls go to the AppKit shim; while dissociated, deltas come from
   `GCMouse`'s raw movement and the position stays put. iPadOS honours pointer lock, so it's on by
@@ -974,7 +985,11 @@ least `SP_THERMAL_PACER_MARGIN_S` (4.5 ms) plus measured sleep overshoot before 
 (missing GPU timestamps and early gaps after a game-late frame do not count). If two consecutive
 60-frame windows fail to land on time, it marks 40 failed (`40 -> 30`,
 leaving 60, 30, and 20 untouched), and surfaces the active rate in the in-game Display menu as
-`(Fallback)`. iOS has taken 40 Hz away like that on a cool phone with Low Power Mode off, so 40 is tried again
+`(Fallback)`. While the two-finger menu is up iOS runs the screen on 60 Hz steps whatever was asked for (every 40 fps
+cap with the menu open for four seconds or more fell back like that, 5 of 5 on an iPhone with an A20 Pro), and with
+Control Center over the game, which draws on while its scene is inactive, most frames were shown late there. So the guard
+doesn't judge while either is up, nor for 5 s after (60 s at most, `sp_thermal_cadence_cover`).
+iOS has taken 40 Hz away at other times too, on a cool phone with Low Power Mode off, so 40 is tried again
 after 5 s, then after twice the last wait, up to 5 minutes; a rate that held for a minute, or a new pick in the
 menu, starts at 5 s again. A try the screen doesn't follow costs about 3 s of 40 fps on 60 Hz steps. While a cap is active, holding only presentation
 lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
@@ -1026,7 +1041,9 @@ work alone at every rate (~43–75 M in quiet places, 75–90 M in between, 110�
 GPU ms/frame cannot separate them because iOS scales GPU clocks to fill the frame. Automatic drops
 `60 -> 40` when the 5 s rolling average exceeds 80 M instructions/frame or more than 10% of frames
 in those 5 s are late at 60 (>19 ms gap, <=500 ms; if instructions cannot be read, only late frames
-decide). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
+decide). The late frames have to be spread over four of the five seconds: pulling down the notifications or turning
+the phone makes a second or so of them, and on an iPhone with an A20 Pro that alone passed 10%, for 40 fps in a quiet
+place until the return wait was over (4 of the 6 late-frame drops in an 88 minute session). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
 again within 60 s, the next return wait doubles up to 5 minutes, resetting to 15 s after 60 holds
 for a minute. Switching is suppressed while loading (`!sp_loading_presented`, <10 fps, or >500 ms
 stall), in the background, and for 5 s after either ends. Low Power Mode, Thermal Saver, and 40 fps

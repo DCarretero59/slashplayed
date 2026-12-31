@@ -766,6 +766,7 @@ static void sp_thermal_quick_status(int *user_cap_out, int *saver_on_out, int *e
                                     int *options_out, int options_capacity, int *option_count_out);
 static void sp_thermal_apply_user_fps_cap(int cap);
 static void sp_thermal_apply_saver_enabled(BOOL enabled);
+static void sp_thermal_menu(BOOL up);
 
 static sp_qc_cursor_state sp_cursor_qc_state(void) {
     sp_qc_cursor_state st = {
@@ -1034,6 +1035,7 @@ static BOOL sp_chord_early_drag(void) {
         [self addInteraction:_edit_menu];
     }
     _edit_menu_gen++;
+    sp_thermal_menu(YES);
     [_edit_menu presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:p]];
 }
 
@@ -1050,6 +1052,7 @@ static BOOL sp_chord_early_drag(void) {
         if (!me || me->_edit_menu != interaction || me->_edit_menu_gen != gen) return;
         [me removeInteraction:interaction];
         me->_edit_menu = nil;
+        sp_thermal_menu(NO);
     }];
 }
 

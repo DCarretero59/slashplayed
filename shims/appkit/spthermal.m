@@ -756,6 +756,26 @@ static void sp_thermal_note_hover_off(void) {
         sp_thermal_say(@"frame rate cap and Thermal Saver inactive (SP_HOVER_OFF)");
 }
 
+// Something of iOS's went over the game, or is gone: the two-finger menu, or whatever makes the scene inactive while
+// the game goes on drawing.
+static void sp_thermal_covered(sp_thermal_covers what, BOOL up) {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    sp_thermal_cadence_cover(&sp_thermal_cadence, what, up, (double)sp_thermal_now_ns() / 1e9);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+}
+
+#if !TARGET_OS_VISION
+static void sp_thermal_menu(BOOL up) { sp_thermal_covered(SP_THERMAL_COVER_MENU, up); }  // spevent.m
+#endif
+
+static void sp_thermal_watch_scene(void) {
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:@"UISceneWillDeactivateNotification" object:nil queue:nil
+                usingBlock:^(NSNotification *note) { (void)note; sp_thermal_covered(SP_THERMAL_COVER_INACTIVE, YES); }];
+    [nc addObserverForName:@"UISceneDidActivateNotification" object:nil queue:nil
+                usingBlock:^(NSNotification *note) { (void)note; sp_thermal_covered(SP_THERMAL_COVER_INACTIVE, NO); }];
+}
+
 // Called on the main thread from sp_hover_attach whenever the client attaches (or replaces, after
 // backgrounding) its CAMetalLayer. Initializes settings on the first attach so changes made on the
 // start screen's Settings sheet apply immediately to the game started next.
@@ -833,6 +853,8 @@ static void sp_thermal_attach_layer(CALayer *layer) {
     if (should_drain) sp_thermal_drain_deferred_async();
 
     if (first_start) {
+        static dispatch_once_t once;  // a test starts it more than once
+        dispatch_once(&once, ^{ sp_thermal_watch_scene(); });
         int eff = sp_thermal_effective_fps(&snap);
         NSString *cap_str = cap == SP_FPS_CAP_AUTO
             ? [NSString stringWithFormat:@"Automatic (%s)", cap_src]

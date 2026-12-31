@@ -35,6 +35,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <netdb.h>
 #include <arpa/inet.h>
@@ -2014,6 +2015,19 @@ static void crash_stack(thread_act_t t) {
     thread_resume(t);
 }
 
+// A thread's lines: which it is by the client's own number for it (its report names the one that crashed so), and its name.
+static void crash_thread(mach_msg_type_number_t i, thread_act_t t) {
+    thread_extended_info_data_t info = {0};
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+    thread_info(t, THREAD_EXTENDED_INFO, (thread_info_t)&info, &count);
+    crash_say("  thread %u, id %u '%.*s':\n", i, t, (int)sizeof info.pth_name, info.pth_name);
+    crash_stack(t);
+}
+
+#if !TARGET_OS_OSX
+static void console_settle(void);
+#endif
+
 static void *crash_end(void *arg) {
     // Scrub login.txt immediately rather than waiting for the crash reporting delay: a crash before the
     // client read login.txt has no atexit. Errno as a number, since strerror isn't safe here.
@@ -2054,11 +2068,13 @@ kern_return_t sp_task_threads(task_t task, thread_act_array_t *list, mach_msg_ty
         }
         crash_say("[sp:System] crash: the client's exception handler (+0x%lx) is running; %u threads:\n", CALLER, *count);
         if (n > CRASH_IMAGES) crash_say("[sp:System] crash: only the first %u of %u images are listed\n", CRASH_IMAGES, n);
-        for (mach_msg_type_number_t i = 0; i < *count; i++) {
-            if ((*list)[i] == self) continue;
-            crash_say("  thread %u:\n", i);
-            crash_stack((*list)[i]);
-        }
+        // The one that crashed first: on an iPhone the log ended before it came to it.
+        for (int faulted = 1; faulted >= 0; faulted--)
+            for (mach_msg_type_number_t i = 0; i < *count; i++)
+                if ((*list)[i] != self && (crash_fault((*list)[i], &far) != 0) == faulted) crash_thread(i, (*list)[i]);
+#if !TARGET_OS_OSX
+        console_settle();  // the next thing the client does is suspend every thread, the log's too
+#endif
         pthread_t t;
         pthread_create(&t, NULL, crash_end, NULL);
     }
@@ -2108,14 +2124,23 @@ static void *log_exception(void *exc) {
 // stderr also goes to Documents/spconsole.log, so a run's log can be fetched from the device even when
 // devicectl's --console capture misses it. Each line in the file starts with the local time. The last
 // 5 launches are kept (spconsole.1.log is the one before). A thread copies a pipe that replaces fd 2
-// to both the original stderr and the file. A crash can lose what's still in the pipe.
-static int console_out = -1, console_file = -1;
+// to both the original stderr and the file. A crash can lose what's still in the pipe, unless console_settle waits.
+static int console_out = -1, console_file = -1, console_pipe = -1;
+static _Atomic int console_idle;
+
+// Until the thread has nothing left to copy, half a second at most.
+static void console_settle(void) {
+    for (int i = 0, quiet = 0, left; console_pipe >= 0 && i < 50 && quiet < 2; i++, usleep(10000))
+        quiet = !ioctl(console_pipe, FIONREAD, &left) && !left && atomic_load(&console_idle) ? quiet + 1 : 0;
+}
 
 static void *console_tee(void *pipe_fd) {
     char buf[4096], stamp[16];
     int line_start = 1;
     for (;;) {
+        atomic_store(&console_idle, 1);
         ssize_t n = read((int)(intptr_t)pipe_fd, buf, sizeof buf);
+        atomic_store(&console_idle, 0);
         if (n <= 0) return NULL;
         write(console_out, buf, n);
         for (ssize_t i = 0; i < n;) {
@@ -2168,6 +2193,7 @@ static void console_tee_start(void) {
     int fds[2];
     if (console_file < 0 || pipe(fds)) return;
     console_out = dup(2);
+    console_pipe = fds[0];
     dup2(fds[1], 2);
     close(fds[1]);
     pthread_t t;

@@ -217,7 +217,7 @@ static void sp_pool_shown(BOOL late, int fps) { sp_test_pool_frames++, sp_test_p
     sp_thermal_auto_gen++;
     sp_thermal_pacer_reset(&sp_thermal_pacer, 0);
     memset(&sp_thermal_latency, 0, sizeof sp_thermal_latency);
-    sp_thermal_cadence_reset(&sp_thermal_cadence);
+    memset(&sp_thermal_cadence, 0, sizeof sp_thermal_cadence);
     memset(&sp_thermal_shown, 0, sizeof sp_thermal_shown);
     sp_test_pool_frames = sp_test_pool_late = sp_test_pool_fps = 0;
     sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;

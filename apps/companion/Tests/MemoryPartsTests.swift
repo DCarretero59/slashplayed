@@ -5,12 +5,13 @@ import XCTest
 /// of the client's code let go once it's rewritten (shims/system/spalias.h, test/alias.c).
 final class MemoryPartsTests: XCTestCase {
     /// Each builds what it needs and runs it; the first two take six seconds, most of it waiting.
-    private static let cases = SideBySide(["tags", "alias", "lines", "setjmp"]) {
+    private static let cases = SideBySide(["tags", "alias", "lines", "setjmp", "crash"]) {
         switch $0 {
         case "tags": try tags()
         case "alias": try alias()
         case "lines": try lines()
-        default: try setjmp()
+        case "crash": try withTheLibrary("crash")
+        default: try withTheLibrary("setjmp")
         }
     }
 
@@ -60,16 +61,20 @@ final class MemoryPartsTests: XCTestCase {
     /// Fast setjmp/longjmp in libspSystem: skips signal syscalls on the normal path, preserves registers,
     /// and restores the pre-signal mask and SS_ONSTACK when longjmp exits a signal handler.
     func testFastSetjmp() throws { try Self.cases.result("setjmp") }
-    private static func setjmp() throws {
-        let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-setjmp-\(getpid())")
+
+    /// The threads libspSystem lists when the client has crashed: the one that did is first, since the log may end early.
+    func testTheCrashedThreadIsFirst() throws { try Self.cases.result("crash") }
+
+    private static func withTheLibrary(_ test: String) throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-\(test)-\(getpid())")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let system = ClientAssemblyTests.repo.appending(path: "shims/system")
         try TestShell.check("/bin/sh", [system.appending(path: "build.sh").path, "macos", scratch.path, "@executable_path/"],
                             mergingStderr: true)
-        let tool = scratch.appending(path: "setjmp").path
+        let tool = scratch.appending(path: test).path
         try TestShell.check(ClientAssembly.xcrun,
-                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1", system.appending(path: "test/setjmp.c").path,
+                            ["clang", "-arch", "arm64", "-mmacosx-version-min=11.0", "-O1", system.appending(path: "test/\(test).c").path,
                              scratch.appending(path: "libspSystem.dylib").path, scratch.appending(path: "libspdl.dylib").path, "-o", tool],
                             mergingStderr: true)
         try TestShell.check(tool, [])
