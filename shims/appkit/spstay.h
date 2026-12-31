@@ -3,6 +3,7 @@
 #ifndef SP_STAY_H
 #define SP_STAY_H
 
+#include <dispatch/dispatch.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -54,6 +55,28 @@ static inline const char *spstay_pressure_text(spstay_pressure p) {
     case SPSTAY_PRESSURE_CRITICAL: return "critical";
     }
     return "?";
+}
+
+// What the source is asked for. The two last bits are libdispatch's private DISPATCH_MEMORYPRESSURE_PROC_LIMIT_WARN
+// and _CRITICAL: this process passed 80% of its own memory limit, or all of it. They have to be asked for: iOS sends a
+// source that didn't ask for the first one the system's "critical" instead (xnu, memorystatus_warn_process). The game
+// is often over 80% as it leaves, since the background's limit is lower, and such a trip ended within a second.
+#define SPSTAY_OWN_WARN 0x10
+#define SPSTAY_OWN_FULL 0x20
+static const unsigned long SPSTAY_PRESSURE_MASK = DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
+    DISPATCH_MEMORYPRESSURE_CRITICAL | SPSTAY_OWN_WARN | SPSTAY_OWN_FULL;
+
+static inline dispatch_source_t spstay_pressure_source(dispatch_queue_t queue) {
+    return dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, SPSTAY_PRESSURE_MASK, queue);
+}
+
+// The system's pressure after an event. The process's own limit says nothing about it: UIKit's memory warning counts
+// that, and the room left decides.
+static inline spstay_pressure spstay_pressure_from(unsigned long data, spstay_pressure was) {
+    if (data & DISPATCH_MEMORYPRESSURE_CRITICAL) return SPSTAY_PRESSURE_CRITICAL;
+    if (data & DISPATCH_MEMORYPRESSURE_WARN) return SPSTAY_PRESSURE_WARN;
+    if (data & DISPATCH_MEMORYPRESSURE_NORMAL) return SPSTAY_PRESSURE_NORMAL;
+    return was;
 }
 
 // Why the app isn't kept running (any more).

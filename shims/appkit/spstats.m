@@ -35,10 +35,13 @@ static uint64_t sp_stats_read_total_frames(void) {
 }
 #endif
 
+static void sp_hang_frame(void);  // sphang.m
+
 static void sp_stats_frame(id<MTLCommandBuffer> cb) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t last = atomic_exchange(&sp_stats_last_ns, now);
     atomic_fetch_add_explicit(&sp_stats_frames, 1, memory_order_relaxed);
+    sp_hang_frame();
     sp_frame_present(cb, now, last);
     if (!last) return;
     uint64_t gap = now - last;
@@ -330,6 +333,7 @@ static _Atomic BOOL sp_main_sampling;
 #include "sppool.m"
 #include "spmainlow.m"
 #include "spclock.m"
+#include "sphang.m"
 
 static void *sp_stats_watch(void *unused) {
     (void)unused;
@@ -400,6 +404,7 @@ static void sp_stats_start(void) {
     pthread_detach(t);
     sphi_start();
     sptr_start();
+    sp_hang_start();
     if (!spck_on) sppl_start();  // a trial's baselines have the pool as it was
     NSSet *thermal = [NSSet setWithObjects:NSProcessInfoThermalStateDidChangeNotification,
                                            NSProcessInfoPowerStateDidChangeNotification, nil];

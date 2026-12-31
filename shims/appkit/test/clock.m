@@ -36,6 +36,7 @@ static void sp_gpu_enter_foreground(void) {}
 static BOOL sp_gpu_is_paused(void) { return gate_closed; }
 static NSUInteger sp_gpu_release_completed(void) { return 0; }
 static void sp_aside_leave_margin(uint64_t margin) { (void)margin; }
+static void sp_aside_leave_early(uint64_t margin) { (void)margin; }
 static uint64_t sp_stay_aside_margin(void) { return 0; }
 static void sp_aside_forget(void) {}
 static void sp_stay_scene(spstay_event event) { (void)event; }

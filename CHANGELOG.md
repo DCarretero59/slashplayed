@@ -105,6 +105,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- On iPhone and iPad, the game's graphics use a little less power for the same picture, most at a high Render
+  Scale: two full-screen copies the game makes in each frame are now drawn in one step with the work around them.
 - Checking for addon updates on the device takes less time if you have many addons you added by hand.
 - The first start of a game with no game data should be shorter on Wi-Fi: Slashplayed now downloads the lists
   of game data the game needs first, many at a time, while you sign in. After a patch it gets the new ones
@@ -170,6 +172,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- Slashplayed now pauses the game's own hang watcher while the game itself is paused in the background
+  and resumes it once frames are flowing again, to prevent the watcher from mistaking a background pause
+  for a hang and spinning a CPU core after you return.
+- Switching to another app from a busy place no longer closes the game on iPhones that allow an app less memory
+  in the background, such as the iPhone Duo. With very much memory in use, the picture now also pauses while
+  Control Center or a notification is open over the game.
 - When your Mac doesn't have enough free space to pack only the games ticked for your iPad, iPhone, or
   Vision Pro, **Copy Game Files from This Mac** now stops before copying anything and tells you how much
   space your Mac needs and has, instead of silently copying all of your Mac's unpacked game files (for

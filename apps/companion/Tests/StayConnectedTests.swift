@@ -307,6 +307,27 @@ final class StayConnectedTests: XCTestCase {
         XCTAssertEqual(stop?.at, 2)
     }
 
+    /// The game's own 80% warning isn't the system's critical pressure: iOS sends it as that to a source that didn't ask
+    /// for the process's own limit, and a trip that left with 5.7 GB of the background's 6 ended within a second.
+    func testOwnLimitIsNotSystemPressure() {
+        let normal = UInt(1), warn = UInt(2), critical = UInt(4)  // DISPATCH_MEMORYPRESSURE_*
+        for was in [SPSTAY_PRESSURE_NORMAL, SPSTAY_PRESSURE_WARN, SPSTAY_PRESSURE_CRITICAL] {
+            XCTAssertEqual(spstay_pressure_from(UInt(SPSTAY_OWN_WARN), was), was)
+            XCTAssertEqual(spstay_pressure_from(UInt(SPSTAY_OWN_FULL), was), was)
+            XCTAssertEqual(spstay_pressure_from(normal, was), SPSTAY_PRESSURE_NORMAL)
+            XCTAssertEqual(spstay_pressure_from(warn, was), SPSTAY_PRESSURE_WARN)
+            XCTAssertEqual(spstay_pressure_from(critical, was), SPSTAY_PRESSURE_CRITICAL)
+            XCTAssertEqual(spstay_pressure_from(critical | UInt(SPSTAY_OWN_WARN), was), SPSTAY_PRESSURE_CRITICAL)
+        }
+        // libdispatch takes the two private bits: with them asked for, iOS sends them and not "critical".
+        XCTAssertEqual(UInt(SPSTAY_PRESSURE_MASK), normal | warn | critical | 0x10 | 0x20)
+        let source = spstay_pressure_source(.main)
+        XCTAssertNotNil(source)
+        XCTAssertEqual(source?.mask, UInt(SPSTAY_PRESSURE_MASK))
+        source?.activate()
+        source?.cancel()
+    }
+
     /// Serious heat allows idle backgrounding (the GPU is off and the phone cools), with a tighter 5 s / 60 s CPU cap.
     func testSeriousHeatTightensCPUBudgetWithoutStoppingIdleGame() {
         var idle = Trip()

@@ -193,9 +193,11 @@ its own: it answers Cancel and returns from its `main`, and the app opens again 
 ### Memory in the background
 
 Some iPhones hold an app to a lower memory limit in the background. On an iPhone with an A20 Pro (iOS 27.3)
-it's 6,143 MB against 8,191 in front, and it applies from the end of the background task, at least until the
-scene is active again (up to 2 s after). Forever plays there at 5.9 to 6.3 GB, so leaving it for longer than
-the task lasts could put it over, and iOS kills an app over its limit (inferred: no such kill has been seen).
+it's 6,143 MB against 8,191 in front, and it applies from about a second after leaving, as sustained execution
+ends, at least until the scene is active again (up to 2 s after). In 5 of 11 trips it had fallen before the scene was
+told it's in the background. Forever plays there at 4.3 to 6.5 GB, and iOS kills an app over its limit. One launch
+ended like that: 6,143 MB in use as it left, and its log stops as sustained execution ends, with no line for a quit
+(inferred: iOS left no report of the kill).
 
 `shims/appkit/spaside.m` gets it under. When the footprint on leaving is above the lower limit less 256 MB
 (512 MB when `SP_STAY_CONNECTED=awake` is enabled, so the app has room to stay awake for up to 5 minutes):
@@ -207,6 +209,9 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
 3. On return, before the gate opens, it's marked nonvolatile again. Metal answers `Empty` for what was taken,
    and that is copied back from the file. Work the client's threads have waiting at the gate runs after that.
 
+- **When.** As the scene is told it's in the background, or, with less than 128 MB to the lower limit, already as it
+  stops being active. The second pauses the picture for Control Center or a notification too, until the scene is active again, so it's
+  only for a game that would be over the limit.
 - **What can go.** Textures and buffers in `MTLStorageModePrivate` that the client made (the only kind nothing
   but the GPU can write, so a copy stays right while the gate is closed), and whole private heaps. The client
   keeps textures in heaps, and purgeable state belongs to the heap, so all that lives in one is listed, and a
@@ -223,7 +228,10 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
   counts the heaps left alone ("holding more than is known").
 - **The lower limit** has no API. A launching app starts out under it, so the footprint plus
   `os_proc_available_memory()` at the first scene events is that limit, and the same sum in front is the higher
-  one. Where the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
+  one. A game started again from its own start screen still has the higher one at those events, so the lowest limit seen
+  is kept in the app's defaults (`spMemoryLimit`, with the iOS version it was seen on) for later launches. What's needed
+  is told by the highest limit seen in the launch, not by the one of the moment, which may have fallen already. Where
+  the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
   where `spbc.m` refuses to read its stand-ins back.
 - **Metal keeps memory wired for about a second** after the GPU last used it (1.1 s on an M4), and the footprint
   falls only then. The background task gives it that second. After 3 s the log says what it came to, and if the
@@ -282,8 +290,13 @@ other way, also from the home screen, has it off.
   stops unconditionally. After any warning, a lightweight 4 Hz (`250 ms`) `os_proc_available_memory()` timer
   watches for growth and stops at once on a 64 MB drop in 10 s (or one check) or 128 MB cumulative drop from
   the post-settle peak. `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` separates critical system-wide pressure (immediate
-  stop regardless of per-process room) from per-process warnings; `UIApplicationDidReceiveMemoryWarningNotification`
-  alone can mean either, so both warning count and system pressure state are logged on every `away:` line.
+  stop regardless of per-process room) from per-process warnings, but only for a source that asks for both: iOS tells
+  one that didn't ask for the process's own limit "critical" when the process passes 80% of it. So the source asks for
+  libdispatch's two private bits too, and ignores them. Before that, on an A20 Pro iPhone, the four trips that left with
+  427 to 849 MB of the background's limit ended within a second or never started, and the two with 1,239 and 1,553 MB,
+  under the 80%, didn't.
+  `UIApplicationDidReceiveMemoryWarningNotification` alone can mean either, so both warning count and system pressure
+  state are logged on every `away:` line.
 - **Nothing is heard, and no other app's audio changes.** The session is the game's own, which mixes. The app's
   Info.plist has `UIBackgroundModes: audio` for this, so a unit of the client's that started in the background would now
   play there: the shim notes such a start and does it on the way back. Music that was already playing on leaving doesn't
@@ -327,6 +340,46 @@ summary and `pull-logs.sh` count, and hold no address, host, or port:
 
 [`research/staytest`](../../research/staytest/README.md) runs the shims' own code in a toy game in the Simulator, and
 says what was seen there and what only a phone can show.
+
+### Pausing the game's hang watcher (SP_HANG_PAUSE)
+
+While the game is paused in the background, the AppKit shim parks the client's main thread in UIKit and
+its render threads at the GPU gate, while the process can keep running (~26 s under the background task,
+or up to 300 s with `SP_STAY_CONNECTED=awake`). Left running during that pause, the game's own hang
+watcher (`WatchdogThread`) can mistake the background pause for a hang and burn a CPU core for minutes
+after the player returns.
+
+`shims/appkit/sphang.m` (with pure-C decisions in `sphang.h`, tested in `HangWatcherTests` and
+`shims/appkit/test/hang.m`) pauses that thread while the GPU gate is closed and resumes it once the
+client's main loop is running again:
+
+- **Safe suspend.** After the GPU gate closes for the background, `sphang.m` locates the thread by exact
+  name in the current task. Suspending any `TH_STATE_WAITING` thread is not safe—a thread blocked on a
+  contended lock, page fault, or disk I/O may already hold malloc's, stdio's, or dyld's lock, which would
+  freeze the main thread in the background and prevent foreground return. Instead, `sphang.m` resolves
+  an allowlist of "asleep on purpose" syscall stubs once at init via `dlsym` (`__semwait_signal`,
+  `__semwait_signal_nocancel`, `__psynch_cvwait`, `semaphore_wait_trap`, `semaphore_timedwait_trap`,
+  `semaphore_wait_signal_trap`, `semaphore_timedwait_signal_trap`, `__select`, `__select_nocancel`,
+  `poll`, `__poll_nocancel`, `kevent`, `kevent64`, `mach_msg_trap`, `mach_msg2_trap`, plus
+  `__ulock_wait` / `__ulock_wait2` only when `x0 & 0xff` is `UL_COMPARE_AND_WAIT` or
+  `UL_COMPARE_AND_WAIT64`, never `UL_UNFAIR_LOCK`), and suspends only when the thread is
+  `TH_STATE_WAITING` with its PC right past that stub's `svc #0x80`. It re-verifies the same condition
+  plus PC, SP, `x0`, and CPU counters immediately after stopping (pure Mach calls and read-only table
+  checks only, with no allocations, locks, logs, or symbol lookups, as in `spstack.h`); otherwise it
+  resumes the thread at once and retries up to 20 times at 50 ms intervals before leaving it alone.
+- **Resuming.** After the GPU gate reopens for the foreground, the thread stays suspended until the
+  client has presented at least 30 frames and at least 1 s has passed, so the main loop's heartbeat is
+  fresh before the watcher runs again. It always resumes 10 s after the return regardless of frames, and
+  immediately before `applicationShouldTerminate:`, `applicationWillTerminate:`,
+  `UIApplicationWillTerminateNotification`, or `atexit`. A second trip starting before the previous
+  suspend is given back reuses the single outstanding suspend and never suspends twice; a dead thread
+  port is handled cleanly. Outside a trip the thread is never touched, so real foreground hangs are
+  still seen unchanged.
+- **Modes and logging.** On by default (`SP_HANG_PAUSE=1`); `SP_HANG_PAUSE=0` disables it completely,
+  and `SP_HANG_PAUSE=log` leaves the thread untouched and only reports. Each trip logs one
+  `hang watcher:` line (how long it was paused and after how many frames it resumed, or why it was left
+  running), plus a `hang watcher:` line 60 s after the return showing how much CPU time that thread used
+  since the return. If no such thread exists, it does nothing and says so once.
 
 ## Window, screen and scene tracking
 
@@ -727,10 +780,11 @@ timestamps that the ordered ones do wait.
 
 ### A depth copy, drawn (SP_DEPTH_DRAW)
 
-An experiment, off by default, that no player has: `SP_DEPTH_DRAW=1` has `shims/metal/spdepthdraw.m` take the client's
-copy of its whole depth and stencil texture out of the blit, and draw it at the start of the pass that loads it. The
-pass then needn't load what the blit just stored. On an M4 that's 0.22 ms of GPU time a frame, for 14 us of CPU
-(`research/depthdraw`). Off, it's one `getenv`, and nothing is hooked.
+`shims/metal/spdepthdraw.m` takes the client's copy of its whole depth and stencil texture out of the blit, and draws it
+at the start of the pass that loads it. The pass then needn't load what the blit just stored. On an M4 that's 0.22 ms of
+GPU time a frame at 1902x1338, for 14 us of CPU, and about 3.5 mJ of the whole Mac's energy (`research/depthdraw`). It's
+on by default on iPhone and iPad, and off on the headset, where nobody has played with it; `SP_DEPTH_DRAW=0` or `1`
+overrides either. Off, it's one `getenv`, and nothing is hooked.
 
 **Knowing what comes next.** When the client asks for the copy, nobody knows what it will do after it. So the copy is
 held, and the next call decides. The blit encoder, and once it has ended its command buffer, gets another class
@@ -758,7 +812,7 @@ turns it off for good too, unless it's only that the game was in the background.
 **Comparing.** `SP_DEPTH_DRAW=ab` turns it on, off, off, and on, for 60 frames each, and logs a line for each four:
 GPU time a frame (the time its command buffers kept the GPU busy, the first 15 frames of a block left out), time from
 frame to frame, the thermal state, and which way the copies went. `scripts/depthdraw.py <spconsole.log>` reads them. With `1`
-the ways are logged every 1,800 frames. Either way the log says once that copies are being drawn, or `NOTHING IS DRAWN`
+the ways are logged every 1,800 frames, and for a player, with no switch, every 108,000. Either way the log says once that copies are being drawn, or `NOTHING IS DRAWN`
 and why, after 200 copies with none drawn or 1,800 frames with no copy: then the session compares nothing.
 With `SP_GPU_DUMP`, the dump shows what was encoded: the pass with one draw more, and no copy.
 
@@ -767,11 +821,13 @@ random, and compare the bits of every target.
 
 ### A colour copy, drawn (SP_COLOR_DRAW)
 
-Another experiment, off by default, that no player has. The client draws a full-screen pass into one texture, copies all
-of that to a second one, and in the next pass draws on in the first, reading the second. With `SP_COLOR_DRAW=1`,
+The client draws a full-screen pass into one texture, copies all
+of that to a second one, and in the next pass draws on in the first, reading the second.
 `shims/metal/spcolordraw.m` draws the first pass straight into the second texture, leaves the copy out, and starts the
 next pass by drawing the second texture into the first instead of loading it. Both end with the same bits. On an M4
-that's 0.20 to 0.41 ms of GPU time a frame (`research/colordraw`). Off, it's one `getenv`, and nothing is hooked.
+that's 0.20 to 0.41 ms of GPU time a frame at 1902x1338, and about 4 mJ of the whole Mac's energy
+(`research/colordraw`). On and off by default where the depth copy is (above); `SP_COLOR_DRAW=0` or `1` overrides it. Off,
+it's one `getenv`, and nothing is hooked.
 
 **Three steps written down.** Whether the first pass may draw elsewhere is only known when the next one has ended: a
 copy has to follow, and the next pass mustn't read its own target, whose old contents wouldn't be there. So nothing is

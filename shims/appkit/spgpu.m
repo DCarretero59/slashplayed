@@ -42,6 +42,10 @@ static void sp_stats_drawable(uint64_t ns);  // spframe.m
 static void spml_waits(BOOL begins);  // spmainlow.m
 static void sp_aside_attach(id<MTLDevice> dev);  // spaside.m, and the next
 static BOOL sp_aside_bring_back(void);
+#if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
+static void sp_hang_enter_background(void);  // sphang.m
+static void sp_hang_enter_foreground(void);  // sphang.m
+#endif
 
 static pthread_mutex_t sp_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sp_gpu_cond = PTHREAD_COND_INITIALIZER;
@@ -422,6 +426,9 @@ static void sp_gpu_enter_background(void) {
     sp_gpu_say([NSString stringWithFormat:@"paused for background (drained %lu in-flight buffer%s in %.1f ms%s)",
                 (unsigned long)pending.count, pending.count == 1 ? "" : "s", elapsed_ms,
                 timed_out ? ", drain timed out" : ""]);
+#if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
+    sp_hang_enter_background();
+#endif
 }
 
 static void sp_gpu_enter_foreground(void) {
@@ -452,4 +459,7 @@ static void sp_gpu_enter_foreground(void) {
     NSString *drop_note = dropped ? [NSString stringWithFormat:@", %llu main-thread skipped", (unsigned long long)dropped] : @"";
     sp_gpu_say([NSString stringWithFormat:@"resumed for foreground (parked %llu worker call%s%@)",
                 (unsigned long long)parked, parked == 1 ? "" : "s", drop_note]);
+#if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
+    sp_hang_enter_foreground();
+#endif
 }
