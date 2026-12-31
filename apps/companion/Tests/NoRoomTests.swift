@@ -279,7 +279,8 @@ final class NoRoomTests: PlayHarness {
         try await openCompanion()
         let unticked = try await play { $0.copyGameFiles() }
         XCTAssertNil(unticked.failure)
-        XCTAssertEqual(text(list)?.contains("Documents/Data/data/data."), true)
+        XCTAssertEqual(text(list)?.contains("Documents/Data/data/data."), true,
+                       "the list: \(text(list) ?? "none")\nthe calls:\n\(unticked.calls.joined(separator: "\n"))")
         let old = made.wanted()
         try made.patch(bytes: 40_000)
         try await use([era, tbc], ticked: [era, tbc], build: 2)

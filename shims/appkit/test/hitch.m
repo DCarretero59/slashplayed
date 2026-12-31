@@ -39,6 +39,7 @@ static void sp_gpu_enter_foreground(void) {}
 static BOOL sp_gpu_is_paused(void) { return gate_closed; }
 static NSUInteger sp_gpu_release_completed(void) { return 0; }
 static void sp_aside_leave_margin(uint64_t margin) { (void)margin; }
+static void sp_aside_leave_early(uint64_t margin) { (void)margin; }
 static uint64_t sp_stay_aside_margin(void) { return 0; }
 static void sp_aside_forget(void) {}
 static void sp_stay_scene(spstay_event event) {}
@@ -59,6 +60,7 @@ static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) { (v
 #include <os/log.h>
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
+#include "sleep.h"
 #include "../spstats.m"
 #undef sleep
 
@@ -304,13 +306,53 @@ static void caps(void) {
     CHECK(sp_hitch_want == 0, "and nothing is asked of the present hook any more");
 }
 
+typedef struct {
+    uint64_t after;
+    _Atomic int ticks;
+    _Atomic BOOL stop;
+} peer_timer;
+
+// Runs the same SPHI_EVERY_NS sleep at the watcher's QoS alongside a burn, so `most` knows how many sample
+// intervals this machine actually delivered under load (a held or virtual Mac coalesces usleep much further).
+static void *peer_timer_main(void *arg) {
+    peer_timer *pt = arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    while (!atomic_load_explicit(&pt->stop, memory_order_relaxed)) {
+        sphi_sleep_until(sp_frame_now() + SPHI_EVERY_NS);
+        if (sp_frame_now() >= pt->after) atomic_fetch_add_explicit(&pt->ticks, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
 static void most(void) {
-    int ms = enough_ms(600, SPHI_SAMPLES + 4);
+    int base_ms = enough_ms(600, SPHI_SAMPLES + 4);
     NSUInteger recs_before = records().count;
-    toy_burn(ms);
+    uint64_t start = sp_frame_now();
+    peer_timer pt = {.after = start + sphi_threshold_ns};
+    pthread_t peer;
+    CHECK(pthread_create(&peer, NULL, peer_timer_main, &pt) == 0, "peer timer");
+    // Burn at least base_ms and until the machine has had enough SPHI_EVERY_NS ticks past the threshold to reach
+    // SPHI_SAMPLES (capped under the 3 s stall watchdog).
+    for (;;) {
+        toy_burn(50);
+        uint64_t elapsed_ms = (sp_frame_now() - start) / 1000000ull;
+        if (elapsed_ms >= (uint64_t)base_ms &&
+            (atomic_load_explicit(&pt.ticks, memory_order_relaxed) >= SPHI_SAMPLES + 6 || elapsed_ms >= 2400)) break;
+    }
+    int ticks = atomic_load_explicit(&pt.ticks, memory_order_relaxed);
+    int ms = (int)((sp_frame_now() - start) / 1000000ull);
+    atomic_store_explicit(&pt.stop, YES, memory_order_relaxed);
     present();
+    pthread_join(peer, NULL);
     NSString *r = one(ms, recs_before);
-    CHECK(samples(r) == SPHI_SAMPLES && [r containsString:@"16 samples (the most)"], "%d samples of %d ms", samples(r), ms);
+    int got = samples(r);
+    CHECK(got <= SPHI_SAMPLES, "%d samples, never over %d", got, SPHI_SAMPLES);
+    if (ticks >= SPHI_SAMPLES + 4) {
+        CHECK(got == SPHI_SAMPLES && [r containsString:@"16 samples (the most)"], "%d samples of %d ms (%d timer ticks)", got, ms, ticks);
+    } else {
+        int want = MAX(1, ticks / 2);
+        CHECK(got >= want, "%d samples of %d ms (%d timer ticks, expected at least %d)", got, ms, ticks, want);
+    }
     CHECK([log_text() lengthOfBytesUsingEncoding:NSUTF8StringEncoding] < 2 * SPHI_TEXT, "bounded");
     // The worst a record can hold: every stack another, at full depth. Cut, and still whole lines to the end.
     static sphi_sample v[SPHI_SAMPLES];
@@ -588,9 +630,10 @@ int main(int argc, char **argv) {
         present();
         frames(5);
         CHECK(records().count == 0, "nothing before NSApp");
+        // From here on a long gap is a record, so from here on they're counted, in the quiet frames too.
+        over = 0, longest = 0;
         sp_NSApp = [NSObject new];
         frames(10);
-        over = 0, longest = 0;
         if ([mode isEqual:@"burn"]) burn();
         else if ([mode isEqual:@"wait"]) wait_case();
         else if ([mode isEqual:@"malloc"]) in_malloc();

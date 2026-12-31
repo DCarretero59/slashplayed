@@ -66,11 +66,15 @@ if [ $# -eq 0 ]; then
   for c in $SIDE; do ONLY="$ONLY -only-testing:SPCompanionTests/$c"; SKIP="$SKIP -skip-testing:SPCompanionTests/$c"; done
   $XCB -derivedDataPath "$OUT" build-for-testing
   status=0
+  # A test that hangs is stopped and named after 10 minutes, and the rest still run: without a limit one took all of a
+  # GitHub job's hour, and as xcodebuild says nothing until the part is over, the log couldn't say which. The slowest
+  # test takes 80 s there.
+  LIMIT="-test-timeouts-enabled YES -default-test-execution-time-allowance 600 -maximum-test-execution-time-allowance 600"
   # $1 names the part's result bundle; the rest goes to xcodebuild. The second part runs whatever the first came to.
   part() {
     bundle="$OUT/Logs/Test/$1.xcresult"; shift
     rm -rf "$bundle"
-    $XCB -derivedDataPath "$OUT" test-without-building -collect-test-diagnostics never \
+    $XCB -derivedDataPath "$OUT" test-without-building -collect-test-diagnostics never $LIMIT \
       -resultBundlePath "$bundle" "$@" || status=$?
     report "$bundle"
   }

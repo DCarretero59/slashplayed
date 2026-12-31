@@ -36,6 +36,7 @@ static void sp_gpu_enter_foreground(void) {}
 static BOOL sp_gpu_is_paused(void) { return gate_closed; }
 static NSUInteger sp_gpu_release_completed(void) { return 0; }
 static void sp_aside_leave_margin(uint64_t margin) { (void)margin; }
+static void sp_aside_leave_early(uint64_t margin) { (void)margin; }
 static uint64_t sp_stay_aside_margin(void) { return 0; }
 static void sp_aside_forget(void) {}
 static void sp_stay_scene(spstay_event event) { (void)event; }
@@ -55,6 +56,28 @@ static int sp_thermal_auto_wanted(void) { return 0; }
 static void sp_thermal_note_present_gap(uint64_t gap_ns) { (void)gap_ns; }
 static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) { (void)total_frames; (void)is_active_mode; }
 #include <os/log.h>
+#include <sys/resource.h>
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
+static BOOL fake_no_counters(void) {
+    const char *v = getenv("SP_TEST_NO_COUNTERS");
+    return v && *v && strcmp(v, "0") != 0;
+}
+int test_proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size) {
+    if (flavor == 34 && fake_no_counters()) return 0;
+    return proc_pidinfo(pid, flavor, arg, buf, size);
+}
+int test_proc_pid_rusage(int pid, int flavor, rusage_info_t *buf) {
+    int r = proc_pid_rusage(pid, flavor, buf);
+    if (!r && flavor == RUSAGE_INFO_V6 && fake_no_counters()) {
+        struct rusage_info_v6 *v6 = (struct rusage_info_v6 *)buf;
+        v6->ri_instructions = v6->ri_cycles = v6->ri_energy_nj = 0;
+        v6->ri_pinstructions = v6->ri_pcycles = v6->ri_penergy_nj = 0;
+    }
+    return r;
+}
+#define proc_pidinfo test_proc_pidinfo
+#define proc_pid_rusage test_proc_pid_rusage
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
 #include "held.h"
@@ -389,7 +412,25 @@ int main(int argc, char **argv) {
         CHECK([l hasPrefix:@"[sp:AppKit] clock trial: 2 \"main low, pool utility\", "] && [l containsString:@"cap 40 fps, late 0 of 1200 (0.0%) | main "] &&
               [l containsString:@" | main raised in "] && [l hasSuffix:@"| undone | next: 0 \"baseline\""], "the line: %s", l.UTF8String);
         CHECK([lines()[5] containsString:@"clock trial: 3 \"all but audio low\", "] && [lines()[5] containsString:@" | main raised in "], "and %s", [lines()[5] UTF8String]);
-        CHECK(![l containsString:@"main ?"] && ![l containsString:@"pool ?"] && ![l containsString:@"all ?"], "with all counters");
+        // A virtual Mac (GitHub's) gives no per-thread P/E counters or energy counters: read them directly so a
+        // real Mac still fails if the shim stops reading them, and one without them checks for "?".
+        uint64_t main_tid = 0;
+        pthread_threadid_np(NULL, &main_tid);
+        sptr_ptc ptc = {0};
+        int got = proc_pidinfo(getpid(), SPTR_PROC_PIDTHREADCOUNTS, main_tid, &ptc, sizeof ptc);
+        BOOL has_ptc = got >= (int)(8 + 2 * sizeof(sptr_ptcd)) && ptc.ptc_len >= 2 &&
+            (ptc.ptc_counts[0].user_time_mach + ptc.ptc_counts[0].system_time_mach +
+             ptc.ptc_counts[1].user_time_mach + ptc.ptc_counts[1].system_time_mach) > 0;
+        struct rusage_info_v6 ru = {0};
+        BOOL has_energy = proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&ru) == 0 && ru.ri_energy_nj > 0;
+        if (has_ptc) {
+            CHECK(![l containsString:@"main ?"] && ![l containsString:@"pool ?"], "with main and pool counters");
+            if (has_energy) CHECK(![l containsString:@"all ?"], "with energy counter");
+            else CHECK([l containsString:@"all ?"], "without energy counter: all ?");
+        } else {
+            CHECK([l containsString:@"main ?"] && [l containsString:@"pool ?"] && [l containsString:@"all ?"],
+                  "without thread counters: main ?, pool ?, all ?");
+        }
         CHECK(!spml_running && !spml_raised && !spml_hold, "no override is left");
     } else if (!strcmp(mode, "raise")) {
         start("2");

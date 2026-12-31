@@ -61,8 +61,15 @@ static void counts(void) {
           !sp_wait_symbol("___ulock_wait2") && !sp_wait_symbol("_pthread_cond_wait"), "the two imports, and no others");
     sp_wait_report(1, say);  // the calls so far
     word = 5;
-    uint64_t failed = total(SPW_FAILED);
-    for (int i = 0; i < 300; i++) sp_ulock_wait(SPW_COMPARE, (void *)&word, 6, 0);
+    uint64_t failed = total(SPW_FAILED), changed = total(SPW_CALLS + SPW_CHANGED);
+    // A call the machine held up for SPW_SLEEP_NS counts as a wait, as it should, and a virtual Mac holds up a few of
+    // 300: timed here too, so only as many as were late may be missing.
+    int late = 0;
+    for (int i = 0; i < 300; i++) {
+        uint64_t start = spw_now();
+        sp_ulock_wait(SPW_COMPARE, (void *)&word, 6, 0);
+        late += spw_now() - start >= SPW_SLEEP_NS;
+    }
     for (int i = 0; i < 100; i++) sp_ulock_wait(SPW_COMPARE | SPW_NO_ERRNO, (void *)&word, 5, 300);
     for (int i = 0; i < 600; i++) sp_ulock_wake(SPW_COMPARE | (i % 2 ? SPW_NO_ERRNO : 0), (void *)&word, 0);
     pthread_t t[2];
@@ -73,10 +80,16 @@ static void counts(void) {
     for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
     CHECK(left_sum == 1, "a woken wait says how many still wait");
     CHECK(total(SPW_FAILED) == failed, "a timeout and a wake for nobody aren't failures");
+    changed = total(SPW_CALLS + SPW_CHANGED) - changed;
+    CHECK(changed <= 300 && changed + late >= 300, "%llu of 300 calls found the value changed, %d late", changed, late);
     sp_wait_report(100, say);
     puts(said);
-    CHECK(strstr(said, "| main x1: 4.0 waits (75% changed; "), "main's waits");
-    CHECK(strstr(said, "100% timed out), 6.0 wakes (100% nobody, 0% all), cpu ") && strstr(said, "wake -, nobody 0."), "main's timeouts and wakes");
+    // 75% changed and 100% timed out, when none was late.
+    char waits[64], wakes[96];
+    snprintf(waits, sizeof waits, "| main x1: 4.0 waits (%.0f%% changed; ", changed / 4.0);
+    snprintf(wakes, sizeof wakes, "%.0f%% timed out), 6.0 wakes (100%% nobody, 0%% all), cpu ", 100 * 100.0 / (400 - changed));
+    CHECK(strstr(said, waits), "main's waits");
+    CHECK(strstr(said, wakes) && strstr(said, "wake -, nobody 0."), "main's timeouts and wakes");
     CHECK(strstr(said, "| High x2: 0.0 waits (0% changed; 0/0/0/0/0/0/100%, 0% timed out), 0.0 wakes"), "the workers', by name");
     CHECK(strstr(said, "| rest: none"), "nobody else's");
     CHECK(strlen(said) < 1000, "%zu characters: a log line's length", strlen(said));

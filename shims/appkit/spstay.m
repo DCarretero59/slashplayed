@@ -274,18 +274,15 @@ static BOOL sp_stay_on(void) {
         sp_stay_interrupted = [note.userInfo[@"AVAudioSessionInterruptionTypeKey"] longValue] == 1;  // began
         if (sp_stay_trip.away) sp_stay_tick();
     }];
-    sp_stay_pressure_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-        dispatch_get_main_queue());
+    sp_stay_pressure_src = spstay_pressure_source(dispatch_get_main_queue());
+    if (!sp_stay_pressure_src) {  // dispatch_resume would crash on it, and the room left is checked anyway
+        sp_stay_say(@"no word of the system's memory pressure");
+        return YES;
+    }
     dispatch_source_set_event_handler(sp_stay_pressure_src, ^{
         unsigned long data = dispatch_source_get_data(sp_stay_pressure_src);
-        if (data & DISPATCH_MEMORYPRESSURE_CRITICAL) sp_stay_pressure = SPSTAY_PRESSURE_CRITICAL;
-        else if (data & DISPATCH_MEMORYPRESSURE_WARN) {
-            sp_stay_pressure = SPSTAY_PRESSURE_WARN;
-            sp_stay_warnings++;
-        } else if (data & DISPATCH_MEMORYPRESSURE_NORMAL) {
-            sp_stay_pressure = SPSTAY_PRESSURE_NORMAL;
-        }
+        sp_stay_pressure = spstay_pressure_from(data, sp_stay_pressure);
+        if (data & DISPATCH_MEMORYPRESSURE_WARN) sp_stay_warnings++;
         if (sp_stay_trip.away) sp_stay_tick();
     });
     dispatch_resume(sp_stay_pressure_src);
