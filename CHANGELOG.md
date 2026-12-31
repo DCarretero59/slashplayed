@@ -175,6 +175,10 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Opening the on-screen keyboard for the first time in a game on iPhone or iPad pauses the game for less
   time. Slashplayed now has iOS load the keyboard behind the loading screen, before the game begins,
   unless a hardware keyboard is connected or memory is tight.
+- With the **40 fps** or **Automatic** frame rate on an iPhone, keeping the two-finger menu or Control Center open for a
+  few seconds no longer drops the game to 30 fps for a while.
+- With the **Automatic** frame rate on an iPhone, pulling down your notifications or turning the phone no longer drops
+  the game from 60 to 40 fps for a while.
 - Slashplayed now pauses the game's own hang watcher while the game itself is paused in the background
   and resumes it once frames are flowing again, to prevent the watcher from mistaking a background pause
   for a hang and spinning a CPU core after you return.
