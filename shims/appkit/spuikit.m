@@ -102,6 +102,7 @@ static void sp_aside_leave_margin(uint64_t margin);  // spaside.m
 static void sp_aside_forget(void);  // spaside.m
 static void sp_stay_scene(spstay_event event);  // spstay.m
 static uint64_t sp_stay_aside_margin(void);  // spstay.m
+static void sp_hang_will_terminate(void);  // sphang.m
 
 // Lightweight memory pressure relief safe to call on sceneWillResignActive: and memory warnings
 // without pausing GPU submissions or blocking the main run loop: releases completed command buffers
@@ -595,6 +596,7 @@ __attribute__((visibility("default"), noreturn)) void sp_uikit_fail(const char *
 // Looked up in the main executable, which a dev harness without it doesn't have.
 static int sp_terminate_reply = -1;  // -1 while no Later reply is pending
 static void sp_terminate_now(NSApplication *app, id delegate) {
+    sp_hang_will_terminate();
     sp_aside_forget();
     sp_gpu_enter_foreground();
     NSNotification *n = [NSNotification notificationWithName:@"NSApplicationWillTerminateNotification" object:app];
@@ -610,6 +612,7 @@ static void sp_terminate_now(NSApplication *app, id delegate) {
     exit(0);
 }
 - (void)terminate:(id)sender {
+    sp_hang_will_terminate();
     id d = ((id (*)(id, SEL))objc_msgSend)(self, @selector(delegate));  // spevent.m
     SEL should = sel_registerName("applicationShouldTerminate:");
     if ([d respondsToSelector:should]) {

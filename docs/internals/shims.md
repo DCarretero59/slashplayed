@@ -328,6 +328,46 @@ summary and `pull-logs.sh` count, and hold no address, host, or port:
 [`research/staytest`](../../research/staytest/README.md) runs the shims' own code in a toy game in the Simulator, and
 says what was seen there and what only a phone can show.
 
+### Pausing the game's hang watcher (SP_HANG_PAUSE)
+
+While the game is paused in the background, the AppKit shim parks the client's main thread in UIKit and
+its render threads at the GPU gate, while the process can keep running (~26 s under the background task,
+or up to 300 s with `SP_STAY_CONNECTED=awake`). Left running during that pause, the game's own hang
+watcher (`WatchdogThread`) can mistake the background pause for a hang and burn a CPU core for minutes
+after the player returns.
+
+`shims/appkit/sphang.m` (with pure-C decisions in `sphang.h`, tested in `HangWatcherTests` and
+`shims/appkit/test/hang.m`) pauses that thread while the GPU gate is closed and resumes it once the
+client's main loop is running again:
+
+- **Safe suspend.** After the GPU gate closes for the background, `sphang.m` locates the thread by exact
+  name in the current task. Suspending any `TH_STATE_WAITING` thread is not safe—a thread blocked on a
+  contended lock, page fault, or disk I/O may already hold malloc's, stdio's, or dyld's lock, which would
+  freeze the main thread in the background and prevent foreground return. Instead, `sphang.m` resolves
+  an allowlist of "asleep on purpose" syscall stubs once at init via `dlsym` (`__semwait_signal`,
+  `__semwait_signal_nocancel`, `__psynch_cvwait`, `semaphore_wait_trap`, `semaphore_timedwait_trap`,
+  `semaphore_wait_signal_trap`, `semaphore_timedwait_signal_trap`, `__select`, `__select_nocancel`,
+  `poll`, `__poll_nocancel`, `kevent`, `kevent64`, `mach_msg_trap`, `mach_msg2_trap`, plus
+  `__ulock_wait` / `__ulock_wait2` only when `x0 & 0xff` is `UL_COMPARE_AND_WAIT` or
+  `UL_COMPARE_AND_WAIT64`, never `UL_UNFAIR_LOCK`), and suspends only when the thread is
+  `TH_STATE_WAITING` with its PC right past that stub's `svc #0x80`. It re-verifies the same condition
+  plus PC, SP, `x0`, and CPU counters immediately after stopping (pure Mach calls and read-only table
+  checks only, with no allocations, locks, logs, or symbol lookups, as in `spstack.h`); otherwise it
+  resumes the thread at once and retries up to 20 times at 50 ms intervals before leaving it alone.
+- **Resuming.** After the GPU gate reopens for the foreground, the thread stays suspended until the
+  client has presented at least 30 frames and at least 1 s has passed, so the main loop's heartbeat is
+  fresh before the watcher runs again. It always resumes 10 s after the return regardless of frames, and
+  immediately before `applicationShouldTerminate:`, `applicationWillTerminate:`,
+  `UIApplicationWillTerminateNotification`, or `atexit`. A second trip starting before the previous
+  suspend is given back reuses the single outstanding suspend and never suspends twice; a dead thread
+  port is handled cleanly. Outside a trip the thread is never touched, so real foreground hangs are
+  still seen unchanged.
+- **Modes and logging.** On by default (`SP_HANG_PAUSE=1`); `SP_HANG_PAUSE=0` disables it completely,
+  and `SP_HANG_PAUSE=log` leaves the thread untouched and only reports. Each trip logs one
+  `hang watcher:` line (how long it was paused and after how many frames it resumed, or why it was left
+  running), plus a `hang watcher:` line 60 s after the return showing how much CPU time that thread used
+  since the return. If no such thread exists, it does nothing and says so once.
+
 ## Window, screen and scene tracking
 
 There is one NSWindow, the size of the game rect in points, at the origin of one screen, so screen,
