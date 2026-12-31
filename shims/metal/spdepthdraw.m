@@ -1,9 +1,10 @@
-// SP_DEPTH_DRAW: an experiment, off by default. The client copies its whole depth and stencil texture, and the next
+// SP_DEPTH_DRAW: on by default on iPhone and iPad. The client copies its whole depth and stencil texture, and the next
 // thing it does is draw a pass that loads the copy as its depth target. With this on, that pass draws the copy itself
 // first, instead of a blit storing it and the pass loading it back (research/depthdraw has the measurements).
 // #included by libspMetal.m, and by the companion's DepthDrawTests.
 //
-//   SP_DEPTH_DRAW=1   on
+//   SP_DEPTH_DRAW=0   off
+//   SP_DEPTH_DRAW=1   on, and says how the copies went every 1,800 frames, not every 108,000
 //   SP_DEPTH_DRAW=ab  on and off in turn, a second each, with the GPU time of both in the log (scripts/depthdraw.py)
 //
 // Off, it's one getenv, and nothing is hooked.
@@ -513,6 +514,15 @@ static void spdd_commit(id self, SEL _cmd) {
     spdd_commit_o(self, _cmd);
 }
 
+// What a switch asks for. Not on the headset by itself: nobody has played with it there.
+enum { SPDD_OFF, SPDD_ON, SPDD_AB };
+#if TARGET_OS_VISION
+enum { SPDD_UNSET = SPDD_OFF };
+#else
+enum { SPDD_UNSET = SPDD_ON };
+#endif
+static int spdd_asked(const char *v) { return !v ? SPDD_UNSET : !strcmp(v, "1") ? SPDD_ON : !strcmp(v, "ab") ? SPDD_AB : SPDD_OFF; }
+
 static NSString *spdd_counts(uint32_t *since) {
     NSMutableString *s = [NSMutableString string];
     for (int i = 0; i < SPDD_WAYS; i++) {
@@ -532,7 +542,7 @@ static struct { _Atomic int *on; NSString *(*counts)(void); void (*say)(NSString
 static void (*spdd_each_frame)(void);
 
 // Once each, and early: that a copy is drawn, or that none is, which makes the session worth nothing.
-enum { SPDD_ENOUGH = 200, SPDD_LOG = 1800, SPDD_SAID_DRAWN = 1, SPDD_SAID_NONE = 2, SPDD_SAID_NO_COPY = 4 };
+enum { SPDD_ENOUGH = 200, SPDD_LOG = 1800, SPDD_LOG_PLAYER = 60 * SPDD_LOG, SPDD_SAID_DRAWN = 1, SPDD_SAID_NONE = 2, SPDD_SAID_NO_COPY = 4 };
 static int spdd_said;
 static void spdd_tell(void) {
     if (spdd_said & SPDD_SAID_DRAWN) return;
@@ -578,7 +588,9 @@ static void spdd_frame(void) {
     if (spdd_dev) spdd_tell();
     if (spdd_each_frame) spdd_each_frame();
     if (!spdd_ab) {
-        if (++spdd_frames % SPDD_LOG == 0 && spdd_dev) spdd_say([NSString stringWithFormat:@"copies in %d frames: %@", SPDD_LOG, spdd_counts(spdd_logged)]);
+        static int every;  // a player's log needs a line now and then, not two a minute
+        if (!every) every = getenv("SP_DEPTH_DRAW") ? SPDD_LOG : SPDD_LOG_PLAYER;
+        if (++spdd_frames % every == 0 && spdd_dev) spdd_say([NSString stringWithFormat:@"copies in %d frames: %@", every, spdd_counts(spdd_logged)]);
         return;
     }
     CFTypeRef cbs[SPDD_CBS];
@@ -658,14 +670,15 @@ static BOOL spdd_check(void) {
 }
 
 static void spdd_install(id<MTLDevice> dev) {
-    const char *v = getenv("SP_DEPTH_DRAW");
-    if (!v || (strcmp(v, "1") && strcmp(v, "ab"))) return;
-    spdd_ab = !strcmp(v, "ab");
+    int asked = spdd_asked(getenv("SP_DEPTH_DRAW"));
+    if (asked == SPDD_OFF) return;
+    spdd_ab = asked == SPDD_AB;
     spdd_dev = dev;
     @autoreleasepool {
         if (![dev supportsFamily:MTLGPUFamilyApple5]) return spdd_give_up(@"this GPU can't draw stencil values");
         id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        if (!be) return spdd_give_up(@"no command buffer to look at");
         Class cc = object_getClass(cb), bc = object_getClass(be), dc = object_getClass(dev);
         [be endEncoding];
 #define SPDD_CB "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"

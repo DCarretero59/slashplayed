@@ -970,13 +970,26 @@ static void strip_present(id self, SEL _cmd, id<CAMetalDrawable> d) {
 - (void)testOffHooksNothing {
     Class cc = object_getClass([queue commandBuffer]);
     IMP was = class_getMethodImplementation(cc, @selector(renderCommandEncoderWithDescriptor:));
-    unsetenv("SP_DEPTH_DRAW");
-    spdd_install(dev);
     setenv("SP_DEPTH_DRAW", "0", 1);
     spdd_install(dev);
     XCTAssertEqual(nundo, 0);
     XCTAssertTrue(was == class_getMethodImplementation(cc, @selector(renderCommandEncoderWithDescriptor:)));
     XCTAssertEqual(atomic_load(&spdd_ready), 0);
+}
+
+// What a player has: no switch set, the copy drawn, and nothing compared.
+- (void)testOnByDefault {
+    XCTSkipUnless([dev supportsFamily:MTLGPUFamilyApple7], @"no Apple GPU here");
+    unsetenv("SP_DEPTH_DRAW");
+    spdd_install(dev);
+    XCTAssertGreaterThan(nundo, 0);
+    XCTAssertTrue(soon(^{ return (BOOL)(atomic_load(&spdd_ready) == 1); }), @"%@", said_by);
+    XCTAssertFalse(spdd_ab);
+    [self warm];
+    XCTAssertEqual([self compare:Plain seed:2], SPDD_TAKEN);
+    const char *const asked[] = {NULL, "", "0", "off", "1", "ab"};
+    const int means[] = {SPDD_ON, SPDD_OFF, SPDD_OFF, SPDD_OFF, SPDD_ON, SPDD_AB};
+    for (int i = 0; i < 6; i++) XCTAssertEqual(spdd_asked(asked[i]), means[i], @"%s", asked[i] ?: "unset");
 }
 
 // A GPU without what the draw needs, and queues whose writes aren't seen: real copies only.

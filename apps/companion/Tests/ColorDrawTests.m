@@ -588,12 +588,25 @@ static MTLRenderPassDescriptor *pass(id<MTLTexture> c, MTLLoadAction l, id<MTLTe
 }
 
 - (void)testOffHooksNothing {
-    unsetenv("SP_COLOR_DRAW");
-    spcd_install(dev);
     setenv("SP_COLOR_DRAW", "0", 1);
     spcd_install(dev);
     XCTAssertEqual(nundo, 0);
     XCTAssertEqual(atomic_load(&spcd_ready), 0);
+}
+
+// What a player has: neither switch set, both copies drawn by the same client's frames, and nothing compared.
+- (void)testOnByDefault {
+    XCTSkipUnless([dev supportsFamily:MTLGPUFamilyApple7], @"no Apple GPU here");
+    unsetenv("SP_COLOR_DRAW"), unsetenv("SP_DEPTH_DRAW");
+    spdd_install(dev);
+    spcd_install(dev);
+    XCTAssertGreaterThan(nundo, 0);
+    for (int i = 0; i < 2000 && !(atomic_load(&spcd_ready) && atomic_load(&spdd_ready)); i++) usleep(5000);
+    XCTAssertEqual(atomic_load(&spcd_ready), 1, @"%@", said_by);
+    XCTAssertEqual(atomic_load(&spdd_ready), 1, @"%@", said_by);
+    XCTAssertFalse(spdd_ab);
+    [self warm];
+    XCTAssertEqual([self compare:Plain seed:4], SPCD_DRAWN);
 }
 
 // What would let a shader read a target that no call names turns it off for good.

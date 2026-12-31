@@ -105,6 +105,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- On iPhone and iPad, the game's graphics use a little less power for the same picture, most at a high Render
+  Scale: two full-screen copies the game makes in each frame are now drawn in one step with the work around them.
 - Checking for addon updates on the device takes less time if you have many addons you added by hand.
 - The first start of a game with no game data should be shorter on Wi-Fi: Slashplayed now downloads the lists
   of game data the game needs first, many at a time, while you sign in. After a patch it gets the new ones

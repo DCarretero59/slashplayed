@@ -4,8 +4,8 @@ The game copies its whole depth and stencil texture, and the next pass loads the
 is stored to memory and at once loaded back into the GPU's tiles. Can the pass draw the copy itself instead, with the
 same bits, and is that cheaper?
 
-**Yes on an M4, by about 0.22 ms of GPU time a frame. Not measured on a phone.** The shim can do it with
-`SP_DEPTH_DRAW=1`, off by default ([how](../../docs/internals/shims.md#a-depth-copy-drawn-sp_depth_draw)).
+**Yes on an M4, by about 0.22 ms of GPU time a frame. Its saving isn't measured on a phone.** The shim does it by
+default on iPhone and iPad (`SP_DEPTH_DRAW`, [how](../../docs/internals/shims.md#a-depth-copy-drawn-sp_depth_draw)).
 
 `main.m` makes the same calls around made-up passes, with our own shaders, at the size, formats, usage bits, and load
 and store actions of the real ones, and includes the shim's own source, so its hooks' cost is counted. It compares no
@@ -27,6 +27,9 @@ other kind: the same, -0.223 and -0.230 ms). Medians; in brackets the quartiles 
 - The other two GPU runs gave -0.223 and -0.227 ms smooth, and -0.232 and -0.225 noise.
 - The Mac wasn't idle for the energy: hooks that take nothing came out 0.4 to 0.5 mJ below none, so it's good to about that.
 - The energy is the chip's own count (IOReport's `GPU Energy`), and doesn't have the memory's in it.
+- The whole Mac's power says more than the GPU's own count, which leaves the memory out: -3.5 mJ a frame, 95% -6.1 to -0.8
+  (22 pairs of 3 s, 6 frames 60 times a second, smooth surfaces, the Mac's own sensor read ten times a second, lower in
+  19 of 22). Other apps were running, so an earlier run of 9 pairs was too noisy to say. This part isn't in `run.sh`.
 - The CPU's quartiles are wider than its difference; the three runs agree on the medians.
 - An iPhone's GPU is another one, with other clocks and memory: none of this says what it saves there.
 
