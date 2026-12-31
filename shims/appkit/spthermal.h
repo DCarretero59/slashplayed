@@ -88,7 +88,7 @@
 #define SP_THERMAL_CADENCE_WINDOW 60
 #define SP_THERMAL_CADENCE_BAD_WINDOWS 2
 #define SP_THERMAL_LOW_POWER_GRACE_S 5.0
-#define SP_THERMAL_MENU_LONGEST_S 60.0  // the guard judges again after this even if a menu's end was never told
+#define SP_THERMAL_COVER_LONGEST_S 60.0  // the guard judges again after this even if a cover's end was never told
 #define SP_THERMAL_RETRY_FIRST_S 5.0
 #define SP_THERMAL_RETRY_LONGEST_S 300.0
 #define SP_THERMAL_RETRY_HELD_S 60.0
@@ -426,7 +426,14 @@ typedef struct {
     int win_late;
     int bad_windows;
     int prev_game_late;  // 1 if previous frame was late through the game's fault (suppresses next early gap)
+    unsigned int covers;  // the sp_thermal_covers over the game now, kept by a reset with their ignore_until_s
 } sp_thermal_cadence_guard;
+
+// What iOS puts over the game while the game goes on drawing.
+typedef enum {
+    SP_THERMAL_COVER_MENU = 1u,      // the two-finger menu
+    SP_THERMAL_COVER_INACTIVE = 2u,  // the scene isn't active: Control Center, Notification Center, the app switcher, a prompt
+} sp_thermal_covers;
 
 // Tolerance around the target cadence step for shown-frame gap classification (min(2.5 ms, 0.25 vsync)).
 SP_THERMAL_API double sp_thermal_shown_tolerance(int display_max_hz);
@@ -445,11 +452,11 @@ SP_THERMAL_API void sp_thermal_cadence_reset(sp_thermal_cadence_guard *g);
 // Mode turns off so ProMotion has time to switch from 60 Hz to 40 Hz), resetting partial window counts.
 SP_THERMAL_API void sp_thermal_cadence_ignore_for(sp_thermal_cadence_guard *g, double now_s, double duration_s);
 
-// One of iOS's menus opened over the game (up = 1) or is gone. While one is up, iOS runs a ProMotion screen on
-// 60 Hz steps whatever was asked for, so a 40 fps cap's frames are shown for 33.3 ms: that says nothing about
-// whether the screen can do 40, and 40 isn't given up for it. Judging begins anew once the screen has had time
-// to switch back.
-SP_THERMAL_API void sp_thermal_cadence_menu(sp_thermal_cadence_guard *g, int up, double now_s);
+// Something of iOS's is over the game now (up = 1), or gone. While it's there iOS runs a ProMotion screen on 60 Hz
+// steps whatever was asked for, or shows the game's frames late, so a 40 fps cap's are shown for 33.3 ms: that says
+// nothing about whether the screen can do 40, and 40 isn't given up for it. Judging begins anew once nothing is over
+// the game and the screen has had time to switch back.
+SP_THERMAL_API void sp_thermal_cadence_cover(sp_thermal_cadence_guard *g, sp_thermal_covers what, int up, double now_s);
 
 // Copies out `src` into `out` and zeros `src` for the next stats window.
 SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_thermal_shown_stats *out);

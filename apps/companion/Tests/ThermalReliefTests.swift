@@ -124,26 +124,49 @@ final class ThermalReliefTests: XCTestCase {
             return false
         }
         XCTAssertFalse(shown(1.0 / 40, for: 5))
-        sp_thermal_cadence_menu(&g, 1, t)
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_MENU, 1, t)
         XCTAssertFalse(shown(1.0 / 30, for: 20), "the menu is up")
-        sp_thermal_cadence_menu(&g, 0, t)
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_MENU, 0, t)
         XCTAssertFalse(shown(1.0 / 30, for: 4), "the screen is switching back")
         XCTAssertFalse(shown(1.0 / 40, for: 5))
         XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
 
         // Opened and closed at once, and a screen that stays on 60 Hz steps: it's judged again after 5 s.
-        sp_thermal_cadence_menu(&g, 1, t)
-        sp_thermal_cadence_menu(&g, 0, t)
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_MENU, 1, t)
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_MENU, 0, t)
         let closed = t
         XCTAssertTrue(shown(1.0 / 30, for: 20))
         XCTAssertEqual(t - closed, 9, accuracy: 1)
         XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
 
+        // Control Center over the open menu, and the menu gone first: the guard waits for both. A change of rate
+        // meanwhile (a reset) doesn't make it forget what's over the game.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 1)
+        g = sp_thermal_cadence_guard()
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_MENU, 1, t)
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_INACTIVE, 1, t)
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_MENU, 0, t)
+        sp_thermal_cadence_reset(&g)
+        XCTAssertFalse(shown(1.0 / 30, for: 20), "Control Center is still over it")
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_INACTIVE, 0, t)
+        XCTAssertFalse(shown(1.0 / 30, for: 4))
+        XCTAssertTrue(shown(1.0 / 30, for: 20))
+
+        // The scene becoming active, as it does at the start, with nothing over it before: no wait.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 1)
+        g = sp_thermal_cadence_guard()
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_INACTIVE, 0, t)
+        let active = t
+        XCTAssertTrue(shown(1.0 / 30, for: 20))
+        XCTAssertEqual(t - active, 4, accuracy: 1)
+
         // A menu whose end is never told doesn't switch the guard off for good.
         sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
         sp_thermal_set_device_caps(&st, 1, 1)
-        sp_thermal_cadence_reset(&g)
-        sp_thermal_cadence_menu(&g, 1, t)
+        g = sp_thermal_cadence_guard()
+        sp_thermal_cadence_cover(&g, SP_THERMAL_COVER_MENU, 1, t)
         XCTAssertTrue(shown(1.0 / 30, for: 70))
     }
 

@@ -748,7 +748,11 @@ SP_THERMAL_API sp_thermal_shown_bucket sp_thermal_classify_shown_gap(double gap_
 
 SP_THERMAL_API void sp_thermal_cadence_reset(sp_thermal_cadence_guard *g) {
     if (!g) return;
+    unsigned int covers = g->covers;
+    double until_s = covers ? g->ignore_until_s : 0.0;
     memset(g, 0, sizeof *g);
+    g->covers = covers;
+    g->ignore_until_s = until_s;
 }
 
 SP_THERMAL_API void sp_thermal_cadence_ignore_for(sp_thermal_cadence_guard *g, double now_s, double duration_s) {
@@ -763,10 +767,14 @@ SP_THERMAL_API void sp_thermal_cadence_ignore_for(sp_thermal_cadence_guard *g, d
     if (until_s > g->ignore_until_s) g->ignore_until_s = until_s;
 }
 
-SP_THERMAL_API void sp_thermal_cadence_menu(sp_thermal_cadence_guard *g, int up, double now_s) {
+SP_THERMAL_API void sp_thermal_cadence_cover(sp_thermal_cadence_guard *g, sp_thermal_covers what, int up, double now_s) {
     if (!g || !isfinite(now_s)) return;
-    if (!up) sp_thermal_cadence_reset(g);  // the longer wait it began with
-    sp_thermal_cadence_ignore_for(g, now_s, up ? SP_THERMAL_MENU_LONGEST_S : SP_THERMAL_LOW_POWER_GRACE_S);
+    unsigned int was = g->covers;
+    g->covers = up ? was | what : was & ~(unsigned int)what;
+    if (up) return sp_thermal_cadence_ignore_for(g, now_s, SP_THERMAL_COVER_LONGEST_S);
+    if (g->covers || !was) return;  // something else is still over it, or nothing was
+    sp_thermal_cadence_reset(g);  // the longer wait it began with
+    sp_thermal_cadence_ignore_for(g, now_s, SP_THERMAL_LOW_POWER_GRACE_S);
 }
 
 SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_thermal_shown_stats *out) {
