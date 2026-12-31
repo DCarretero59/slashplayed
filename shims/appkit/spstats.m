@@ -43,13 +43,17 @@ static BOOL sp_memory_under_pressure(void) {
 }
 #endif
 
+static void sp_hang_frame(void);  // sphang.m
+
 static void sp_stats_frame(id<MTLCommandBuffer> cb) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t last = atomic_exchange(&sp_stats_last_ns, now);
     atomic_fetch_add_explicit(&sp_stats_frames, 1, memory_order_relaxed);
+    sp_hang_frame();
     sp_frame_present(cb, now, last);
     if (!last) return;
     uint64_t gap = now - last;
+    sp_thermal_note_present_gap(gap);
     if (gap > 50000000) sp_stats_slow++;
     uint64_t worst = sp_stats_worst_ns;
     while (gap > worst && !atomic_compare_exchange_weak(&sp_stats_worst_ns, &worst, gap)) {}
@@ -196,6 +200,7 @@ static double sp_stats_second = 1e9;         // the tests' is shorter
 
 // Main thread. Only a store and a signal: the stats thread ends its window when it gets to run.
 static void sptr_wake_signal(void);
+static void sppl_mode_changed(void);
 static void sp_stats_set_mode(uint32_t mode) {
     uint32_t was = atomic_load_explicit(&sp_stats_mode, memory_order_relaxed);
     if ((was & 3) == mode) return;
@@ -203,6 +208,7 @@ static void sp_stats_set_mode(uint32_t mode) {
     atomic_store_explicit(&sp_stats_mode, ((was >> 2) + 1) << 2 | mode, memory_order_release);
     dispatch_semaphore_signal(sp_stats_wake);
     sptr_wake_signal();
+    sppl_mode_changed();
 }
 
 // Sleeps that many seconds; YES at once when the mode isn't `mode` any more.
@@ -258,6 +264,9 @@ static void sp_stats_line(double secs, spf_window *w, uint32_t from, uint32_t to
     char cap_lat[128];
     if (sp_thermal_take_latency_line(cap_lat, sizeof cap_lat))
         sp_stats_say(cap_lat);
+    char cap_shown[160];
+    if (sp_thermal_take_shown_line(cap_shown, sizeof cap_shown))
+        sp_stats_say(cap_shown);
 }
 
 static uint32_t sp_stats_window_mode;  // the stats thread's own: the mode's word as the last window ended
@@ -270,6 +279,26 @@ static void sp_stats_memory(double secs, uint32_t from, uint32_t to) {
     BOOL play = from == to && (to & 3) == SP_MODE_ACTIVE;
     spm_window(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed), secs >= SP_WINDOW_LEAST,
                play ? sp_stats_same_mode : NULL, sp_stats_say);
+}
+
+// The whole phone's power, when SP_POWER_METER asks for it: the launcher's (apps/client/sppower.m), since it's what
+// talks to the helper that can read the battery's gauge. A short window's readings go into the next one's line.
+static void sp_stats_meter(double secs) {
+    static void (*window)(double, void (*)(const char *));
+    static BOOL looked;
+    if (!looked) looked = YES, window = getenv("SP_POWER_METER") ? dlsym(RTLD_DEFAULT, "sp_power_window") : NULL;
+    if (window && secs >= SP_WINDOW_LEAST) window(secs, sp_stats_say);
+}
+
+// How often the client's threads slept and woke each other, when SP_WAIT_REPORT asks for it (shims/system/spwait.h).
+static void sp_stats_waits(uint64_t frames) {
+    static void (*report)(uint64_t, void (*)(const char *));
+    static BOOL looked;
+    if (!looked) {
+        const char *on = getenv("SP_WAIT_REPORT");
+        looked = YES, report = on && !strcmp(on, "1") ? dlsym(RTLD_DEFAULT, "sp_wait_report") : NULL;
+    }
+    if (report) report(frames, sp_stats_say);
 }
 
 // The gaps over 150 ms since the last call: eight at most, and how many more there were.
@@ -303,9 +332,21 @@ static NSString *sp_stats_scenes(void) {
     return out.length ? out : @"\n    no connected scenes";
 }
 
+// Wait-free coordination so sphitch.m and spthreads.m never suspend the main thread at the same time.
+// Main never touches this flag, so it cannot deadlock even if main is stopped inside a lock.
+static _Atomic BOOL sp_main_sampling;
+
+#include "sphitch.m"
+#include "spthreads.m"
+#include "sppool.m"
+#include "spmainlow.m"
+#include "spclock.m"
+#include "sphang.m"
+
 static void *sp_stats_watch(void *unused) {
     (void)unused;
-    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+    // A trial's thread has to be on time to leave a policy, with the client's threads at any priority.
+    pthread_set_qos_class_self_np(spck_on ? QOS_CLASS_USER_INITIATED : QOS_CLASS_BACKGROUND, 0);
     uint64_t last = sp_frame_now();
     spf_window w = {0};
     sp_frame_top top[3] = {{0}};
@@ -315,29 +356,47 @@ static void *sp_stats_watch(void *unused) {
         w = (spf_window){0};
         dispatch_async(dispatch_get_main_queue(), ^{ sp_shown_refresh(), sp_power_refresh(); });
         BOOL cut = NO;
+        if (spck_on) spck_window_begin();
         for (int i = 0; i < 6 && !cut; i++) @autoreleasepool {
             sp_look_arm();
-            cut = sp_stats_rest(mode, 1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
+            cut = spck_on ? spck_rest(mode, 1) : sp_stats_rest(mode, 1);  // SPF_LOOK_FRAMES frames, down to about 12 fps, and the GPU done with them
             if (sp_look_take(&w.gpu)) w.looks++;
-            if (!cut) cut = sp_stats_rest(mode, 4);
+            if (sp_thermal_auto_wanted()) {
+                sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                     (mode & 3) == SP_MODE_ACTIVE);
+                for (int j = 0; j < 4 && !cut; j++) {
+                    cut = spck_on ? spck_rest(mode, 1) : sp_stats_rest(mode, 1);
+                    if (sp_thermal_auto_wanted())
+                        sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                             (mode & 3) == SP_MODE_ACTIVE);
+                }
+            } else {
+                if (!cut) cut = spck_on ? spck_rest(mode, 4) : sp_stats_rest(mode, 4);
+            }
             sp_stats_gaps();
         }
         // Before the figures: a change after this ends the next window at once.
         uint32_t next = atomic_load_explicit(&sp_stats_mode, memory_order_acquire);
+        if (cut && sp_thermal_auto_wanted())
+            sp_thermal_auto_tick(atomic_load_explicit(&sp_stats_frames, memory_order_relaxed),
+                                 (next & 3) == SP_MODE_ACTIVE);
         uint64_t now = sp_frame_now();
         double secs = (now - last) / 1e9;
         @autoreleasepool {
             sp_thermal_poll();
+            BOOL playing = (next & 3) == SP_MODE_ACTIVE;
+            spck_window trial = {0};
+            if (spck_on) trial = spck_window_end(secs, playing && mode == next);
             sp_stats_line(secs, &w, mode, next);
             sp_stats_memory(secs, mode, next);
+            sp_stats_meter(secs);
+            sp_stats_waits(secs >= SP_WINDOW_LEAST ? w.frames : 0);
+            if (spck_on) spck_turn(&trial, w.frames, playing);
         }
         last = now, mode = next;
     }
     return NULL;
 }
-
-#include "sphitch.m"
-#include "spthreads.m"
 
 static void sp_stats_start(void) {
     static BOOL started;
@@ -347,11 +406,14 @@ static void sp_stats_start(void) {
     // Apple requires reading thermalState before registering for NSProcessInfoThermalStateDidChangeNotification.
     (void)NSProcessInfo.processInfo.thermalState;
     sp_stats_wake = dispatch_semaphore_create(0);
+    spck_start();
     pthread_t t;
     pthread_create(&t, NULL, sp_stats_watch, NULL);
     pthread_detach(t);
     sphi_start();
     sptr_start();
+    sp_hang_start();
+    if (!spck_on) sppl_start();  // a trial's baselines have the pool as it was
     NSSet *thermal = [NSSet setWithObjects:NSProcessInfoThermalStateDidChangeNotification,
                                            NSProcessInfoPowerStateDidChangeNotification, nil];
     NSDictionary<NSNotificationName, NSString *> *events = @{
@@ -385,7 +447,7 @@ static void sp_stats_start(void) {
             BOOL warning = [name isEqual:UIApplicationDidReceiveMemoryWarningNotification];
             if (![thermal containsObject:name])
                 atomic_store_explicit(warning ? &sp_frame_warned_ns : &sp_frame_away_ns, sp_frame_now(), memory_order_relaxed);
-            if ([name isEqual:NSProcessInfoThermalStateDidChangeNotification]) sp_thermal_on_state_change();
+            if ([thermal containsObject:name]) sp_thermal_on_state_change();
             if (warning)
                 sp_memory_pressure_relief("memory warning");
             BOOL ui = ![thermal containsObject:name];  // those two may come on any thread

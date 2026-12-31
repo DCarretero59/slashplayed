@@ -27,6 +27,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// minimal UIKit display-Hz stubs).
 @interface SPThermalRuntimeHarness : NSObject
 + (void)resetWithDisplayHz:(NSInteger)hz;
++ (void)resetWithDisplayHz:(NSInteger)hz isPhone:(BOOL)isPhone phoneHighRefresh:(BOOL)phoneHighRefresh;
+/// What spthermal.m last asked the screen for: 40, or 0 for no wish.
++ (int)screenRateWanted;
++ (void)setLowPowerMode:(BOOL)enabled;
++ (int)lowPowerCapped;
 + (void)attachLayer:(id)layer;
 + (void)detachLayer:(id)layer;
 + (void)applyUserFpsCap:(int)cap;
@@ -75,6 +80,19 @@ NS_ASSUME_NONNULL_BEGIN
 + (double)totalSleepSeconds;
 + (void)resetSleepStats;
 + (nullable NSString *)takeLatencyLine;
++ (nullable NSString *)takeShownLine;
+/// What the pool's rules (sppool.m) were told since the reset: "120 frames, 60 late, 40 fps".
++ (NSString *)poolFrames;
+
+// Automatic 60 <-> 40 fps test hooks
++ (void)setInstructionsReadable:(BOOL)readable;
++ (void)setInstructions:(uint64_t)instructions;
++ (void)addMillionsOfInstructions:(double)millions;
++ (void)notePresentGapNs:(uint64_t)gapNs;
++ (void)autoTickWithTotalFrames:(uint64_t)totalFrames activeMode:(BOOL)activeMode;
++ (int)autoWantedFlag;
++ (int)autoCurrentRate;
++ (double)autoReturnWaitSeconds;
 @end
 
 NS_ASSUME_NONNULL_END

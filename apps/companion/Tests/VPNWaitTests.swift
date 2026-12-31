@@ -54,10 +54,17 @@ final class VPNWaitTests: XCTestCase {
         let end: String, seconds: Double, starts: Int, turnedOff: Int, used: Bool, always: Bool
         /// The screen, in order, with no times.
         let shown: [String]
+        /// Whether a presented screen was dismissed before the wait returned.
+        let dismissed: Bool
         /// When the screen went up.
         let screen: Double?
         /// How long until the person sees something: the game going on, or the screen.
         var wait: Double { screen ?? seconds }
+        /// `shown` without a trailing status clear (`SHOW `) that races with dismissing the screen when
+        /// the tunnel connects and the loopback answers in the same moment; kept whenever the screen stayed up.
+        var shownForComparison: [String] {
+            dismissed && shown.last == "SHOW " ? Array(shown.dropLast()) : shown
+        }
 
         init(_ log: String) throws {
             self.log = log
@@ -67,6 +74,7 @@ final class VPNWaitTests: XCTestCase {
             (end, seconds, starts, turnedOff, used, always) = (last[1], Double(last[2])!, Int(last[3])!, Int(last[4])!, last[5] == "1", last[6] == "1")
             let after = lines.map { $0.split(separator: " ", maxSplits: 1).last.map(String.init) ?? "" }
             shown = after.filter { $0.hasPrefix("SHOW") || $0.hasPrefix("SCREEN") || $0.hasPrefix("OPEN") }
+            dismissed = after.contains("DISMISS")
             screen = lines.first { $0.hasSuffix(" SCREEN") }.flatMap { Double($0.split(separator: " ")[0]) }
         }
     }
@@ -93,32 +101,55 @@ final class VPNWaitTests: XCTestCase {
     }
 
     override class func tearDown() {
+        runs.finish()
         try? FileManager.default.removeItem(at: scratch)
         super.tearDown()
     }
 
-    /// All at once, each on a thread of its own: they mostly sleep.
-    private static func run(_ all: [String]) throws -> [Run] {
-        let tool = try Self.tool.get().path, group = DispatchGroup(), lock = NSLock()
-        var results: [Result<Run, Error>?] = Array(repeating: nil, count: all.count)
-        for (i, keys) in all.enumerated() {
-            group.enter()
-            Thread.detachNewThread {
-                let r = Result { try Run(TestShell.check(tool, keys.split(separator: " ").map(String.init))) }
-                lock.withLock { results[i] = r }
-                group.leave()
-            }
-        }
-        group.wait()
-        return try results.map { try $0!.get() }
-    }
+    /// Every test's runs, all at once: they do nothing but sleep.
+    private static let runs = SideBySide(pairs + [
+        "own=off enabled=0 other=vpn tap=own tap_at=0.5 max=16",
+        "own=off enabled=0 other=vpn tap=own tap_at=0.5 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn wakes=1.5 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn wakes=0.15 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn tap=mine tap_at=0.4 max=4 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn suspend=0.6 suspended=2 wakes=3.2 max=10 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn other_off_at=0.8 max=4 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn wakes=0.7 tap=own tap_at=0.4 max=8 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn uikit=0.8 max=8 sp_vpn_used_own=1",
+        "own=off start=6 wakes=0.6 sp_vpn_used_own=1",
+        "own=on",
+        "own=off enabled=0 other=loop sp_vpn_used_own=1",
+        "own=off sp_vpn_mine=1 sp_vpn_used_own=1 max=5",
+        "free=1 other=loop",
+        "own=off enabled=0 other=vpn max=4 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn tap=own tap_always=1 tap_at=0.5 max=16 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 failing=9 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 save_fail=1 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 refused=9 max=16",
+        "own=off sp_vpn_always=1 sp_vpn_used_own=1",
+        "own=off enabled=0 sp_vpn_always=1 sp_vpn_used_own=1",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 save_fail=1 tap=mine tap_at=0.4 max=16",
+        "own=none other=vpn sp_vpn_always=1 tap=mine tap_at=0.4 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 clear_always=1 max=4",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 load=0.5 suspend=0.4 suspended=4 max=16",
+        "own=off enabled=0 other=vpn sp_vpn_always=1 sp_vpn_used_own=1 start=1 suspend=0.6 suspended=5 max=16",
+    ], atOnce: .max) { try Run(TestShell.check(tool.get().path, $0.split(separator: " ").map(String.init))) }
+    /// Each state without Slashplayed's own VPN used last, and with.
+    private static let pairs = states.flatMap { [$0.keys, $0.keys + " sp_vpn_used_own=1"] }
+
+    private static func run(_ all: [String]) throws -> [Run] { try all.map(runs.result) }
 
     func testAnEarlyStartNeverComesOutWorse() throws {
-        let runs = try Self.run(Self.states.flatMap { [$0.keys, $0.keys + " sp_vpn_used_own=1"] })
+        let runs = try Self.run(Self.pairs)
         for (i, state) in Self.states.enumerated() {
             let waited = runs[2 * i], r = runs[2 * i + 1], logs = "\(state.name)\n\(waited.log)\n\(r.log)"
             XCTAssertEqual(r.end, waited.end, logs)
-            XCTAssertEqual(r.shown, waited.shown, logs)
+            XCTAssertEqual(r.dismissed, waited.dismissed, logs)
+            if r.screen != nil && r.end != "waiting" { XCTAssertTrue(r.dismissed, logs) }
+            if waited.screen != nil && waited.end != "waiting" { XCTAssertTrue(waited.dismissed, logs) }
+            XCTAssertEqual(r.shownForComparison, waited.shownForComparison, logs)
             XCTAssertLessThanOrEqual(r.turnedOff, waited.turnedOff, logs)
             // A start refused on the spot isn't one that could get in the way of the next.
             XCTAssertLessThanOrEqual(r.starts, waited.starts + (state.keys.contains("refused") ? 1 : 0), logs)

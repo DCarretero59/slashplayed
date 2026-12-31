@@ -2,7 +2,8 @@
 // EXTRA_INCLUDES) after spgpu.m, whose gate it works under, and before spstats.m.
 //
 // iOS holds an app in the background to a lower memory limit than in the foreground (on an iPhone with an A20
-// Pro 6,143 MB against 8,191), from the end of its background task on. Forever plays at about 6,200 MB there,
+// Pro 6,143 MB against 8,191). It fell there within about a second of leaving, as sustained execution ended, and
+// in 5 of 11 trips before the scene was told it was in the background. Forever plays at up to 6,500 MB there,
 // and an app over its limit is killed: the player comes back to a whole launch. Nothing the shims hold is
 // worth giving back, and the client has no way to be asked, but about 2.4 GB of it is Metal's, and memory
 // marked volatile (MTLPurgeableStateVolatile) leaves the footprint while its contents stay, unless the
@@ -15,9 +16,13 @@
 //   meanwhile, and that is refilled from the file. Either way the client finds the memory as it left it.
 // A step that fails (no disk space, a GPU error, too slow) leaves that memory alone, as if this weren't here.
 //
+// Very near the lower limit or over it, that's done as the scene stops being active: the background is too late.
+//
 // What the lower limit is: no call says. A launching app starts out under it, so the footprint and what
 // os_proc_available_memory() says is left add up to it at the scene's first events; in the foreground they add
-// up to the higher one. Where the two are the same (an M1 iPad), nothing here is even hooked.
+// up to the higher one. A game started again from its own start screen has the higher one from the first event,
+// so the lowest one seen is kept for later launches on the same iOS. Where the two are the same (an M1 iPad),
+// nothing here is even hooked.
 #import <Metal/Metal.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -52,11 +57,25 @@ static uint64_t sp_aside_task_footprint(uint64_t *graphics) {
 extern size_t os_proc_available_memory(void);
 static uint64_t sp_aside_available(void) { return os_proc_available_memory(); }  // 0: no limit at all, or none left
 static uint64_t sp_aside_footprint(void) { return sp_aside_task_footprint(NULL); }
+
+// The lowest limit any launch on this iOS has seen, 0 for none yet: another iOS may have other limits.
+#define SP_ASIDE_SAVED @"spMemoryLimit"
+static uint64_t sp_aside_saved(void) {
+    NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:SP_ASIDE_SAVED];
+    NSNumber *limit = d[@"limit"];
+    if (![d[@"system"] isEqual:NSProcessInfo.processInfo.operatingSystemVersionString]) return 0;
+    return [limit isKindOfClass:NSNumber.class] ? limit.unsignedLongLongValue : 0;
+}
+static void sp_aside_save(uint64_t limit) {
+    [NSUserDefaults.standardUserDefaults setObject:@{@"system": NSProcessInfo.processInfo.operatingSystemVersionString,
+                                                     @"limit": @(limit)} forKey:SP_ASIDE_SAVED];
+}
 #endif
 
 // ---- the limits
 
-static _Atomic uint64_t sp_aside_lowest;  // the lowest limit seen
+static _Atomic uint64_t sp_aside_lowest;   // the lowest limit seen, in this launch or an earlier one
+static _Atomic uint64_t sp_aside_highest;  // the highest one seen in this launch
 
 // The limit now, or 0 when it can't be told (there is none, or the footprint kept moving while it was read).
 static uint64_t sp_aside_limit(void) {
@@ -71,7 +90,14 @@ static uint64_t sp_aside_limit(void) {
 // Called at the app's and scene's events (spstats.m), the first of them at launch.
 static void sp_aside_note_limit(void) {
     uint64_t limit = sp_aside_limit();
-    if (limit && (!sp_aside_lowest || limit < sp_aside_lowest)) sp_aside_lowest = limit;
+    if (!limit) return;
+    if (limit > sp_aside_highest) sp_aside_highest = limit;
+    uint64_t saved = sp_aside_lowest ? 0 : sp_aside_saved();  // read once: from here on lowest is set
+    if (saved && saved < limit) sp_aside_lowest = saved;
+    if (sp_aside_lowest && limit >= sp_aside_lowest) return;
+    // Two readings of one limit are a little apart: only a really lower one is worth writing down.
+    if (!saved || limit + 16 * SP_ASIDE_MB < saved) sp_aside_save(limit);
+    sp_aside_lowest = limit;
 }
 
 // ---- the client's private Metal memory, listed without keeping it alive
@@ -238,7 +264,8 @@ static void sp_aside_attach(id<MTLDevice> dev) {
     if (sp_aside_tried || !dev) return;
     sp_aside_tried = YES;
     uint64_t now = sp_aside_limit();
-    if (!sp_aside_limit_drops(sp_aside_lowest, now)) {
+    if (now > sp_aside_highest) sp_aside_highest = now;
+    if (!sp_aside_limit_drops(sp_aside_lowest, sp_aside_highest)) {
         sp_aside_say([NSString stringWithFormat:@"no lower limit seen for the background (%llu MB at launch, %llu MB now)",
                       (unsigned long long)sp_aside_lowest >> 20, now >> 20]);
         return;
@@ -595,7 +622,8 @@ static void sp_aside_leave_margin(uint64_t margin) {
         return;
     }
     if (!sp_aside_device || sp_aside_useless) return;
-    uint64_t footprint = sp_aside_footprint(), need = sp_aside_need_margin(footprint, sp_aside_lowest, sp_aside_limit(), margin);
+    // Against the highest limit seen: the one now may have fallen already, and says nothing then.
+    uint64_t footprint = sp_aside_footprint(), need = sp_aside_need_margin(footprint, sp_aside_lowest, sp_aside_highest, margin);
     if (!need) return;
     if (!sp_gpu_is_paused() || !sp_gpu_drained) return sp_aside_say(@"nothing set aside: the GPU is still busy");
     if (sp_aside_available() < 2 * SP_ASIDE_STAGING) return sp_aside_say(@"nothing set aside: no memory left to copy with");
@@ -641,6 +669,17 @@ static void sp_aside_leave_margin(uint64_t margin) {
 }
 
 __attribute__((unused)) static void sp_aside_leave(void) { sp_aside_leave_margin(SP_ASIDE_MARGIN); }
+
+// In sceneWillResignActive:. The lower limit can apply before the scene is in the background, and an app over it is
+// killed at that moment, so a game that near to it is paused and gets under it here. For all others leaving stays
+// as it was, since a scene also stops being active for Control Center or a notification, with the game in view
+// and running on. sceneDidBecomeActive: brings everything back, whether the player left or not.
+static void sp_aside_leave_early(uint64_t margin) {
+    if (!sp_aside_device || sp_aside_useless || sp_aside_items) return;
+    if (!sp_aside_too_close(sp_aside_footprint(), sp_aside_lowest, sp_aside_highest)) return;
+    sp_gpu_enter_background();
+    sp_aside_leave_margin(margin);
+}
 
 // Refills what was taken, as far as it gets: the next try goes on from there. A try can fail only because the
 // scene isn't in front yet, as iOS refuses GPU work until it is.

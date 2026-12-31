@@ -91,6 +91,7 @@ NS_RETURNS_RETAINED static id fakeTexture(MTLTextureDescriptor *d) {
 @implementation SPFakeDevice
 - (NSString *)name { return @"a stand-in"; }
 - (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)supportsFamily:(MTLGPUFamily)f { return YES; }  // so what needs a command buffer goes on to ask for one
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d { return fakeTexture(d); }
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)d { return [SPFakeHeap new]; }
 - (id)newCommandQueue { return nil; }  // no blits here: the shim logs that it found nothing to hook

@@ -3,6 +3,7 @@ import XCTest
 /// The periodic thread reporter (shims/appkit/spthreads.m, SP_THREAD_REPORT) on a toy client of our own,
 /// through the shims' own stats path (shims/appkit/test/threads.m): zero work when off, per-thread CPU and
 /// fast-core share, non-main stack sampling without holding allocator locks, threads ending mid-read,
+/// the queues of the unnamed threads,
 /// 100+ threads, and aborting cleanly when going to the background mid-report.
 final class ThreadReportTests: XCTestCase {
     private static let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-threads-\(getpid())")
@@ -36,4 +37,15 @@ final class ThreadReportTests: XCTestCase {
     func testThreadsEndingWhileReadDoNotCrash() throws { try check("churn") }
     func testOverHundredThreadsStayFastAndBounded() throws { try check("many") }
     func testBackgroundMidReportAbortsAndResumesCleanly() throws { try check("background") }
+    func testQueueLabelsAreReadSafely() throws { try check("labels") }
+    func testUnnamedThreadsQueuesAreNamed() throws { try check("queues") }
+    func testQueuesFreedWhileReadDoNotCrash() throws { try check("queues-gone") }
+    func testMainSamplesIgnoredWithoutThreadReport() throws { try check("main-no-report") }
+    func testMainSamplesReportsClockImagesAndLeaves() throws { try check("main-report") }
+    func testMainSamplesClassifiesClientByImageAndOffset() throws { try check("main-client-shim") }
+    func testMainSamplesAttributesFirstShimAboveNonClientLeaf() throws { try check("main-shim-above") }
+    func testMainSamplesMallocHeavyMainDoesNotDeadlock() throws { try check("main-malloc") }
+    func testMainSamplesSkipsWhileHitchWatcherActive() throws { try check("main-hitch") }
+    func testMainSamplesRespectsStoppedTimeCap() throws { try check("main-caps") }
+    func testMainSamplesBackgroundMidIntervalAbortsAndResumes() throws { try check("main-background") }
 }

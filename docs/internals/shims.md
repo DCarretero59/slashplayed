@@ -193,9 +193,11 @@ its own: it answers Cancel and returns from its `main`, and the app opens again 
 ### Memory in the background
 
 Some iPhones hold an app to a lower memory limit in the background. On an iPhone with an A20 Pro (iOS 27.3)
-it's 6,143 MB against 8,191 in front, and it applies from the end of the background task, at least until the
-scene is active again (up to 2 s after). Forever plays there at 5.9 to 6.3 GB, so leaving it for longer than
-the task lasts could put it over, and iOS kills an app over its limit (inferred: no such kill has been seen).
+it's 6,143 MB against 8,191 in front, and it applies from about a second after leaving, as sustained execution
+ends, at least until the scene is active again (up to 2 s after). In 5 of 11 trips it had fallen before the scene was
+told it's in the background. Forever plays there at 4.3 to 6.5 GB, and iOS kills an app over its limit. One launch
+ended like that: 6,143 MB in use as it left, and its log stops as sustained execution ends, with no line for a quit
+(inferred: iOS left no report of the kill).
 
 `shims/appkit/spaside.m` gets it under. When the footprint on leaving is above the lower limit less 256 MB
 (512 MB when `SP_STAY_CONNECTED=awake` is enabled, so the app has room to stay awake for up to 5 minutes):
@@ -207,6 +209,9 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
 3. On return, before the gate opens, it's marked nonvolatile again. Metal answers `Empty` for what was taken,
    and that is copied back from the file. Work the client's threads have waiting at the gate runs after that.
 
+- **When.** As the scene is told it's in the background, or, with less than 128 MB to the lower limit, already as it
+  stops being active. The second pauses the picture for Control Center or a notification too, until the scene is active again, so it's
+  only for a game that would be over the limit.
 - **What can go.** Textures and buffers in `MTLStorageModePrivate` that the client made (the only kind nothing
   but the GPU can write, so a copy stays right while the gate is closed), and whole private heaps. The client
   keeps textures in heaps, and purgeable state belongs to the heap, so all that lives in one is listed, and a
@@ -223,7 +228,10 @@ the task lasts could put it over, and iOS kills an app over its limit (inferred:
   counts the heaps left alone ("holding more than is known").
 - **The lower limit** has no API. A launching app starts out under it, so the footprint plus
   `os_proc_available_memory()` at the first scene events is that limit, and the same sum in front is the higher
-  one. Where the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
+  one. A game started again from its own start screen still has the higher one at those events, so the lowest limit seen
+  is kept in the app's defaults (`spMemoryLimit`, with the iOS version it was seen on) for later launches. What's needed
+  is told by the highest limit seen in the launch, not by the one of the moment, which may have fallen already. Where
+  the two are equal (an M1 iPad, 8,191 MB both), nothing is hooked. Nor on a GPU without BC textures,
   where `spbc.m` refuses to read its stand-ins back.
 - **Metal keeps memory wired for about a second** after the GPU last used it (1.1 s on an M4), and the footprint
   falls only then. The background task gives it that second. After 3 s the log says what it came to, and if the
@@ -282,8 +290,13 @@ other way, also from the home screen, has it off.
   stops unconditionally. After any warning, a lightweight 4 Hz (`250 ms`) `os_proc_available_memory()` timer
   watches for growth and stops at once on a 64 MB drop in 10 s (or one check) or 128 MB cumulative drop from
   the post-settle peak. `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` separates critical system-wide pressure (immediate
-  stop regardless of per-process room) from per-process warnings; `UIApplicationDidReceiveMemoryWarningNotification`
-  alone can mean either, so both warning count and system pressure state are logged on every `away:` line.
+  stop regardless of per-process room) from per-process warnings, but only for a source that asks for both: iOS tells
+  one that didn't ask for the process's own limit "critical" when the process passes 80% of it. So the source asks for
+  libdispatch's two private bits too, and ignores them. Before that, on an A20 Pro iPhone, the four trips that left with
+  427 to 849 MB of the background's limit ended within a second or never started, and the two with 1,239 and 1,553 MB,
+  under the 80%, didn't.
+  `UIApplicationDidReceiveMemoryWarningNotification` alone can mean either, so both warning count and system pressure
+  state are logged on every `away:` line.
 - **Nothing is heard, and no other app's audio changes.** The session is the game's own, which mixes. The app's
   Info.plist has `UIBackgroundModes: audio` for this, so a unit of the client's that started in the background would now
   play there: the shim notes such a start and does it on the way back. Music that was already playing on leaving doesn't
@@ -327,6 +340,46 @@ summary and `pull-logs.sh` count, and hold no address, host, or port:
 
 [`research/staytest`](../../research/staytest/README.md) runs the shims' own code in a toy game in the Simulator, and
 says what was seen there and what only a phone can show.
+
+### Pausing the game's hang watcher (SP_HANG_PAUSE)
+
+While the game is paused in the background, the AppKit shim parks the client's main thread in UIKit and
+its render threads at the GPU gate, while the process can keep running (~26 s under the background task,
+or up to 300 s with `SP_STAY_CONNECTED=awake`). Left running during that pause, the game's own hang
+watcher (`WatchdogThread`) can mistake the background pause for a hang and burn a CPU core for minutes
+after the player returns.
+
+`shims/appkit/sphang.m` (with pure-C decisions in `sphang.h`, tested in `HangWatcherTests` and
+`shims/appkit/test/hang.m`) pauses that thread while the GPU gate is closed and resumes it once the
+client's main loop is running again:
+
+- **Safe suspend.** After the GPU gate closes for the background, `sphang.m` locates the thread by exact
+  name in the current task. Suspending any `TH_STATE_WAITING` thread is not safe—a thread blocked on a
+  contended lock, page fault, or disk I/O may already hold malloc's, stdio's, or dyld's lock, which would
+  freeze the main thread in the background and prevent foreground return. Instead, `sphang.m` resolves
+  an allowlist of "asleep on purpose" syscall stubs once at init via `dlsym` (`__semwait_signal`,
+  `__semwait_signal_nocancel`, `__psynch_cvwait`, `semaphore_wait_trap`, `semaphore_timedwait_trap`,
+  `semaphore_wait_signal_trap`, `semaphore_timedwait_signal_trap`, `__select`, `__select_nocancel`,
+  `poll`, `__poll_nocancel`, `kevent`, `kevent64`, `mach_msg_trap`, `mach_msg2_trap`, plus
+  `__ulock_wait` / `__ulock_wait2` only when `x0 & 0xff` is `UL_COMPARE_AND_WAIT` or
+  `UL_COMPARE_AND_WAIT64`, never `UL_UNFAIR_LOCK`), and suspends only when the thread is
+  `TH_STATE_WAITING` with its PC right past that stub's `svc #0x80`. It re-verifies the same condition
+  plus PC, SP, `x0`, and CPU counters immediately after stopping (pure Mach calls and read-only table
+  checks only, with no allocations, locks, logs, or symbol lookups, as in `spstack.h`); otherwise it
+  resumes the thread at once and retries up to 20 times at 50 ms intervals before leaving it alone.
+- **Resuming.** After the GPU gate reopens for the foreground, the thread stays suspended until the
+  client has presented at least 30 frames and at least 1 s has passed, so the main loop's heartbeat is
+  fresh before the watcher runs again. It always resumes 10 s after the return regardless of frames, and
+  immediately before `applicationShouldTerminate:`, `applicationWillTerminate:`,
+  `UIApplicationWillTerminateNotification`, or `atexit`. A second trip starting before the previous
+  suspend is given back reuses the single outstanding suspend and never suspends twice; a dead thread
+  port is handled cleanly. Outside a trip the thread is never touched, so real foreground hangs are
+  still seen unchanged.
+- **Modes and logging.** On by default (`SP_HANG_PAUSE=1`); `SP_HANG_PAUSE=0` disables it completely,
+  and `SP_HANG_PAUSE=log` leaves the thread untouched and only reports. Each trip logs one
+  `hang watcher:` line (how long it was paused and after how many frames it resumed, or why it was left
+  running), plus a `hang watcher:` line 60 s after the return showing how much CPU time that thread used
+  since the return. If no such thread exists, it does nothing and says so once.
 
 ## Window, screen and scene tracking
 
@@ -738,10 +791,11 @@ timestamps that the ordered ones do wait.
 
 ### A depth copy, drawn (SP_DEPTH_DRAW)
 
-An experiment, off by default, that no player has: `SP_DEPTH_DRAW=1` has `shims/metal/spdepthdraw.m` take the client's
-copy of its whole depth and stencil texture out of the blit, and draw it at the start of the pass that loads it. The
-pass then needn't load what the blit just stored. On an M4 that's 0.22 ms of GPU time a frame, for 14 us of CPU
-(`research/depthdraw`). Off, it's one `getenv`, and nothing is hooked.
+`shims/metal/spdepthdraw.m` takes the client's copy of its whole depth and stencil texture out of the blit, and draws it
+at the start of the pass that loads it. The pass then needn't load what the blit just stored. On an M4 that's 0.22 ms of
+GPU time a frame at 1902x1338, for 14 us of CPU, and about 3.5 mJ of the whole Mac's energy (`research/depthdraw`). It's
+on by default on iPhone and iPad, and off on the headset, where nobody has played with it; `SP_DEPTH_DRAW=0` or `1`
+overrides either. Off, it's one `getenv`, and nothing is hooked.
 
 **Knowing what comes next.** When the client asks for the copy, nobody knows what it will do after it. So the copy is
 held, and the next call decides. The blit encoder, and once it has ended its command buffer, gets another class
@@ -769,7 +823,7 @@ turns it off for good too, unless it's only that the game was in the background.
 **Comparing.** `SP_DEPTH_DRAW=ab` turns it on, off, off, and on, for 60 frames each, and logs a line for each four:
 GPU time a frame (the time its command buffers kept the GPU busy, the first 15 frames of a block left out), time from
 frame to frame, the thermal state, and which way the copies went. `scripts/depthdraw.py <spconsole.log>` reads them. With `1`
-the ways are logged every 1,800 frames. Either way the log says once that copies are being drawn, or `NOTHING IS DRAWN`
+the ways are logged every 1,800 frames, and for a player, with no switch, every 108,000. Either way the log says once that copies are being drawn, or `NOTHING IS DRAWN`
 and why, after 200 copies with none drawn or 1,800 frames with no copy: then the session compares nothing.
 With `SP_GPU_DUMP`, the dump shows what was encoded: the pass with one draw more, and no copy.
 
@@ -778,11 +832,13 @@ random, and compare the bits of every target.
 
 ### A colour copy, drawn (SP_COLOR_DRAW)
 
-Another experiment, off by default, that no player has. The client draws a full-screen pass into one texture, copies all
-of that to a second one, and in the next pass draws on in the first, reading the second. With `SP_COLOR_DRAW=1`,
+The client draws a full-screen pass into one texture, copies all
+of that to a second one, and in the next pass draws on in the first, reading the second.
 `shims/metal/spcolordraw.m` draws the first pass straight into the second texture, leaves the copy out, and starts the
 next pass by drawing the second texture into the first instead of loading it. Both end with the same bits. On an M4
-that's 0.20 to 0.41 ms of GPU time a frame (`research/colordraw`). Off, it's one `getenv`, and nothing is hooked.
+that's 0.20 to 0.41 ms of GPU time a frame at 1902x1338, and about 4 mJ of the whole Mac's energy
+(`research/colordraw`). On and off by default where the depth copy is (above); `SP_COLOR_DRAW=0` or `1` overrides it. Off,
+it's one `getenv`, and nothing is hooked.
 
 **Three steps written down.** Whether the first pass may draw elsewhere is only known when the next one has ended: a
 copy has to follow, and the next pass mustn't read its own target, whose old contents wouldn't be there. So nothing is
@@ -882,11 +938,14 @@ figures here and in [research.md](../research.md) are from builds that added the
 - iPad, Retail: `serious` by about 6 min in (see the iPad section above).
 
 **Frame-rate pacing and Thermal Saver (`spthermal.m`, `spthermal_policy.c`).** On iPhone and iPad,
-**Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz displays
-and iPhone, where Core Animation caps apps at 60 Hz without `CADisableMinimumFrameDurationOnPhone`;
-Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads; default Unlimited) and an opt-in **Thermal
-Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP` and
-`SP_THERMAL_SAVER`. On Vision Pro, Settings hides both controls and the runtime ignores persisted
+**Settings > Display** adds a **Frame Rate** cap (`sp_fps_cap`: Unlimited or 30 fps on 60 Hz iPhones
+and iPads; Unlimited, Automatic (`-2`), 40, or 30 fps on 120 Hz ProMotion iPhones, where Unlimited
+stays at up to 60 fps regardless of `CADisableMinimumFrameDurationOnPhone`; Unlimited, 60, 40, or
+30 fps on 120 Hz ProMotion iPads; default Unlimited) and an opt-in **Thermal
+Saver** toggle (`sp_thermal_saver`; default off), overridable in dev runs with `SP_FPS_CAP`
+(including `auto`/`automatic`) and `SP_THERMAL_SAVER`. Automatic is never offered on iPads, 60 Hz
+iPhones, or Vision Pro (a saved `-2` acts as Unlimited there, and older versions normalize `-2` to
+0 = Unlimited). On Vision Pro, Settings hides both controls and the runtime ignores persisted
 defaults (only explicit `SP_FPS_CAP` / `SP_THERMAL_SAVER` overrides apply). Settings are read when the
 client attaches its `CAMetalLayer` (after the start screen and Settings close, so changes take effect on
 the game started next), and can also be updated live mid-session from the iPhone/iPad touch edit menu's
@@ -906,9 +965,30 @@ clears the cadence (clamping fast requests to `presentAfterMinimumDuration:` and
 enqueueing cannot bypass the cap and a discarded predecessor cannot advance a later target early).
 Because `SP_HOVER_OFF=1` skips present hooking entirely, it also
 leaves frame-rate pacing and Thermal Saver inactive (logged once). Pacing subtracts a small vsync margin
-(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps hit
-exact refresh multiples cleanly on 120 Hz, 90 Hz, and 60 Hz screens. While a cap is active, holding only
-presentation lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
+(at most 2.5 ms and at most a quarter of a display refresh or cadence step) so 60, 40, and 30 fps
+hit native ProMotion and 60 Hz/90 Hz intervals cleanly. An iPhone's ProMotion
+screen stays on 60 Hz steps for a `CAMetalLayer`'s presents alone, which shows a 40 fps cap's
+frames for 33.3 ms (measured on an iPhone with an A20 Pro, with and without
+`CADisableMinimumFrameDurationOnPhone`; 48 fps was granted 60 Hz and is not offered). So while a
+40 fps cap is in effect on a ProMotion iPhone,
+`spscreenrate.m` runs a `CADisplayLink` that draws nothing, on a thread of its own, with 40 as its
+`preferredFrameRateRange`, and logs what iOS granted, and again when that changes
+(`asked the screen for 40 fps, got 40.0`).
+While Low Power Mode is enabled (`NSProcessInfo.lowPowerModeEnabled`), iOS pins ProMotion screens to
+60 Hz, so a 40 fps cap on a ProMotion iPhone runs at 30 fps without marking 40 failed (shown in the
+in-game Display menu as `(Low Power Mode)`); when Low Power Mode turns off
+(`NSProcessInfoPowerStateDidChangeNotification`), the cap returns to 40 fps and the cadence guard
+ignores the first 5 s while the screen switches back. iOS
+can still refuse, so `spthermal.m` watches actual hardware `presentedTime` gaps in
+`addPresentedHandler:`: a late frame counts against the display only when `GPUEndTime` finished at
+least `SP_THERMAL_PACER_MARGIN_S` (4.5 ms) plus measured sleep overshoot before the target refresh
+(missing GPU timestamps and early gaps after a game-late frame do not count). If two consecutive
+60-frame windows fail to land on time, it marks 40 failed (`40 -> 30`,
+leaving 60, 30, and 20 untouched), and surfaces the active rate in the in-game Display menu as
+`(Fallback)`. iOS has taken 40 Hz away like that on a cool phone with Low Power Mode off, so 40 is tried again
+after 5 s, then after twice the last wait, up to 5 minutes; a rate that held for a minute, or a new pick in the
+menu, starts at 5 s again. A try the screen doesn't follow costs about 3 s of 40 fps on 60 Hz steps. While a cap is active, holding only presentation
+lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so
 each shown frame answers input sampled up to three capped intervals earlier. An opt-in experiment, off by
 default (`SP_CAP_QUEUE=1` to enable, `SP_CAP_QUEUE=ab` to alternate not-held and held on each stats
 window; unset or `0` keeps presentation-only pacing), paces the start of each frame without lowering
@@ -928,13 +1008,15 @@ late held frames (`>= 3` of `60` held frames whose own work plus margin and over
 missing vsync in `2` consecutive windows; frames too heavy for the step by themselves count neither as
 good nor as bad, and short slow bursts, loading, backgrounding, thermal steps, and cap changes reset the
 window so they never trip it), a stuck or
-leaked in-flight drawable count (`inflight >= maximumDrawableCount` for `8` consecutive frames or an
-un-retired drawable token older than `max(1 s, 15 * step)` while frames are actively presenting), or
+leaked in-flight drawable count (`inflight >= maximumDrawableCount` at `8` frame starts in a row that
+follow a held frame, since without holds a full queue is normal, as after a loading screen's slow
+frames; or an un-retired drawable token older than `max(1 s, 15 * step)` while frames are actively presenting), or
 repeated `nextDrawable` starvation (`3` nil drawables). Whenever a cap
 is active (in every `SP_CAP_QUEUE` mode, including unset), `spstats.m` logs one `cap latency:` line per
-stats window (`held` or `not held`, median and p95 from input sample to `MTLDrawable.presentedTime`,
-median hold, and shown frames late by one refresh and more than one refresh: `late 1r N, >1r M`),
-copying samples out under `sp_thermal_lock` and sorting on the background stats thread outside the lock.
+stats window (`held` or `not held`, median and p95 from input sample to `MTLDrawable.presentedTime`, and
+median hold), copying samples out under `sp_thermal_lock` and sorting on the background stats thread
+outside the lock, followed by a separate `cap shown:` line counting actual shown-frame gaps (`on time`,
+`early`, `1 late`, and `later`).
 Because pacing acts only on presentation cadence and start-of-frame timing, backing scale, touch
 coordinate mapping, cursor alignment, and Metal drawable dimensions stay untouched; with both settings at
 their defaults, the present hot path, `nextEventMatchingMask:`'s pacer check, `nextDrawable`'s token
@@ -942,11 +1024,32 @@ hook, and `sp_window_track_scene`'s display-rate check perform only lock-free at
 locks or syscalls.
 
 `sp_stats_start` reads `NSProcessInfo.processInfo.thermalState` before registering for
-`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably. With
+`NSProcessInfoThermalStateDidChangeNotification` so iOS delivers thermal updates reliably.
+
+**Automatic Frame Rate (`spthermal_policy.c`, `spthermal.m`, `spstats.m`).** On 120 Hz ProMotion
+iPhones only (opt-in, stored in `sp_fps_cap` as `-2`), Automatic starts at 60 fps at launch and
+switches between 60 fps (zero pacing, identical to Unlimited) and 40 fps (identical to the 40 fps
+cap) using the process's CPU instructions per frame (`proc_pid_rusage(RUSAGE_INFO_V6).ri_instructions`,
+sampled ~1 Hz off the main thread by `sp_stats_watch` without adding a timer or thread; completely
+off unless Automatic is active). CPU energy per frame follows DVFS clock, heat, and P/E core
+placement (the same crowd swings 21–63 mJ/frame), whereas instructions per frame follow the scene's
+work alone at every rate (~43–75 M in quiet places, 75–90 M in between, 110–190 M in crowds), and
+GPU ms/frame cannot separate them because iOS scales GPU clocks to fill the frame. Automatic drops
+`60 -> 40` when the 5 s rolling average exceeds 80 M instructions/frame or more than 10% of frames
+in those 5 s are late at 60 (>19 ms gap, <=500 ms; if instructions cannot be read, only late frames
+decide). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
+again within 60 s, the next return wait doubles up to 5 minutes, resetting to 15 s after 60 holds
+for a minute. Switching is suppressed while loading (`!sp_loading_presented`, <10 fps, or >500 ms
+stall), in the background, and for 5 s after either ends. Low Power Mode, Thermal Saver, and 40 fps
+cadence fallback/retries compose on top with the lowest rate winning. Each switch logs once
+(`thermal: automatic: …`), and the in-game Display menu shows `Frame Rate: Automatic (60 fps)` or
+`(40 fps)`.
+
+With
 **Thermal Saver** enabled, `Serious` steps the effective cap down immediately to 30 fps (never raising it
 above the user's explicit cap) and `Critical` steps it down to 20 fps. Stepping back up requires 30 s of
 sustained cooling (`Critical -> Serious` to 30 fps; on 120 Hz displays `Serious -> Fair` to a 40 fps
-recovery cap and `Fair -> Nominal` back to the user's cap; on <= 60 Hz displays including iPhone, `Fair`
+recovery cap and `Fair -> Nominal` back to the user's cap; on <= 60 Hz displays, `Fair`
 holds 30 fps until `Nominal` so no unachievable 40 fps step is reported). State transitions log concisely
 as `[sp:AppKit] thermal: …` (included in triage `events:` summaries alongside `lifecycle:`), and active
 caps appear at the end of `spstats.m`'s `stats:` and `lifecycle:` lines (`, cap 30 fps`).
@@ -1029,6 +1132,31 @@ half the frames are late), not every frame taking 25 ms.
 
 It costs no completion handler, lock, or allocation in a frame. Before, 1 buffer in 16 had a handler.
 
+### The worker pool on the slow cores (SP_POOL_CORES)
+
+`SP_POOL_CORES=1`, off by default (`shims/appkit/sppool.m`, its rules in `sppool.h`). The client's five "ThreadPool High"
+threads do a part of every frame, at a priority just under the main thread's, so iOS runs about a third of their time on
+the fast cores. Under a frame rate cap that part has time to spare. So while a cap holds, they run at priority 20, the
+utility class's, which keeps them on the slow cores.
+
+On an iPhone in a crowded place at a 40 fps cap, that took the CPU from about 1,243 mW to 961 (one 30 s window against its two
+neighbours, 1,201 and 1,284), with 2 late frames of 1,194: the pool's energy fell from 12.0 to 3.6 mJ a frame, though it took
+28.7 ms instead of 17.5 on more cores at once. That window had them at priority 4; one at 20, cut short, kept them off the fast
+cores just the same, and 20 leaves them ahead of the background's work.
+
+They're lowered after two seconds of frames in a row on time, by `cap shown:`'s count, and have their own priority back
+
+- after three late frames in 40, for 10 s, then 20, 40, up to 5 minutes; a minute without trouble starts that over,
+- a quarter of a second after the last frame: a loading screen or a hitch, where their work is what's waited for,
+- without a cap, in Low Power Mode, and when the app isn't in front.
+
+Each change is read back from the kernel and logged (`pool: …`). The client set these threads' priority with
+`pthread_setschedparam`, which leaves them without a class, so setting it again takes nothing from them; if one ever has a
+class, or there are more than eight, none is touched for the rest of the run, and the log says so. When they can't be lowered
+for now (the client hasn't made them yet, one is ending, or one has a waiting thread's priority for a moment), those that were
+get theirs back, and it's tried again after the same waits as for late frames; the log says the first three. A priority the
+client sets meanwhile stays.
+
 ### The main thread's class (SP_MAIN_QOS)
 
 An experiment, off by default, that no player has. `main priority` above says `qos 0x0` in every session so far: iOS starts
@@ -1085,6 +1213,44 @@ as that window started. What the system doesn't give is left out. The level move
 time between two of them: each has its own `battery: was battery 81% unplugged, now battery 80% unplugged, …` line, up to a
 window (30 s) after the step. Take the first step to the last, unplugged throughout and at one brightness. The first step
 only starts the clock, since the level it left was already partly used.
+
+### The whole device's power (SP_POWER_METER)
+
+`cpu energy` in `frames:` is only the app's CPU: the GPU's energy, the screen's, and the radios' aren't given to an app.
+`SP_POWER_METER=<seconds>` (off by default; `1` is 10 s, clamped to 5–60 s) logs what the whole device draws, once a stats
+window (made-up figures). Not yet run on a device:
+
+```
+[sp:AppKit] power: 4.62 W (system, 31 samples) | battery -1103 mA at 4.210 V, 4.64 W, 2913 of 4870 mAh, 33.1 C | unplugged | 3 readings in 31 s, 1 new, the last 14 s old | helper 6 ms cpu, 11 MB, 104 left
+```
+
+- **Where it comes from.** The on-device helper asks the device's diagnostics relay for the battery's registry entry every
+  few seconds ([`power`](loading.md#the-on-device-jit-helper)), and the launcher (`apps/client/sppower.m`) makes the line. It
+  needs what the helper needs, the loopback VPN on and the device on Wi-Fi, for as long as the game runs.
+- **`system`** is the average over all the time between this window's last reading and the one before's: the gauge keeps a
+  running total of the system's load in mW and of how many samples went into it (`PowerTelemetryData`), so nothing between
+  two readings is missed. When the device has no such total the line starts with the battery's figure, and says so.
+- **`battery`** is current times voltage at each reading, averaged. Unplugged the two should agree; if they don't, trust
+  neither until it's known why (a device with two packs may give one's current). The mAh are a third check: over ten
+  minutes or more, the charge used times the voltage is the same energy.
+- **`CHARGING` or `PLUGGED IN`**: the battery's watts aren't what the device uses. Leave those windows out of a comparison.
+- **`new`** counts readings with a later gauge time than the one before. How often the gauge updates isn't documented; a
+  window with none repeats the last figures, and `the last N s old` says from when.
+- **`helper`** is what asking cost in the helper's own process: its CPU time in the window, its footprint, and what's left of
+  its memory limit. The relay's own work isn't in it. Between readings nothing runs: the launcher's thread sleeps in a read, the helper's in
+  a poll, and the open tunnel sends nothing.
+- **`no reading (…)`** says why. The helper is started again one window later, then after 2, 4, and 8, and not after the
+  fifth failure in a row or once the device refuses the pairing record.
+
+Why the app can't read it itself, from iOS 27.3.1's own sandbox profile for apps and extensions (`container`, decompiled
+from its kernelcache): of the battery's registry entry (`IOPMPowerSource`) an app gets `BatteryInstalled` and
+`ExternalConnected`, and with an entitlement of Apple's `BatteryData`; not the current, the voltage, the charge, or
+`PowerTelemetryData`. powerd's exact figures (`IOPSCopyPowerSourcesInfoPrecise`) need `com.apple.private.iokit.batterydataprecise`
+(seen in the Mac's powerd), and `IOPSGetPercentRemaining` refuses any bundle ID that isn't `com.apple.`. `UIDevice`'s level
+moves in steps of 5%. MetricKit in the 27.3 SDK has CPU and GPU time but no energy or battery, and reports by the day.
+
+`apps/client/run.sh` passes the switch on. The companion's `PowerMeterTests` run the launcher's side and the helper's loop
+over their real connection against a made-up relay.
 
 ### What the footprint is made of
 
@@ -1213,14 +1379,18 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
   main                               7.10 ms/f ( 42.6%) fast  41% pri 47
   Worker 0                           1.15 ms/f (  6.9%) fast  32% pri 37
   Worker 1                           1.10 ms/f (  6.6%) fast  28% pri 37
-  other 55                           0.40 ms/f (  2.4%)
+  ? (x16)                            0.90 ms/f (  5.4%) fast  60% pri 47
+  other 39                           0.40 ms/f (  2.4%)
+  queues of the unnamed threads: 40 running in 230 looks over 200 ms (6.0 ms cpu)
+      22x  55% ~0.50 ms/f pri 47 com.Metal.CommandQueueDispatch
+      18x  45% ~0.40 ms/f pri 37-47 (between jobs)
   samples: Worker 0 (6 samples, 2 waiting)
     4x running:
       0 libspMetal.dylib+0x1200 (sp_metal_commit) < Metal+0x4400 (-[MTLIOAccelCommandBuffer commit])
       1 libsystem_pthread.dylib+0x6ce4 (_pthread_start)
     2x waiting:
       0 libsystem_kernel.dylib+0xbb4 (__psynch_cvwait)
-  cost: 0.22 ms cpu (outside samples) | 12 samples (stopped 24 us max, 180 us total)
+  cost: 0.22 ms cpu (outside samples and queues) | 12 samples (stopped 24 us max, 180 us total)
 ```
 
 - **Zero cost when off.** Off, `sptr_start` runs one `getenv` and returns: no thread, no semaphore, and no buffer is
@@ -1229,6 +1399,15 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
   per-tid `PROC_PIDTHREADCOUNTS` lookup, and PC symbol lookups are cached across reports). Sampling is capped to at most
   3 non-main threads, 6 samples per thread spaced by 5 ms, 80 ms of wall time, and 2 ms of cumulative thread-stopped
   time per report.
+- **The unnamed threads' queues.** Threads without a name (`?`) are mostly workqueue threads, which run whatever dispatch
+  queue needs them next, so `spqueues.h` has each report look at them for 200 ms, about every half a millisecond, and
+  count the queue of each one that's running: its label, its share of the group's CPU time (`~`), and the priorities it
+  was seen at. A burst has few counts, so add several reports up. `(between jobs)` is a worker with no queue at that
+  moment: waking up, looking for work, or going to sleep. The queue's place comes from the thread's own info
+  (`dispatch_qaddr`), and the label's from the table libdispatch exports for debuggers (`dispatch_queue_offsets`), tried
+  on the main queue first; without a right answer the log says so once, and there are no queues. Nothing is suspended,
+  so a queue can go away while it's read: every read is the kernel's copy, a label only counts when the thread is still
+  on that queue afterwards, and text that isn't plain ASCII is never logged.
 - **Same lock-safety rules as `SP_HITCH_STACKS`.** It shares `spstack.h` (`sp_stack_sample`), pre-touches its stack
   copy page and sample buffers before any `thread_suspend`, raises its own QoS to user-interactive only for the brief
   sampling burst so it cannot be preempted while holding a target stopped, and never suspends itself, the main thread,
@@ -1236,8 +1415,169 @@ bounded stack samples of up to three busiest non-main threads (made-up figures a
   the app leaves active play mid-report, sampling aborts immediately and the partial report is discarded.
 - **Private log only.** Because stacks can contain image+offset frames from the client, reports go straight to `stderr`
   (`Documents/spconsole.log`), never `os_log`, and must never be posted publicly. `apps/client/run.sh` forwards
-  `SP_THREAD_REPORT`. The companion's `ThreadReportTests` cover parsing, off-mode zero allocation, reporting,
-  malloc-lock safety, threads exiting mid-read, 100+ threads, and backgrounding mid-report.
+  `SP_THREAD_REPORT` and `SP_MAIN_SAMPLES`. The companion's `ThreadReportTests` cover parsing, off-mode zero allocation,
+  reporting, malloc-lock safety, threads exiting mid-read, queue labels and queues freed mid-read, 100+ threads,
+  backgrounding mid-report, and main-thread sampling.
+
+### Sleeping and waking (SP_WAIT_REPORT)
+
+The client's threads sleep and wake each other with two system calls, `__ulock_wait` and `__ulock_wake`.
+`SP_WAIT_REPORT=1` (off by default) counts them and adds one line to each stats window, here broken up (made-up figures):
+
+```
+[sp:AppKit] waits: a frame, lengths <2/5/10/20/50/200/more us
+  | main x1: 4.2 waits (12% changed; 20/10/20/20/15/10/5%, 0% timed out), 31.0 wakes (40% nobody, 2% all),
+    cpu 0.031 ms (wait 2.10, changed 0.25, wake 1.10, nobody 0.15 us) + 0.004 off core in wakes,
+    woken to running 9.1-12.4 us (3% over 50)
+  | High x5: ...
+  | rest x14: ...
+```
+
+- **The three groups** are the main thread, the client's `ThreadPool High` workers, and all its other threads; `x5` is how
+  many of them made a call in this window. Figures are per frame for the whole group.
+- **Waits.** `changed`: the value had already changed, so the thread came straight back. The rest by how long they lasted, each
+  number the share up to that many microseconds. A real sleep takes about 2 us or more, so the first number is mostly values
+  that changed on the way into the kernel.
+- **Wakes.** `nobody`: no thread was waiting there. `all`: meant for every waiter, not one.
+- **`cpu`** is the CPU time inside the calls, and in brackets that of one call of each kind (`-`: none was measured). It's the
+  thread's own CPU clock around one call in 16, picked at random, less what reading that clock takes, so time spent asleep or
+  waiting for a core isn't in it. `off core in wakes` is time a waking thread wasn't running in the middle of its call, for
+  instance because the woken one took its core.
+- **`woken to running`** is how long a woken thread took to get going, so mostly its wait for a core: from just before the wake
+  to its return, for the same one call in 16. A range, because several threads may wait at one address, and then it isn't known
+  which wake was whose: the least and the most it can have been, on average. It isn't CPU time.
+- `failed` (a signal, or a call the kernel refused), `of another kind` (another operation than compare and wait), and
+  `threads not counted` (past 256) are only there when there are any.
+
+**Off, nothing changes**: the client's two imports bind to the system's calls as always. On, the launcher
+(`spguestlaunch.m`) binds those two, for the client alone, to counting ones in libspSystem (`shims/system/spwait.h`). They
+pass every call on as it is and return the kernel's answer, `errno` included. Each thread counts in memory of its own, without
+locks. On an M4 that adds about 35 ns to a call on a fast core, about 100 ns on a slow one: for 500 calls a frame, 0.02 to
+0.05 ms of CPU. The figures in the line leave most of that out. The companion's `WaitReportTests` run it on threads of
+their own: the kernel's answers for every operation and flag, known counts, and a pool that would hang on a lost wake.
+
+### What the main thread was doing in ordinary frames (SP_MAIN_SAMPLES)
+
+`SP_HITCH_STACKS` samples the main thread only during slow frames, and `SP_THREAD_REPORT` alone samples only non-main
+threads. Setting `SP_MAIN_SAMPLES=<n>` (off by default; `1` is 60, clamped to 1–240) alongside `SP_THREAD_REPORT` has
+`shims/appkit/spthreads.m` take `n` stratified, jittered samples of the main thread spread across each report interval
+so they do not lock onto the frame cadence. If `SP_MAIN_SAMPLES` is set without `SP_THREAD_REPORT`, `sptr_start` logs
+that it is ignored and allocates nothing.
+
+Once per report, after the non-main samples, it appends a compact summary to the private log (`stderr` only, made-up
+figures and names):
+
+```
+  main: fast 2.45 GHz, 1.8 per cycle (82%), slow 1.72 GHz, 1.1 per cycle (18%), 42.3 M instructions/frame, 8.4 mJ/frame
+  main samples: 60 (44 running, 16 waiting) | stopped 16 us median, 48 us max, 972 us total (cap 500 us/sample, 5000 us/report)
+  main running by image (44): client 28 (64%), libsystem_malloc.dylib 5 (11%), libobjc.A.dylib 4 (9%), libspMetal.dylib 3 (7%), AGXMetalG17P 2 (5%), UIKitCore 2 (5%)
+  main waiting (16): semaphore_wait_trap (libsystem_kernel.dylib) 12, mach_msg2_trap (libsystem_kernel.dylib) 3, __psynch_cvwait (libsystem_kernel.dylib) 1
+  main non-client leaves (running, top 12):
+      5x libsystem_malloc.dylib (nanov2_malloc) via libspMetal.dylib (sp_metal_commit)
+      4x libobjc.A.dylib (objc_msgSend)
+      3x libspAppKit.dylib (sp_uikit_pump)
+  main client: 28 running (top 8 leaves):
+      6x toy+0x1a20
+      4x toy+0x4c10
+```
+
+- **Main's own clock, instructions, and energy.** Diffs `PROC_PIDTHREADCOUNTS` on the main thread over the report
+  interval for fast and slow core time, cycles, instructions, and (when the kernel counters report it) energy per frame.
+- **Image, wait, and shim attribution.** Running samples are grouped by leaf image (`client` for the client image,
+  each `libsp*.dylib` shim by dylib, and system images by basename), waiting samples by kernel/wait leaf, the top 12
+  non-client running leaves with the first `libsp*.dylib` frame above each (`via <dylib> (<symbol>)`) when present, and
+  the client's own running count plus its top 8 `image+offset` leaves.
+- **Same safety rules and hard caps.** Off, no buffer is allocated and the sleep loop is unchanged. On, the main sample
+  buffer is pre-allocated and pre-touched at thread start, nothing but Mach calls runs while `main` is stopped, self QoS
+  is raised to user-interactive for each sample and restored to utility right after, sampling aborts immediately when
+  the app leaves active play, and a wait-free flag plus `sp_hitch_want` prevents sampling while `SP_HITCH_STACKS` is
+  active. Hard caps stop further main sampling for the rest of a report if any sample exceeds 500 us or cumulative
+  stopped time reaches 5,000 us (5 ms).
+
+### What the slow cores save (SP_CLOCK_TRIAL)
+
+A measuring tool, off by default. In a crowded place at a 40 fps cap, an iPhone's fast cores run at about 4 GHz though most
+of what they do is wait for memory. The trial began by looking for something an app can say about its threads that lowers that
+clock, with public calls. On a phone nothing did: the main thread in the default class, alone or with the pool, and a
+throughput tier for the whole app left it at 3.8 to 3.9 GHz. What saved power was to use those cores less: the worker pool off
+them took nearly a quarter off the CPU's ([SP_POOL_CORES](#the-worker-pool-on-the-slow-cores-sp_pool_cores)). So that's what it
+measures now (`shims/appkit/spclock.m`, its schedule in `spclock.h`).
+
+Each window of the `stats:` line (about 31 s) has one policy or none, A B A C A B …, so each policy has a baseline just before
+and just after it, and the phone getting warmer cancels out. Each comes round three times in ten minutes. `SP_CLOCK_TRIAL=2`
+begins with the second, `3` with the third.
+
+| | Policy | Why |
+| --- | --- | --- |
+| 1 | pool utility | The five "ThreadPool High" threads at priority 20, the utility class's: slow cores only. |
+| 2 | main low, pool utility | The same, and the main thread starts each frame on the slow cores (`spmainlow.m`). In a crowd it does one instruction a cycle at 3.9 GHz, waiting for memory; a slow core does nearly as many a cycle, for much less energy. |
+| 3 | all but audio low | The second, Metal's commit work (below), and the client's "ThreadPool Mid" and "ThreadPool Low" threads at priority 20. As long as anything keeps a fast core awake, its whole cluster is. |
+
+**The main thread is raised when a frame runs late.** It has the utility class, and a thread of our own raises it with
+`pthread_override_qos_class_start_np` once the frame's work has gone on for a while. Work is what lies between two waits for
+a drawable, so the main thread ends that itself at the next wait, and a loading screen, a hitch, or a lock held for long has it
+raised within a frame's time, for as long as it takes. How soon follows the frames: at 60% of the frame's time at first, a
+tenth of it sooner after a frame that used over 85%, a hundredth later after one that used under 70%. So it asks less of the
+slow cores at 60 fps than at 40.
+
+**It can't be left low.** Only the main thread can change its class, and in the background it may not run. So another
+override holds it up from before the class goes down until the thread that raises it runs, and from before that thread ends
+until the class is back.
+
+**Metal's commit work** is what most of the unnamed threads do (`com.Metal.CommandQueueDispatch` in `SP_THREAD_REPORT`): one
+kernel call for every command buffer, always in the user-interactive class, whatever class commits. A command queue takes a
+dispatch queue of ours for it, so with the trial on `shims/metal/spcommit.m` makes each one with a queue in the utility class.
+Retargeting that queue later is undefined, by libdispatch's own header, so it's raised instead: an empty block of the
+user-interactive class goes ahead of each commit, and the queue runs at that class until it's empty. The third policy leaves
+those blocks out. The setter, `setCommitQueue:`, isn't in Metal's headers. Without it Metal's queues stay as they are, the log
+says so once, and the third policy isn't used. With the trial on, `SP_THREAD_REPORT` lists this work as `sp commit`.
+
+On an M4, with a toy of 91 passes in 16 command buffers a frame at 40 fps, everything else low already, and "low" the
+background class, as macOS lets the utility class on the fast cores: with the GPU busy for 22 of 25 ms, this took 28 to 48% off
+the CPU's energy in three runs. With the GPU half busy it saved nothing: the system had put the commits on slow cores by
+itself. A commit reached a free GPU up to 0.7 ms later (95th percentile), and a picture was done 0.8 to 1.1 ms later (median).
+
+**It needs** `SP_MAIN_QOS=1` for the second and third policies: without it the main thread has no class, and an override changes nothing.
+A policy only follows a whole baseline window of play, with the same cap or none all through, out of Low Power Mode, with at
+most 5% of its frames late. One that can't be used for now (no pool yet, or a thread with a waiting one's priority for a
+moment) has its next turn as usual. Pick 40 fps itself, not Automatic, which changes the cap by the scene and ends a window
+with it. It doesn't run beside `SP_CAP_QUEUE=ab`, which changes the same windows, and `SP_POOL_CORES` stands aside for it.
+
+**Without a cap** a frame is late when it's shown more than one and a half refreshes at 60 Hz after the one before, by the
+drawable's own `presentedTime`. The trial listens for that in every window, baselines too, and presents nothing differently.
+Where the phone can't hold 60 fps by itself, the baselines are late and no policy starts.
+
+**It leaves a policy** as soon as more than 5% of a window's frames are late, and doesn't use it again after the second time.
+Once can be iOS, which takes a 40 fps cap's screen rate away for a few seconds now and then: `asked the screen for` and
+`display not following` lines near it say so. It also ends one when the cap changes, Low Power Mode comes on, or the app
+leaves the foreground. What it changed is undone before the window's lines are written, then read back from the kernel. Until
+all of it reads as before, no policy starts, and after five windows of play the trial stops and says to start the app again.
+
+The line comes after the window's others (made-up figures):
+
+```
+clock trial: 2 "main low, pool utility", 31.0 s, cap 40 fps, late 3 of 1238 (0.2%) | main 18.1 ms/frame, 16% fast at 3.10 GHz, 1.3 per cycle, 5.2 mJ/frame | pool 27.3 ms/frame, 0% fast at ? GHz, ? per cycle, 3.8 mJ/frame | all 14.5 mJ/frame, 5.5 of it neither | presents from 0x11 | main raised in 610 of 1238 frames, now after 14.2 ms | undone | next: 0 "baseline"
+```
+
+Without a cap it says `cap 60 fps` and `no cap`. Compare a policy with the mean of the two baselines around it, and read
+`stats:` for the power of the whole phone. Leave out a policy whose two baselines differ, and any window with a loading screen.
+
+- **The undo decided what's here.** In [XNU](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/thread_policy.c),
+  any thread policy but the class itself takes a thread out of its class for good. So the main thread only changes class, and a
+  pool thread that has a class is left alone.
+- **The main thread changes its class in a run loop block.** From a main queue block it doesn't last: libdispatch gives the
+  thread its old class back afterwards. It's looked at every second.
+- **A priority is read back more than once.** The kernel lends a thread that holds a lock the priority of one that waits for it.
+- **An override isn't always at once.** On an M4 a raised thread was on a fast core within 0.1 ms in an app with other work
+  going on. One that never waits, alone in its app, mostly stayed for the rest of its turn, about 7 ms.
+- **A low thread's timers are late,** by more than a frame at times. The client waits for a drawable, not for a timer, but a
+  sleep on the main thread would show as late frames.
+- **The threads that present** are the system's own workers, which nothing outside can lower. `presents from` says their class
+  and `neither` the energy of all but the main thread and the pool, which is where the third policy differs from the second.
+  The audio threads are never touched: a dropout is worse than what they use.
+
+`ClockTrialTests` runs it on a toy client on the Mac, with every class and priority read from the kernel: the order, the undo,
+the early exit, the raising, and nothing at all when it's off. `CommitClassTests` runs `spcommit.m` on the Mac's own Metal.
 
 ## Logs and diagnostics
 

@@ -54,18 +54,30 @@
 # SP_GPU_DUMP=<seconds> has the Metal shim (shims/metal/spgpudump.m) write down what two whole frames ask of the
 # GPU, that often (1: every 60 s), with GPU times (SP_GPU_DUMP=60,notimes: without; 60,split: of each dispatch in a
 # short compute encoder too); scripts/gpudump.py reads them.
-# SP_DEPTH_DRAW=1 has the Metal shim (shims/metal/spdepthdraw.m, an experiment) draw a whole depth copy in the pass that
-# loads it, instead of copying it first; ab: on and off in turn, with both's GPU time in the log (scripts/depthdraw.py).
-# SP_COLOR_DRAW=1 has it (shims/metal/spcolordraw.m, an experiment) draw a pass straight into the copy the next pass
-# reads, instead of copying it there; ab as for SP_DEPTH_DRAW, of which only one at a time.
+# SP_DEPTH_DRAW=0 stops the Metal shim (shims/metal/spdepthdraw.m) drawing a whole depth copy in the pass that loads it,
+# instead of copying it first, as it does on iPhone and iPad; 1: on, on the headset too, with more in the log; ab: on and off in turn, with both's GPU time in the log (scripts/depthdraw.py).
+# SP_COLOR_DRAW=0 stops it (shims/metal/spcolordraw.m) drawing a pass straight into the copy the next pass reads, instead
+# of copying it there; 1 and ab as for SP_DEPTH_DRAW, ab for only one at a time.
 # SP_HITCH_STACKS=<ms> has the AppKit shim (shims/appkit/sphitch.m) log what the main thread was doing in each
 # frame longer than that (1: 80 ms, at least 50), as "hitch:" records with stacks in Documents/spconsole.log.
 # SP_THREAD_REPORT=<seconds> has the AppKit shim (shims/appkit/spthreads.m) log per-thread CPU, fast-core share,
-# context switches and wakeups, and stacks of the busiest non-main threads every N s (1: 30 s, 5..600 s).
+# context switches and wakeups, the unnamed threads' dispatch queues, and stacks of the busiest non-main threads
+# every N s (1: 30 s, 5..600 s).
+# SP_MAIN_SAMPLES=<n> (with SP_THREAD_REPORT on; 1: 60, max 240) takes n jittered samples of the main thread
+# across each report interval and summarizes where it ran, waited, and spent its clock/instructions/energy.
 # SP_MEMORY_TAGS=<seconds> has the AppKit shim (shims/system/spmemtags.h) log once, that long after the game's first
 # frame (1: 240 s), how much memory it has of each kind; <seconds>,malloc: and how much of malloc's is in use.
+# SP_POWER_METER=<seconds> has the launcher (apps/client/sppower.m) log the whole device's power once a stats window
+# ("power:" lines), from the battery's gauge, read that often through the helper (1: 10 s, 5..60 s).
+# SP_WAIT_REPORT=1 has the launcher bind the client's __ulock_wait and __ulock_wake to counting ones
+# (shims/system/spwait.h), and logs a "waits:" line a stats window: how often its threads sleep and wake, and the cost.
 # SP_STAY_CONNECTED=awake has the AppKit shim (shims/appkit/spstay.m, an experiment, iPad and iPhone) keep the game
 # running for up to 5 minutes while another app is in front, by playing silence; "away:" lines say how it went.
+# SP_CLOCK_TRIAL=1, 2, or 3 has the AppKit shim (spclock.m, a measuring tool) put the client's worker pool, that and the
+# main thread, or all but the audio threads, on the slow cores in every other stats window, beginning with that one; use
+# it with SP_MAIN_QOS=1.
+# SP_POOL_CORES=1 has the AppKit shim (sppool.m, an experiment) keep the client's worker pool on the slow cores while a
+# frame rate cap holds.
 # SP_MAIN_QOS=1 has the launcher (spmainqos.h, an experiment) keep the main thread in the user-interactive class, which
 # the client's own priority call takes it out of; "guest: qos:" lines say so.
 set -e
@@ -99,11 +111,16 @@ fi
 [ -n "$SP_COLOR_DRAW" ] && export DEVICECTL_CHILD_SP_COLOR_DRAW=$SP_COLOR_DRAW
 [ -n "$SP_HITCH_STACKS" ] && export DEVICECTL_CHILD_SP_HITCH_STACKS=$SP_HITCH_STACKS
 [ -n "$SP_THREAD_REPORT" ] && export DEVICECTL_CHILD_SP_THREAD_REPORT=$SP_THREAD_REPORT
+[ -n "$SP_MAIN_SAMPLES" ] && export DEVICECTL_CHILD_SP_MAIN_SAMPLES=$SP_MAIN_SAMPLES
 [ -n "$SP_MEMORY_TAGS" ] && export DEVICECTL_CHILD_SP_MEMORY_TAGS=$SP_MEMORY_TAGS
+[ -n "$SP_POWER_METER" ] && export DEVICECTL_CHILD_SP_POWER_METER=$SP_POWER_METER
+[ -n "$SP_WAIT_REPORT" ] && export DEVICECTL_CHILD_SP_WAIT_REPORT=$SP_WAIT_REPORT
 [ -n "$SP_STAY_CONNECTED" ] && export DEVICECTL_CHILD_SP_STAY_CONNECTED=$SP_STAY_CONNECTED
 [ -n "$SP_AUDIO_DIAG" ] && export DEVICECTL_CHILD_SP_AUDIO_DIAG=$SP_AUDIO_DIAG
 [ -n "$SP_AUDIO_RATE" ] && export DEVICECTL_CHILD_SP_AUDIO_RATE=$SP_AUDIO_RATE
 [ -n "$SP_AUDIO_BUFFER_FRAMES" ] && export DEVICECTL_CHILD_SP_AUDIO_BUFFER_FRAMES=$SP_AUDIO_BUFFER_FRAMES
+[ -n "$SP_CLOCK_TRIAL" ] && export DEVICECTL_CHILD_SP_CLOCK_TRIAL=$SP_CLOCK_TRIAL
+[ -n "$SP_POOL_CORES" ] && export DEVICECTL_CHILD_SP_POOL_CORES=$SP_POOL_CORES
 [ -n "$SP_MAIN_QOS" ] && export DEVICECTL_CHILD_SP_MAIN_QOS=$SP_MAIN_QOS
 [ -n "$SP_QOS_SHAPE" ] && export DEVICECTL_CHILD_SP_QOS_SHAPE=$SP_QOS_SHAPE
 [ -n "$SP_QOS_OBSERVE" ] && export DEVICECTL_CHILD_SP_QOS_OBSERVE=$SP_QOS_OBSERVE

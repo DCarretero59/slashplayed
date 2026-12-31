@@ -39,8 +39,13 @@ typedef id (*sp_gpu_drawable_fn)(id, SEL);
 
 static void sp_stats_record_commit(id<MTLCommandBuffer> cb);  // spframe.m
 static void sp_stats_drawable(uint64_t ns);  // spframe.m
+static void spml_waits(BOOL begins);  // spmainlow.m
 static void sp_aside_attach(id<MTLDevice> dev);  // spaside.m, and the next
 static BOOL sp_aside_bring_back(void);
+#if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
+static void sp_hang_enter_background(void);  // sphang.m
+static void sp_hang_enter_foreground(void);  // sphang.m
+#endif
 
 static pthread_mutex_t sp_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sp_gpu_cond = PTHREAD_COND_INITIALIZER;
@@ -270,9 +275,11 @@ static id sp_gpu_next_drawable(id self, SEL _cmd) {
     }
     sp_gpu_drawable_fn orig = (sp_gpu_drawable_fn)atomic_load_explicit(&sp_gpu_next_drawable_orig_imp, memory_order_acquire);
     if (!orig) return nil;
+    spml_waits(YES);
     uint64_t t = sp_gpu_now_ns();
     id d = orig(self, _cmd);
     uint64_t nd_ns = sp_gpu_now_ns() - t;
+    spml_waits(NO);
     sp_stats_drawable(nd_ns);
 #if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
     if (d) sp_thermal_on_next_drawable(self, d, nd_ns);
@@ -419,6 +426,9 @@ static void sp_gpu_enter_background(void) {
     sp_gpu_say([NSString stringWithFormat:@"paused for background (drained %lu in-flight buffer%s in %.1f ms%s)",
                 (unsigned long)pending.count, pending.count == 1 ? "" : "s", elapsed_ms,
                 timed_out ? ", drain timed out" : ""]);
+#if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
+    sp_hang_enter_background();
+#endif
 }
 
 static void sp_gpu_enter_foreground(void) {
@@ -449,4 +459,7 @@ static void sp_gpu_enter_foreground(void) {
     NSString *drop_note = dropped ? [NSString stringWithFormat:@", %llu main-thread skipped", (unsigned long long)dropped] : @"";
     sp_gpu_say([NSString stringWithFormat:@"resumed for foreground (parked %llu worker call%s%@)",
                 (unsigned long long)parked, parked == 1 ? "" : "s", drop_note]);
+#if !defined(SP_GPU_TEST_HARNESS) && !defined(SP_ASIDE_TEST_HARNESS)
+    sp_hang_enter_foreground();
+#endif
 }

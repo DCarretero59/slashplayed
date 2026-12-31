@@ -22,6 +22,7 @@ static BOOL sp_gpu_is_main_thread(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "../../../shims/appkit/spgpu.m"
+static void spml_waits(BOOL begins) { (void)begins; }
 #include "../../../shims/appkit/spframe.m"
 #pragma clang diagnostic pop
 

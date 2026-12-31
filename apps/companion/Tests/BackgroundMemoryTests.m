@@ -10,6 +10,7 @@
 static void sp_thermal_flush_for_background(void) {}
 static void sp_stats_record_commit(id<MTLCommandBuffer> cb) { (void)cb; }
 static void sp_stats_drawable(uint64_t ns) { (void)ns; }
+static void spml_waits(BOOL begins) { (void)begins; }
 
 // A disk that fills up after so many bytes.
 static uint64_t test_disk = UINT64_MAX;
@@ -54,6 +55,10 @@ static void *test_calloc(size_t n, size_t size) { return test_no_calloc ? NULL :
 static uint64_t test_available, test_footprint;
 static uint64_t sp_aside_available(void) { return test_available; }
 static uint64_t sp_aside_footprint(void) { return test_footprint; }
+static uint64_t test_saved;  // the lowest limit an earlier launch wrote down
+static int test_saves;
+static uint64_t sp_aside_saved(void) { return test_saved; }
+static void sp_aside_save(uint64_t limit) { test_saved = limit; test_saves++; }
 #define SP_ASIDE_TEST_HARNESS 1
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -115,7 +120,7 @@ static void limits(uint64_t footprint, uint64_t limit) {
     // The same limit at launch as now: nothing may be hooked.
     Method m = class_getInstanceMethod(object_getClass(dev), @selector(newTextureWithDescriptor:));
     IMP before = method_getImplementation(m);
-    sp_aside_lowest = 0;
+    sp_aside_lowest = test_saved = 0;
     limits(7 * MB, HIGHER);
     sp_aside_note_limit();
     sp_aside_attach(dev);
@@ -142,7 +147,8 @@ static void limits(uint64_t footprint, uint64_t limit) {
     test_slow_from = INT64_MAX;
     limits(6191 * MB, HIGHER);
     SEL s = self.invocation.selector;
-    if (s == @selector(testDecisions) || s == @selector(testAMakerALaterSystemAddsIsNoticed)) return;
+    if (s == @selector(testDecisions) || s == @selector(testTheLowerLimitOfAnEarlierLaunch) ||
+        s == @selector(testAMakerALaterSystemAddsIsNoticed)) return;
     if (!dev) XCTSkip(@"no Apple GPU with BC textures, placement heaps, and purgeable memory");
     XCTAssertNotNil(sp_aside_device);
 }
@@ -373,6 +379,80 @@ static NSString *said(void (^run)(void)) {
     sp_aside_note_limit();
     test_available = was;
     XCTAssertEqual(sp_aside_lowest, LOWER);
+}
+
+// Started again from its own start screen, a game has the foreground's limit from the first event on.
+- (void)testTheLowerLimitOfAnEarlierLaunch {
+    uint64_t lowest = sp_aside_lowest, highest = sp_aside_highest;
+    void (^launch)(uint64_t) = ^(uint64_t limit) {
+        sp_aside_lowest = sp_aside_highest = 0;
+        limits(7 * MB, limit);
+        sp_aside_note_limit();
+    };
+    test_saved = 0;
+    launch(HIGHER);
+    XCTAssertFalse(sp_aside_limit_drops(sp_aside_lowest, sp_aside_highest));  // nothing is known yet
+    limits(4000 * MB, LOWER);  // away
+    sp_aside_note_limit();
+    XCTAssertEqual(test_saved, LOWER);
+    launch(HIGHER);
+    XCTAssertEqual(sp_aside_lowest, LOWER);
+    XCTAssertTrue(sp_aside_limit_drops(sp_aside_lowest, sp_aside_highest));
+    // A few MB apart is the same limit: nothing to write.
+    test_saves = 0;
+    launch(LOWER - 3 * MB);
+    launch(LOWER + 3 * MB);
+    XCTAssertEqual(test_saves, 0);
+    launch(LOWER - 1024 * MB);
+    XCTAssertEqual(test_saved, LOWER - 1024 * MB);
+    // One limit, as on an M1 iPad.
+    test_saved = 0;
+    launch(HIGHER);
+    launch(HIGHER);
+    XCTAssertFalse(sp_aside_limit_drops(sp_aside_lowest, sp_aside_highest));
+    sp_aside_lowest = lowest;
+    sp_aside_highest = highest;
+}
+
+// The Duo, 6,143 MB in use as the player left: the limit fell to that before the scene was in the background.
+- (void)testVeryNearTheLimitItGoesBeforeTheBackground {
+    XCTAssertTrue(sp_aside_too_close(6143 * MB, LOWER, HIGHER));
+    XCTAssertFalse(sp_aside_too_close(6015 * MB, LOWER, HIGHER));
+    XCTAssertFalse(sp_aside_too_close(8100 * MB, HIGHER, HIGHER));
+    NSMutableArray *all = [NSMutableArray new];
+    for (int i = 0; i < 24; i++) [all addObject:[dev newBufferWithLength:32 << 20 options:MTLResourceStorageModePrivate]];
+    NSArray *before = [self filled:all];
+
+    limits(6000 * MB, HIGHER);  // Control Center, with some room: the game runs on
+    sp_aside_leave_early(SP_ASIDE_MARGIN);
+    XCTAssertFalse(sp_gpu_is_paused());
+    XCTAssertNil(sp_aside_items);
+
+    limits(6143 * MB, HIGHER);
+    sp_aside_leave_early(SP_ASIDE_MARGIN);
+    XCTAssertTrue(sp_gpu_is_paused());
+    NSUInteger n = sp_aside_items.count;
+    XCTAssertGreaterThan(n, 0u);
+    limits(5870 * MB, LOWER);
+    [self leave];  // and then the background, where there's nothing more to do
+    XCTAssertEqual(sp_aside_items.count, n);
+    XCTAssertEqual(purge(2), (n + 1) / 2);
+    limits(5870 * MB, HIGHER);
+    [self comeBack];
+    [self check:all are:before];
+}
+
+// The limit has already fallen when the scene is told it's in the background, as at 415 MB left on the Duo.
+- (void)testTheLimitMayHaveFallenAlready {
+    NSMutableArray *all = [NSMutableArray new];
+    for (int i = 0; i < 24; i++) [all addObject:[dev newBufferWithLength:32 << 20 options:MTLResourceStorageModePrivate]];
+    NSArray *before = [self filled:all];
+    limits(5950 * MB, LOWER);
+    [self leave];
+    XCTAssertGreaterThan(sp_aside_items.count, 0u);
+    limits(5870 * MB, HIGHER);
+    [self comeBack];
+    [self check:all are:before];
 }
 
 - (void)testWithRoomNothingIsTouched {

@@ -1,6 +1,6 @@
 // The launcher's whole wait for the loopback VPN (sp_vpn_wait: spvpn.m and spconnect.m themselves) on the Mac,
 // against a made-up device: its network, VPNs, interfaces, defaults, and UIKit are this file's, so nothing here
-// reads or changes the Mac's. 10.7.0.1 is ports of our own on 127.0.0.1. Built for Mac Catalyst, for UIKit's headers:
+// reads or changes the Mac's. 10.7.0.1 is a port of our own on 127.0.0.1, or nobody (`silence`). Built for Mac Catalyst, for UIKit's headers:
 //   clang -target arm64-apple-ios26.0-macabi -isysroot "$SDK" -iframework "$SDK/System/iOSSupport/System/Library/Frameworks"
 //     -fobjc-arc -O1 -framework UIKit -framework Foundation -framework CFNetwork -framework NetworkExtension
 //     apps/client/vpntest/wait.m -o wait   (SDK: the macOS one)
@@ -14,14 +14,35 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <os/lock.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include "../../../shims/appkit/test/sleep.h"
 
 static NSMutableDictionary<NSString *, NSString *> *keys;
 static double num(NSString *k, double otherwise) { return keys[k] ? keys[k].doubleValue : otherwise; }
 static NSString *word(NSString *k, NSString *otherwise) { return keys[k] ?: otherwise; }
 static double began;
 static double at(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9 - began; }
+// Timers and a run loop that end when they were asked to, as usleep does here (sleep.h). In a process held at the utility
+// class, as on GitHub's hosted Mac, a dispatch_after of 100 ms took 250 and a run loop's 20 ms took 167, so a wait with
+// five of them in a row came out half a second late. A strict timer isn't put off: 100.1 and 20.1.
+static dispatch_source_t exact_timer(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t f) {
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, queue);
+    dispatch_source_set_timer(t, when, DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(t, f);
+    dispatch_resume(t);
+    return t;
+}
+static void exact_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t f) {
+    __block dispatch_source_t t = exact_timer(when, queue, ^{
+        dispatch_source_cancel(t);
+        t = nil;
+        f();
+    });
+}
+#define dispatch_after exact_after
 static void in(double seconds, void (^f)(void)) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_main_queue(), f); }
 
 // ---- the device's VPNs
@@ -39,14 +60,74 @@ static void turn_other_off(void) {
     if (other(2)) turnedOff++, otherGone = YES;
 }
 
-static struct sockaddr_in answers, silent;
+// A connect that nobody answers, as while the VPN is off: fd becomes one end of a pair of sockets with no room left in it,
+// so it isn't ready until the other end is read. (A port of ours whose queue is full drops every SYN too, but only on a Mac
+// whose firewall is in stealth mode, net.inet.tcp.blackhole: any other answers with a reset.)
+enum { SILENT = 512 };
+static struct { int far; double began; } silents[SILENT];
+static int silent_count;
+static BOOL awake;  // `wakes`: the VPN answers from now on
+static os_unfair_lock silent_lock = OS_UNFAIR_LOCK_INIT;
+static BOOL silence(int fd) {
+    os_unfair_lock_lock(&silent_lock);
+    BOOL is = !awake;
+    if (is) {
+        int pair[2], least = 1024;
+        if (silent_count == SILENT || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
+        setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &least, sizeof least);
+        fcntl(pair[0], F_SETFL, O_NONBLOCK);
+        fcntl(pair[1], F_SETFL, O_NONBLOCK);
+        static const char full[1024];
+        while (write(pair[0], full, sizeof full) > 0) {}
+        while (write(pair[0], full, 1) > 0) {}
+        if (dup2(pair[0], fd) < 0) abort();
+        close(pair[0]);
+        silents[silent_count].far = pair[1];
+        silents[silent_count++].began = at();
+    }
+    os_unfair_lock_unlock(&silent_lock);
+    return is;
+}
+// Every connect made so far gets its answer the next time its SYN is sent again: so long after the connect began, measured
+// on macOS 27.3 against a port that woke up.
+static const double again[] = {0.07, 0.17, 0.37, 0.62, 1.1, 2.06, 3.98};
+static double answer_at(double began, double woke) {
+    for (size_t i = 0; i < sizeof again / sizeof *again; i++) if (began + again[i] >= woke) return began + again[i];
+    return INFINITY;
+}
+static void wake(void) {
+    os_unfair_lock_lock(&silent_lock);
+    awake = YES;
+    int n = silent_count;
+    double woke = at();
+    os_unfair_lock_unlock(&silent_lock);
+    for (BOOL left = YES; left; usleep(5000)) {
+        left = NO;
+        for (int i = 0; i < n; i++) {
+            if (silents[i].far < 0) continue;
+            if (at() < answer_at(silents[i].began, woke)) {
+                left = YES;
+                continue;
+            }
+            char bytes[4096];
+            while (read(silents[i].far, bytes, sizeof bytes) > 0) {}
+            silents[i].far = -1;
+        }
+    }
+}
+
+static struct sockaddr_in answers;
 static int fake_connect(int fd, const struct sockaddr *a, socklen_t size) {
     BOOL loop = (own == NEVPNStatusConnected && !ownDead) || (other(0) && [word(@"other", @"") isEqual:@"loop"]);
     if (!loop && num(@"unreachable", 0)) {
         errno = ENETUNREACH;
         return -1;
     }
-    struct sockaddr_in to = loop ? answers : silent;
+    if (!loop && silence(fd)) {
+        errno = EINPROGRESS;
+        return -1;
+    }
+    struct sockaddr_in to = answers;
     if (loop && num(@"refuse", 0)) to.sin_port = htons(1);  // which nothing listens on
     return connect(fd, (struct sockaddr *)&to, sizeof to);
 }
@@ -159,7 +240,10 @@ static void (^screenUseOwn)(BOOL), (^screenKeepMine)(void);
         });
     }
 }
-- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))then { then(); }
+- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))then {
+    line(@"DISMISS");
+    then();
+}
 @end
 @interface FakeWindow : NSObject
 @property FakeController *rootViewController;
@@ -215,7 +299,12 @@ static void (^screenUseOwn)(BOOL), (^screenKeepMine)(void);
 
 int sp_traced(void) { return 0; }  // Test the normal launch path without a debugger.
 void sp_launch_say(NSString *s) { line(s); }
-static void pump_loop(double seconds) { CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, true); }
+static void pump_loop(double seconds) {
+    dispatch_source_t t = exact_timer(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_global_queue(0, 0),
+                                      ^{ CFRunLoopStop(CFRunLoopGetMain()); });
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds + 1, true);
+    dispatch_source_cancel(t);
+}
 void (^sp_launch_uikit(void))(double) {
     static BOOL up;
     if (!up) usleep(num(@"uikit", 0) * 1e6);
@@ -239,12 +328,11 @@ void sp_screen_status(UIViewController *screen, NSString *text) { line([@"SHOW "
 UIViewController *sp_net_screen(NSString *noun, void (^startAnyway)(void)) { return nil; }
 NSString *sp_device_noun(void) { return @"iPhone"; }
 
-static int listener(struct sockaddr_in *a, int queue) {
+static void listener(struct sockaddr_in *a, int queue) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     socklen_t size = sizeof *a;
     *a = (struct sockaddr_in){.sin_len = size, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     if (bind(fd, (struct sockaddr *)a, size) || listen(fd, queue) || getsockname(fd, (struct sockaddr *)a, &size)) abort();
-    return fd;
 }
 
 static void end(NSString *how) {
@@ -253,7 +341,19 @@ static void end(NSString *how) {
     _exit(0);
 }
 
+// Returns once sleeps end on time, after 10 s at most. The tests start a hundred of these at once, and on a machine with
+// few cores one that's timed while the rest still load misses what's due in its first quarter of a second.
+static void settle(void) {
+    double from = at();
+    for (int calm = 0; calm < 5 && at() < from + 10;) {
+        double t = at();
+        usleep(10000);
+        calm = at() < t + 0.015 ? calm + 1 : 0;
+    }
+}
+
 int main(int argc, char **argv) {
+    settle();  // before the fork: a second process has a clock of its own
     @autoreleasepool {
         keys = [NSMutableDictionary dictionary];
         for (int i = 1; i < argc; i++) {
@@ -269,20 +369,15 @@ int main(int argc, char **argv) {
             kill(getppid(), SIGCONT);
             _exit(0);
         }
-        // Listening with its queue full, a port drops every SYN, as the network does while the VPN is off.
+        // The silent connects' other ends stay open; the least a process may have open is 256.
+        struct rlimit files = {.rlim_cur = 2 * SILENT, .rlim_max = 2 * SILENT};
+        setrlimit(RLIMIT_NOFILE, &files);
         listener(&answers, 64);
-        int off = listener(&silent, 1);
-        for (int i = 0; i < 4; i++) {
-            int c = socket(AF_INET, SOCK_STREAM, 0);
-            fcntl(c, F_SETFL, O_NONBLOCK);
-            connect(c, (struct sockaddr *)&silent, sizeof silent);
-        }
-        usleep(20000);
-        // The first connect answered late (its SYN is sent again every second), through the other VPN.
+        // The first connect answered late, through the other VPN.
         if (num(@"wakes", 0))
             dispatch_async(dispatch_get_global_queue(0, 0), ^{
                 usleep(num(@"wakes", 0) * 1e6);
-                for (;;) close(accept(off, NULL, NULL));
+                wake();
             });
         NSDictionary *states = @{@"off": @(NEVPNStatusDisconnected), @"on": @(NEVPNStatusConnected), @"dead": @(NEVPNStatusConnected),
                                  @"connecting": @(NEVPNStatusConnecting), @"disconnecting": @(NEVPNStatusDisconnecting)};

@@ -56,7 +56,7 @@ Every question to the device is a `devicectl` run of its own, about 0.2 s each, 
 nothing to do and one game Play makes twelve: the paired devices, the app, the disk image's version, all of
 `Library/`, the client's stamp and source, the running processes, all of `Documents/`,
 `Library/` again, `.build.info`, the delete list (sent, empty), and the lock (each game more is two more). `PlayTests`
-pins the list, running `Pipeline` itself against a made-up device (`PlayHarness`, `fake-devicectl.py`).
+pins the list, running `Pipeline` itself against a made-up device (`PlayHarness`, `fake-devicectl.c`).
 
 An answer is never kept for later. Two are used twice, by the step that asked and, once, by the one right
 after it (`Pipeline.takeLibrary`): the pairing check's listing of `Library/` also finds the clients

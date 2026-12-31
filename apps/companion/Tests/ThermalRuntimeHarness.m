@@ -64,6 +64,19 @@ static _Atomic int sp_test_sleep_count;
 static double sp_test_last_sleep_s;
 static double sp_test_total_sleep_s;
 static double sp_test_sleep_overshoot_s;
+static int sp_test_phone_high_refresh;
+static _Atomic int sp_test_low_power_mode;
+static _Atomic int sp_test_screen_rate;
+static _Atomic int sp_test_instr_readable = 1;
+static _Atomic uint64_t sp_test_instructions;
+
+static void sp_screen_rate_want(int fps) { atomic_store(&sp_test_screen_rate, fps); }
+
+static BOOL sp_thermal_read_instructions(uint64_t *instructions_out) {
+    if (!atomic_load_explicit(&sp_test_instr_readable, memory_order_acquire)) return NO;
+    if (instructions_out) *instructions_out = atomic_load_explicit(&sp_test_instructions, memory_order_acquire);
+    return YES;
+}
 
 static BOOL sp_gpu_is_paused(void) {
     return atomic_load_explicit(&sp_test_gpu_paused, memory_order_acquire) != 0;
@@ -94,6 +107,9 @@ static void sp_thermal_sleep_seconds(double s) {
 // first inclusion of spthermal.h (matching libspAppKit.m's unity build).
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
+// sppool.m's: what it's told about each shown frame.
+static int sp_test_pool_frames, sp_test_pool_late, sp_test_pool_fps;
+static void sp_pool_shown(BOOL late, int fps) { sp_test_pool_frames++, sp_test_pool_late += late, sp_test_pool_fps = fps; }
 #include "../../../shims/appkit/spthermal.m"
 #pragma clang diagnostic pop
 
@@ -188,13 +204,22 @@ static void sp_thermal_sleep_seconds(double s) {
 @implementation SPThermalRuntimeHarness
 
 + (void)resetWithDisplayHz:(NSInteger)hz {
+    [self resetWithDisplayHz:hz isPhone:NO phoneHighRefresh:NO];
+}
+
++ (void)resetWithDisplayHz:(NSInteger)hz isPhone:(BOOL)isPhone phoneHighRefresh:(BOOL)phoneHighRefresh {
     dispatch_sync(sp_thermal_present_queue(), ^{
         [sp_thermal_deferred_queue removeAllObjects];
     });
     os_unfair_lock_lock(&sp_thermal_lock);
     memset(&sp_thermal_st, 0, sizeof sp_thermal_st);
+    memset(&sp_thermal_auto, 0, sizeof sp_thermal_auto);
+    sp_thermal_auto_gen++;
     sp_thermal_pacer_reset(&sp_thermal_pacer, 0);
     memset(&sp_thermal_latency, 0, sizeof sp_thermal_latency);
+    sp_thermal_cadence_reset(&sp_thermal_cadence);
+    memset(&sp_thermal_shown, 0, sizeof sp_thermal_shown);
+    sp_test_pool_frames = sp_test_pool_late = sp_test_pool_fps = 0;
     sp_thermal_cap_mode = SP_CAP_QUEUE_OFF;
     sp_thermal_started = NO;
     sp_thermal_timing_gen = 0;
@@ -223,6 +248,9 @@ static void sp_thermal_sleep_seconds(double s) {
     atomic_store_explicit(&sp_thermal_cached_cap_packed, 0, memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_cached_hz, 0, memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_feature_active, 0, memory_order_relaxed);
+    atomic_store_explicit(&sp_thermal_auto_active, 0, memory_order_release);
+    atomic_store_explicit(&sp_thermal_auto_late_60, 0, memory_order_relaxed);
+    atomic_store_explicit(&sp_thermal_auto_stalls, 0, memory_order_relaxed);
     atomic_store_explicit(&sp_thermal_client_layer, NULL, memory_order_relaxed);
     os_unfair_lock_unlock(&sp_thermal_lock);
 
@@ -235,6 +263,12 @@ static void sp_thermal_sleep_seconds(double s) {
     sp_test_last_sleep_s = 0.0;
     sp_test_total_sleep_s = 0.0;
     sp_test_sleep_overshoot_s = 0.0;
+    sp_test_phone_high_refresh = phoneHighRefresh ? 1 : 0;
+    atomic_store_explicit(&sp_test_low_power_mode, 0, memory_order_release);
+    atomic_store(&sp_test_screen_rate, 0);
+    atomic_store_explicit(&sp_test_instr_readable, 1, memory_order_release);
+    atomic_store_explicit(&sp_test_instructions, 0, memory_order_release);
+    SPTestUIDevice.currentDevice.userInterfaceIdiom = isPhone ? SPTestUserInterfaceIdiomPhone : SPTestUserInterfaceIdiomPad;
 
     SPTestScreen *screen = [SPTestScreen new];
     screen.maximumFramesPerSecond = hz;
@@ -243,6 +277,22 @@ static void sp_thermal_sleep_seconds(double s) {
     SPTestWindow *win = [SPTestWindow new];
     win.windowScene = scene;
     sp_window = win;
+}
+
++ (int)screenRateWanted {
+    return atomic_load(&sp_test_screen_rate);
+}
+
++ (void)setLowPowerMode:(BOOL)enabled {
+    atomic_store_explicit(&sp_test_low_power_mode, enabled ? 1 : 0, memory_order_release);
+    sp_thermal_on_state_change();
+}
+
++ (int)lowPowerCapped {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    int capped = sp_thermal_is_low_power_capped(&sp_thermal_st);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return capped;
 }
 
 + (void)attachLayer:(id)layer {
@@ -280,7 +330,7 @@ static void sp_thermal_sleep_seconds(double s) {
                        options:(int *)optionsOut
                       capacity:(int)optionsCapacity
                    optionCount:(int *)optionCountOut {
-    sp_thermal_quick_status(userCapOut, saverOnOut, effectiveFpsOut, thermalCapOut,
+    sp_thermal_quick_status(userCapOut, saverOnOut, effectiveFpsOut, thermalCapOut, NULL,
                             inactiveOut, capEnvOut, saverEnvOut,
                             optionsOut, optionsCapacity, optionCountOut);
 }
@@ -415,6 +465,55 @@ static void sp_thermal_sleep_seconds(double s) {
     char buf[128];
     if (!sp_thermal_take_latency_line(buf, sizeof buf)) return nil;
     return [NSString stringWithUTF8String:buf];
+}
+
++ (NSString *)poolFrames {
+    return [NSString stringWithFormat:@"%d frames, %d late, %d fps", sp_test_pool_frames, sp_test_pool_late, sp_test_pool_fps];
+}
+
++ (nullable NSString *)takeShownLine {
+    char buf[160];
+    if (!sp_thermal_take_shown_line(buf, sizeof buf)) return nil;
+    return [NSString stringWithUTF8String:buf];
+}
+
++ (void)setInstructionsReadable:(BOOL)readable {
+    atomic_store_explicit(&sp_test_instr_readable, readable ? 1 : 0, memory_order_release);
+}
+
++ (void)setInstructions:(uint64_t)instructions {
+    atomic_store_explicit(&sp_test_instructions, instructions, memory_order_release);
+}
+
++ (void)addMillionsOfInstructions:(double)millions {
+    if (millions > 0.0)
+        atomic_fetch_add_explicit(&sp_test_instructions, (uint64_t)(millions * 1e6), memory_order_acq_rel);
+}
+
++ (void)notePresentGapNs:(uint64_t)gapNs {
+    sp_thermal_note_present_gap(gapNs);
+}
+
++ (void)autoTickWithTotalFrames:(uint64_t)totalFrames activeMode:(BOOL)activeMode {
+    sp_thermal_auto_tick(totalFrames, activeMode ? 1 : 0);
+}
+
++ (int)autoWantedFlag {
+    return sp_thermal_auto_wanted();
+}
+
++ (int)autoCurrentRate {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    int r = sp_thermal_auto.rate;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return r;
+}
+
++ (double)autoReturnWaitSeconds {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    double w = sp_thermal_auto.return_wait_s;
+    os_unfair_lock_unlock(&sp_thermal_lock);
+    return w;
 }
 
 @end

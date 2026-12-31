@@ -529,13 +529,13 @@ final class BlizzardCDNTests: XCTestCase {
     /// A request that drops is followed by one for the rest: from the first chunk not written yet, on the next
     /// server (here one that doesn't have the file), so nothing that arrived whole is asked for again.
     func testLauncherPortGoesOnAfterDrops() throws {
-        for at in [0.1, 0.5, 0.95] {
+        try sideBySide([0.1, 0.5, 0.95]) { at in
             let cdn = FakeCDN()
-            let build = addBuild(cdn, seed: 30, chunk: 1000)
-            publish(cdn, "wow_test", build)
+            let build = self.addBuild(cdn, seed: 30, chunk: 1000)
+            self.publish(cdn, "wow_test", build)
             let asked = Asked()
             var drops = 0, arrived = 0
-            let port = try launcherSlice(cdn, "wow_test", build, asked: asked) { _, _, _, body in
+            let port = try self.launcherSlice(cdn, "wow_test", build, asked: asked) { _, _, _, body in
                 let keep = drops < 3 ? max(1500, Int(Double(body.count) * at)) : body.count
                 if drops < 3 { drops += 1 }
                 arrived += min(keep, body.count)
@@ -569,9 +569,9 @@ final class BlizzardCDNTests: XCTestCase {
         let cdn = FakeCDN()
         let build = addBuild(cdn, seed: 32)
         publish(cdn, "wow_test", build)
-        for (keep, why, says) in [(100, nil, "cut short"), (0, "HTTP 500", "HTTP 500")] as [(Int, String?, String)] {
+        try sideBySide([(100, nil, "cut short"), (0, "HTTP 500", "HTTP 500")] as [(Int, String?, String)]) { keep, why, says in
             let asked = Asked()
-            let port = try launcherSlice(cdn, "wow_test", build, asked: asked) { _, _, _, body in (body.prefix(keep), why) }
+            let port = try self.launcherSlice(cdn, "wow_test", build, asked: asked) { _, _, _, body in (body.prefix(keep), why) }
             XCTAssertNil(port.slice)
             XCTAssertTrue(port.problem?.contains(says) == true, port.problem ?? "")
             XCTAssertEqual(asked.ranges.count, 3)
@@ -714,6 +714,8 @@ final class BlizzardCDNTests: XCTestCase {
         var hold = false
     }
 
+    private let teardowns = NSLock()  // servers may be started side by side
+
     /// An HTTP server on 127.0.0.1, one request a connection: `answer` is given its path and range.
     private func serve(_ answer: @escaping @Sendable (String, Range<Int>?) -> Answer) throws -> URL {
         let listener = try NWListener(using: .tcp, on: .any), ready = DispatchSemaphore(value: 0)
@@ -732,7 +734,7 @@ final class BlizzardCDNTests: XCTestCase {
             }
         }
         listener.start(queue: queue)
-        addTeardownBlock { listener.cancel() }
+        teardowns.withLock { addTeardownBlock { listener.cancel() } }
         XCTAssertEqual(ready.wait(timeout: .now() + 10), .success)
         return URL(string: "http://127.0.0.1:\(try XCTUnwrap(listener.port).rawValue)")!
     }
@@ -762,32 +764,32 @@ final class BlizzardCDNTests: XCTestCase {
             ("a redirect to the file", true, { _, _ in Answer(status: 302, length: 0, body: Data(), headers: "Location: /moved\r\n") }),
             ("a redirect to a page", false, { _, _ in Answer(status: 302, length: 0, body: Data(), headers: "Location: /page\r\n") }),
         ]
-        for (name, always, fault) in faults {
-            for every in always ? [false, true] : [false] {
-                let asked = Counter()
-                let base = try serve { path, range in
-                    if path == "/page" { return Answer(status: 200, length: 5, body: Data("hello".utf8)) }
-                    let path = path == "/moved" ? exe : path, moved = path != exe
-                    guard let d = cdn["cdn.test" + path] else { return Answer(status: 404, length: 0, body: Data()) }
-                    guard let range = range?.clamped(to: 0..<d.count) else { return Answer(status: 200, length: d.count, body: d) }
-                    if !moved, range.count > 20_000 || asked.requests > 0, range.upperBound == d.count {
-                        asked.add(range.count)
-                        if every && !name.contains("redirect") || asked.requests == 1 { return fault(d, range) }
-                    }
-                    return Answer(length: range.count, body: d[range])
+        // At once: each has a server and a file of its own, and most of it is the client waiting to try again.
+        let all = faults.flatMap { f in (f.always ? [false, true] : [false]).map { (name: f.0, every: $0, fault: f.2) } }
+        try sideBySide(all) { name, every, fault in
+            let asked = Counter()
+            let base = try self.serve { path, range in
+                if path == "/page" { return Answer(status: 200, length: 5, body: Data("hello".utf8)) }
+                let path = path == "/moved" ? exe : path, moved = path != exe
+                guard let d = cdn["cdn.test" + path] else { return Answer(status: 404, length: 0, body: Data()) }
+                guard let range = range?.clamped(to: 0..<d.count) else { return Answer(status: 200, length: d.count, body: d) }
+                if !moved, range.count > 20_000 || asked.requests > 0, range.upperBound == d.count {
+                    asked.add(range.count)
+                    if every && !name.contains("redirect") || asked.requests == 1 { return fault(d, range) }
                 }
-                let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-bad-\(UUID().uuidString)")
-                defer { try? FileManager.default.removeItem(at: out) }
-                let before = Data("the slice before".utf8)
-                try before.write(to: out)
-                var problem: NSString?
-                let ok = sp_cdn_slice([base.appending(path: "tpr/wow")], build.buildConfig, build.cdnConfig, Self.exePath, "us",
-                                      sp_cdn_session(nil, 1, nil), sp_cdn_stream(1, nil), out.path, nil, &problem)
-                let fails = every && !name.contains("redirect")
-                XCTAssertEqual(ok, !fails, "\(name): \(problem ?? "")")
-                XCTAssertEqual(try Data(contentsOf: out), fails ? before : build.arm64, name)
-                XCTAssertGreaterThan(asked.requests, 0, name)
+                return Answer(length: range.count, body: d[range])
             }
+            let out = FileManager.default.temporaryDirectory.appending(path: "sp-cdn-bad-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: out) }
+            let before = Data("the slice before".utf8)
+            try before.write(to: out)
+            var problem: NSString?
+            let ok = sp_cdn_slice([base.appending(path: "tpr/wow")], build.buildConfig, build.cdnConfig, Self.exePath, "us",
+                                  sp_cdn_session(nil, 1, nil), sp_cdn_stream(1, nil), out.path, nil, &problem)
+            let fails = every && !name.contains("redirect")
+            XCTAssertEqual(ok, !fails, "\(name): \(problem ?? "")")
+            XCTAssertEqual(try Data(contentsOf: out), fails ? before : build.arm64, name)
+            XCTAssertGreaterThan(asked.requests, 0, name)
         }
     }
 

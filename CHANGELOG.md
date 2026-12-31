@@ -8,6 +8,19 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Added
 
+- On 120 Hz ProMotion iPhones, **Settings > Display > Frame Rate** and the in-game two-finger touch
+  menu's **Display** submenu now offer an **Automatic** option (off by default) beside **Unlimited**,
+  **40 fps**, and **30 fps**. It runs at 60 fps in light scenes and drops to 40 fps in heavier areas
+  or crowds to save battery and heat, returning to 60 fps once things quiet down. Low Power Mode,
+  Thermal Saver, and automatic 40 fps fallback continue to apply on top.
+
+- On 120 Hz ProMotion iPhones, **Settings > Display > Frame Rate** and the in-game two-finger touch
+  menu's **Display** submenu now offer a **40 fps** cap between **Unlimited** (which stays at up to
+  60 fps on iPhone) and **30 fps**, giving you a middle-ground choice between smoothness and battery
+  life. While Low Power Mode is on (or if the display cannot hold 40 fps evenly), Slashplayed
+  automatically steps down to 30 fps, and returns to 40 fps by itself once Low Power Mode turns off
+  or the display can hold it again.
+
 - When another VPN is on, Slashplayed's **Use Slashplayed's VPN?** screen now has an unticked **Don't ask
   again** option (off by default) so you can agree once to switch to Slashplayed's VPN automatically at every
   game start (turning your other VPN off and leaving it off afterwards) with no prompt and no extra wait. If
@@ -92,6 +105,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Changed
 
+- On iPhone and iPad, the game's graphics use a little less power for the same picture, most at a high Render
+  Scale: two full-screen copies the game makes in each frame are now drawn in one step with the work around them.
 - Checking for addon updates on the device takes less time if you have many addons you added by hand.
 - The first start of a game with no game data should be shorter on Wi-Fi: Slashplayed now downloads the lists
   of game data the game needs first, many at a time, while you sign in. After a patch it gets the new ones
@@ -160,6 +175,12 @@ All notable changes to Slashplayed are documented here. The format is based on
 - Opening the on-screen keyboard for the first time in a game on iPhone or iPad pauses the game for less
   time. Slashplayed now has iOS load the keyboard behind the loading screen, before the game begins,
   unless a hardware keyboard is connected or memory is tight.
+- Slashplayed now pauses the game's own hang watcher while the game itself is paused in the background
+  and resumes it once frames are flowing again, to prevent the watcher from mistaking a background pause
+  for a hang and spinning a CPU core after you return.
+- Switching to another app from a busy place no longer closes the game on iPhones that allow an app less memory
+  in the background, such as the iPhone Duo. With very much memory in use, the picture now also pauses while
+  Control Center or a notification is open over the game.
 - When your Mac doesn't have enough free space to pack only the games ticked for your iPad, iPhone, or
   Vision Pro, **Copy Game Files from This Mac** now stops before copying anything and tells you how much
   space your Mac needs and has, instead of silently copying all of your Mac's unpacked game files (for

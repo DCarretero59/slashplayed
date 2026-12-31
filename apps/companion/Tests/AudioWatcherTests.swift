@@ -15,13 +15,19 @@ final class AudioWatcherTests: XCTestCase {
         return tool
     }
 
+    /// Each is mostly the time its callbacks are apart.
+    private static let cases = SideBySide(["quiet", "burst", "hang", "cap"]) {
+        _ = try TestShell.check(tool.get().path, [$0])
+    }
+
     override class func tearDown() {
+        cases.finish()
         try? FileManager.default.removeItem(at: scratch)
         super.tearDown()
     }
 
     private func check(_ mode: String) throws {
-        try TestShell.check(Self.tool.get().path, [mode])
+        try Self.cases.result(mode)
     }
 
     func testHealthyOutputHardlyWakesTheWatcher() throws { try check("quiet") }

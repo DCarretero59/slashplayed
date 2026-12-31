@@ -4,8 +4,24 @@ import XCTest
 /// the real library and a client of our own (shims/system/test/memory.c). And what the last of those is about: the alias
 /// of the client's code let go once it's rewritten (shims/system/spalias.h, test/alias.c).
 final class MemoryPartsTests: XCTestCase {
+    /// Each builds what it needs and runs it; the first two take six seconds, most of it waiting.
+    private static let cases = SideBySide(["tags", "alias", "lines", "setjmp"]) {
+        switch $0 {
+        case "tags": try tags()
+        case "alias": try alias()
+        case "lines": try lines()
+        default: try setjmp()
+        }
+    }
+
+    override class func tearDown() {
+        cases.finish()
+        super.tearDown()
+    }
+
     /// SP_MEMORY_TAGS (shims/system/spmemtags.h): known memory under known tags, once, and only when asked.
-    func testTheTags() throws {
+    func testTheTags() throws { try Self.cases.result("tags") }
+    private static func tags() throws {
         let tool = FileManager.default.temporaryDirectory.appending(path: "sp-memtags-\(getpid())").path
         defer { try? FileManager.default.removeItem(atPath: tool) }
         try TestShell.check(ClientAssembly.xcrun,
@@ -15,7 +31,8 @@ final class MemoryPartsTests: XCTestCase {
     }
 
     /// Writes racing with the release, and a kernel that refuses any step of it.
-    func testTheAliasStaysUsable() throws {
+    func testTheAliasStaysUsable() throws { try Self.cases.result("alias") }
+    private static func alias() throws {
         let tool = FileManager.default.temporaryDirectory.appending(path: "sp-alias-\(getpid())").path
         defer { try? FileManager.default.removeItem(atPath: tool) }
         try TestShell.check(ClientAssembly.xcrun,
@@ -24,7 +41,8 @@ final class MemoryPartsTests: XCTestCase {
         try TestShell.check(tool, [])
     }
 
-    func testTheStartsLines() throws {
+    func testTheStartsLines() throws { try Self.cases.result("lines") }
+    private static func lines() throws {
         let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-memory-\(getpid())")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
@@ -41,7 +59,8 @@ final class MemoryPartsTests: XCTestCase {
 
     /// Fast setjmp/longjmp in libspSystem: skips signal syscalls on the normal path, preserves registers,
     /// and restores the pre-signal mask and SS_ONSTACK when longjmp exits a signal handler.
-    func testFastSetjmp() throws {
+    func testFastSetjmp() throws { try Self.cases.result("setjmp") }
+    private static func setjmp() throws {
         let scratch = FileManager.default.temporaryDirectory.appending(path: "sp-setjmp-\(getpid())")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }

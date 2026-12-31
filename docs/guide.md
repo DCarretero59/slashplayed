@@ -289,9 +289,15 @@ update". If no update is out, the companion's **Report It…** opens a pre-fille
 - **The window can vanish** after the headset has been off for a few minutes. Press Play again: it
   stops the running client first. [Details](troubleshooting.md#the-window-vanished).
 - **Heat.** On iPhone and iPad, **Settings > Display** (and the in-game two-finger touch menu's
-  **Display** submenu, live without restarting) offers a **Frame Rate** cap (30 fps on iPhone and
-  60 Hz iPads; 60, 40, or 30 fps on 120 Hz ProMotion iPads), an opt-in **Thermal Saver** toggle, and an
-  opt-in **Performance Overlay** pill showing live frame rate, memory use, and thermal state; picking a
+  **Display** submenu, live without restarting) offers a **Frame Rate** cap (Unlimited or 30 fps on
+  60 Hz iPhones and iPads; Unlimited, Automatic, 40, or 30 fps on 120 Hz ProMotion iPhones, where
+  Unlimited stays at up to 60 fps and Automatic runs at 60 fps in light scenes and drops to 40 fps
+  in heavier ones; Unlimited, 60, 40, or 30 fps on 120 Hz ProMotion iPads), an opt-in
+  **Thermal Saver** toggle, and an
+  opt-in **Performance Overlay** pill showing live frame rate, memory use, and thermal state; while
+  Low Power Mode is on, iOS pins ProMotion screens to 60 Hz, so a 40 fps cap (or Automatic at
+  40 fps) on an iPhone runs at
+  30 fps until Low Power Mode is turned off. Picking a
   lower **Graphics Preset** (such as **Battery / Handheld** or **Balanced**) per game in Settings (note
   that separate in-game Raid and Battleground graphics settings still apply in instances if enabled) or
   capping the frame rate in game also helps. [Details](troubleshooting.md#heat).
