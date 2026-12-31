@@ -23,7 +23,7 @@ class PlayHarness: XCTestCase {
 
     /// The app's settings, which can go on giving back what they had, whatever is written, as the real ones can for a
     /// moment (GameFiles.CopyJournal.Store).
-    final class Defaults: UserDefaults, @unchecked Sendable {
+    final class Defaults: TestDefaults, @unchecked Sendable {
         private let old = Locked<[String: Any]?>(nil)
         func readOld(_ on: Bool) { old.value = on ? dictionaryRepresentation() : nil }
         override func data(forKey key: String) -> Data? { if let old = old.value { old[key] as? Data } else { super.data(forKey: key) } }
@@ -379,6 +379,7 @@ class PlayHarness: XCTestCase {
         guard !hung, child.terminationReason == .uncaughtSignal, child.terminationStatus == SIGKILL else {
             throw Failure("the companion wasn't killed \(when) \(call): \(child.terminationReason.rawValue) \(child.terminationStatus) \(said)")
         }
+        Self.defaults?.readFile()
         try await openCompanion()
     }
 

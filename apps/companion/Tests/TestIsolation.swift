@@ -8,7 +8,7 @@ import XCTest
 final class TestIsolation: NSObject, XCTestObservation {
     static let root = FileManager.default.temporaryDirectory.appending(path: "sp-tests-\(UUID().uuidString)")
     /// The run's standard defaults, in a file of its own (PlayHarness has one for each of its tests).
-    static let defaults = UserDefaults(suiteName: root.appending(path: "standard").path)!
+    static let defaults = TestDefaults(suiteName: root.appending(path: "standard").path)!
 
     override init() {
         super.init()
@@ -37,9 +37,35 @@ final class TestIsolation: NSObject, XCTestObservation {
     static func suite() -> String { root.appending(path: "suite-\(UUID().uuidString)").path }
 }
 
+/// Defaults in a file of the tests' own, which read as last written. Whenever the Mac's network changes (a device that
+/// connects is enough), macOS puts managed preferences together again and drops every process's cached ones. Defaults named
+/// by a path, as all of the tests' are, then go on reading as they were before, whatever is written: in a trial, still after
+/// half a second, where the app's own were right within 8 ms. So a test failed whenever that happened during it. What's
+/// written is kept here too, and read from here; the file has it as well, for another process.
+class TestDefaults: UserDefaults, @unchecked Sendable {
+    private let written = Locked<[String: Any?]>([:])
+
+    // UserDefaults' other setters and getters, and removeObject, go through these two.
+    override func set(_ value: Any?, forKey key: String) {
+        written.withLock { $0.updateValue(value, forKey: key) }
+        super.set(value, forKey: key)
+    }
+    override func object(forKey key: String) -> Any? {
+        if let value = written.withLock({ $0[key] }) { value } else { super.object(forKey: key) }
+    }
+    override func dictionaryRepresentation() -> [String: Any] {
+        var all = super.dictionaryRepresentation()
+        for (key, value) in written.value { all[key] = value }
+        return all
+    }
+
+    /// From now on what the file has: another process has written to it since.
+    func readFile() { written.value = [:] }
+}
+
 extension XCTestCase {
     /// Empty defaults of the test's own.
-    func scratchDefaults() throws -> UserDefaults { try XCTUnwrap(UserDefaults(suiteName: TestIsolation.suite())) }
+    func scratchDefaults() throws -> UserDefaults { try XCTUnwrap(TestDefaults(suiteName: TestIsolation.suite())) }
 }
 
 final class TestIsolationTests: XCTestCase {
@@ -56,6 +82,32 @@ final class TestIsolationTests: XCTestCase {
             XCTAssertFalse(path.hasPrefix(home), path)
         }
         XCTAssertTrue(Signing.preferences("com.apple.dt.Xcode").isEmpty)
+    }
+
+    /// They read as last written while the file, as macOS gives it back, has something else.
+    func testDefaultsReadAsLastWritten() throws {
+        let suite = TestIsolation.suite(), file = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(TestDefaults(suiteName: suite))
+        file.set("old", forKey: "unwritten")
+        for (value, old) in [(true, false), (false, true)] {
+            defaults.set(value, forKey: "bool")
+            file.set(old, forKey: "bool")
+            XCTAssertEqual(defaults.bool(forKey: "bool"), value)
+        }
+        defaults.set(["new"], forKey: "array")
+        defaults.set(Data([1]), forKey: "data")
+        for key in ["array", "data", "removed"] { file.set("old", forKey: key) }
+        defaults.removeObject(forKey: "removed")
+        file.set("old", forKey: "removed")
+        XCTAssertEqual(defaults.stringArray(forKey: "array"), ["new"])
+        XCTAssertEqual(defaults.data(forKey: "data"), Data([1]))
+        XCTAssertNil(defaults.string(forKey: "removed"))
+        XCTAssertEqual(defaults.string(forKey: "unwritten"), "old")
+        let all = defaults.dictionaryRepresentation()
+        XCTAssertEqual(all["array"] as? [String], ["new"])
+        XCTAssertNil(all["removed"])
+        defaults.readFile()
+        XCTAssertEqual(defaults.string(forKey: "removed"), "old")
     }
 
     /// A suite made by name would leave its file in ~/Library/Preferences again.
