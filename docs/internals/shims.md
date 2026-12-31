@@ -282,8 +282,13 @@ other way, also from the home screen, has it off.
   stops unconditionally. After any warning, a lightweight 4 Hz (`250 ms`) `os_proc_available_memory()` timer
   watches for growth and stops at once on a 64 MB drop in 10 s (or one check) or 128 MB cumulative drop from
   the post-settle peak. `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` separates critical system-wide pressure (immediate
-  stop regardless of per-process room) from per-process warnings; `UIApplicationDidReceiveMemoryWarningNotification`
-  alone can mean either, so both warning count and system pressure state are logged on every `away:` line.
+  stop regardless of per-process room) from per-process warnings, but only for a source that asks for both: iOS tells
+  one that didn't ask for the process's own limit "critical" when the process passes 80% of it. So the source asks for
+  libdispatch's two private bits too, and ignores them. Before that, on an A20 Pro iPhone, the four trips that left with
+  427 to 849 MB of the background's limit ended within a second or never started, and the two with 1,239 and 1,553 MB,
+  under the 80%, didn't.
+  `UIApplicationDidReceiveMemoryWarningNotification` alone can mean either, so both warning count and system pressure
+  state are logged on every `away:` line.
 - **Nothing is heard, and no other app's audio changes.** The session is the game's own, which mixes. The app's
   Info.plist has `UIBackgroundModes: audio` for this, so a unit of the client's that started in the background would now
   play there: the shim notes such a start and does it on the way back. Music that was already playing on leaving doesn't
