@@ -88,6 +88,7 @@
 #define SP_THERMAL_CADENCE_WINDOW 60
 #define SP_THERMAL_CADENCE_BAD_WINDOWS 2
 #define SP_THERMAL_LOW_POWER_GRACE_S 5.0
+#define SP_THERMAL_MENU_LONGEST_S 60.0  // the guard judges again after this even if a menu's end was never told
 #define SP_THERMAL_RETRY_FIRST_S 5.0
 #define SP_THERMAL_RETRY_LONGEST_S 300.0
 #define SP_THERMAL_RETRY_HELD_S 60.0
@@ -443,6 +444,12 @@ SP_THERMAL_API void sp_thermal_cadence_reset(sp_thermal_cadence_guard *g);
 // Suppresses cadence-guard fallback evaluation until `now_s + duration_s` (e.g. 5 s after Low Power
 // Mode turns off so ProMotion has time to switch from 60 Hz to 40 Hz), resetting partial window counts.
 SP_THERMAL_API void sp_thermal_cadence_ignore_for(sp_thermal_cadence_guard *g, double now_s, double duration_s);
+
+// One of iOS's menus opened over the game (up = 1) or is gone. While one is up, iOS runs a ProMotion screen on
+// 60 Hz steps whatever was asked for, so a 40 fps cap's frames are shown for 33.3 ms: that says nothing about
+// whether the screen can do 40, and 40 isn't given up for it. Judging begins anew once the screen has had time
+// to switch back.
+SP_THERMAL_API void sp_thermal_cadence_menu(sp_thermal_cadence_guard *g, int up, double now_s);
 
 // Copies out `src` into `out` and zeros `src` for the next stats window.
 SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_thermal_shown_stats *out);

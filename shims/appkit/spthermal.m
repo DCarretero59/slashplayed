@@ -1087,6 +1087,15 @@ static void sp_thermal_apply_saver_enabled(BOOL enabled) {
 }
 #endif
 
+#if !TARGET_OS_VISION
+// From the two-finger menu (spevent.m), as it opens and once it's gone.
+static void sp_thermal_menu(BOOL up) {
+    os_unfair_lock_lock(&sp_thermal_lock);
+    if (sp_thermal_started) sp_thermal_cadence_menu(&sp_thermal_cadence, up, (double)sp_thermal_now_ns() / 1e9);
+    os_unfair_lock_unlock(&sp_thermal_lock);
+}
+#endif
+
 // Drains any deferred frame-paced drawables synchronously before backgrounding so none call
 // -[MTLDrawable present*] after sceneDidEnterBackground: returns, and resets pacing state so
 // the first frame after foreground resume isn't skewed by the background pause.

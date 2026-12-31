@@ -170,6 +170,8 @@ All notable changes to Slashplayed are documented here. The format is based on
 
 ### Fixed
 
+- With the **40 fps** or **Automatic** frame rate on an iPhone, keeping the two-finger menu open for a few seconds
+  no longer drops the game to 30 fps for a while.
 - When your Mac doesn't have enough free space to pack only the games ticked for your iPad, iPhone, or
   Vision Pro, **Copy Game Files from This Mac** now stops before copying anything and tells you how much
   space your Mac needs and has, instead of silently copying all of your Mac's unpacked game files (for

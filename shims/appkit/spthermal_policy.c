@@ -763,6 +763,12 @@ SP_THERMAL_API void sp_thermal_cadence_ignore_for(sp_thermal_cadence_guard *g, d
     if (until_s > g->ignore_until_s) g->ignore_until_s = until_s;
 }
 
+SP_THERMAL_API void sp_thermal_cadence_menu(sp_thermal_cadence_guard *g, int up, double now_s) {
+    if (!g || !isfinite(now_s)) return;
+    if (!up) sp_thermal_cadence_reset(g);  // the longer wait it began with
+    sp_thermal_cadence_ignore_for(g, now_s, up ? SP_THERMAL_MENU_LONGEST_S : SP_THERMAL_LOW_POWER_GRACE_S);
+}
+
 SP_THERMAL_API void sp_thermal_shown_detach(sp_thermal_shown_stats *src, sp_thermal_shown_stats *out) {
     if (!src || !out) return;
     *out = *src;

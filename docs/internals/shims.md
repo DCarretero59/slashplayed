@@ -918,7 +918,10 @@ least `SP_THERMAL_PACER_MARGIN_S` (4.5 ms) plus measured sleep overshoot before 
 (missing GPU timestamps and early gaps after a game-late frame do not count). If two consecutive
 60-frame windows fail to land on time, it marks 40 failed (`40 -> 30`,
 leaving 60, 30, and 20 untouched), and surfaces the active rate in the in-game Display menu as
-`(Fallback)`. iOS has taken 40 Hz away like that on a cool phone with Low Power Mode off, so 40 is tried again
+`(Fallback)`. While the two-finger menu is up iOS runs the screen on 60 Hz steps whatever was asked for (every 40 fps
+cap with the menu open for four seconds or more fell back like that, 5 of 5 on an iPhone with an A20 Pro), so the guard
+doesn't judge from the menu's opening until 5 s after it's gone (60 s at most, `sp_thermal_cadence_menu`).
+iOS has taken 40 Hz away at other times too, on a cool phone with Low Power Mode off, so 40 is tried again
 after 5 s, then after twice the last wait, up to 5 minutes; a rate that held for a minute, or a new pick in the
 menu, starts at 5 s again. A try the screen doesn't follow costs about 3 s of 40 fps on 60 Hz steps. While a cap is active, holding only presentation
 lets the client's 3-drawable `CAMetalLayer` fill up behind `presentAfterMinimumDuration:` so

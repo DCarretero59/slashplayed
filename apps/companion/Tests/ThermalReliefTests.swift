@@ -104,6 +104,49 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertFalse(plist?.contains("CADisableMinimumFrameDurationOnPhone") ?? true)
     }
 
+    // With the two-finger menu open, iOS shows a 40 fps cap's frames on 60 Hz steps: on an iPhone with an A20 Pro
+    // the cap fell back to 30 about five seconds after the menu opened, every time.
+    func testAMenuOverTheGameDoesntCostThe40FpsCap() {
+        var st = sp_thermal_state()
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 1)
+        var g = sp_thermal_cadence_guard()
+        sp_thermal_cadence_reset(&g)
+        var t = 10.0
+        func shown(_ gap: Double, for seconds: Double) -> Bool {
+            let end = t + seconds
+            while t < end {
+                let prev = t
+                t += gap
+                if sp_thermal_cadence_observe(&g, &st, nil, t, prev + 0.012, SP_THERMAL_PACER_MARGIN_S,
+                                              nil, nil, nil, nil, nil) == 1 { return true }
+            }
+            return false
+        }
+        XCTAssertFalse(shown(1.0 / 40, for: 5))
+        sp_thermal_cadence_menu(&g, 1, t)
+        XCTAssertFalse(shown(1.0 / 30, for: 20), "the menu is up")
+        sp_thermal_cadence_menu(&g, 0, t)
+        XCTAssertFalse(shown(1.0 / 30, for: 4), "the screen is switching back")
+        XCTAssertFalse(shown(1.0 / 40, for: 5))
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 40)
+
+        // Opened and closed at once, and a screen that stays on 60 Hz steps: it's judged again after 5 s.
+        sp_thermal_cadence_menu(&g, 1, t)
+        sp_thermal_cadence_menu(&g, 0, t)
+        let closed = t
+        XCTAssertTrue(shown(1.0 / 30, for: 20))
+        XCTAssertEqual(t - closed, 9, accuracy: 1)
+        XCTAssertEqual(sp_thermal_effective_fps(&st), 30)
+
+        // A menu whose end is never told doesn't switch the guard off for good.
+        sp_thermal_init(&st, 40, 0, SP_THERMAL_NOMINAL, 120)
+        sp_thermal_set_device_caps(&st, 1, 1)
+        sp_thermal_cadence_reset(&g)
+        sp_thermal_cadence_menu(&g, 1, t)
+        XCTAssertTrue(shown(1.0 / 30, for: 70))
+    }
+
     func testCadenceAndLowPowerModeFor40Fps() {
         // 40 fps on 120 Hz ProMotion uses 3/120 s (25.0 ms).
         let step40 = sp_thermal_cadence_step(40, 120)
