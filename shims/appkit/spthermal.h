@@ -45,6 +45,7 @@
 #define SP_THERMAL_AUTO_RETURN_MINSTR 68.0
 #define SP_THERMAL_AUTO_DROP_WINDOW_S 5.0
 #define SP_THERMAL_AUTO_LATE_FRAC 0.10
+#define SP_THERMAL_AUTO_LATE_SPREAD 0.7  // ...with at least half that in 4 of the 5 s: a burst can touch 3 of them
 #define SP_THERMAL_AUTO_RETURN_FIRST_S 15.0
 #define SP_THERMAL_AUTO_RETURN_MAX_S 300.0
 #define SP_THERMAL_AUTO_HELD_S 60.0
@@ -484,7 +485,7 @@ SP_THERMAL_API int sp_thermal_retry_failed_rate(sp_thermal_state *st, double now
 typedef enum {
     SP_THERMAL_AUTO_REASON_NONE = 0,
     SP_THERMAL_AUTO_REASON_INSTR_HIGH = 1,   // 60 -> 40: 5 s avg CPU M instructions/frame > SP_THERMAL_AUTO_DROP_MINSTR
-    SP_THERMAL_AUTO_REASON_LATE_FRAMES = 2,  // 60 -> 40: >10% late frames at 60 over 5 s
+    SP_THERMAL_AUTO_REASON_LATE_FRAMES = 2,  // 60 -> 40: >10% late frames at 60 over 5 s, spread over 4 of them
     SP_THERMAL_AUTO_REASON_INSTR_LOW = 3,    // 40 -> 60: CPU M instructions/frame < SP_THERMAL_AUTO_RETURN_MINSTR for return_wait_s
 } sp_thermal_auto_reason;
 

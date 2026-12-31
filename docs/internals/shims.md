@@ -1030,7 +1030,9 @@ work alone at every rate (~43–75 M in quiet places, 75–90 M in between, 110�
 GPU ms/frame cannot separate them because iOS scales GPU clocks to fill the frame. Automatic drops
 `60 -> 40` when the 5 s rolling average exceeds 80 M instructions/frame or more than 10% of frames
 in those 5 s are late at 60 (>19 ms gap, <=500 ms; if instructions cannot be read, only late frames
-decide). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
+decide). The late frames have to be spread over four of the five seconds: pulling down the notifications or turning
+the phone makes a second or so of them, and on an iPhone with an A20 Pro that alone passed 10%, for 40 fps in a quiet
+place until the return wait was over (4 of the 6 late-frame drops in an 88 minute session). It returns `40 -> 60` once CPU instructions stay below 68 M/frame for 15 s; if 60 is left
 again within 60 s, the next return wait doubles up to 5 minutes, resetting to 15 s after 60 holds
 for a minute. Switching is suppressed while loading (`!sp_loading_presented`, <10 fps, or >500 ms
 stall), in the background, and for 5 s after either ends. Low Power Mode, Thermal Saver, and 40 fps

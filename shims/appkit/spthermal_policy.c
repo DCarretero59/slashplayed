@@ -982,7 +982,7 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
         if (a->ring_count < SP_THERMAL_AUTO_DROP_RING) a->ring_count++;
 
         // Walk backwards across the most recent 5 s of clean samples.
-        double total_dt = 0.0, instr_dt = 0.0, total_instr = 0.0;
+        double total_dt = 0.0, late_dt = 0.0, instr_dt = 0.0, total_instr = 0.0;
         uint64_t total_frames = 0, total_late = 0, instr_frames = 0;
         for (int i = 0; i < a->ring_count; i++) {
             int idx = (a->ring_head - 1 - i + SP_THERMAL_AUTO_DROP_RING) % SP_THERMAL_AUTO_DROP_RING;
@@ -990,6 +990,7 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
             total_dt += s->dt_s;
             total_frames += s->frames;
             total_late += s->late_frames;
+            if ((double)s->late_frames > SP_THERMAL_AUTO_LATE_FRAC / 2 * (double)s->frames) late_dt += s->dt_s;
             if (s->instructions_valid) {
                 instr_dt += s->dt_s;
                 instr_frames += s->frames;
@@ -1010,7 +1011,9 @@ SP_THERMAL_API int sp_thermal_auto_observe(sp_thermal_auto_state *a, double now_
         }
         if (reason == SP_THERMAL_AUTO_REASON_NONE) {
             double late_frac = (double)total_late / (double)total_frames;
-            if (late_frac > SP_THERMAL_AUTO_LATE_FRAC) {
+            // Late second after second, not in one burst: iOS pulling down the notifications or turning the
+            // screen makes a second or so of late frames, which 40 fps does nothing for.
+            if (late_frac > SP_THERMAL_AUTO_LATE_FRAC && late_dt > SP_THERMAL_AUTO_LATE_SPREAD * total_dt) {
                 reason = SP_THERMAL_AUTO_REASON_LATE_FRAMES;
                 metric = late_frac * 100.0;
             }

@@ -1182,6 +1182,28 @@ final class ThermalReliefTests: XCTestCase {
         XCTAssertEqual(a.return_wait_s, 15.0, accuracy: 1e-9)
     }
 
+    // Pulling down the notifications, or turning the phone, makes about a second of frames late. On an iPhone with an
+    // A20 Pro that alone was more than 10% of 5 s, so Automatic went to 40 fps for 15 s to 7 minutes in a quiet place.
+    func testAutomaticKeeps60ForASecondOfLateFrames() {
+        func drops(late: [UInt64]) -> Bool {
+            var a = sp_thermal_auto_state()
+            sp_thermal_auto_init(&a, 0.0)
+            var t = 5.0
+            for n in [0, 0, 0, 0, 0] + late + [0, 0, 0, 0, 0] {
+                t += 1.0
+                if sp_thermal_auto_observe(&a, t, 1.0, 60, n, 60 * 50_000_000, 1, 0, nil, nil, nil) == 1 { return true }
+            }
+            return false
+        }
+        XCTAssertFalse(drops(late: [50]), "one bad second")
+        XCTAssertFalse(drops(late: [25, 30]), "the same, across two looks")
+        XCTAssertFalse(drops(late: [6, 50, 6]), "1.4 s, across three")
+        XCTAssertFalse(drops(late: [1, 40, 2, 1, 2]), "with the usual few around it")
+        // The GPU or the CPU not keeping up is late second after second.
+        XCTAssertTrue(drops(late: [7, 7, 7, 7, 7]))
+        XCTAssertTrue(drops(late: [20, 20, 20, 20]))
+    }
+
     func testAutomaticPolicySteadyInstructionsInvariantToHeatAndClock() {
         // In a crowd (~130 M instructions/frame), lowering CPU energy (e.g. efficiency-core placement
         // or DVFS clock drop) must NOT return Automatic to 60 fps, and in a quiet scene (~55 M/frame)
