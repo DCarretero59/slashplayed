@@ -54,10 +54,17 @@ final class VPNWaitTests: XCTestCase {
         let end: String, seconds: Double, starts: Int, turnedOff: Int, used: Bool, always: Bool
         /// The screen, in order, with no times.
         let shown: [String]
+        /// Whether a presented screen was dismissed before the wait returned.
+        let dismissed: Bool
         /// When the screen went up.
         let screen: Double?
         /// How long until the person sees something: the game going on, or the screen.
         var wait: Double { screen ?? seconds }
+        /// `shown` without a trailing status clear (`SHOW `) that races with dismissing the screen when
+        /// the tunnel connects and the loopback answers in the same moment; kept whenever the screen stayed up.
+        var shownForComparison: [String] {
+            dismissed && shown.last == "SHOW " ? Array(shown.dropLast()) : shown
+        }
 
         init(_ log: String) throws {
             self.log = log
@@ -67,6 +74,7 @@ final class VPNWaitTests: XCTestCase {
             (end, seconds, starts, turnedOff, used, always) = (last[1], Double(last[2])!, Int(last[3])!, Int(last[4])!, last[5] == "1", last[6] == "1")
             let after = lines.map { $0.split(separator: " ", maxSplits: 1).last.map(String.init) ?? "" }
             shown = after.filter { $0.hasPrefix("SHOW") || $0.hasPrefix("SCREEN") || $0.hasPrefix("OPEN") }
+            dismissed = after.contains("DISMISS")
             screen = lines.first { $0.hasSuffix(" SCREEN") }.flatMap { Double($0.split(separator: " ")[0]) }
         }
     }
@@ -138,7 +146,10 @@ final class VPNWaitTests: XCTestCase {
         for (i, state) in Self.states.enumerated() {
             let waited = runs[2 * i], r = runs[2 * i + 1], logs = "\(state.name)\n\(waited.log)\n\(r.log)"
             XCTAssertEqual(r.end, waited.end, logs)
-            XCTAssertEqual(r.shown, waited.shown, logs)
+            XCTAssertEqual(r.dismissed, waited.dismissed, logs)
+            if r.screen != nil && r.end != "waiting" { XCTAssertTrue(r.dismissed, logs) }
+            if waited.screen != nil && waited.end != "waiting" { XCTAssertTrue(waited.dismissed, logs) }
+            XCTAssertEqual(r.shownForComparison, waited.shownForComparison, logs)
             XCTAssertLessThanOrEqual(r.turnedOff, waited.turnedOff, logs)
             // A start refused on the spot isn't one that could get in the way of the next.
             XCTAssertLessThanOrEqual(r.starts, waited.starts + (state.keys.contains("refused") ? 1 : 0), logs)

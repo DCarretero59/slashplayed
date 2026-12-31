@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include "../../../shims/appkit/test/sleep.h"
 
 static NSMutableDictionary<NSString *, NSString *> *keys;
 static double num(NSString *k, double otherwise) { return keys[k] ? keys[k].doubleValue : otherwise; }
@@ -221,7 +222,10 @@ static void (^screenUseOwn)(BOOL), (^screenKeepMine)(void);
         });
     }
 }
-- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))then { then(); }
+- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))then {
+    line(@"DISMISS");
+    then();
+}
 @end
 @interface FakeWindow : NSObject
 @property FakeController *rootViewController;

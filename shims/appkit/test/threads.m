@@ -56,8 +56,31 @@ static int sp_thermal_auto_wanted(void) { return 0; }
 static void sp_thermal_note_present_gap(uint64_t gap_ns) { (void)gap_ns; }
 static void sp_thermal_auto_tick(uint64_t total_frames, int is_active_mode) { (void)total_frames; (void)is_active_mode; }
 #include <os/log.h>
+#include <sys/resource.h>
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
+static BOOL fake_no_counters(void) {
+    const char *v = getenv("SP_TEST_NO_COUNTERS");
+    return v && *v && strcmp(v, "0") != 0;
+}
+int test_proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size) {
+    if (flavor == 34 && fake_no_counters()) return 0;
+    return proc_pidinfo(pid, flavor, arg, buf, size);
+}
+int test_proc_pid_rusage(int pid, int flavor, rusage_info_t *buf) {
+    int r = proc_pid_rusage(pid, flavor, buf);
+    if (!r && flavor == RUSAGE_INFO_V6 && fake_no_counters()) {
+        struct rusage_info_v6 *v6 = (struct rusage_info_v6 *)buf;
+        v6->ri_instructions = v6->ri_cycles = v6->ri_energy_nj = 0;
+        v6->ri_pinstructions = v6->ri_pcycles = v6->ri_penergy_nj = 0;
+    }
+    return r;
+}
+#define proc_pidinfo test_proc_pidinfo
+#define proc_pid_rusage test_proc_pid_rusage
 #define os_proc_available_memory test_available
 size_t test_available(void) { return 0; }
+#include "sleep.h"
 #include "../spstats.m"
 #undef sleep
 
@@ -574,23 +597,40 @@ int main(int argc, char **argv) {
         sptr_second = 6e7;  // 5 s interval -> 300 ms real time
         boot_main("5", "20");
         uint64_t deadline = sp_frame_now() + 2500000000ull;
-        while (sp_frame_now() < deadline && reports().count < 1) {
+        NSString *rep = nil;
+        // One that's all written ("cost:" is its last line) and got all its samples: a stop that the machine itself drew
+        // out, as a virtual Mac does, ends a report's sampling early, as it should, and two or three samples may miss the burn.
+        while (sp_frame_now() < deadline && (![rep containsString:@"\n  cost: "] || [rep containsString:@"[sample cap hit]"])) {
             sp_uikit_pump(NO);
             uint64_t b0 = sp_frame_now();
             while (sp_frame_now() - b0 < 4000000ull) toy_main_burn(20000);
             usleep(1500);
             sp_stats_frame(nil);
+            rep = reports().lastObject;
         }
-        NSArray<NSString *> *reps = reports();
-        CHECK(reps.count >= 1, "main-report emitted a report");
-        NSString *rep = reps.firstObject;
+        CHECK(rep, "main-report emitted a report");
         if (strcmp(mode, "main-sample") == 0) {
             fprintf(out, "%s\n", rep.UTF8String);
             unlink(log_path);
             return 0;
         }
-        CHECK([rep containsString:@"main: fast "] && [rep containsString:@" per cycle"], "has main clock and IPC");
-        CHECK([rep containsString:@"M instructions/frame"], "has main instructions/frame");
+        // A virtual Mac (GitHub's) gives no per-thread P/E counters: read them directly so a real Mac still fails
+        // if the shim stops reporting clock, IPC, and instructions, and one without them checks for "fast   ?".
+        uint64_t main_tid = 0;
+        pthread_threadid_np(NULL, &main_tid);
+        sptr_ptc ptc = {0};
+        int got = proc_pidinfo(getpid(), SPTR_PROC_PIDTHREADCOUNTS, main_tid, &ptc, sizeof ptc);
+        BOOL has_ptc = got >= (int)(8 + 2 * sizeof(sptr_ptcd)) && ptc.ptc_len >= 2;
+        BOOL has_instr = has_ptc && (ptc.ptc_counts[0].instructions + ptc.ptc_counts[1].instructions) > 0;
+        if (has_ptc) {
+            CHECK([rep containsString:@"main: fast "] && [rep containsString:@" per cycle"], "has main clock and IPC");
+            if (has_instr) CHECK([rep containsString:@"M instructions/frame"], "has main instructions/frame");
+            else CHECK(![rep containsString:@"M instructions/frame"], "without instruction counter: no M instructions/frame");
+        } else {
+            CHECK([rep containsString:@"fast   ?"], "without thread counters: fast ?");
+            CHECK(![rep containsString:@"main: fast "] && ![rep containsString:@"M instructions/frame"],
+                  "without thread counters: no main clock or instructions line");
+        }
         CHECK([rep containsString:@"main samples: "] && [rep containsString:@"running,"] && [rep containsString:@"waiting)"],
               "has main samples running/waiting counts");
         CHECK([rep containsString:@"cap 500 us/sample, 5000 us/report"], "states per-sample and per-report caps");
