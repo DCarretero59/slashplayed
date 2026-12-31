@@ -25,6 +25,24 @@ static double num(NSString *k, double otherwise) { return keys[k] ? keys[k].doub
 static NSString *word(NSString *k, NSString *otherwise) { return keys[k] ?: otherwise; }
 static double began;
 static double at(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9 - began; }
+// Timers and a run loop that end when they were asked to, as usleep does here (sleep.h). In a process held at the utility
+// class, as on GitHub's hosted Mac, a dispatch_after of 100 ms took 250 and a run loop's 20 ms took 167, so a wait with
+// five of them in a row came out half a second late. A strict timer isn't put off: 100.1 and 20.1.
+static dispatch_source_t exact_timer(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t f) {
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, queue);
+    dispatch_source_set_timer(t, when, DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(t, f);
+    dispatch_resume(t);
+    return t;
+}
+static void exact_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t f) {
+    __block dispatch_source_t t = exact_timer(when, queue, ^{
+        dispatch_source_cancel(t);
+        t = nil;
+        f();
+    });
+}
+#define dispatch_after exact_after
 static void in(double seconds, void (^f)(void)) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_main_queue(), f); }
 
 // ---- the device's VPNs
@@ -281,7 +299,12 @@ static void (^screenUseOwn)(BOOL), (^screenKeepMine)(void);
 
 int sp_traced(void) { return 0; }  // Test the normal launch path without a debugger.
 void sp_launch_say(NSString *s) { line(s); }
-static void pump_loop(double seconds) { CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, true); }
+static void pump_loop(double seconds) {
+    dispatch_source_t t = exact_timer(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_global_queue(0, 0),
+                                      ^{ CFRunLoopStop(CFRunLoopGetMain()); });
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds + 1, true);
+    dispatch_source_cancel(t);
+}
 void (^sp_launch_uikit(void))(double) {
     static BOOL up;
     if (!up) usleep(num(@"uikit", 0) * 1e6);
@@ -318,7 +341,19 @@ static void end(NSString *how) {
     _exit(0);
 }
 
+// Returns once sleeps end on time, after 10 s at most. The tests start a hundred of these at once, and on a machine with
+// few cores one that's timed while the rest still load misses what's due in its first quarter of a second.
+static void settle(void) {
+    double from = at();
+    for (int calm = 0; calm < 5 && at() < from + 10;) {
+        double t = at();
+        usleep(10000);
+        calm = at() < t + 0.015 ? calm + 1 : 0;
+    }
+}
+
 int main(int argc, char **argv) {
+    settle();  // before the fork: a second process has a clock of its own
     @autoreleasepool {
         keys = [NSMutableDictionary dictionary];
         for (int i = 1; i < argc; i++) {
